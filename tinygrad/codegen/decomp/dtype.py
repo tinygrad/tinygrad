@@ -2,7 +2,7 @@ from dataclasses import replace
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate
 from tinygrad.helpers import flatten, DEBUG, EMULATED_DTYPES
 from tinygrad.uop import GroupOp
-from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher, graph_rewrite, shape_to_shape_arg
+from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher, graph_rewrite, shape_to_shape_arg, promo_dtype
 from tinygrad.uop.weak import commit_weak_consts
 from tinygrad.renderer import Renderer
 from tinygrad.codegen.decomp.transcendental import exponent_bias, shl, shr
@@ -32,7 +32,7 @@ def l2i(op: Ops, dt: DType, *uops:UOp):
     case Ops.CAST if dt in (dtypes.long, dtypes.ulong):
       # the words of |trunc(x)| are exact in float, a negative x negates the pair
       x = uops[0] if uops[0].dtype == dtypes.float64 else uops[0].cast(dtypes.float32)
-      hi = ((a:=x.trunc().abs()) / 2**32).trunc()
+      hi = ((a:=x.trunc().abs()) * 2**-32).trunc()
       w = tuple(v.cast(dtypes.uint).bitcast(l2i_dt[dt]) for v in (a - hi * 2**32, hi))
       return tuple((x < 0).where(n, p) for n,p in zip(l2i(Ops.NEG, l2i_dt[dt], *w), w))
     case Ops.CAST if dt in dtypes.floats:
@@ -118,10 +118,10 @@ def f2f(v, fr:DType, to:DType, sat=True):
     # denormals are zero, but within half a denormal ulp of the smallest normal rounds up to it
     min_norm = shl(1 + fb - tb, fm)
     underflow = nosign < max(min_norm - shl(1, fm - tm), shl(1, fm))
-    norm = rne(nosign.maximum(min_norm), fm - tm) - shl(fb - tb, tm)
+    norm = rne(nosign.maximum(min_norm), fm - tm) + shl(tb - fb, tm)
     # top is one past the largest finite, inf or the nan of formats without inf
     top = 0x7f if to == dtypes.fp8e4m3 else 0x80 if to in dtypes.fp8_fnuz else shl(shl(1, te) - 1, tm)
-    norm = norm.minimum(top - (sat and to in dtypes.fp8s))
+    norm = norm.minimum(norm.const_like(top - (sat and to in dtypes.fp8s)))
     inf, nan = shl(shl(1, fe) - 1, fm), top | (shl(1, tm) - 1 if to in dtypes.fp8s else shl(1, tm - 1))
     # fnuz has one nan and no -0
     if to in dtypes.fp8_fnuz: return (nosign >= inf).where(top, underflow.where(0, sign | norm)).cast(f2f_dt[to])
@@ -138,6 +138,9 @@ def f2f_store(st, idx, val, fr:DType):
   return UOp.group(*(st.replace(src=(reindex(idx, i, 1), f2f(val.index(i).bitcast(dtypes.uint), dtypes.float, fr))) for i in range(n)))
 
 def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True)
+def f2f_src(ctx:DType, s:UOp) -> UOp:
+  if s.dtype == ctx: return s.cast(dtypes.float)
+  return UOp.const(ctx.const(s.val)) if s.dtype is dtypes.weakfloat else s
 
 pm_long_decomp: PatternMatcher = PatternMatcher([
   # the decomp's own bottom-up rewrite can mint bare consts mid-flight: word splitting commits them at the long sibling's dtype
@@ -180,8 +183,8 @@ pm_float_decomp: PatternMatcher = PatternMatcher([
    f2f(x.bitcast(f2f_dt[ctx]), ctx, dtypes.float) if bc.dtype == ctx else None),
   (UPat(Ops.CAST, dtypes.floats, src=(UPat.var("val"),), name="x"), lambda ctx,x,val:
    f2f(f2f(val.cast(dtypes.float).bitcast(dtypes.uint), dtypes.float, ctx), ctx, dtypes.float) if x.dtype == ctx else None),
-  (UPat(GroupOp.ALU|{Ops.STACK, Ops.INDEX}, dtypes.floats, name="x"), lambda ctx,x:
-   x.replace(src=tuple(s.cast(dtypes.float) if s.dtype == ctx else s for s in x.src)) if x.dtype == ctx else None),
+  (UPat(GroupOp.ALU|{Ops.STACK, Ops.INDEX}, (*dtypes.floats, dtypes.bool), name="x"), lambda ctx,x:
+   x.replace(src=tuple(f2f_src(ctx, s) for s in x.src)) if x.dtype in (ctx, dtypes.bool) and promo_dtype(x.src) == ctx else None),
   (UPat(Ops.STORE, src=(UPat.var("idx").or_casted(), UPat.var("val", dtypes.floats)), name='st'), lambda ctx,st,idx,val:
    f2f_store(st, idx, val, ctx) if val.dtype == dtypes.float and idx.dtype == f2f_dt[ctx] else None),
 ])
