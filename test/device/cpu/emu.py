@@ -1107,10 +1107,9 @@ class _Instruction:
     count = self._vector_size(dst.reg)
     a, b = self._read_vector_operand(left, 1, count), self._read_vector_operand(right, 1, count)
     values = []
-    for index in b:
-      index = index & _c(0x0f, dtypes.uint8)
+    for lane,index in enumerate(b):
       value = _c(0, dtypes.uint8)
-      for i,candidate in enumerate(a): value = index.eq(_c(i)).where(candidate, value)
+      for i in range(16): value = (index & _c(0x8f, dtypes.uint8)).eq(_c(i)).where(a[lane // 16 * 16 + i], value)
       values.append(value)
     self._vec_write(dst.reg, values, 1)
 
@@ -1229,11 +1228,13 @@ class _Instruction:
         enabled = (MASKS.index(_c(int(wm[1]))).load() & _c(1)).ne(_c(0))
         value = enabled.where(value, self._load(self._address(dst.mem), dst.size).bitcast(self._float_type(m)))
       return self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
+    size = 4 if m.endswith("ss") else 8
     if len(ops) == 3:
-      size = 4 if m.endswith("ss") else 8
       values = self._vec_read(ops[1].reg, size)
       values[0] = value.bitcast(UINT_DT[size])
       return self._vec_write(dst.reg, values, size)
+    if src.type == cs_x86.X86_OP_MEM:
+      return self._vec_write(dst.reg, [value.bitcast(UINT_DT[size])] + [_c(0, UINT_DT[size])] * (16 // size - 1), size)
     self._write_xmm(dst.reg, value, m)
 
   def _binary_xmm(self, m:str) -> None:
