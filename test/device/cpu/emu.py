@@ -557,7 +557,12 @@ class _Instruction:
     values = self._read_vector_operand(src, size, count)
     if dst.type == cs_x86.X86_OP_REG: self._vec_write(dst.reg, values, size)
     else:
-      for i, value in enumerate(values): self._store(self._address(dst.mem) + _c(i * size), value, size)
+      mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
+      mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
+      for i, value in enumerate(values):
+        address = self._address(dst.mem) + _c(i * size)
+        enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
+        self._store(address, enabled.where(value, self._load(address, size)), size)
   def _integer_vector(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
     size = 4 if m in ("vpand", "vpor", "vpxor") else {"b":1, "w":2, "d":4, "q":8}[m[-1]]
@@ -637,7 +642,7 @@ class _Instruction:
     signed = m.startswith("vpmovs")
     src_size = {"b":1, "w":2, "d":4, "q":8}[m[-2]]
     dst_size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
-    count = self._vector_size(dst.reg) // dst_size if dst.type == cs_x86.X86_OP_REG else src.size // dst_size
+    count = src.size // src_size if dst.type == cs_x86.X86_OP_MEM or dst_size < src_size else self._vector_size(dst.reg) // dst_size
     values = self._read_vector_operand(src, src_size, count)
     values = [value.cast(SINT_DT[src_size] if signed else UINT_DT[src_size]).cast(UINT_DT[dst_size]) for value in values]
     if dst.type == cs_x86.X86_OP_MEM:
@@ -777,6 +782,9 @@ class _Instruction:
       elif name == "ps2dq": value = value.round()
       converted.append(value.cast(dst_dt).bitcast(UINT_DT[dst_size]) if dst_dt in (dtypes.half, dtypes.float32, dtypes.float64)
                        else value.cast(dst_dt).cast(UINT_DT[dst_size]))
+    if dst.type == cs_x86.X86_OP_MEM:
+      for i,value in enumerate(converted): self._store(self._address(dst.mem) + _c(i * dst_size), value, dst_size)
+      return
     converted += [_c(0, UINT_DT[dst_size])] * (self._vector_size(dst.reg) // dst_size - len(converted))
     self._vec_write(dst.reg, converted, dst_size)
 
@@ -1216,7 +1224,11 @@ class _Instruction:
     ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     dst, src = ops[0], ops[-1]
     value = self._read_xmm(src, m)
-    if dst.type != cs_x86.X86_OP_REG: return self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
+    if dst.type != cs_x86.X86_OP_REG:
+      if (wm := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+        enabled = (MASKS.index(_c(int(wm[1]))).load() & _c(1)).ne(_c(0))
+        value = enabled.where(value, self._load(self._address(dst.mem), dst.size).bitcast(self._float_type(m)))
+      return self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
     if len(ops) == 3:
       size = 4 if m.endswith("ss") else 8
       values = self._vec_read(ops[1].reg, size)
