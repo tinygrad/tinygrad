@@ -55,18 +55,29 @@ def _libm_symbols() -> dict[int, tuple[str, object, list[object]]]:
   from tinygrad.runtime.support.c import DLL
   lib = DLL("m", "m")
   symbols = {}
-  for base_name in ("exp2", "exp", "log2", "log", "pow", "sin", "cos", "tanh", "sqrt", "fmod"):
+  for base_name in ("exp2", "exp", "log2", "log", "pow", "sin", "cos", "tanh", "sqrt", "fmod", "copysign", "atan",
+                    "asin", "acos", "atan2", "sinh", "cosh", "tan", "log10", "expm1", "log1p", "ceil", "floor", "trunc",
+                    "round", "fabs", "fmax", "fmin"):
     for suffix, dt in (("", dtypes.float64), ("f", dtypes.float32)):
       name = base_name + suffix
       try: address = ctypes.cast(getattr(lib, name), ctypes.c_void_p).value
       except AttributeError: continue
-      argc = 2 if base_name in ("pow", "fmod") else 1
+      argc = 2 if base_name in ("pow", "fmod", "copysign", "atan2", "fmax", "fmin") else 1
       symbols[address] = (name, dt, [dt] * argc)
   return symbols
 
+class _DLInfo(ctypes.Structure):
+  _fields_ = [("fname", ctypes.c_char_p), ("fbase", ctypes.c_void_p), ("sname", ctypes.c_char_p), ("saddr", ctypes.c_void_p)]
+
 def _external_symbol(target:int):
+  stub = ctypes.string_at(target, 14)
+  if stub[:6] == b"\xff\x25\x00\x00\x00\x00": return _external_symbol(int.from_bytes(stub[6:14], "little"))
   try: return _libm_symbols()[target]
-  except KeyError: raise NotImplementedError(f"external call to {target:#x} is not implemented") from None
+  except KeyError:
+    info = _DLInfo()
+    ctypes.CDLL(None).dladdr(ctypes.c_void_p(target), ctypes.byref(info))
+    name = info.sname.decode() if info.sname else f"{target:#x}"
+    raise NotImplementedError(f"external call to {name} is not implemented") from None
 
 def decode(code:bytes, base:int=0) -> list[UOp]:
   """Decode every instruction to CALL(NATIVE(CsInsn), register/XMM/flag/memory state)."""
@@ -103,10 +114,13 @@ class _Instruction:
     elif m in ("add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb"): self._binary(m)
     elif m in ("inc", "dec", "neg", "not"): self._unary(m)
     elif m == "imul": self._imul()
+    elif m == "mul": self._mul()
     elif m == "mulx": self._mulx()
     elif m in ("shl", "sal", "shr", "sar"): self._shift(m)
+    elif m in ("shlx", "shrx", "sarx"): self._shift_bmi(m)
     elif m in ("rorx", "rol", "ror"): self._rotate(m)
-    elif m in ("bextr", "andn", "blsi", "blsr", "blsmsk"): self._bmi(m)
+    elif m in ("bextr", "andn", "blsi", "blsr", "blsmsk", "bzhi"): self._bmi(m)
+    elif m in ("bt", "bts", "btr", "btc"): self._bit_test(m)
     elif m in ("cdq", "cqo", "cdqe"): self._sign_extend_rax(m)
     elif m in ("idiv", "div"): self._div(m == "idiv")
     elif m == "push": self._push()
@@ -121,44 +135,68 @@ class _Instruction:
     elif m in ("movups", "movaps", "movupd", "movapd", "vmovups", "vmovaps", "vmovupd", "vmovapd", "movlps", "movlpd",
                "vmovlps", "vmovlpd", "movdqa", "movdqu", "vmovdqa", "vmovdqu", "vmovdqu64", "vmovdqu32",
                "vmovdqu16", "vmovdqu8", "vmovdqa64", "vmovdqa32", "vmovdqa16", "vmovdqa8"): self._move_vector(m)
-    elif m in ("xorps", "xorpd", "pxor", "vxorps", "vxorpd", "vpxor"): self._logic_vector(m)
+    elif m in ("xorps", "xorpd", "pxor", "vxorps", "vxorpd", "vpxor", "andps", "andpd", "orps", "orpd",
+               "vandps", "vandpd", "vorps", "vorpd", "vandnps", "vandnpd"): self._logic_vector(m)
     elif m in ("addps", "addpd", "subps", "subpd", "mulps", "mulpd", "divps", "divpd", "minps", "minpd", "maxps", "maxpd",
                "vaddps", "vaddpd", "vsubps", "vsubpd", "vmulps", "vmulpd", "vdivps", "vdivpd",
                "vminps", "vminpd", "vmaxps", "vmaxpd"): self._binary_vector(m)
     elif m in ("vbroadcastss", "vbroadcastsd", "vbroadcastf128", "vbroadcasti128", "vbroadcastf32x4", "vbroadcasti32x4",
-               "vpbroadcastb", "vpbroadcastw", "vpbroadcastd", "vpbroadcastq"): self._broadcast(m)
+               "vbroadcastf64x4", "vbroadcasti64x4", "vpbroadcastb", "vpbroadcastw", "vpbroadcastd", "vpbroadcastq"): self._broadcast(m)
+    elif m in ("vexpandps", "vexpandpd"): self._expand(m)
     elif m in ("haddps", "vhaddps"): self._horizontal_add(m)
     elif m in ("movshdup", "movsldup", "vmovshdup", "vmovsldup", "movddup", "vmovddup"): self._shuffle_dup(m)
     elif m in ("insertps", "vinsertps"): self._insert_ps(m)
-    elif m in ("pinsrw", "pinsrd", "vpinsrw", "vpinsrd"): self._insert_int(m)
-    elif m in ("pextrw", "pextrd", "vpextrw", "vpextrd", "extractps", "vextractps"): self._extract_int(m)
-    elif m in ("shufps", "shufpd", "vshufps", "vshufpd"): self._shuffle(m)
+    elif m == "insertq": self._insert_q()
+    elif m in ("pinsrb", "pinsrw", "pinsrd", "vpinsrb", "vpinsrw", "vpinsrd", "pinsrq", "vpinsrq"): self._insert_int(m)
+    elif m in ("pextrb", "vpextrb", "pextrw", "pextrd", "vpextrw", "vpextrd", "pextrq", "vpextrq", "extractps", "vextractps"): self._extract_int(m)
+    elif m in ("shufps", "shufpd", "vshufps", "vshufpd", "permilpd", "vpermilpd"): self._shuffle(m)
     elif m in ("movlhps", "movhlps", "vmovlhps", "vmovhlps"): self._move_low_high(m)
+    elif m in ("movhpd", "vmovhpd", "movhps", "vmovhps"): self._move_high_double(m)
     elif m in ("vgatherdps", "vgatherdpd", "vgatherqps", "vgatherqpd"): self._gather(m)
+    elif m.startswith("vpscatter") or m.startswith("vscatter"): self._scatter(m)
     elif m in ("vinserti128", "vinsertf128", "vextracti128", "vextractf128", "vinserti32x4", "vinsertf32x4",
                "vextracti32x4", "vextractf32x4", "vinserti64x4", "vinsertf64x4", "vextracti64x4", "vextractf64x4",
                "vinserti32x8", "vinsertf32x8", "vextracti32x8", "vextractf32x8"): self._insert_extract_128(m)
+    elif m in ("vperm2f128", "vperm2i128"): self._permute_128(m)
+    elif m in ("valignd", "valignq"): self._align_vector(m)
     elif m == "vpermq": self._permute_qwords(m)
     elif m in ("vpermt2ps", "vpermt2pd", "vpermt2d", "vpermt2q"): self._permute_two(m)
-    elif m in ("vpermps", "vpermpd"): self._permute_qwords(m) if self.insn.operands[-1].type == cs_x86.X86_OP_IMM else self._permute_variable(m)
-    elif m in ("blendps", "blendpd", "vblendps", "vblendpd", "pblendd", "vpblendd"): self._blend(m)
+    elif m in ("vpermi2ps", "vpermi2pd", "vpermi2d", "vpermi2q"): self._permute_i2(m)
+    elif m in ("vpermps", "vpermpd", "vpermd"):
+      self._permute_qwords(m) if self.insn.operands[-1].type == cs_x86.X86_OP_IMM else self._permute_variable(m)
+    elif m in ("blendps", "blendpd", "vblendps", "vblendpd", "pblendw", "vpblendw", "pblendd", "vpblendd"): self._blend(m)
     elif m in ("sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "vsqrtss", "vsqrtsd", "vsqrtps", "vsqrtpd"): self._sqrt_vector(m)
-    elif m in ("pshufd", "vpshufd"): self._shuffle_dwords(m)
+    elif m in ("vblendmps", "vblendmpd", "vblendmd", "vblendmq", "vpblendmb", "vpblendmw", "vpblendmd", "vpblendmq"): self._blend_masked(m)
+    elif m in ("vrndscaleps", "vrndscalepd", "vrndscaless", "vrndscalesd", "roundps", "roundpd", "roundss", "roundsd",
+               "vroundps", "vroundpd", "vroundss", "vroundsd"): self._round_vector(m)
+    elif m in ("pshufd", "vpshufd", "permilps", "vpermilps"): self._shuffle_dwords(m)
+    elif m in ("pshuflw", "vpshuflw", "pshufhw", "vpshufhw"): self._shuffle_words(m)
+    elif m in ("pshufb", "vpshufb"): self._shuffle_bytes(m)
+    elif m in ("pslldq", "vpslldq", "psrldq", "vpsrldq"): self._shift_bytes(m)
+    elif m in ("psadbw", "vpsadbw"): self._sad_bytes(m)
+    elif m.startswith("vptest"): self._test_vector(m)
     elif m in ("vshuff64x2", "vshuff32x4", "vshufi64x2", "vshufi32x4"): self._shuffle_chunks(m)
     elif m.startswith(("punpck", "vpunpck", "unpck", "vunpck")): self._unpack(m)
-    elif m.startswith("vfmadd") or m.startswith("vfmsub"): self._fma_vector(m)
+    elif m.startswith(("vfmadd", "vfmsub", "vfnmadd", "vfnmsub")): self._fma_vector(m)
+    elif m in ("movmskps", "movmskpd", "vmovmskps", "vmovmskpd", "pmovmskb", "vpmovmskb"): self._move_mask_from_vector(m)
     elif m.startswith(("cvt", "vcvt")): self._convert(m)
     elif m.startswith(("vpadd", "vpsub", "vpmul", "vpand", "vpor", "vpxor")): self._integer_vector(m)
+    elif m.startswith("vpternlog"): self._ternlog(m)
+    elif m.startswith(("vpmax", "vpmin")): self._integer_minmax(m)
     elif m.startswith(("vpsrl", "vpsll", "vpsra", "vprol", "vpror")): self._shift_vector(m)
     elif m.startswith("vpmovm2"): self._mask_to_vector(m)
+    elif m.startswith("vpmovd2m") or m.startswith("vpmovq2m") or m.startswith("vpmovw2m") or m.startswith("vpmovb2m"):
+      self._vector_to_mask(m)
     elif m.startswith("vpmov"): self._extend_vector(m)
     elif m == "call": self._call()
     elif m in ("vmovd", "vmovq", "movd", "movq"): self._move_between_gpr_xmm(m)
     elif m.startswith("vpcmp"): self._compare_integer_mask(m)
     elif m.startswith("vcmp"): self._compare_vector_mask(m)
+    elif m.startswith("kortest"): self._test_mask(m)
     elif m.startswith("kmov"): self._move_mask(m)
     elif m.startswith("kshift"): self._shift_mask(m)
     elif m.startswith(("kor", "kand", "kxor", "knot", "kxnor")): self._logic_mask(m)
+    elif m.startswith("kunpck"): self._unpack_mask(m)
     else: raise NotImplementedError(f"{self.insn.address:#x}: {self.insn.mnemonic} {self.insn.op_str}")
     return UOp.sink(*self.stores)
 
@@ -278,6 +316,29 @@ class _Instruction:
       self._set_flag(AF, ((old ^ result) & _c(0x10, old.dtype)).ne(_c(0, old.dtype)))
     self._write_operand(op, result)
 
+  def _bit_test(self, m:str) -> None:
+    dst, src = self.insn.operands
+    value = self._read_operand(dst)
+    bit = self._read_operand(src, dst.size) & _c(dst.size * 8 - 1, UINT_DT[dst.size])
+    selected = (value >> bit) & _c(1, UINT_DT[dst.size])
+    self._set_flag(CF, selected.ne(_c(0, UINT_DT[dst.size])))
+    if m == "bt": return
+    result = value | (_c(1, UINT_DT[dst.size]) << bit) if m == "bts" else \
+      value & ((_c(1, UINT_DT[dst.size]) << bit) ^ _c(_mask(dst.size), UINT_DT[dst.size])) if m == "btr" else \
+      value ^ (_c(1, UINT_DT[dst.size]) << bit)
+    self._write_operand(dst, result)
+
+  def _mul(self) -> None:
+    src = self.insn.operands[0]
+    a, b = self._read_gpr(cs_x86.X86_REG_RAX, src.size), self._read_operand(src)
+    if src.size == 1:
+      self._write_gpr(cs_x86.X86_REG_AX, a.cast(dtypes.uint16) * b.cast(dtypes.uint16))
+      return
+    product = a.cast(dtypes.uint64) * b.cast(dtypes.uint64)
+    self._write_gpr(cs_x86.X86_REG_RAX, product)
+    high = self._unsigned_mul_high(a, b) if src.size == 8 else product >> _c(32)
+    self._write_gpr(cs_x86.X86_REG_RDX, high)
+
   def _imul(self) -> None:
     ops = self.insn.operands
     dst = ops[0]
@@ -341,6 +402,15 @@ class _Instruction:
     self._set_flag(OF, _c(0, dtypes.bool))
     self._set_flag(AF, _c(0, dtypes.bool))
 
+  def _shift_bmi(self, m:str) -> None:
+    dst, src, count = self.insn.operands
+    value = self._read_operand(src)
+    amount = self._read_operand(count, dst.size) & _c(dst.size * 8 - 1, UINT_DT[dst.size])
+    if m == "shlx": result = value << amount
+    elif m == "shrx": result = value >> amount
+    else: result = value.cast(SINT_DT[dst.size]) >> amount.cast(SINT_DT[dst.size])
+    self._write_operand(dst, result.cast(UINT_DT[dst.size]))
+
   def _rotate(self, m:str) -> None:
     dst, src = self.insn.operands[:2]
     value = self._read_operand(src)
@@ -367,6 +437,9 @@ class _Instruction:
       left, right = self.insn.operands[1:3]
       a, b = self._read_operand(left), self._read_operand(right)
       if m == "andn": value = (a ^ _c(_mask(dst.size), a.dtype)) & b
+      elif m == "bzhi":
+        amount = b.minimum(_c(dst.size * 8, b.dtype)).cast(a.dtype)
+        value = (b >= _c(dst.size * 8, b.dtype)).where(_c(0, a.dtype), a & ((_c(1, a.dtype) << amount) - _c(1, a.dtype)))
       elif m == "blsi": value = a & (-a)
       elif m == "blsr": value = a & (a - _c(1, a.dtype))
       else: value = a ^ (a - _c(1, a.dtype))
@@ -450,8 +523,8 @@ class _Instruction:
       raw = XMM.index(_c(self._xmm_number(reg) * 8 + bit // 64)).load()
       values.append((raw >> _c(bit % 64)).cast(UINT_DT[size]))
     return values
-  def _vec_write(self, reg:int, values:list[UOp], size:int) -> None:
-    if (mask_match := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+  def _vec_write(self, reg:int, values:list[UOp], size:int, predicated:bool=True) -> None:
+    if predicated and (mask_match := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
       mask = MASKS.index(_c(int(mask_match[1]))).load()
       zeroing = "{z}" in self.insn.op_str
       old = self._vec_read(reg, size, len(values))
@@ -466,6 +539,8 @@ class _Instruction:
       bits = value.cast(UINT_DT[size]).cast(dtypes.uint64) << _c(shift)
       words[word] = (words[word] & (mask ^ _c(_mask(8)))) | bits
     for word, value in words.items(): self.stores.append(XMM.index(_c(self._xmm_number(reg) * 8 + word)).store(value))
+    if self.insn.reg_name(reg).startswith("xmm") and self.insn.mnemonic.startswith("v"):
+      for word in range(2, 8): self.stores.append(XMM.index(_c(self._xmm_number(reg) * 8 + word)).store(_c(0)))
   def _read_vector_operand(self, op, size:int, count:int) -> list[UOp]:
     if op.type == cs_x86.X86_OP_REG: return self._vec_read(op.reg, size, count)
     broadcast = "{1to" in self.insn.op_str
@@ -476,8 +551,8 @@ class _Instruction:
     return (ops[0], ops[0], ops[1]) if len(ops) == 2 else (ops[0], ops[1], ops[2])
   def _move_vector(self, m:str) -> None:
     dst, src = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
-    size = 4 if m.endswith(("ups", "aps", "lps", "dqa", "dqu", "dqu64", "dqu32", "dqu16", "dqu8",
-                            "dqa64", "dqa32", "dqa16", "dqa8")) else 8
+    size = 1 if m.endswith(("dqu8", "dqa8")) else 2 if m.endswith(("dqu16", "dqa16")) else \
+      8 if m.endswith(("upd", "apd", "lpd", "dqu64", "dqa64", "mpd", "mq")) else 4
     count = (dst.size if dst.type == cs_x86.X86_OP_MEM else src.size if src.type == cs_x86.X86_OP_MEM else self._vector_size(dst.reg)) // size
     values = self._read_vector_operand(src, size, count)
     if dst.type == cs_x86.X86_OP_REG: self._vec_write(dst.reg, values, size)
@@ -496,15 +571,44 @@ class _Instruction:
     else: values = [x^y for x,y in zip(a,b)]
     self._vec_write(dst.reg, values, size)
 
+  def _ternlog(self, m:str) -> None:
+    dst, left, right, imm = self.insn.operands
+    size = 4 if m.endswith("d") else 8
+    count = self._vector_size(dst.reg) // size
+    a, b = self._read_vector_operand(dst, size, count), self._read_vector_operand(left, size, count)
+    c = self._read_vector_operand(right, size, count)
+    values = []
+    for x,y,z in zip(a,b,c):
+      value = _c(0, UINT_DT[size])
+      for bit in range(size * 8):
+        index = ((x >> _c(bit)) & _c(1)) * _c(4) + ((y >> _c(bit)) & _c(1)) * _c(2) + ((z >> _c(bit)) & _c(1))
+        value = value | (((_c(imm.imm) >> index) & _c(1)) << _c(bit))
+      values.append(value)
+    self._vec_write(dst.reg, values, size)
+
+  def _integer_minmax(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
+    signed = m.startswith(("vpmaxs", "vpmins"))
+    count = self._vector_size(dst.reg) // size
+    a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
+    if signed:
+      a = [x.cast(SINT_DT[size]) for x in a]
+      b = [x.cast(SINT_DT[size]) for x in b]
+    values = [x.maximum(y) if m.startswith("vpmax") else x.minimum(y) for x,y in zip(a,b)]
+    self._vec_write(dst.reg, values, size)
+
   def _shift_vector(self, m:str) -> None:
     if m.endswith("dq"): raise NotImplementedError(f"byte vector shift {m}")
     dst, left, right = self._vector_operands(m)
     size = {"w":2, "d":4, "q":8}[m[-1]]
     count = self._vector_size(dst.reg) // size
     values = self._read_vector_operand(left, size, count)
-    amount = _c(right.imm, UINT_DT[size]) if right.type == cs_x86.X86_OP_IMM else self._read_vector_operand(right, size, 1)[0]
+    variable = m.startswith(("vpsllv", "vpsrlv", "vpsrav", "vprolv", "vprorv"))
+    amounts = self._read_vector_operand(right, size, count) if variable else \
+      [_c(right.imm, UINT_DT[size]) if right.type == cs_x86.X86_OP_IMM else self._read_vector_operand(right, size, 1)[0]] * count
     shifted = []
-    for value in values:
+    for value,amount in zip(values, amounts):
       if m.startswith("vprol"): result = (value << amount) | (value >> ((_c(-1, UINT_DT[size])*amount) & _c(size*8-1, UINT_DT[size])))
       elif m.startswith("vpror"): result = (value >> amount) | (value << ((_c(-1, UINT_DT[size])*amount) & _c(size*8-1, UINT_DT[size])))
       elif m.startswith("vpsll"): result = value << amount
@@ -513,9 +617,17 @@ class _Instruction:
       shifted.append(result.cast(UINT_DT[size]))
     self._vec_write(dst.reg, shifted, size)
 
+  def _vector_to_mask(self, m:str) -> None:
+    dst, src = self.insn.operands
+    size = {"d":4, "q":8, "w":2, "b":1}[m[-3]]
+    values = self._read_vector_operand(src, size, self._vector_size(src.reg) // size)
+    bits = _c(0)
+    for i,value in enumerate(values): bits = bits | ((value >> _c(size * 8 - 1)).cast(dtypes.uint64) << _c(i))
+    self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+
   def _mask_to_vector(self, m:str) -> None:
     dst, src = self.insn.operands
-    size = 4 if m.endswith("d") else 8
+    size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
     mask = MASKS.index(_c(int(self.insn.reg_name(src.reg)[1:]))).load()
     values = [((mask >> _c(i)) & _c(1)).cast(UINT_DT[size]) * _c(_mask(size), UINT_DT[size]) for i in range(self._vector_size(dst.reg)//size)]
     self._vec_write(dst.reg, values, size)
@@ -523,19 +635,23 @@ class _Instruction:
   def _extend_vector(self, m:str) -> None:
     dst, src = self.insn.operands
     signed = m.startswith("vpmovs")
-    src_size = {"b":1, "w":2, "d":4}[m[-2]]
-    dst_size = {"d":4, "q":8}[m[-1]]
-    count = self._vector_size(dst.reg) // dst_size
+    src_size = {"b":1, "w":2, "d":4, "q":8}[m[-2]]
+    dst_size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
+    count = self._vector_size(dst.reg) // dst_size if dst.type == cs_x86.X86_OP_REG else src.size // dst_size
     values = self._read_vector_operand(src, src_size, count)
     values = [value.cast(SINT_DT[src_size] if signed else UINT_DT[src_size]).cast(UINT_DT[dst_size]) for value in values]
-    self._vec_write(dst.reg, values, dst_size)
+    if dst.type == cs_x86.X86_OP_MEM:
+      for i,value in enumerate(values): self._store(self._address(dst.mem) + _c(i * dst_size), value, dst_size)
+    else: self._vec_write(dst.reg, values, dst_size)
 
   def _logic_vector(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
     size = 8 if m.endswith("pd") else 4
     count = self._vector_size(dst.reg) // size
     a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
-    self._vec_write(dst.reg, [x ^ y for x,y in zip(a,b)], size)
+    if "andn" in m: a = [x ^ _c(_mask(size), UINT_DT[size]) for x in a]
+    op = "xor" if "xor" in m else "and" if "and" in m else "or"
+    self._vec_write(dst.reg, [x^y if op == "xor" else x&y if op == "and" else x|y for x,y in zip(a,b)], size)
   def _binary_vector(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
     dt, size = self._float_type(m), 4 if m.endswith("ps") else 8
@@ -548,6 +664,9 @@ class _Instruction:
     self._vec_write(dst.reg, [x.bitcast(UINT_DT[size]) for x in values], size)
   def _broadcast(self, m:str) -> None:
     dst, src = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    if "64x4" in m:
+      values = self._read_vector_operand(src, 8, 4)
+      return self._vec_write(dst.reg, values * (self._vector_size(dst.reg) // 32), 8)
     if m.endswith(("128", "x4")):
       values = self._read_vector_operand(src, 4, 4)
       return self._vec_write(dst.reg, values * (self._vector_size(dst.reg) // 16), 4)
@@ -557,6 +676,24 @@ class _Instruction:
       values = [self._read_gpr(src.reg, size)]
     else: values = self._read_vector_operand(src, size, 1)
     self._vec_write(dst.reg, values * count, size)
+  def _expand(self, m:str) -> None:
+    dst, src = self.insn.operands[0], self.insn.operands[-1]
+    size = 4 if m.endswith("ps") else 8
+    count = self._vector_size(dst.reg) // size
+    source = self._read_vector_operand(src, size, count)
+    old = self._vec_read(dst.reg, size, count)
+    mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
+    mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
+    prefix = _c(0)
+    values = []
+    for i in range(count):
+      enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
+      value = _c(0, UINT_DT[size]) if "{z}" in self.insn.op_str else old[i]
+      for j,candidate in enumerate(source): value = (enabled & prefix.eq(_c(j))).where(candidate, value)
+      values.append(value)
+      prefix = prefix + enabled.cast(dtypes.uint64)
+    self._vec_write(dst.reg, values, size, predicated=False)
+
   def _horizontal_add(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
     count = self._vector_size(dst.reg) // 4
@@ -574,32 +711,43 @@ class _Instruction:
     a = [x.bitcast(dt) for x in self._read_vector_operand(dst, size, count)]
     b = [x.bitcast(dt) for x in self._read_vector_operand(left, size, count)]
     c = [x.bitcast(dt) for x in self._read_vector_operand(right, size, count)]
-    form = int(m[6:9])  # 132, 213, or 231
-    if form == 132: values = [x*z+y for x,y,z in zip(a,b,c)]
-    elif form == 213: values = [y*x+z for x,y,z in zip(a,b,c)]
-    else: values = [y*z+x for x,y,z in zip(a,b,c)]
+    form = int(re.search(r"(132|213|231)", m)[1])  # operand ordering
+    if form == 132: product, addend = [x*z for x,z in zip(a,c)], b
+    elif form == 213: product, addend = [y*x for y,x in zip(b,a)], c
+    else: product, addend = [y*z for y,z in zip(b,c)], a
+    if m.startswith("vfnm"): product = [-x for x in product]
+    values = [x-y for x,y in zip(product,addend)] if "msub" in m else [x+y for x,y in zip(product,addend)]
     self._vec_write(dst.reg, [x.bitcast(UINT_DT[size]) for x in values], size)
   def _move_between_gpr_xmm(self, m:str) -> None:
     dst, src = self.insn.operands
     size = 4 if m.endswith("d") else 8
     if dst.type == cs_x86.X86_OP_REG and self.insn.reg_name(dst.reg).startswith(("xmm", "ymm", "zmm")):
-      value = self._read_operand(src, size)
+      value = self._vec_read(src.reg, size, 1)[0] if src.type == cs_x86.X86_OP_REG and \
+        self.insn.reg_name(src.reg).startswith(("xmm", "ymm", "zmm")) else self._read_operand(src, size)
       self._vec_write(dst.reg, [value], size)
     else:
       value = self._vec_read(src.reg, size, 1)[0]
       self._write_operand(dst, value)
 
+  def _move_mask_from_vector(self, m:str) -> None:
+    dst, src = self.insn.operands
+    size = 1 if "mskb" in m else 8 if m.endswith("pd") else 4
+    values = self._vec_read(src.reg, size)
+    bits = _c(0)
+    for i,value in enumerate(values): bits = bits | (((value >> _c(size * 8 - 1)) & _c(1)) << _c(i))
+    self._write_operand(dst, bits)
+
   def _convert(self, m:str) -> None:
     name = m.removeprefix("v").removeprefix("cvt")
     ops = self.insn.operands
-    dst, src = ops[0], ops[1]
-    if name.startswith("t") and name.endswith("2si"):
+    dst, src = ops[0], ops[-2] if ops[-1].type == cs_x86.X86_OP_IMM else ops[-1]
+    if name.startswith("t") and name.endswith(("2si", "2usi")):
       dt = dtypes.float32 if "ss2" in name else dtypes.float64
-      value = UOp(Ops.TRUNC, src=(self._read_xmm(src, "ss" if dt == dtypes.float32 else "sd"),)).cast(SINT_DT[dst.size])
-      return self._write_operand(dst, value)
+      value = UOp(Ops.TRUNC, src=(self._read_xmm(src, "ss" if dt == dtypes.float32 else "sd"),))
+      return self._write_operand(dst, value.cast(UINT_DT[dst.size] if name.endswith("usi") else SINT_DT[dst.size]))
     if "si2" in name:
       dt = dtypes.float32 if name.endswith("ss") else dtypes.float64
-      value = self._read_operand(src).cast(SINT_DT[src.size]).cast(dt)
+      value = self._read_operand(src).cast(UINT_DT[src.size] if name.startswith("usi2") else SINT_DT[src.size]).cast(dt)
       return self._write_xmm(dst.reg, value, "ss" if dt == dtypes.float32 else "sd")
     if name in ("ss2sd", "sd2ss"):
       dt = dtypes.float64 if name == "ss2sd" else dtypes.float32
@@ -608,21 +756,28 @@ class _Instruction:
     vector_conversions = {
       "dq2ps":(4, 4, dtypes.float32, True), "ps2dq":(4, 4, dtypes.int32, False), "tps2dq":(4, 4, dtypes.int32, False),
       "dq2pd":(4, 8, dtypes.float64, True), "pd2ps":(8, 4, dtypes.float32, False), "ps2pd":(4, 8, dtypes.float64, False),
-      "ph2ps":(2, 4, dtypes.float32, False), "ps2ph":(4, 2, dtypes.half, False),
+      "ph2ps":(2, 4, dtypes.float32, False), "ps2ph":(4, 2, dtypes.half, False), "udq2ps":(4, 4, dtypes.float32, False),
+      "tps2uqq":(4, 8, dtypes.uint64, False), "tps2qq":(4, 8, dtypes.int64, False), "tps2uqd":(4, 4, dtypes.uint32, False),
+      "tps2qd":(4, 4, dtypes.int32, False), "tpd2uqq":(8, 8, dtypes.uint64, False), "tpd2qq":(8, 8, dtypes.int64, False),
+      "tpd2uqd":(8, 4, dtypes.uint32, False), "tpd2qd":(8, 4, dtypes.int32, False),
+      "qq2ps":(8, 4, dtypes.float32, True), "uqq2ps":(8, 4, dtypes.float32, False),
+      "qq2pd":(8, 8, dtypes.float64, True), "uqq2pd":(8, 8, dtypes.float64, False),
     }
     if name not in vector_conversions: raise NotImplementedError(f"conversion {m}")
     src_size, dst_size, dst_dt, signed = vector_conversions[name]
-    src_dt = dtypes.half if src_size == 2 else dtypes.float32 if src_size == 4 and "ps" in name.split("2")[0] else \
-      dtypes.float64 if src_size == 8 else dtypes.int32 if signed else dtypes.uint32
-    count = self._vector_size(dst.reg) // dst_size
+    source_kind = name.split("2")[0]
+    src_dt = dtypes.half if "ph" in source_kind else dtypes.float32 if "ps" in source_kind else dtypes.float64 if "pd" in source_kind else \
+      SINT_DT[src_size] if signed else UINT_DT[src_size]
+    count = self._vector_size(src.reg) // src_size if src.type == cs_x86.X86_OP_REG else self._vector_size(dst.reg) // dst_size
     values = self._read_vector_operand(src, src_size, count)
     converted = []
     for value in values:
       value = value.bitcast(src_dt) if src_dt in (dtypes.half, dtypes.float32, dtypes.float64) else value.cast(src_dt)
-      if name == "tps2dq": value = UOp(Ops.TRUNC, src=(value,))
+      if name.startswith(("tps2", "tpd2")): value = UOp(Ops.TRUNC, src=(value,))
       elif name == "ps2dq": value = value.round()
       converted.append(value.cast(dst_dt).bitcast(UINT_DT[dst_size]) if dst_dt in (dtypes.half, dtypes.float32, dtypes.float64)
                        else value.cast(dst_dt).cast(UINT_DT[dst_size]))
+    converted += [_c(0, UINT_DT[dst_size])] * (self._vector_size(dst.reg) // dst_size - len(converted))
     self._vec_write(dst.reg, converted, dst_size)
 
   def _call(self) -> None:
@@ -633,7 +788,8 @@ class _Instruction:
     self._write_xmm(cs_x86.X86_REG_XMM0, result, "ss" if ret_dt == dtypes.float32 else "sd")
 
   def _compare_vector_mask(self, m:str) -> None:
-    dst, left, right = self.insn.operands
+    dst = self.insn.operands[0]
+    left, right = [op for op in self.insn.operands[1:] if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     size = 4 if m.endswith(("ss", "ps")) else 8
     count = 1 if m.endswith(("ss", "sd")) else self._vector_size(left.reg) // size
     dt = dtypes.float32 if size == 4 else dtypes.float64
@@ -644,8 +800,9 @@ class _Instruction:
     for i,(x,y) in enumerate(zip(a,b)):
       unordered = x.ne(x) | y.ne(y)
       ordered = unordered.logical_not()
-      if cc in ("eq", "o", "ord"): cond = ordered & x.eq(y) if cc == "eq" else ordered
-      elif cc in ("ne", "neq", "unord"): cond = unordered | x.ne(y) if cc != "unord" else unordered
+      if cc in ("eq", "o", "ord", "eq_uq"): cond = (unordered | x.eq(y)) if cc == "eq_uq" else ordered & x.eq(y) if cc == "eq" else ordered
+      elif cc in ("ne", "neq", "unord", "neq_oq"):
+        cond = (ordered & x.ne(y)) if cc == "neq_oq" else unordered | x.ne(y) if cc != "unord" else unordered
       elif cc == "lt": cond = ordered & (x < y)
       elif cc == "le": cond = ordered & (x <= y)
       elif cc == "gt": cond = ordered & (x > y)
@@ -656,14 +813,29 @@ class _Instruction:
       elif cc == "nge": cond = unordered | (x < y)
       else: raise NotImplementedError(f"vector comparison {m}")
       bits = bits | (cond.cast(dtypes.uint64) << _c(i))
-    self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+    if self.insn.reg_name(dst.reg).startswith("k"):
+      if (wm := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+        mask = MASKS.index(_c(int(wm[1]))).load()
+        bits = (bits & mask) | (MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).load() & (mask ^ _c(_mask(8))))
+      self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+    else:
+      values = [((bits >> _c(i)) & _c(1)).cast(UINT_DT[size]) * _c(_mask(size), UINT_DT[size]) for i in range(count)]
+      self._vec_write(dst.reg, values, size, predicated=False)
 
   def _shuffle_dup(self, m:str) -> None:
-    dst, src = self.insn.operands
+    dst, src = self.insn.operands[0], self.insn.operands[-1]
     size = 8 if m.endswith("ddup") else 4
     values = self._read_vector_operand(src, size, self._vector_size(dst.reg) // size)
     odd = m.endswith("shdup")
     self._vec_write(dst.reg, [values[(i | 1) if odd else (i & ~1)] for i in range(len(values))], size)
+
+  def _insert_q(self) -> None:
+    dst, src, length, index = self.insn.operands
+    n = length.imm or 64
+    shift = index.imm
+    mask = (_mask(8) if n == 64 else (1 << n) - 1) << shift
+    value = (self._vec_read(dst.reg, 8, 1)[0] & _c(mask ^ _mask(8))) | ((self._vec_read(src.reg, 8, 1)[0] << _c(shift)) & _c(mask))
+    self._vec_write(dst.reg, [value], 8)
 
   def _insert_ps(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
@@ -675,11 +847,15 @@ class _Instruction:
     self._vec_write(dst.reg, values, 4)
 
   def _compare_integer_mask(self, m:str) -> None:
-    dst, left, right = self.insn.operands
+    ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    dst, left, right = (self.insn.operands[0], *ops) if self.insn.reg_name(self.insn.operands[0].reg).startswith("k") else ops
     size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
     body = m[5:-1]
-    cc = next((cc for cc in ("neq", "nle", "nlt", "ult", "ule", "ugt", "uge", "eq", "lt", "le", "gt", "ge") if body == cc), None)
-    if cc is None: raise NotImplementedError(f"integer vector comparison {m}")
+    aliases = {"ne":"neq", "e":"eq", "nle":"gt", "nlt":"ge", "nleu":"ugt", "nltu":"uge", "ngt":"le", "nge":"lt",
+               "ltu":"ult", "leu":"ule", "gtu":"ugt", "geu":"uge"}
+    cc = aliases.get(body, body)
+    if cc not in ("neq", "ult", "ule", "ugt", "uge", "eq", "lt", "le", "gt", "ge"):
+      raise NotImplementedError(f"integer vector comparison {m}")
     count = self._vector_size(left.reg) // size
     a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
     if cc[0] != "u":
@@ -691,22 +867,30 @@ class _Instruction:
       cond = x.eq(y) if op == "eq" and cc != "neq" else x.ne(y) if cc == "neq" else x < y if op == "lt" else \
         x <= y if op == "le" else x > y if op == "gt" else x >= y
       bits = bits | (cond.cast(dtypes.uint64) << _c(i))
-    self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+    if self.insn.reg_name(dst.reg).startswith("k"):
+      if (wm := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+        mask = MASKS.index(_c(int(wm[1]))).load()
+        bits = (bits & mask) | (MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).load() & (mask ^ _c(_mask(8))))
+      self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+    else:
+      values = [((bits >> _c(i)) & _c(1)).cast(UINT_DT[size]) * _c(_mask(size), UINT_DT[size]) for i in range(count)]
+      self._vec_write(dst.reg, values, size, predicated=False)
 
   def _insert_int(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
-    size = 2 if m.endswith("w") else 4
+    size = 1 if m.endswith("b") else 2 if m.endswith("w") else 8 if m.endswith("q") else 4
     values = self._vec_read(left.reg, size)
     values[imm.imm] = self._read_operand(right, size)
     self._vec_write(dst.reg, values, size)
 
   def _extract_int(self, m:str) -> None:
     dst, src, imm = self.insn.operands
-    size = 2 if m.endswith("w") else 4
+    size = 1 if m.endswith("b") else 2 if m.endswith("w") else 8 if m.endswith("q") else 4
     self._write_operand(dst, self._vec_read(src.reg, size)[imm.imm])
 
   def _shuffle(self, m:str) -> None:
-    dst, left, right, imm = self.insn.operands
+    ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    dst, left, right, imm = ops if len(ops) == 4 else (ops[0], ops[0], ops[1], ops[2])
     size = 4 if m.endswith("ps") else 8
     count = self._vector_size(dst.reg) // size
     a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
@@ -722,6 +906,14 @@ class _Instruction:
     values = a[:2] + b[:2] if m.endswith("lhps") else b[2:] + a[2:]
     self._vec_write(dst.reg, values, 4)
 
+  def _move_high_double(self, m:str) -> None:
+    dst, src = self.insn.operands[0], self.insn.operands[-1]
+    if dst.type == cs_x86.X86_OP_MEM: return self._store(self._address(dst.mem), self._vec_read(src.reg, 8)[1], 8)
+    left = self.insn.operands[1] if m.startswith("v") else dst
+    values = self._vec_read(left.reg, 8)
+    values[1] = self._read_operand(src, 8)
+    self._vec_write(dst.reg, values, 8)
+
   def _gather(self, m:str) -> None:
     dst = self.insn.operands[0]
     mem = next(op for op in self.insn.operands if op.type == cs_x86.X86_OP_MEM)
@@ -730,17 +922,63 @@ class _Instruction:
     indices = self._vec_read(mem.mem.index, 4 if m.startswith("vgatherd") else 8, count)
     base = _c(self.insn.address + self.insn.size) if mem.mem.base == cs_x86.X86_REG_RIP else \
       self._read_gpr(mem.mem.base, 8) if mem.mem.base else _c(0)
+    mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
+    mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
+    addresses = [base + index.cast(dtypes.uint64) * _c(mem.mem.scale) + _c(mem.mem.disp & _mask(8)) for index in indices]
+    fallback = REGS.index(_c(0)).cast(dtypes.uint64)
+    for i,address in enumerate(addresses): fallback = ((mask >> _c(i)) & _c(1)).ne(_c(0)).where(address, fallback)
     values = []
-    for index in indices:
-      address = base + index.cast(dtypes.uint64) * _c(mem.mem.scale) + _c(mem.mem.disp & _mask(8))
-      values.append(self._load(address, size))
+    for i,address in enumerate(addresses):
+      enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
+      values.append(self._load(enabled.where(address, fallback), size))
     self._vec_write(dst.reg, values, size)
 
+  def _scatter(self, m:str) -> None:
+    mem = next(op for op in self.insn.operands if op.type == cs_x86.X86_OP_MEM)
+    src = next(op for op in reversed(self.insn.operands) if op.type == cs_x86.X86_OP_REG and not self.insn.reg_name(op.reg).startswith("k"))
+    size = 4 if m.endswith(("ps", "dd")) else 8
+    count = self._vector_size(src.reg) // size
+    indices = self._vec_read(mem.mem.index, 4 if "scatterd" in m else 8, count)
+    base = _c(self.insn.address + self.insn.size) if mem.mem.base == cs_x86.X86_REG_RIP else \
+      self._read_gpr(mem.mem.base, 8) if mem.mem.base else _c(0)
+    mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
+    mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
+    addresses = [base + index.cast(dtypes.uint64) * _c(mem.mem.scale) + _c(mem.mem.disp & _mask(8)) for index in indices]
+    fallback = REGS.index(_c(0)).cast(dtypes.uint64)
+    for i,address in enumerate(addresses): fallback = ((mask >> _c(i)) & _c(1)).ne(_c(0)).where(address, fallback)
+    for i,(address,value) in enumerate(zip(addresses, self._vec_read(src.reg, size, count))):
+      enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
+      address = enabled.where(address, fallback)
+      old = self._load(address, size)
+      self._store(address, enabled.where(value, old), size)
+
+  def _align_vector(self, m:str) -> None:
+    dst, left, right, imm = self.insn.operands
+    size = 4 if m.endswith("d") else 8
+    count = self._vector_size(dst.reg) // size
+    values = self._read_vector_operand(right, size, count) + self._read_vector_operand(left, size, count)
+    self._vec_write(dst.reg, values[imm.imm:imm.imm+count], size)
+
+  def _permute_128(self, m:str) -> None:
+    dst, left, right, imm = self.insn.operands
+    a = self._read_vector_operand(left, 4, self._vector_size(left.reg) // 4)
+    b = self._read_vector_operand(right, 4, self._vector_size(right.reg) // 4)
+    values = []
+    for half in range(2):
+      if imm.imm & (1 << (3 + half * 4)):
+        values += [_c(0, dtypes.uint32)] * 4
+        continue
+      selected = (imm.imm >> (half * 4)) & 3
+      source = a if selected < 2 else b
+      start = (selected & 1) * 4
+      values += source[start:start+4]
+    self._vec_write(dst.reg, values, 4)
+
   def _insert_extract_128(self, m:str) -> None:
-    dst, src, imm = self.insn.operands[-3:]
+    dst, src, imm = self.insn.operands[0], self.insn.operands[-2], self.insn.operands[-1]
     chunk = 8 if "64x4" in m or "32x8" in m else 4
     if m.startswith("vinsert"):
-      left = self.insn.operands[1]
+      left = next(op for op in self.insn.operands[1:] if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k"))
       values = self._vec_read(left.reg, 4)
       values[imm.imm*chunk:imm.imm*chunk+chunk] = self._read_vector_operand(src, 4, chunk)
       return self._vec_write(dst.reg, values, 4)
@@ -753,37 +991,69 @@ class _Instruction:
     values = self._read_vector_operand(src, 8, self._vector_size(src.reg) // 8)
     self._vec_write(dst.reg, [values[(imm.imm >> (2*(i%4))) & 3] for i in range(self._vector_size(dst.reg)//8)], 8)
 
-  def _permute_two(self, m:str) -> None:
-    dst, left, right = self._vector_operands(m)
-    size = 4 if m.endswith(("ps", "d")) else 8
-    count = self._vector_size(dst.reg) // size
-    indices = self._vec_read(dst.reg, size, count)
-    values = self._read_vector_operand(left, size, count) + self._read_vector_operand(right, size, count)
-    permuted = []
+  def _select_lanes(self, values:list[UOp], indices:list[UOp], size:int) -> list[UOp]:
+    selected = []
     for index in indices:
+      index = index & _c(len(values) - 1, index.dtype)
       value = values[0]
-      for i, candidate in enumerate(values[1:], 1): value = index.eq(_c(i)).where(candidate, value)
-      permuted.append(value)
+      for i,candidate in enumerate(values[1:], 1): value = index.eq(_c(i)).where(candidate, value)
+      selected.append(value)
+    return selected
+
+  def _permute_two(self, m:str) -> None:
+    dst, indices, right = self._vector_operands(m)
+    size = 4 if m.endswith("ps") or (m.endswith("d") and not m.endswith("pd")) else 8
+    count = self._vector_size(dst.reg) // size
+    values = self._vec_read(dst.reg, size, count) + self._read_vector_operand(right, size, count)
+    permuted = self._select_lanes(values, self._read_vector_operand(indices, size, count), size)
     self._vec_write(dst.reg, permuted, size)
 
   def _permute_variable(self, m:str) -> None:
     dst, indices, src = self._vector_operands(m)
-    size = 4 if m.endswith("ps") else 8
+    size = 4 if m.endswith(("ps", "d")) else 8
     count = self._vector_size(dst.reg) // size
     source = self._read_vector_operand(src, size, count)
-    values = []
-    for index in self._read_vector_operand(indices, size, count):
-      value = source[0]
-      for i,candidate in enumerate(source[1:], 1): value = index.eq(_c(i)).where(candidate, value)
-      values.append(value)
+    values = self._select_lanes(source, self._read_vector_operand(indices, size, count), size)
     self._vec_write(dst.reg, values, size)
+
+  def _blend_masked(self, m:str) -> None:
+    dst, left, right = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    size = 1 if m.endswith("mb") else 2 if m.endswith("mw") else 4 if m.endswith(("mps", "md")) else 8
+    count = self._vector_size(dst.reg) // size
+    a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
+    mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
+    mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
+    values = [((mask >> _c(i)) & _c(1)).ne(_c(0)).where(y, x) for i,(x,y) in enumerate(zip(a,b))]
+    self._vec_write(dst.reg, values, size, predicated=False)
 
   def _blend(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
-    size = 4 if m.endswith(("ps", "d")) else 8
+    size = 2 if m.endswith("w") else 4 if m.endswith("ps") or (m.endswith("d") and not m.endswith("pd")) else 8
     count = self._vector_size(dst.reg) // size
     a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
     self._vec_write(dst.reg, [y if imm.imm & (1 << i) else x for i,(x,y) in enumerate(zip(a,b))], size)
+
+  def _permute_i2(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    size = 4 if m.endswith("ps") or (m.endswith("d") and not m.endswith("pd")) else 8
+    count = self._vector_size(dst.reg) // size
+    indices = self._vec_read(dst.reg, size, count)
+    values = self._read_vector_operand(left, size, count) + self._read_vector_operand(right, size, count)
+    permuted = self._select_lanes(values, indices, size)
+    self._vec_write(dst.reg, permuted, size)
+
+  def _round_vector(self, m:str) -> None:
+    dst, src, imm = self.insn.operands[0], self.insn.operands[-2], self.insn.operands[-1]
+    dt, size = self._float_type(m), 4 if m.endswith(("ss", "ps")) else 8
+    count = 1 if m.endswith(("ss", "sd")) else self._vector_size(dst.reg) // size
+    values = []
+    for value in self._read_vector_operand(src, size, count):
+      value = value.bitcast(dt)
+      truncated = UOp(Ops.TRUNC, src=(value,))
+      value = value.round() if imm.imm & 3 == 0 else (value < truncated).where(truncated - _c(1, dt), truncated) if imm.imm & 3 == 1 else \
+        (value > truncated).where(truncated + _c(1, dt), truncated) if imm.imm & 3 == 2 else truncated
+      values.append(value.bitcast(UINT_DT[size]))
+    self._vec_write(dst.reg, values, size)
 
   def _sqrt_vector(self, m:str) -> None:
     dst, src = self.insn.operands[0], self.insn.operands[-1]
@@ -792,15 +1062,76 @@ class _Instruction:
     values = [value.bitcast(dt).sqrt().bitcast(UINT_DT[size]) for value in self._read_vector_operand(src, size, count)]
     self._vec_write(dst.reg, values, size)
 
+  def _shuffle_words(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    imm = self.insn.operands[-1].imm
+    values = self._read_vector_operand(left, 2, self._vector_size(dst.reg) // 2)
+    result = list(values)
+    for base in range(0, len(values), 8):
+      start = base if m.endswith("lw") else base + 4
+      for i in range(4): result[start+i] = values[start + ((imm >> (2*i)) & 3)]
+    self._vec_write(dst.reg, result, 2)
+
+  def _shift_bytes(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    values = self._read_vector_operand(left, 1, self._vector_size(dst.reg))
+    amount = right.imm
+    shifted = []
+    for base in range(0, len(values), 16):
+      chunk = values[base:base+16]
+      shifted += ([_c(0, dtypes.uint8)] * amount + chunk)[:16] if "lldq" in m else (chunk + [_c(0, dtypes.uint8)] * amount)[amount:amount+16]
+    self._vec_write(dst.reg, shifted, 1)
+
+  def _sad_bytes(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    a = self._read_vector_operand(left, 1, self._vector_size(dst.reg))
+    b = self._read_vector_operand(right, 1, self._vector_size(dst.reg))
+    values = []
+    for base in range(0, len(a), 8):
+      total = _c(0, dtypes.uint16)
+      for x,y in zip(a[base:base+8], b[base:base+8]):
+        total = total + (x.maximum(y) - x.minimum(y)).cast(dtypes.uint16)
+      values.append(total)
+    self._vec_write(dst.reg, values, 2)
+
+  def _shuffle_bytes(self, m:str) -> None:
+    dst, left, right = self._vector_operands(m)
+    count = self._vector_size(dst.reg)
+    a, b = self._read_vector_operand(left, 1, count), self._read_vector_operand(right, 1, count)
+    values = []
+    for index in b:
+      index = index & _c(0x0f, dtypes.uint8)
+      value = _c(0, dtypes.uint8)
+      for i,candidate in enumerate(a): value = index.eq(_c(i)).where(candidate, value)
+      values.append(value)
+    self._vec_write(dst.reg, values, 1)
+
+  def _test_vector(self, m:str) -> None:
+    dst = self.insn.operands[0]
+    left, right = [op for op in self.insn.operands[1:] if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    size = {"b":1, "w":2, "d":4, "q":8}[m[-1]]
+    count = self._vector_size(left.reg) // size
+    a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
+    bits = _c(0)
+    for i,(x,y) in enumerate(zip(a,b)):
+      nonzero = (x & y).ne(_c(0, UINT_DT[size]))
+      cond = nonzero.logical_not() if "nm" in m else nonzero
+      bits = bits | (cond.cast(dtypes.uint64) << _c(i))
+    if (wm := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+      mask = MASKS.index(_c(int(wm[1]))).load()
+      bits = (bits & mask) | (MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).load() & (mask ^ _c(_mask(8))))
+    self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
+
   def _shuffle_dwords(self, m:str) -> None:
     dst, src, imm = self.insn.operands
-    values = self._read_vector_operand(src, 4, self._vector_size(src.reg) // 4)
+    values = self._read_vector_operand(src, 4, self._vector_size(dst.reg) // 4 if dst.type == cs_x86.X86_OP_REG else src.size // 4)
     shuffled = []
     for base in range(0, len(values), 4): shuffled += [values[base+((imm.imm >> (2*i)) & 3)] for i in range(4)]
     self._vec_write(dst.reg, shuffled, 4)
 
   def _shuffle_chunks(self, m:str) -> None:
-    dst, left, right, imm = self.insn.operands
+    ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    dst, left, right, imm = ops
     count = self._vector_size(dst.reg) // 4
     a, b = self._read_vector_operand(left, 4, count), self._read_vector_operand(right, 4, count)
     values = []
@@ -822,6 +1153,20 @@ class _Instruction:
       start = base if kind.startswith("l") else base + half
       for i in range(half): values += [a[start+i], b[start+i]]
     self._vec_write(dst.reg, values, size)
+
+  def _test_mask(self, m:str) -> None:
+    left, right = self.insn.operands
+    a = MASKS.index(_c(int(self.insn.reg_name(left.reg)[1:]))).load()
+    b = MASKS.index(_c(int(self.insn.reg_name(right.reg)[1:]))).load()
+    self._set_flag(ZF, (a | b).eq(_c(0)))
+    self._set_flag(CF, (a | b).eq(_c(_mask({"kortestb":1, "kortestw":2, "kortestd":4, "kortestq":8}[m]))))
+
+  def _unpack_mask(self, m:str) -> None:
+    dst, left, right = self.insn.operands
+    shift = {"kunpckbw":8, "kunpckwd":16, "kunpckdq":32}[m]
+    a = MASKS.index(_c(int(self.insn.reg_name(left.reg)[1:]))).load()
+    b = MASKS.index(_c(int(self.insn.reg_name(right.reg)[1:]))).load()
+    self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store((a << _c(shift)) | b))
 
   def _move_mask(self, m:str) -> None:
     dst, src = self.insn.operands
@@ -871,8 +1216,13 @@ class _Instruction:
     ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     dst, src = ops[0], ops[-1]
     value = self._read_xmm(src, m)
-    if dst.type == cs_x86.X86_OP_REG: self._write_xmm(dst.reg, value, m)
-    else: self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
+    if dst.type != cs_x86.X86_OP_REG: return self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
+    if len(ops) == 3:
+      size = 4 if m.endswith("ss") else 8
+      values = self._vec_read(ops[1].reg, size)
+      values[0] = value.bitcast(UINT_DT[size])
+      return self._vec_write(dst.reg, values, size)
+    self._write_xmm(dst.reg, value, m)
 
   def _binary_xmm(self, m:str) -> None:
     ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
