@@ -158,7 +158,7 @@ class _Instruction:
                "vextracti32x4", "vextractf32x4", "vinserti64x4", "vinsertf64x4", "vextracti64x4", "vextractf64x4",
                "vinserti32x8", "vinsertf32x8", "vextracti32x8", "vextractf32x8"): self._insert_extract_128(m)
     elif m in ("vperm2f128", "vperm2i128"): self._permute_128(m)
-    elif m in ("valignd", "valignq"): self._align_vector(m)
+    elif m in ("valignd", "valignq", "palignr", "vpalignr"): self._align_vector(m)
     elif m == "vpermq": self._permute_qwords(m)
     elif m in ("vpermt2ps", "vpermt2pd", "vpermt2d", "vpermt2q"): self._permute_two(m)
     elif m in ("vpermi2ps", "vpermi2pd", "vpermi2d", "vpermi2q"): self._permute_i2(m)
@@ -175,6 +175,7 @@ class _Instruction:
     elif m in ("pslldq", "vpslldq", "psrldq", "vpsrldq"): self._shift_bytes(m)
     elif m in ("psadbw", "vpsadbw"): self._sad_bytes(m)
     elif m.startswith("vptest"): self._test_vector(m)
+    elif m == "vgf2p8affineqb": self._gf2_affine(m)
     elif m in ("vshuff64x2", "vshuff32x4", "vshufi64x2", "vshufi32x4"): self._shuffle_chunks(m)
     elif m.startswith(("punpck", "vpunpck", "unpck", "vunpck")): self._unpack(m)
     elif m.startswith(("vfmadd", "vfmsub", "vfnmadd", "vfnmsub")): self._fma_vector(m)
@@ -438,8 +439,9 @@ class _Instruction:
       a, b = self._read_operand(left), self._read_operand(right)
       if m == "andn": value = (a ^ _c(_mask(dst.size), a.dtype)) & b
       elif m == "bzhi":
-        amount = b.minimum(_c(dst.size * 8, b.dtype)).cast(a.dtype)
-        value = (b >= _c(dst.size * 8, b.dtype)).where(_c(0, a.dtype), a & ((_c(1, a.dtype) << amount) - _c(1, a.dtype)))
+        index = b & _c(0xff, b.dtype)
+        amount = index.minimum(_c(dst.size * 8, b.dtype)).cast(a.dtype)
+        value = (index >= _c(dst.size * 8, b.dtype)).where(_c(0, a.dtype), a & ((_c(1, a.dtype) << amount) - _c(1, a.dtype)))
       elif m == "blsi": value = a & (-a)
       elif m == "blsr": value = a & (a - _c(1, a.dtype))
       else: value = a ^ (a - _c(1, a.dtype))
@@ -541,6 +543,8 @@ class _Instruction:
     for word, value in words.items(): self.stores.append(XMM.index(_c(self._xmm_number(reg) * 8 + word)).store(value))
     if self.insn.reg_name(reg).startswith("xmm") and self.insn.mnemonic.startswith("v"):
       for word in range(2, 8): self.stores.append(XMM.index(_c(self._xmm_number(reg) * 8 + word)).store(_c(0)))
+    elif self.insn.reg_name(reg).startswith("ymm") and self.insn.mnemonic.startswith("v"):
+      for word in range(4, 8): self.stores.append(XMM.index(_c(self._xmm_number(reg) * 8 + word)).store(_c(0)))
   def _read_vector_operand(self, op, size:int, count:int) -> list[UOp]:
     if op.type == cs_x86.X86_OP_REG: return self._vec_read(op.reg, size, count)
     broadcast = "{1to" in self.insn.op_str
@@ -570,6 +574,11 @@ class _Instruction:
     a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
     if m.startswith("vpadd"): values = [x+y for x,y in zip(a,b)]
     elif m.startswith("vpsub"): values = [x-y for x,y in zip(a,b)]
+    elif m == "vpmulhuw": values = [(x.cast(dtypes.uint32) * y.cast(dtypes.uint32)) >> _c(16) for x,y in zip(a,b)]
+    elif m == "vpmulhw": values = [(x.cast(dtypes.int16).cast(dtypes.int32) * y.cast(dtypes.int16).cast(dtypes.int32)) >> _c(16) for x,y in zip(a,b)]
+    elif m == "vpmuludq": values = [(x & _c(0xffffffff)) * (y & _c(0xffffffff)) for x,y in zip(a,b)]
+    elif m == "vpmuldq": values = [(x.cast(dtypes.uint32).cast(dtypes.int32).cast(dtypes.int64) * \
+      y.cast(dtypes.uint32).cast(dtypes.int32).cast(dtypes.int64)).cast(dtypes.uint64) for x,y in zip(a,b)]
     elif m.startswith("vpmul"): values = [x*y for x,y in zip(a,b)]
     elif m.startswith("vpand"): values = [x&y for x,y in zip(a,b)]
     elif m.startswith("vpor"): values = [x|y for x,y in zip(a,b)]
@@ -647,7 +656,9 @@ class _Instruction:
     values = [value.cast(SINT_DT[src_size] if signed else UINT_DT[src_size]).cast(UINT_DT[dst_size]) for value in values]
     if dst.type == cs_x86.X86_OP_MEM:
       for i,value in enumerate(values): self._store(self._address(dst.mem) + _c(i * dst_size), value, dst_size)
-    else: self._vec_write(dst.reg, values, dst_size)
+    else:
+      if dst_size < src_size: values += [_c(0, UINT_DT[dst_size])] * (self._vector_size(dst.reg) // dst_size - len(values))
+      self._vec_write(dst.reg, values, dst_size)
 
   def _logic_vector(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
@@ -928,6 +939,7 @@ class _Instruction:
     size = 4 if m.endswith("ps") else 8
     count = self._vector_size(dst.reg) // size
     indices = self._vec_read(mem.mem.index, 4 if m.startswith("vgatherd") else 8, count)
+    if m.startswith("vgatherd"): indices = [index.cast(dtypes.int32).cast(dtypes.int64).cast(dtypes.uint64) for index in indices]
     base = _c(self.insn.address + self.insn.size) if mem.mem.base == cs_x86.X86_REG_RIP else \
       self._read_gpr(mem.mem.base, 8) if mem.mem.base else _c(0)
     mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
@@ -947,6 +959,7 @@ class _Instruction:
     size = 4 if m.endswith(("ps", "dd")) else 8
     count = self._vector_size(src.reg) // size
     indices = self._vec_read(mem.mem.index, 4 if "scatterd" in m else 8, count)
+    if "scatterd" in m: indices = [index.cast(dtypes.int32).cast(dtypes.int64).cast(dtypes.uint64) for index in indices]
     base = _c(self.insn.address + self.insn.size) if mem.mem.base == cs_x86.X86_REG_RIP else \
       self._read_gpr(mem.mem.base, 8) if mem.mem.base else _c(0)
     mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
@@ -962,10 +975,15 @@ class _Instruction:
 
   def _align_vector(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
-    size = 4 if m.endswith("d") else 8
+    size = 1 if m.endswith("alignr") else 4 if m.endswith("d") else 8
     count = self._vector_size(dst.reg) // size
-    values = self._read_vector_operand(right, size, count) + self._read_vector_operand(left, size, count)
-    self._vec_write(dst.reg, values[imm.imm:imm.imm+count], size)
+    if size == 1:
+      a = self._read_vector_operand(right, size, count)
+      b = self._read_vector_operand(left, size, count)
+      values = []
+      for base in range(0, count, 16): values += (a[base:base+16] + b[base:base+16])[imm.imm:imm.imm+16]
+    else: values = (self._read_vector_operand(right, size, count) + self._read_vector_operand(left, size, count))[imm.imm:imm.imm+count]
+    self._vec_write(dst.reg, values, size)
 
   def _permute_128(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
@@ -1112,6 +1130,27 @@ class _Instruction:
       for i in range(16): value = (index & _c(0x8f, dtypes.uint8)).eq(_c(i)).where(a[lane // 16 * 16 + i], value)
       values.append(value)
     self._vec_write(dst.reg, values, 1)
+
+  def _gf2_affine(self, m:str) -> None:
+    dst, left, right, imm = self.insn.operands
+    count = self._vector_size(dst.reg) // 8
+    vectors = self._vec_read(dst.reg, 8, count)
+    matrices = self._read_vector_operand(left, 8, count)
+    values = []
+    for vector,matrix in zip(vectors,matrices):
+      result = _c(0)
+      for byte in range(8):
+        row = (matrix >> _c((7-byte)*8)) & _c(0xff)
+        parity = vector & row
+        parity = (parity ^ (parity >> _c(32))) & _c(0xffffffff)
+        parity = (parity ^ (parity >> _c(16))) & _c(0xffff)
+        parity = (parity ^ (parity >> _c(8))) & _c(0xff)
+        parity = (parity ^ (parity >> _c(4))) & _c(0xf)
+        parity = (parity ^ (parity >> _c(2))) & _c(3)
+        parity = (parity ^ (parity >> _c(1))) & _c(1)
+        result = result | (((parity ^ _c((imm.imm >> byte) & 1)) & _c(1)) << _c(byte))
+      values.append(result)
+    self._vec_write(dst.reg, values, 8)
 
   def _test_vector(self, m:str) -> None:
     dst = self.insn.operands[0]
