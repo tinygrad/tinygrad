@@ -735,10 +735,7 @@ class _Instruction:
     else: product, addend = [y*z for y,z in zip(b,c)], a
     if m.startswith("vfnm"): product = [-x for x in product]
     values = [x-y for x,y in zip(product,addend)] if "msub" in m else [x+y for x,y in zip(product,addend)]
-    if m.endswith(("ss", "sd")):
-      merged = self._vec_read(left.reg, size)
-      merged[0] = values[0].bitcast(UINT_DT[size])
-      return self._vec_write(dst.reg, merged, size)
+    if m.endswith(("ss", "sd")): return self._write_scalar_merged(dst, left, values[0].bitcast(UINT_DT[size]), size)
     self._vec_write(dst.reg, [x.bitcast(UINT_DT[size]) for x in values], size)
   def _move_between_gpr_xmm(self, m:str) -> None:
     dst, src = self.insn.operands
@@ -770,18 +767,12 @@ class _Instruction:
     if "si2" in name:
       dt = dtypes.float32 if name.endswith("ss") else dtypes.float64
       value = self._read_operand(src).cast(UINT_DT[src.size] if name.startswith("usi2") else SINT_DT[src.size]).cast(dt)
-      if len(ops) == 3:
-        values = self._vec_read(ops[1].reg, 4 if dt == dtypes.float32 else 8)
-        values[0] = value.bitcast(UINT_DT[dt.itemsize])
-        return self._vec_write(dst.reg, values, dt.itemsize)
+      if len(ops) == 3: return self._write_scalar_merged(dst, ops[1], value.bitcast(UINT_DT[dt.itemsize]), dt.itemsize)
       return self._write_xmm(dst.reg, value, "ss" if dt == dtypes.float32 else "sd")
     if name in ("ss2sd", "sd2ss"):
       dt = dtypes.float64 if name == "ss2sd" else dtypes.float32
       value = self._read_xmm(src, "ss" if name == "ss2sd" else "sd").cast(dt)
-      if len(ops) == 3:
-        values = self._vec_read(ops[1].reg, 4 if dt == dtypes.float32 else 8)
-        values[0] = value.bitcast(UINT_DT[dt.itemsize])
-        return self._vec_write(dst.reg, values, dt.itemsize)
+      if len(ops) == 3: return self._write_scalar_merged(dst, ops[1], value.bitcast(UINT_DT[dt.itemsize]), dt.itemsize)
       return self._write_xmm(dst.reg, value, "sd" if name == "ss2sd" else "ss")
     vector_conversions = {
       "dq2ps":(4, 4, dtypes.float32, True), "ps2dq":(4, 4, dtypes.int32, False), "tps2dq":(4, 4, dtypes.int32, False),
@@ -922,7 +913,7 @@ class _Instruction:
     self._write_operand(dst, self._vec_read(src.reg, size)[imm.imm])
 
   def _permute_pd_imm(self) -> None:
-    dst, src, imm = self.insn.operands
+    dst, src, imm = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     values = self._read_vector_operand(src, 8, self._vector_size(dst.reg) // 8)
     self._vec_write(dst.reg, [values[(i & ~1) + ((imm.imm >> i) & 1)] for i in range(len(values))], 8)
 
@@ -1105,10 +1096,7 @@ class _Instruction:
         (value > truncated).where(truncated + _c(1, dt), truncated) if imm.imm & 3 == 2 else truncated
       values.append(value.bitcast(UINT_DT[size]))
     if m.endswith(("ss", "sd")) and len(self.insn.operands) == 4:
-      left = self.insn.operands[1]
-      merged = self._vec_read(left.reg, size)
-      merged[0] = values[0]
-      return self._vec_write(dst.reg, merged, size)
+      return self._write_scalar_merged(dst, self.insn.operands[1], values[0], size)
     self._vec_write(dst.reg, values, size)
 
   def _sqrt_vector(self, m:str) -> None:
@@ -1117,10 +1105,7 @@ class _Instruction:
     count = 1 if m.endswith(("ss", "sd")) else self._vector_size(dst.reg) // size
     values = [value.bitcast(dt).sqrt().bitcast(UINT_DT[size]) for value in self._read_vector_operand(src, size, count)]
     if m.endswith(("ss", "sd")) and len(self.insn.operands) == 3:
-      left = self.insn.operands[1]
-      merged = self._vec_read(left.reg, size)
-      merged[0] = values[0]
-      return self._vec_write(dst.reg, merged, size)
+      return self._write_scalar_merged(dst, self.insn.operands[1], values[0], size)
     self._vec_write(dst.reg, values, size)
 
   def _shuffle_words(self, m:str) -> None:
@@ -1204,7 +1189,7 @@ class _Instruction:
     self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
 
   def _shuffle_dwords(self, m:str) -> None:
-    dst, src, imm = self.insn.operands
+    dst, src, imm = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     values = self._read_vector_operand(src, 4, self._vector_size(dst.reg) // 4 if dst.type == cs_x86.X86_OP_REG else src.size // 4)
     shuffled = []
     for base in range(0, len(values), 4): shuffled += [values[base+((imm.imm >> (2*i)) & 3)] for i in range(4)]
@@ -1296,6 +1281,15 @@ class _Instruction:
   def _write_xmm(self, reg:int, value:UOp, m:str) -> None:
     self._vec_write(reg, [value.bitcast(dtypes.uint32 if m.endswith("ss") else dtypes.uint64)], 4 if m.endswith("ss") else 8)
 
+  def _write_scalar_merged(self, dst, left, value:UOp, size:int) -> None:
+    values = self._vec_read(left.reg, size)
+    if (wm := re.search(r"\{k([0-7])\}", self.insn.op_str)) is not None:
+      enabled = (MASKS.index(_c(int(wm[1]))).load() & _c(1)).ne(_c(0))
+      old = self._vec_read(dst.reg, size)[0]
+      values[0] = enabled.where(value, _c(0, UINT_DT[size]) if "{z}" in self.insn.op_str else old)
+    else: values[0] = value
+    self._vec_write(dst.reg, values, size, predicated=False)
+
   def _move_xmm(self, m:str) -> None:
     ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     dst, src = ops[0], ops[-1]
@@ -1306,10 +1300,7 @@ class _Instruction:
         value = enabled.where(value, self._load(self._address(dst.mem), dst.size).bitcast(self._float_type(m)))
       return self._store(self._address(dst.mem), value.bitcast(UINT_DT[dst.size]), dst.size)
     size = 4 if m.endswith("ss") else 8
-    if len(ops) == 3:
-      values = self._vec_read(ops[1].reg, size)
-      values[0] = value.bitcast(UINT_DT[size])
-      return self._vec_write(dst.reg, values, size)
+    if len(ops) == 3: return self._write_scalar_merged(dst, ops[1], value.bitcast(UINT_DT[size]), size)
     if src.type == cs_x86.X86_OP_MEM:
       return self._vec_write(dst.reg, [value.bitcast(UINT_DT[size])] + [_c(0, UINT_DT[size])] * (16 // size - 1), size)
     self._write_xmm(dst.reg, value, m)
@@ -1323,9 +1314,7 @@ class _Instruction:
       a / b if op.startswith("div") else a.minimum(b) if op.startswith("min") else a.maximum(b)
     if len(ops) == 3:
       size = 4 if m.endswith("ss") else 8
-      values = self._vec_read(left.reg, size)
-      values[0] = result.bitcast(UINT_DT[size])
-      return self._vec_write(dst.reg, values, size)
+      return self._write_scalar_merged(dst, left, result.bitcast(UINT_DT[size]), size)
     self._write_xmm(dst.reg, result, m)
 
   def _compare_xmm(self, m:str) -> None:
@@ -1415,7 +1404,7 @@ class X86Machine:
   def _buffer(self, ptr:int, size:int, dt) -> UOp:
     return UOp.from_buffer(Buffer("CPU", size * dt.itemsize, options=BufferSpec(external_ptr=ptr), preallocate=True), dt)
 
-  def reset(self, stack_size:int=4096) -> None:
+  def reset(self, stack_size:int=65536) -> None:
     self._regs, self._xmm = (ctypes.c_uint64 * 16)(), (ctypes.c_uint64 * 256)()
     self._flags, self._masks = (ctypes.c_uint64 * 6)(), (ctypes.c_uint64 * 8)()
     self._stack = (ctypes.c_uint8 * stack_size)()
