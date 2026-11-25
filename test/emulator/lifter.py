@@ -60,7 +60,6 @@ def run_program(prg:UOp, args:list[UOp], inputs:tuple[UOp, ...]=()) -> None:
 
 # a block has an empty body; a loop contains its header block and the rest of its iteration.
 CFGRegion = tuple[int, list["CFGRegion"]]
-class IrreducibleCFG(RuntimeError): pass
 
 def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
   """Partition a reducible CFG into sequential regions and nested loops in execution order."""
@@ -87,10 +86,7 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
         component.add(dst)
         todo.extend(preds[dst])
       body:list[CFGRegion] = []
-      if len(component) > 1 or pc in paths[pc]:
-        if any(preds[dst] - component for dst in component if dst != pc):
-          raise IrreducibleCFG("irreducible control flow is not supported by the emulator lifter")
-        body = [(pc, [])] + build(component - {pc})
+      if len(component) > 1 or pc in paths[pc]: body = [(pc, [])] + build(component - {pc})
       regions.append((pc, body))
     return regions
   return build(set(order))
