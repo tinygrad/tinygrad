@@ -88,15 +88,19 @@ def attach_body(call:UOp) -> UOp:
   assert call.op is Ops.CALL and call.body.op is Ops.NATIVE
   compiler = _Instruction(call.body.arg.code)
   body = compiler.compile()
-  native_src = (body,) if compiler.branch_cond is None else (body, compiler.branch_cond)
-  return call.replace(src=(call.body.replace(src=native_src),)+call.src[1:])
+  return call.replace(src=(call.body.replace(src=(body,)),)+call.src[1:])
 
 def instruction_call(call:UOp) -> tuple[UOp, UOp|None]:
   """Lower a decoded CALL(NATIVE) to the same CALL(SINK) form used by the AMD instruction lifter."""
   attached = attach_body(call)
   insn = call.body.arg.code
   body = attached.body.src[0]
-  return lower_body(UOp.sink(body), f"x86_{insn.mnemonic}_{insn.address:x}"), attached.body.src[1] if len(attached.body.src) > 1 else None
+  branch_cond = None
+  if insn.mnemonic.startswith("j") and insn.mnemonic != "jmp":
+    compiler = _Instruction(insn)
+    compiler.compile()
+    branch_cond = compiler.branch_cond
+  return lower_body(UOp.sink(body), f"x86_{insn.mnemonic}_{insn.address:x}"), branch_cond
 
 class _Instruction:
   def __init__(self, insn:CsInsn):

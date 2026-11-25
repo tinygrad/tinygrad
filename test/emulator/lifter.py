@@ -2,7 +2,7 @@
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from tinygrad.dtype import dtypes
-from tinygrad.engine.realize import run_linear
+from tinygrad.engine.realize import compile_linear, link_linear, run_linear
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
 
@@ -54,8 +54,9 @@ def emit_cfg(regions:list["CFGRegion"], routes:UOp, active:UOp, waves:UOp, axes:
     return end
   return emit_dispatch(regions, scopes, end)
 
-def run_program(prg:UOp, args:list[UOp]) -> None:
-  run_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), update_stats=False)
+def run_program(prg:UOp, args:list[UOp], inputs:tuple[UOp, ...]=()) -> None:
+  linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
+  run_linear(link_linear(linear, input_uops=inputs), input_uops=inputs, update_stats=False)
 
 # a block has an empty body; a loop contains its header block and the rest of its iteration.
 CFGRegion = tuple[int, list["CFGRegion"]]
