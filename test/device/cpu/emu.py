@@ -735,6 +735,10 @@ class _Instruction:
     else: product, addend = [y*z for y,z in zip(b,c)], a
     if m.startswith("vfnm"): product = [-x for x in product]
     values = [x-y for x,y in zip(product,addend)] if "msub" in m else [x+y for x,y in zip(product,addend)]
+    if m.endswith(("ss", "sd")):
+      merged = self._vec_read(left.reg, size)
+      merged[0] = values[0].bitcast(UINT_DT[size])
+      return self._vec_write(dst.reg, merged, size)
     self._vec_write(dst.reg, [x.bitcast(UINT_DT[size]) for x in values], size)
   def _move_between_gpr_xmm(self, m:str) -> None:
     dst, src = self.insn.operands
@@ -766,10 +770,18 @@ class _Instruction:
     if "si2" in name:
       dt = dtypes.float32 if name.endswith("ss") else dtypes.float64
       value = self._read_operand(src).cast(UINT_DT[src.size] if name.startswith("usi2") else SINT_DT[src.size]).cast(dt)
+      if len(ops) == 3:
+        values = self._vec_read(ops[1].reg, 4 if dt == dtypes.float32 else 8)
+        values[0] = value.bitcast(UINT_DT[dt.itemsize])
+        return self._vec_write(dst.reg, values, dt.itemsize)
       return self._write_xmm(dst.reg, value, "ss" if dt == dtypes.float32 else "sd")
     if name in ("ss2sd", "sd2ss"):
       dt = dtypes.float64 if name == "ss2sd" else dtypes.float32
       value = self._read_xmm(src, "ss" if name == "ss2sd" else "sd").cast(dt)
+      if len(ops) == 3:
+        values = self._vec_read(ops[1].reg, 4 if dt == dtypes.float32 else 8)
+        values[0] = value.bitcast(UINT_DT[dt.itemsize])
+        return self._vec_write(dst.reg, values, dt.itemsize)
       return self._write_xmm(dst.reg, value, "sd" if name == "ss2sd" else "ss")
     vector_conversions = {
       "dq2ps":(4, 4, dtypes.float32, True), "ps2dq":(4, 4, dtypes.int32, False), "tps2dq":(4, 4, dtypes.int32, False),
@@ -972,13 +984,18 @@ class _Instruction:
     mask_match = re.search(r"\{k([0-7])\}", self.insn.op_str)
     mask = MASKS.index(_c(int(mask_match[1]))).load() if mask_match is not None else _c(_mask(8))
     addresses = [base + index.cast(dtypes.uint64) * _c(mem.mem.scale) + _c(mem.mem.disp & _mask(8)) for index in indices]
-    fallback = REGS.index(_c(0)).cast(dtypes.uint64)
-    for i,address in enumerate(addresses): fallback = ((mask >> _c(i)) & _c(1)).ne(_c(0)).where(address, fallback)
-    for i,(address,value) in enumerate(zip(addresses, self._vec_read(src.reg, size, count))):
+    values = self._vec_read(src.reg, size, count)
+    fallback_address = REGS.index(_c(0)).cast(dtypes.uint64)
+    fallback_value = _c(0, UINT_DT[size])
+    for i in reversed(range(count)):
       enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
-      address = enabled.where(address, fallback)
+      fallback_address = enabled.where(addresses[i], fallback_address)
+      fallback_value = enabled.where(values[i], fallback_value)
+    for i,(address,value) in enumerate(zip(addresses, values)):
+      enabled = ((mask >> _c(i)) & _c(1)).ne(_c(0))
+      address = enabled.where(address, fallback_address)
       old = self._load(address, size)
-      self._store(address, enabled.where(value, old), size)
+      self._store(address, enabled.where(value, mask.ne(_c(0)).where(fallback_value, old)), size)
 
   def _align_vector(self, m:str) -> None:
     dst, left, right, imm = self.insn.operands
@@ -1087,6 +1104,11 @@ class _Instruction:
       value = value.round() if imm.imm & 3 == 0 else (value < truncated).where(truncated - _c(1, dt), truncated) if imm.imm & 3 == 1 else \
         (value > truncated).where(truncated + _c(1, dt), truncated) if imm.imm & 3 == 2 else truncated
       values.append(value.bitcast(UINT_DT[size]))
+    if m.endswith(("ss", "sd")) and len(self.insn.operands) == 4:
+      left = self.insn.operands[1]
+      merged = self._vec_read(left.reg, size)
+      merged[0] = values[0]
+      return self._vec_write(dst.reg, merged, size)
     self._vec_write(dst.reg, values, size)
 
   def _sqrt_vector(self, m:str) -> None:
@@ -1094,6 +1116,11 @@ class _Instruction:
     dt, size = self._float_type(m), 4 if m.endswith(("ss", "ps")) else 8
     count = 1 if m.endswith(("ss", "sd")) else self._vector_size(dst.reg) // size
     values = [value.bitcast(dt).sqrt().bitcast(UINT_DT[size]) for value in self._read_vector_operand(src, size, count)]
+    if m.endswith(("ss", "sd")) and len(self.insn.operands) == 3:
+      left = self.insn.operands[1]
+      merged = self._vec_read(left.reg, size)
+      merged[0] = values[0]
+      return self._vec_write(dst.reg, merged, size)
     self._vec_write(dst.reg, values, size)
 
   def _shuffle_words(self, m:str) -> None:
@@ -1126,7 +1153,7 @@ class _Instruction:
       for x,y in zip(a[base:base+8], b[base:base+8]):
         total = total + (x.maximum(y) - x.minimum(y)).cast(dtypes.uint16)
       values.append(total)
-    self._vec_write(dst.reg, values, 2)
+    self._vec_write(dst.reg, values, 8)
 
   def _shuffle_bytes(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
@@ -1186,14 +1213,16 @@ class _Instruction:
   def _shuffle_chunks(self, m:str) -> None:
     ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
     dst, left, right, imm = ops
-    count = self._vector_size(dst.reg) // 4
-    a, b = self._read_vector_operand(left, 4, count), self._read_vector_operand(right, 4, count)
+    size = 8 if "64x2" in m else 4
+    chunk = 16 // size
+    count = self._vector_size(dst.reg) // size
+    a, b = self._read_vector_operand(left, size, count), self._read_vector_operand(right, size, count)
     values = []
-    for i in range(count // 4):
-      source = a if i < count // 8 else b
+    for i in range(count // chunk):
+      source = a if i < count // (2 * chunk) else b
       selected = (imm.imm >> (2*i)) & 3
-      values += source[selected*4:selected*4+4]
-    self._vec_write(dst.reg, values, 4)
+      values += source[selected*chunk:(selected+1)*chunk]
+    self._vec_write(dst.reg, values, size)
 
   def _unpack(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
@@ -1242,6 +1271,7 @@ class _Instruction:
     dst, src, amount = self.insn.operands
     value = MASKS.index(_c(int(self.insn.reg_name(src.reg)[1:]))).load()
     value = value << _c(amount.imm) if m.startswith("kshiftl") else value >> _c(amount.imm)
+    value = value & _c(_mask({"b":1, "w":2, "d":4, "q":8}[m[-1]]))
     self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(value))
 
   def _logic_mask(self, m:str) -> None:
@@ -1291,6 +1321,11 @@ class _Instruction:
     op = m.removeprefix("v")
     result = a + b if op.startswith("add") else a - b if op.startswith("sub") else a * b if op.startswith("mul") else \
       a / b if op.startswith("div") else a.minimum(b) if op.startswith("min") else a.maximum(b)
+    if len(ops) == 3:
+      size = 4 if m.endswith("ss") else 8
+      values = self._vec_read(left.reg, size)
+      values[0] = result.bitcast(UINT_DT[size])
+      return self._vec_write(dst.reg, values, size)
     self._write_xmm(dst.reg, result, m)
 
   def _compare_xmm(self, m:str) -> None:
