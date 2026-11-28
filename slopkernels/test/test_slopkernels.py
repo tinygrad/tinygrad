@@ -309,7 +309,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
       w_u8, x, (lut, _) = Tensor(w_np, device=dev).realize(), Tensor(np.eye(m, k, k=256, dtype=np.float16), device=dev).realize(), _iq_lut(qtype, dev)
       out = _krun("rdna4_gemm_f16", (m, n), dev, w_u8, x, lut,
                   qtype=qtype, m_blks=1, m_tiles=4, out_features=n, in_features=k, raw_bytes=w_len * w_dt.itemsize)[:, :4].numpy()
-      w4 = ggml_data_to_tensor(Tensor(raw_tile[:4].reshape(-1), device="CPU"), 4 * k, qtype).reshape(4, k).numpy()
+      from gguf import GGMLQuantizationType, dequantize
+      w4 = dequantize(raw_tile[:4].reshape(-1), GGMLQuantizationType(qtype)).reshape(4, k)
       np.testing.assert_allclose(out, w4[:, 256:320].T, rtol=8e-2, atol=1e-2)
     # 2. Unused PARAM slots (sel/grid) must not emit extra E/copy kernels or require ALLOW_DEVICE_USAGE
     w_u8, _ = _make_q8_0(rng, 64, 256)
@@ -447,11 +448,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
       got4 = _krun("amd_gemv_quant_f32", (4, 16), dev, w8, Tensor(x4_np).realize(), sel0, g0, qtype=8, tokens=4, x_rows=4, out_features=16,
                    in_features=1024, raw_bytes=int(w8.numel()), group_rows=0, use_sel=0, x_share=1, ndev=1, arch=tgt[0], num_experts=0).numpy()
       np.testing.assert_allclose(got4, ref4, rtol=4e-2, atol=3e-2 * np.abs(ref4).max())
+      from gguf import GGMLQuantizationType, dequantize
       for tok, outf, inf in [(1, 8, 2048), (1, 6, 2048), (1, 8, 6144), (1, 8, 8192), (2, 8, 2048), (1, 8, 256)]:
         raw_np = rng.integers(0, 256, size=(outf * inf // 256, 136), dtype=np.uint8)
         raw_np[:, :2] = np.array([0.01], dtype=np.float16).view(np.uint8)
         raw_flat = raw_np.reshape(-1)
-        w_ref_np = ggml_data_to_tensor(Tensor(raw_flat, device="CPU"), outf * inf, 23).reshape(outf, inf).numpy()
+        w_ref_np = dequantize(raw_flat, GGMLQuantizationType(23)).reshape(outf, inf)
         xq_np = rng.standard_normal((tok, inf)).astype(np.float32)
         ref = xq_np @ w_ref_np.T
         got = _krun("amd_gemv_quant_f32", (tok, outf), dev, Tensor(raw_flat).realize(), Tensor(xq_np).realize(), sel0, g0, qtype=23,
