@@ -360,6 +360,17 @@ class TestSlopKernelsUIR(unittest.TestCase):
                      batch=1, heads=2, tokens=16, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got_gs, np.stack(outs_r, axis=2), rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(gd_s.numpy(), st_r, rtol=2e-3, atol=2e-4)
+    # 8. Flash attention prefill at D=512 (d_blks=8) must fit 64KB LDS and match reference on both RDNA3 & RDNA4
+    if tgt[0] in (11, 12):
+      arch_fa = "rdna4_flash_attn" if tgt[0] == 12 else "rdna3_flash_attn"
+      q512 = Tensor(rng.normal(0, 0.2, (1, 4, 32, 512)).astype(np.float16)).realize()
+      kv512 = Tensor(rng.normal(0, 0.2, (2, 1, 2, 64, 512)).astype(np.float16)).realize()
+      got_512 = _krun(arch_fa, (1, 4, 32, 512), dev, q512, kv512, UOp.const(45), UOp.const(32),
+                      B=1, H=4, H_KV=2, m_blks=1, d_blks=8, n_blks=2, valid_kv_offset=0, q_start_from_end=1).numpy()
+      msk512 = Tensor.full((32, 45), float("-inf"), dtype=dtypes.float32).triu(45 - 32 + 1)
+      ref_512 = q512.float().scaled_dot_product_attention(kv512[0, :, :, :45].float(), kv512[1, :, :, :45].float(),
+                                                          attn_mask=msk512, enable_gqa=True).numpy()
+      np.testing.assert_allclose(got_512, ref_512, rtol=5e-3, atol=5e-3)
 
   def test_where_dispatch_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 and amd_gemv_quant_f32 and verify exactness."""
