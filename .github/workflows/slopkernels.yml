@@ -82,4 +82,4 @@ jobs:
     - name: Setup (AMD)
       run: AM_RESET=1 python3 -c 'from tinygrad import Device; Device[Device.DEFAULT]'
     - name: Benchmark & verify LLM ops (GGUF GEMV, GGUF GEMM, MoE, Attention)
-      run: python3 -u -m slopkernels.bench --complete --warmup 2 --iters 5
+      run: python3 -u -m slopkernels.bench --warmup 2 --iters 5

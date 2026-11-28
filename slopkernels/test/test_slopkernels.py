@@ -320,6 +320,46 @@ class TestSlopKernelsUIR(unittest.TestCase):
                       UOp.const(1), batch=1, heads=1, tokens=16, v_tiles=48, k_blks=6, alpha_k=ak_192, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got_192[0, 0], np.stack(outs_r), rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(s192.numpy()[0, 0], st_r, rtol=2e-3, atol=2e-4)
+    # 7. Runtime symbolic UOp.variable bindings (as used by tinygrad/llm/model.py) across multiple dynamic values
+    v_dec = UOp.variable("valid_kv_len", 1, 192)
+    kv_sym = Tensor(rng.standard_normal((2, 1, 2, 192, 64)).astype(np.float16)).realize()
+    q_sym = Tensor(rng.standard_normal((1, 4, 1, 64)).astype(np.float16)).realize()
+    for vl in (1, 63, 64, 65, 175):
+      got_s = _krun("amd_flash_decode", (1, 4, 1, 64), dev, q_sym, kv_sym, v_dec.bind(vl),
+                    B=1, H_KV=2, G=2, d_blks=1, n_blks=3, C=4, valid_kv_offset=0).numpy()
+      ref_s = q_sym.float().scaled_dot_product_attention(kv_sym[0, :, :, :vl].float(), kv_sym[1, :, :, :vl].float(), enable_gqa=True).numpy()
+      np.testing.assert_allclose(got_s, ref_s, rtol=5e-3, atol=5e-3)
+    if tgt[0] != 9:
+      v_pre = UOp.variable("valid_kv_len", 32, 192)
+      arch_fa = "rdna4_flash_attn" if tgt[0] == 12 else "rdna3_flash_attn"
+      q_ps = Tensor(rng.standard_normal((1, 4, 32, 64)).astype(np.float16)).realize()
+      for vl in (33, 96, 175):
+        got_ps = _krun(arch_fa, (1, 4, 32, 64), dev, q_ps, kv_sym, v_pre.bind(vl), UOp.const(32),
+                       B=1, H=4, H_KV=2, m_blks=1, d_blks=1, n_blks=6, valid_kv_offset=0, q_start_from_end=1).numpy()
+        msk = Tensor.full((32, vl), float("-inf"), dtype=dtypes.float32).triu(vl - 32 + 1)
+        ref_ps = q_ps.float().scaled_dot_product_attention(kv_sym[0, :, :, :vl].float(), kv_sym[1, :, :, :vl].float(),
+                                                           attn_mask=msk, enable_gqa=True).numpy()
+        np.testing.assert_allclose(got_ps, ref_ps, rtol=5e-3, atol=5e-3)
+    sp_v = UOp.variable("start_pos", 0, 1024)
+    gd_q = Tensor(rng.normal(0, 0.1, (1, 2, 16, 64)).astype(np.float32)).realize()
+    gd_k = Tensor(rng.normal(0, 0.1, (1, 2, 16, 64)).astype(np.float32)).realize()
+    gd_v = Tensor(rng.normal(0, 0.2, (1, 2, 16, 32)).astype(np.float32)).realize()
+    gd_b = Tensor(rng.uniform(0.05, 0.2, (1, 2, 16)).astype(np.float32)).realize()
+    gd_a = Tensor(rng.uniform(0.85, 0.95, (1, 2, 16, 1)).astype(np.float32)).realize()
+    init_st = rng.normal(0, 0.2, (1, 2, 32, 64)).astype(np.float32)
+    for sp_val in (0, 16):
+      gd_s = Tensor(init_st.copy()).contiguous().realize()
+      st_r = np.zeros_like(init_st) if sp_val == 0 else init_st.copy()
+      outs_r = []
+      for t_i in range(16):
+        st_r = st_r * gd_a.numpy()[:, :, t_i, :, None]
+        delta = (gd_v.numpy()[:, :, t_i] - (st_r * gd_k.numpy()[:, :, t_i, None]).sum(-1)) * gd_b.numpy()[:, :, t_i, None]
+        st_r = st_r + delta[..., None] * gd_k.numpy()[:, :, t_i, None]
+        outs_r.append((st_r * gd_q.numpy()[:, :, t_i, None]).sum(-1))
+      got_gs = _krun("amd_gated_delta", (1, 2, 16, 32), dev, gd_q, gd_k, gd_v, gd_b, gd_a, gd_s, sp_v.bind(sp_val),
+                     batch=1, heads=2, tokens=16, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+      np.testing.assert_allclose(got_gs, np.stack(outs_r, axis=2), rtol=2e-3, atol=2e-4)
+      np.testing.assert_allclose(gd_s.numpy(), st_r, rtol=2e-3, atol=2e-4)
 
   def test_where_dispatch_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 and amd_gemv_quant_f32 and verify exactness."""

@@ -32,5 +32,6 @@ uirs = slopkernels.generate_all()           # regenerates all static templated .
 ```bash
 DEV=NULL python3 -m slopkernels
 DEV="MOCKKFD+AMD::gfx1201" PARALLEL=0 python3 -m pytest slopkernels/test/ -n12
-DEV=AMD python3 -m slopkernels.bench --fast --warmup 2 --iters 5
+DEV=AMD python3 -m slopkernels.bench -q --json /tmp/base.json
+DEV=AMD python3 -m slopkernels.bench -q --compare /tmp/base.json
 ```
