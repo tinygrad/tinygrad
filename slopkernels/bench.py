@@ -149,22 +149,6 @@ def _make_tile_np(qname:str, seed:int=7) -> np.ndarray:
   if dmin_off is not None: blocks[:, dmin_off:dmin_off + 2] = _make_d(base_d * 0.5, False)
   return blocks.reshape(-1)
 
-def _make_packed(rows:int, cols:int, qname:str, dev:str, seed:int=7) -> tuple[Tensor, Tensor]:
-  qtype, blk_bytes, _, _ = _QUANT_META[qname]
-  row_bytes, tile_rows = cols * blk_bytes // 256, (math.gcd(16, rows) if rows % 16 else min(16, rows))
-  rng = np.random.default_rng(seed + qtype)
-  if qtype in (39, 40):
-    u_el, u_b = _QUANT_UNIT[qtype]
-    blocks = rng.integers(0, 256, size=(tile_rows, cols // u_el, u_b), dtype=np.uint8)
-    if qtype == 39: blocks[:, :, 0] = rng.integers(0x7b, 0x80, size=(tile_rows, cols // u_el), dtype=np.uint8)
-    else: blocks[:, :, :4] = rng.integers(0x18, 0x20, size=(tile_rows, cols // u_el, 4), dtype=np.uint8)
-    tile_np = blocks.reshape(tile_rows, row_bytes)
-  else: tile_np = rng.integers(0x20, 0x38, size=(tile_rows, row_bytes), dtype=np.uint8)
-  tile_u8 = Tensor(tile_np, device=dev).realize()
-  reps = rows // tile_rows
-  packed = tile_u8.flatten() if reps == 1 else tile_u8.reshape(1, tile_rows, row_bytes).expand(reps, tile_rows, row_bytes).reshape(-1)
-  return packed.contiguous().realize(), tile_u8
-
 def _dequant_rows_np(tile_np:np.ndarray, qtype:int, start_byte:int, n_rows:int, row_bytes:int, cols:int) -> np.ndarray:
   raw = tile_np[(start_byte + np.arange(n_rows * row_bytes, dtype=np.int64)) % tile_np.size]
   try:
@@ -579,6 +563,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         out_np, tol = out.numpy(), ((8e-2, 8e-2) if (target[0] == 12 and t_tok >= 16) else (4e-2, 5e-2))
         uses_moe_fp8 = target[0] == 12 and t_tok >= 16 and qname in _OTF_FP8_QUANTS and mn >= 64 and mn % 64 == 0 and mk >= 256
         if route_mode == "pad0":
+          # RDNA4 FP8 MoE only scatters routed tiles; unrouted -1 rows are masked by model.py's weighted sum.
           if not uses_moe_fp8: np.testing.assert_allclose(out_np, 0.0, rtol=0.0, atol=1e-6)
           return
         slots = list(range(min(m_tot, 16))) + (list(range(m_tot // 2, m_tot // 2 + 4)) if m_tot > 40 else []) + (

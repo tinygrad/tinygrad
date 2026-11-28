@@ -1,22 +1,11 @@
-import functools
 import unittest
-from unittest.mock import patch
 
 import numpy as np
-from tinygrad import Context, Device, Tensor, UOp, dtypes
+from tinygrad import Device, Tensor, UOp, dtypes
 from tinygrad.helpers import unwrap
 from tinygrad.renderer.cstyle import HIPRenderer
-from tinygrad.uop.uir import parse_uir
 
 import slopkernels
-
-_ORIG_GET = slopkernels.get
-
-@functools.cache
-def _cached_disk_get(name:str) -> UOp|None:
-  if (p := slopkernels.UIR_DIR / f"{name}.uir").is_file() and name in slopkernels._BUILDERS:
-    with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
-  return _ORIG_GET(name)
 
 
 def _amd_supported(dev:str|tuple[str, ...]|None) -> bool:
@@ -40,11 +29,6 @@ def _gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor
 
 
 class TestGatedDeltaNetBlock(unittest.TestCase):
-  def setUp(self):
-    self._get_patch = patch.object(slopkernels, "get", _cached_disk_get)
-    self._get_patch.start()
-  def tearDown(self): self._get_patch.stop()
-
   def test_gated_delta_rectangular_state_and_column_decay(self):
     if not _amd_supported(Tensor.empty(1).device): self.skipTest("RDNA3 required")
     rng = np.random.default_rng(42)

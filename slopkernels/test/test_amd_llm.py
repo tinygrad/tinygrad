@@ -1,5 +1,4 @@
 from dataclasses import replace
-import functools
 import math
 import unittest
 from unittest.mock import patch
@@ -11,17 +10,8 @@ from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import ExpertWeights, HCConfig, HyperConnection, Linear, TransformerConfig
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve
-from tinygrad.uop.uir import parse_uir
 
 import slopkernels
-
-_ORIG_GET = slopkernels.get
-
-@functools.cache
-def _cached_disk_get(name:str) -> UOp|None:
-  if (p := slopkernels.UIR_DIR / f"{name}.uir").is_file() and name in slopkernels._BUILDERS:
-    with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
-  return _ORIG_GET(name)
 from slopkernels.src.amd_gguf import (
   HALFWORD_QUANTS,
   IQ1_S,
@@ -108,11 +98,6 @@ def reference_weight(packed:np.ndarray, ggml_type:int, *shape:int) -> np.ndarray
 
 
 class TestQ8Quantize(unittest.TestCase):
-  def setUp(self):
-    self._get_patch = patch.object(slopkernels, "get", _cached_disk_get)
-    self._get_patch.start()
-  def tearDown(self): self._get_patch.stop()
-
   def _test_quant_linear(self, ggml_type, block_bytes, in_features=1280, out_features=64, token_counts=(1, 3, 32, 64),
                          bias=False, custom=True, symbolic=False):
     if custom and not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3 required")

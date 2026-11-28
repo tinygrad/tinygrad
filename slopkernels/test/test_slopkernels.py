@@ -1,4 +1,4 @@
-import ast, functools, pathlib, subprocess, sys, unittest
+import ast, pathlib, subprocess, sys, unittest
 from unittest.mock import patch
 
 import numpy as np
@@ -7,18 +7,9 @@ from tinygrad.helpers import DEV
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
-from tinygrad.uop.uir import parse_uir
 
 import slopkernels
 from slopkernels.bench import _krun
-
-_ORIG_GET = slopkernels.get
-
-@functools.cache
-def _cached_disk_get(name:str) -> UOp|None:
-  if (p := slopkernels.UIR_DIR / f"{name}.uir").is_file() and name in slopkernels._BUILDERS:
-    with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
-  return _ORIG_GET(name)
 
 
 def _amd_target() -> tuple[int, ...]|None:
@@ -49,15 +40,6 @@ def _sdpa_ref_np(q_np:np.ndarray, kv_np:np.ndarray, valid_len:int, causal:bool=F
 
 
 class TestSlopKernelsUIR(unittest.TestCase):
-  def setUp(self):
-    self._get_patch = None
-    # Reuse pre-generated disk .uir files across xdist workers (test_generate_all_and_get_disk_roundtrip tests fresh regen).
-    if self._testMethodName not in ("test_generate_all_and_get_disk_roundtrip", "test_narrow_api_and_purity_boundary"):
-      self._get_patch = patch.object(slopkernels, "get", _cached_disk_get)
-      self._get_patch.start()
-  def tearDown(self):
-    if self._get_patch is not None: self._get_patch.stop()
-
   def test_narrow_api_and_purity_boundary(self):
     """slopkernels exposes only {get, generate_all}, uses pure UOp builders only, and tinygrad only calls get(name) in llm/model.py."""
     self.assertEqual(set(slopkernels.__all__), {"generate_all", "get"})
@@ -288,10 +270,33 @@ class TestSlopKernelsUIR(unittest.TestCase):
                    B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0).numpy()
     np.testing.assert_allclose(got_fs, _sdpa_ref_np(q_fa_np, kv_fa_np, 41), rtol=5e-3, atol=5e-3)
 
+  def test_bench_suite_invariants(self):
+    """Benchmark suite covers all CORE_LLM ops, all 16 GGUF quants across GEMV/batch/GEMM/MoE, all categories, and zero uncategorized ops."""
+    if _amd_target() is None: self.skipTest("AMD required")
+    from slopkernels.bench import (_ALL_QUANTS, _CATS, _CORE_LLM_OPS, _BenchWorkspace, _build_benchmark_entries, _build_e2e_entries,
+                                   _op_category)
+    dev = Tensor.empty(1).device
+    assert isinstance(dev, str)
+    ws = _BenchWorkspace(dev)
+    unit_entries, e2e_entries = _build_benchmark_entries(dev, ws), _build_e2e_entries(dev, ws)
+    names = [e[0] for e in unit_entries] + [e[0] for e in e2e_entries]
+    self.assertEqual(len(names), len(set(names)), "duplicate benchmark op names")
+    name_set = set(names)
+    self.assertEqual(_CORE_LLM_OPS - name_set, frozenset(), "missing CORE_LLM ops in benchmark suite")
+    cats = {_op_category(n) for n in names}
+    self.assertNotIn("other", cats)
+    for cat in _CATS: self.assertIn(cat, cats)
+    for qn in _ALL_QUANTS:
+      self.assertIn(f"quant_gemv_{qn}_1x4096x4096", name_set)
+      self.assertIn(f"quant_gemv_{qn}_4x4096x4096", name_set)
+      self.assertIn(f"quant_gemm_{qn}_128x4096x4096", name_set)
+      self.assertIn(f"moe_gemv_{qn}_E64k8_1024x2048", name_set)
+      self.assertTrue(any(n.startswith(f"moe_prefill_{qn}_") for n in name_set), f"missing moe_prefill for {qn}")
+
   def test_regression_quant_and_dispatch(self):
     if (tgt := _amd_target()) is None: self.skipTest("AMD HIP renderer required")
     from tinygrad.llm.model import Linear, TransformerBlock, TransformerConfig
-    from slopkernels.bench import _iq_lut, _make_packed, _packed_words
+    from slopkernels.bench import _iq_lut, _packed_words
     dev, rng = Tensor.empty(1).device, np.random.default_rng(19)
     assert isinstance(dev, str)
     def _knames(t:Tensor) -> list[str]:
@@ -301,11 +306,10 @@ class TestSlopKernelsUIR(unittest.TestCase):
     if tgt[0] == 12:
       m, n, k = 64, 2048, 512
       qtype, w_len, w_dt, _ = _packed_words(n, k, "IQ3_S")
-      _, tile_u8 = _make_packed(n, k, "IQ3_S", dev)
-      raw_tile = tile_u8.numpy().reshape(tile_u8.shape[0], k // 256, 110).copy()
+      raw_tile = rng.integers(0x20, 0x38, size=(16, k // 256, 110), dtype=np.uint8)
       raw_tile[:, 0, :2], raw_tile[:, 0, 106:110] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8), 0x00
       raw_tile[:, 1, :2], raw_tile[:, 1, 106:110] = np.frombuffer(np.float16(0.075).tobytes(), dtype=np.uint8), 0xff
-      w_np = np.broadcast_to(raw_tile.reshape(tile_u8.shape)[None], (n // tile_u8.shape[0], *tile_u8.shape)).reshape(-1).copy()
+      w_np = np.broadcast_to(raw_tile.reshape(16, -1)[None], (n // 16, 16, (k // 256) * 110)).reshape(-1).copy()
       w_u8, x, (lut, _) = Tensor(w_np, device=dev).realize(), Tensor(np.eye(m, k, k=256, dtype=np.float16), device=dev).realize(), _iq_lut(qtype, dev)
       out = _krun("rdna4_gemm_f16", (m, n), dev, w_u8, x, lut,
                   qtype=qtype, m_blks=1, m_tiles=4, out_features=n, in_features=k, raw_bytes=w_len * w_dt.itemsize)[:, :4].numpy()
@@ -592,6 +596,15 @@ class TestSlopKernelsUIR(unittest.TestCase):
         blkg.conv_state, blkg.recurrent_state = Tensor(c0_np).realize(), Tensor(r0_np).realize()
         return blkg._attention(x1, (UOp.variable("start_pos", 0, 63).bind(sp_val),))
       _cmp(_run_gdn)
+    # Also verify prefill T=16 (gated_delta_wmma + causal conv1d) matches 16 sequential T=1 decode steps (cached, already verified vs SLOP=0).
+    x16_np = rng.normal(0, 0.2, (1, 16, 128)).astype(np.float32)
+    blkg.conv_state, blkg.recurrent_state = Tensor(c0_np).realize(), Tensor(r0_np).realize()
+    with Context(SLOP=1): got_pre = blkg._attention(Tensor(x16_np).realize(), (0,)).numpy()
+    blkg.conv_state, blkg.recurrent_state = Tensor(c0_np).realize(), Tensor(r0_np).realize()
+    sp_v = UOp.variable("start_pos", 0, 63)
+    with Context(SLOP=1):
+      ref_pre = np.concatenate([blkg._attention(Tensor(x16_np[:, i:i+1]).realize(), (sp_v.bind(i),)).numpy() for i in range(16)], axis=1)
+    np.testing.assert_allclose(got_pre, ref_pre, rtol=5e-2, atol=max(5e-2, 5e-2 * float(np.max(np.abs(ref_pre)))))
 
   def test_e2e_hc_block(self):
     """End-to-end HyperConnection (mHC) numerical equivalence (SLOP=1 vs SLOP=0)."""
