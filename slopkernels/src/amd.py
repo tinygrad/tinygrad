@@ -172,7 +172,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp, q:UOp, cache_kv:UOp,
 
   def comp_step(kb:UOp, vb:UOp, st_idx:UOp|None, a_in:UOp, m_in:UOp, s_in:UOp, rid:int) -> UOp:
     h_u, w_d = UOp.range(Gw, rid), UOp.range(u32_pl, rid + 1)
-    d_r = _reg((1,), 0.0, h_u)
+    d_r = _reg((1,), 0.0, h_u, kb, a_in)
     d_v = d_r.after(d_r[0].store(_amd_fdot2(qh_reg[h_u, w_d].load(), kb[w_d].load(), d_r.after(w_d)[0].load())).end(w_d))[0].load()
     for mask in (4, 2, 1): d_v = d_v + _lane_xor(d_v, mask, inline=True)
     d_v = (lanes_per_tok > 8).where(d_v + _lane_xor(d_v, 8, inline=True), d_v)
@@ -808,7 +808,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   D, BH, k_tiles, v_tiles = k_blks * 32, batch * heads, k_blks * 2, value_dim // 4
   v_wgs, n_vsub, k_split = (v_tiles // 8).maximum(1), 2, (k_tiles >= 8).where(4, 2)
   kt_w, waves = k_tiles // k_split, n_vsub * k_split
-  threads, sup_ch = waves * WARP_SIZE, is_kda.where((k_blks >= 8).where(1, 2), (k_blks >= 8).where(2, 4))
+  threads, sup_ch = waves * WARP_SIZE, is_kda.where((k_blks >= 6).where(1, 2), (k_blks >= 6).where(2, 4))
   sup_tok = sup_ch * 16
 
   core_f, v_f = core.reshape(BH, tokens, value_dim), v.reshape(BH, tokens, value_dim)

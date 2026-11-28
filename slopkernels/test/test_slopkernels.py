@@ -293,6 +293,33 @@ class TestSlopKernelsUIR(unittest.TestCase):
     attn_names = _knames(blk._attention(bx, (UOp.variable("start_pos", 0, 127).bind(5),)))
     self.assertIn("flash_decode_partial", attn_names)
     self.assertIn("flash_decode_combine", attn_names)
+    # 5. amd_flash_decode with Gw==1 (MHA G=1, or G=2 with D=128) across multiple full KV blocks must not hoist d_r outside kb loop
+    for g_dec, d_dec in ((1, 64), (2, 128)):
+      kv_m = Tensor(rng.standard_normal((2, 1, 1, 192, d_dec)).astype(np.float16)).realize()
+      q_m = Tensor(rng.standard_normal((1, g_dec, 1, d_dec)).astype(np.float16)).realize()
+      got_m = _krun("amd_flash_decode", (1, g_dec, 1, d_dec), dev, q_m, kv_m, UOp.const(175),
+                    B=1, H_KV=1, G=g_dec, d_blks=d_dec // 64, n_blks=3, C=1, valid_kv_offset=0).numpy()
+      ref_m = q_m.float().scaled_dot_product_attention(kv_m[0, :, :, :175].float(), kv_m[1, :, :, :175].float(), enable_gqa=True).numpy()
+      np.testing.assert_allclose(got_m, ref_m, rtol=5e-3, atol=5e-3)
+    # 6. amd_gated_delta WMMA at D=192 (k_blks=6, both GDN and KDA) must fit within 64KB LDS and match reference
+    for ak_192 in (1, 192):
+      q192 = Tensor(rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32)).realize()
+      k192 = Tensor(rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32)).realize()
+      v192 = Tensor(rng.normal(0, 0.2, (1, 1, 16, 192)).astype(np.float32)).realize()
+      b192 = Tensor(rng.uniform(0.05, 0.15, (1, 1, 16)).astype(np.float32)).realize()
+      a192 = Tensor(rng.uniform(0.85, 0.95, (1, 1, 16, ak_192)).astype(np.float32)).realize()
+      s192_np = rng.normal(0, 0.1, (1, 1, 192, 192)).astype(np.float32)
+      s192 = Tensor(s192_np.copy()).contiguous().realize()
+      st_r = s192_np[0, 0].copy()
+      outs_r = []
+      for t_i in range(16):
+        st_r = st_r * a192.numpy()[0, 0, t_i]
+        st_r = st_r + np.outer((v192.numpy()[0, 0, t_i] - st_r @ k192.numpy()[0, 0, t_i]) * b192.numpy()[0, 0, t_i], k192.numpy()[0, 0, t_i])
+        outs_r.append(st_r @ q192.numpy()[0, 0, t_i])
+      got_192 = _krun("amd_gated_delta", (1, 1, 16, 192), dev, q192, k192, v192, b192, a192, s192,
+                      UOp.const(1), batch=1, heads=1, tokens=16, v_tiles=48, k_blks=6, alpha_k=ak_192, arch=tgt[0]).numpy()
+      np.testing.assert_allclose(got_192[0, 0], np.stack(outs_r), rtol=2e-3, atol=2e-4)
+      np.testing.assert_allclose(s192.numpy()[0, 0], st_r, rtol=2e-3, atol=2e-4)
 
   def test_where_dispatch_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 and amd_gemv_quant_f32 and verify exactness."""
