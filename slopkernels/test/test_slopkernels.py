@@ -361,25 +361,26 @@ class TestSlopKernelsUIR(unittest.TestCase):
                       B=1, H=2, H_KV=1, m_blks=1, d_blks=8, n_blks=2, valid_kv_offset=0, q_start_from_end=1).numpy()
       np.testing.assert_allclose(got_512, _sdpa_ref_np(q512_np, kv512_np, 45, causal=True), rtol=5e-3, atol=5e-3)
 
-  def test_regression_gdn_d192(self):
-    """amd_gated_delta WMMA at D_k=192 (k_blks=6, both GDN and KDA) must fit within 64KB LDS and match reference."""
+  def _test_gdn_d192(self, ak_192:int):
     if (tgt := _amd_target()) is None: self.skipTest("AMD HIP renderer required")
-    dev, rng = Tensor.empty(1).device, np.random.default_rng(47)
+    dev, rng = Tensor.empty(1).device, np.random.default_rng(47 + ak_192)
     assert isinstance(dev, str)
-    for ak_192 in (1, 192):
-      q_np, k_np = rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32), rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32)
-      v_np, b_np = rng.normal(0, 0.2, (1, 1, 16, 32)).astype(np.float32), rng.uniform(0.05, 0.15, (1, 1, 16)).astype(np.float32)
-      a_np, s_np = rng.uniform(0.85, 0.95, (1, 1, 16, ak_192)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 32, 192)).astype(np.float32)
-      q192, k192, v192, b192, a192, s192 = (Tensor(x.copy()).realize() for x in (q_np, k_np, v_np, b_np, a_np, s_np))
-      st_r, outs_r = s_np[0, 0].copy(), []
-      for t_i in range(16):
-        st_r = st_r * a_np[0, 0, t_i]
-        st_r = st_r + np.outer((v_np[0, 0, t_i] - st_r @ k_np[0, 0, t_i]) * b_np[0, 0, t_i], k_np[0, 0, t_i])
-        outs_r.append(st_r @ q_np[0, 0, t_i])
-      got_192 = _krun("amd_gated_delta", (1, 1, 16, 32), dev, q192, k192, v192, b192, a192, s192,
-                      UOp.const(1), batch=1, heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak_192, arch=tgt[0]).numpy()
-      np.testing.assert_allclose(got_192[0, 0], np.stack(outs_r), rtol=2e-3, atol=2e-4)
-      np.testing.assert_allclose(s192.numpy()[0, 0], st_r, rtol=2e-3, atol=2e-4)
+    q_np, k_np = rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32), rng.normal(0, 0.05, (1, 1, 16, 192)).astype(np.float32)
+    v_np, b_np = rng.normal(0, 0.2, (1, 1, 16, 32)).astype(np.float32), rng.uniform(0.05, 0.15, (1, 1, 16)).astype(np.float32)
+    a_np, s_np = rng.uniform(0.85, 0.95, (1, 1, 16, ak_192)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 32, 192)).astype(np.float32)
+    q192, k192, v192, b192, a192, s192 = (Tensor(x.copy()).realize() for x in (q_np, k_np, v_np, b_np, a_np, s_np))
+    st_r, outs_r = s_np[0, 0].copy(), []
+    for t_i in range(16):
+      st_r = st_r * a_np[0, 0, t_i]
+      st_r = st_r + np.outer((v_np[0, 0, t_i] - st_r @ k_np[0, 0, t_i]) * b_np[0, 0, t_i], k_np[0, 0, t_i])
+      outs_r.append(st_r @ q_np[0, 0, t_i])
+    got_192 = _krun("amd_gated_delta", (1, 1, 16, 32), dev, q192, k192, v192, b192, a192, s192,
+                    UOp.const(1), batch=1, heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak_192, arch=tgt[0]).numpy()
+    np.testing.assert_allclose(got_192[0, 0], np.stack(outs_r), rtol=2e-3, atol=2e-4)
+    np.testing.assert_allclose(s192.numpy()[0, 0], st_r, rtol=2e-3, atol=2e-4)
+
+  def test_regression_gdn_d192(self): self._test_gdn_d192(1)
+  def test_regression_kda_d192(self): self._test_gdn_d192(192)
 
   def test_regression_symbolic_vars(self):
     """Runtime symbolic UOp.variable bindings (as used by tinygrad/llm/model.py) across multiple dynamic values."""
