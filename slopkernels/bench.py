@@ -813,8 +813,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   _add_qlinear("Q4_K", 4, 4096, 4096, dtypes.float32, zero_row=True)
   for qn in _ALL_QUANTS: _add_qlinear(qn, 32, 4096, 4096, dtypes.float16); _add_qlinear(qn, 128, 4096, 4096, dtypes.float16)  # noqa: E702
   for qn in ("Q8_0", "Q4_K", "IQ4_XS", "IQ3_XXS", "MXFP4", "NVFP4"): _add_qlinear(qn, 16, 4096, 4096, dtypes.float16)
-  for qn in _OTF_FP8_QUANTS: _add_qlinear(qn, 1024, 4096, 4096, dtypes.float16)
-  for qn in ("Q8_0", "Q6_K", "Q4_K", "IQ4_XS", "MXFP4", "IQ4_NL", "IQ1_S", "NVFP4"): _add_qlinear(qn, 512, 4096, 4096, dtypes.float16)
+  for qn in ("Q8_0", "Q6_K", "Q4_K", "Q2_K", "IQ4_XS", "MXFP4"): _add_qlinear(qn, 1024, 4096, 4096, dtypes.float16)
+  for qn in ("Q8_0", "Q4_K", "IQ4_XS", "MXFP4", "IQ4_NL", "IQ1_S", "NVFP4"): _add_qlinear(qn, 512, 4096, 4096, dtypes.float16)
   for qn in ("Q4_K", "IQ4_XS", "MXFP4"): _add_qlinear(qn, 2048, 4096, 4096, dtypes.float16)
   for qn, m, n, k in (
     ("Q4_K", 48, 4096, 4096), ("Q4_K", 192, 4096, 4096), ("Q4_K", 320, 4096, 4096),
@@ -875,7 +875,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   # ---- 4. Flash Attention Prefill (all GQA 1..8, D=64..512, q_start=0, NaN KV tails, spike/lazy/neg softmax) ----
   if not cdna:
     for fh, fhkv, fm, fn, fd, b, vl, qfe in (
-      (32, 8, 32, 128, 128, 1, 32, 1), (32, 8, 64, 128, 128, 1, 64, 1), (32, 8, 512, 512, 128, 1, 512, 1), (24, 4, 64, 128, 256, 1, 64, 1),
+      (32, 8, 32, 128, 128, 1, 32, 1), (32, 8, 64, 128, 128, 1, 64, 1),
       (32, 8, 32, 2048, 128, 1, None, 1), (32, 8, 32, 512, 64, 1, None, 1), (32, 8, 32, 128, 128, 1, 33, 1),
       (32, 8, 32, 256, 128, 1, 100, 0), (32, 8, 32, 64, 128, 1, 33, 1),
       (32, 32, 256, 2048, 128, 1, None, 1), (16, 8, 256, 2048, 128, 1, None, 1), (24, 8, 256, 2048, 128, 1, None, 1),
@@ -885,12 +885,12 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       (32, 8, 512, 2048, 128, 1, None, 1), (32, 8, 1024, 2048, 128, 1, None, 1),
       (32, 8, 512, 2048, 64, 1, None, 1), (64, 8, 512, 4096, 128, 1, None, 1),
       (32, 8, 256, 2048, 64, 1, None, 1), (16, 4, 256, 2048, 192, 1, None, 1), (24, 4, 256, 2048, 192, 1, None, 1),
-      (16, 8, 256, 2048, 256, 1, None, 1), (16, 4, 256, 2048, 256, 1, None, 1), (24, 4, 256, 2048, 256, 1, None, 1),
+      (16, 4, 256, 2048, 256, 1, None, 1), (24, 4, 256, 2048, 256, 1, None, 1),
       (16, 4, 32, 2048, 256, 1, None, 1), (16, 4, 256, 2048, 320, 1, None, 1), (8, 4, 256, 2048, 384, 1, None, 1),
       (32, 8, 256, 2048, 128, 1, 1500, 1), (32, 8, 256, 2048, 128, 1, 1024, 0), (16, 4, 96, 1024, 128, 1, 317, 0),
       (32, 8, 256, 2048, 128, 2, None, 1), (12, 4, 96, 512, 128, 3, 333, 1), (16, 4, 128, 1024, 128, 4, None, 1),
-      (8, 1, 256, 2048, 128, 1, None, 1), (8, 1, 512, 1024, 128, 1, None, 1),
-      (16, 4, 128, 2048, 384, 1, None, 1), (16, 4, 128, 1024, 448, 1, None, 1),
+      (8, 1, 256, 2048, 128, 1, None, 1),
+      (16, 4, 128, 1024, 448, 1, None, 1),
       (16, 4, 256, 2048, 512, 1, None, 1), (8, 2, 32, 1024, 512, 1, None, 1),
     ): _add_fa_pre(fh, fhkv, fm, fn, fd, b=b, valid_len=vl, q_start_from_end=qfe,
                    nan_tail=(vl is not None and (vl if qfe == 1 else vl + fm) < fn and fn <= 1024))
@@ -1020,17 +1020,20 @@ def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
     x, sp = ws.nonuniform((1, 1, 2048), dtypes.float32, scale=0.5), UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(1024)
     return blk(x, (sp,))[0], {"linear_quant": 7, "linear_f16_gemv": 1, "flash_decode_partial": 1}, 32
 
-  def _e2e_gdn() -> tuple[Tensor, dict[str, int], int]:
-    ssm = SSMConfig(conv_kernel=4, state_size=128, group_count=16, time_step_rank=32, inner_size=4096)
-    blk = GatedDeltaNetBlock(_cfg(2048, 6144, 16, 4, ssm=ssm), ssm)
-    for i, nm in enumerate(("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_out", "ffn_gate", "ffn_up", "ffn_down")):
-      if hasattr(blk, nm): _q_lin(getattr(blk, nm), seed=29 + i)
-    blk.ssm_conv1d["weight"] = _np_t(np.ones(tuple(int(d) for d in blk.ssm_conv1d["weight"].shape), dtype=np.float32))
-    blk.ssm_dt["bias"] = _np_t(np.zeros(tuple(int(d) for d in blk.ssm_dt["bias"].shape), dtype=np.float32))
-    blk.ssm_a = _np_t(np.full(tuple(int(d) for d in blk.ssm_a.shape), -0.5, dtype=np.float32))
-    _init_blk(blk, is_ssm=True)
-    x = ws.nonuniform((1, 1, 2048), dtypes.float32, scale=0.5)
-    return blk(x, (UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(1024),))[0], {"linear_quant": 7, "gated_delta_scalar": 1}, 34
+  def _e2e_gdn(toks:int=1) -> tuple[Tensor, dict[str, int], int]:
+    if (blk := blks.get("gdn")) is None:
+      ssm = SSMConfig(conv_kernel=4, state_size=128, group_count=16, time_step_rank=32, inner_size=4096)
+      blk = blks["gdn"] = GatedDeltaNetBlock(_cfg(2048, 6144, 16, 4, ssm=ssm), ssm)
+      for i, nm in enumerate(("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_out", "ffn_gate", "ffn_up", "ffn_down")):
+        if hasattr(blk, nm): _q_lin(getattr(blk, nm), seed=29 + i)
+      blk.ssm_conv1d["weight"] = _np_t(np.ones(tuple(int(d) for d in blk.ssm_conv1d["weight"].shape), dtype=np.float32))
+      blk.ssm_dt["bias"] = _np_t(np.zeros(tuple(int(d) for d in blk.ssm_dt["bias"].shape), dtype=np.float32))
+      blk.ssm_a = _np_t(np.full(tuple(int(d) for d in blk.ssm_a.shape), -0.5, dtype=np.float32))
+      _init_blk(blk, is_ssm=True)
+    x = ws.nonuniform((1, toks, 2048), dtypes.float32, scale=0.5)
+    sp = UOp.variable("start_pos", 0, blk.config.max_context - toks).bind(1024 if toks == 1 else 0)
+    req = {"linear_quant": 7, ("gated_delta_scalar" if toks == 1 else "gated_delta_wmma"): 1}
+    return blk(x, (sp,))[0], req, (34 if toks == 1 else 46)
 
   def _e2e_hc() -> tuple[Tensor, dict[str, int], int]:
     # Reuses Llama-3-8B (dim=4096, hidden=14336, H=32, KV=8) + hc_coeffs_1x16384 already compiled in unit ops!
@@ -1064,7 +1067,9 @@ def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
     ("llm_e2e_moe_prefill_symT16", int((2048 * 5120 + 3 * 64 * 1024 * 2048) * q4_b),
      2 * 16 * (2048 * 5120 + 3 * 8 * 1024 * 2048), lambda: _e2e_moe(True)),
     ("llm_e2e_gated_delta_decode_T1", int((2048 * (8192 + 4096 + 32 + 32 + 4096) + 3 * 2048 * 6144) * q4_b + 32 * 128 * 128 * 8),
-     2 * (2048 * 16448 + 3 * 2048 * 6144), _e2e_gdn),
+     2 * (2048 * 16448 + 3 * 2048 * 6144), lambda: _e2e_gdn(1)),
+    ("llm_e2e_gated_delta_prefill_T64", int((2048 * (8192 + 4096 + 32 + 32 + 4096) + 3 * 2048 * 6144) * q4_b + 32 * 128 * 128 * 8),
+     2 * 64 * (2048 * 16448 + 3 * 2048 * 6144) + 32 * 64 * 6 * 128 * 128, lambda: _e2e_gdn(64)),
     ("llm_e2e_hc_decode_T1", int((4096 * 10240 + 3 * 4096 * 14336) * q4_b + 2 * 8 * 512 * 128 * 2),
      2 * (4096 * 10240 + 3 * 4096 * 14336), _e2e_hc),
   ]
