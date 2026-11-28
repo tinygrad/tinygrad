@@ -1,4 +1,4 @@
-import ast, pathlib, subprocess, sys, unittest
+import ast, functools, pathlib, subprocess, sys, unittest
 from unittest.mock import patch
 
 import numpy as np
@@ -7,9 +7,18 @@ from tinygrad.helpers import DEV
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
+from tinygrad.uop.uir import parse_uir
 
 import slopkernels
 from slopkernels.bench import _krun
+
+_ORIG_GET = slopkernels.get
+
+@functools.cache
+def _cached_disk_get(name:str) -> UOp|None:
+  if (p := slopkernels.UIR_DIR / f"{name}.uir").is_file() and name in slopkernels._BUILDERS:
+    with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
+  return _ORIG_GET(name)
 
 
 def _amd_target() -> tuple[int, ...]|None:
@@ -40,6 +49,15 @@ def _sdpa_ref_np(q_np:np.ndarray, kv_np:np.ndarray, valid_len:int, causal:bool=F
 
 
 class TestSlopKernelsUIR(unittest.TestCase):
+  def setUp(self):
+    self._get_patch = None
+    # Reuse pre-generated disk .uir files across xdist workers (test_generate_all_and_get_disk_roundtrip tests fresh regen).
+    if self._testMethodName not in ("test_generate_all_and_get_disk_roundtrip", "test_narrow_api_and_purity_boundary"):
+      self._get_patch = patch.object(slopkernels, "get", _cached_disk_get)
+      self._get_patch.start()
+  def tearDown(self):
+    if self._get_patch is not None: self._get_patch.stop()
+
   def test_narrow_api_and_purity_boundary(self):
     """slopkernels exposes only {get, generate_all}, uses pure UOp builders only, and tinygrad only calls get(name) in llm/model.py."""
     self.assertEqual(set(slopkernels.__all__), {"generate_all", "get"})
@@ -169,27 +187,32 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for j, eid in enumerate((2, 0)):
       np.testing.assert_allclose(got_m[j], mw_ref_np[eid] @ x_m_np[0], rtol=3e-2, atol=5e-2)
 
-  def test_exact_flash_and_gdn_hc(self):
-    if (tgt := _amd_target()) is None: self.skipTest("AMD required")
-    dev = Tensor.empty(1).device
+  def test_exact_flash_decode(self):
+    if _amd_target() is None: self.skipTest("AMD required")
+    dev, rng = Tensor.empty(1).device, np.random.default_rng(29)
     assert dev is not None
-    rng = np.random.default_rng(29)
-    arch_gemm = "cdna" if tgt[0] == 9 else "rdna4" if tgt[0] == 12 else "rdna3"
-    # 1. Flash attention decode (non-pow2 G=3,5,6,7; G=1,2 tested in regression) + prefill
+    # Non-pow2 GQA groups G=3,5,7 (G=1,2 tested in regression; G=6 dispatch verified in test_regression_quant_and_dispatch)
     kv_fa_np = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16)
     kv_fa = Tensor(kv_fa_np).realize()
-    for group in (3, 5, 6, 7):
+    for group in (3, 5, 7):
       with self.subTest(group=group):
         shape = (1, group, 1, 64)
         q_dec_np = rng.standard_normal(shape).astype(np.float16)
         got_fd = _krun("amd_flash_decode", shape, dev, Tensor(q_dec_np).realize(), kv_fa, UOp.const(53),
                        B=1, H_KV=1, G=group, d_blks=1, n_blks=2, C=2, valid_kv_offset=0).numpy()
         np.testing.assert_allclose(got_fd, _sdpa_ref_np(q_dec_np, kv_fa_np, 53), rtol=5e-3, atol=5e-3)
-    if tgt[0] != 9:
-      q_pre_np = rng.standard_normal((1, 2, 32, 64)).astype(np.float16)
-      got_fp = _krun(f"{arch_gemm}_flash_attn", (1, 2, 32, 64), dev, Tensor(q_pre_np).realize(), kv_fa, UOp.const(64), UOp.const(32),
-                     B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=1).numpy()
-      np.testing.assert_allclose(got_fp, _sdpa_ref_np(q_pre_np, kv_fa_np, 64, causal=True), rtol=5e-3, atol=5e-3)
+
+  def test_exact_flash_prefill(self):
+    if (tgt := _amd_target()) is None or tgt[0] == 9: self.skipTest("RDNA3/RDNA4 required")
+    dev, rng = Tensor.empty(1).device, np.random.default_rng(30)
+    assert dev is not None
+    arch_gemm = "rdna4" if tgt[0] == 12 else "rdna3"
+    kv_fa_np = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16)
+    q_pre_np = rng.standard_normal((1, 2, 32, 64)).astype(np.float16)
+    got_fp = _krun(f"{arch_gemm}_flash_attn", (1, 2, 32, 64), dev, Tensor(q_pre_np).realize(), Tensor(kv_fa_np).realize(),
+                   UOp.const(64), UOp.const(32), B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4,
+                   valid_kv_offset=0, q_start_from_end=1).numpy()
+    np.testing.assert_allclose(got_fp, _sdpa_ref_np(q_pre_np, kv_fa_np, 64, causal=True), rtol=5e-3, atol=5e-3)
 
   def test_exact_gdn_and_hc(self):
     if (tgt := _amd_target()) is None: self.skipTest("AMD required")
@@ -544,13 +567,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     t_v = UOp.variable("T", 1, 32)
     _cmp(lambda: blkm._feed_forward(x32[:, :t_v.bind(4), :]).pad_to((1, 32, 128))[:, :4, :], rtol=8e-2, atol=8e-2)
 
-  def test_e2e_gdn_and_hc_blocks(self):
-    """End-to-end GatedDeltaNetBlock._attention (sp=0 & sp=5) + HyperConnection (mHC) numerical equivalence (SLOP=1 vs SLOP=0)."""
+  def test_e2e_gdn_block(self):
+    """End-to-end GatedDeltaNetBlock._attention (sp=0 & sp=5) numerical equivalence (SLOP=1 vs SLOP=0)."""
     if _amd_target() is None: self.skipTest("AMD HIP renderer required")
-    from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, HyperConnection, SSMConfig
+    from tinygrad.llm.model import GatedDeltaNetBlock, SSMConfig
     rng, _q8_lin, _, _cfg, _cmp = self._e2e_helpers(131)
     x1 = Tensor(rng.normal(0, 0.3, (1, 1, 128)).astype(np.float32)).realize()
-    # 1. GatedDeltaNetBlock._attention: decode T=1 at start_pos=0 (state reset) and start_pos=5 (state carry)
     ssm = SSMConfig(conv_kernel=4, state_size=32, group_count=2, time_step_rank=2, inner_size=64)
     blkg = GatedDeltaNetBlock(_cfg(ssm=ssm), ssm)
     for nm in ("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_out"):
@@ -567,7 +589,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
         blkg.conv_state, blkg.recurrent_state = Tensor(c0_np).realize(), Tensor(r0_np).realize()
         return blkg._attention(x1, (UOp.variable("start_pos", 0, 63).bind(sp_val),))
       _cmp(_run_gdn)
-    # 2. HyperConnection (mHC)
+
+  def test_e2e_hc_block(self):
+    """End-to-end HyperConnection (mHC) numerical equivalence (SLOP=1 vs SLOP=0)."""
+    if _amd_target() is None: self.skipTest("AMD HIP renderer required")
+    from tinygrad.llm.model import HCConfig, HyperConnection
+    rng, _, _, _cfg, _cmp = self._e2e_helpers(133)
     hc = HyperConnection(_cfg(hc=HCConfig(count=4, sinkhorn_iters=2, eps=1e-6)))
     hc.fn.weight = Tensor(rng.normal(0, 0.1, tuple(int(d) for d in hc.fn.weight.shape)).astype(np.float32)).realize()
     hc.base["weight"] = Tensor(rng.normal(0, 0.1, tuple(int(d) for d in hc.base["weight"].shape)).astype(np.float32)).realize()

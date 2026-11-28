@@ -36,7 +36,8 @@ jobs:
         python-version: '3.12'
     - name: Install test dependencies & AMD comgr
       run: |
-        pip install -q ruff==0.16.4 mypy==2.3.1 pytest pytest-xdist numpy gguf
+        pip install -q ruff==0.16.4 mypy==2.3.1 pytest pytest-xdist numpy &
+        PIP_PID=$!
         if ! dpkg-query -W -f='${db:Status-Abbrev}' comgr 2>/dev/null | grep -q '^ii'; then
           sudo mkdir -p /etc/apt/keyrings
           wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg >/dev/null
@@ -45,12 +46,13 @@ jobs:
         fi
         printf '/opt/rocm/lib\n/opt/rocm/lib64\n' | sudo tee /etc/ld.so.conf.d/rocm.conf >/dev/null
         sudo ldconfig
-    - name: Lint & typecheck slopkernels
+        wait $PIP_PID
+    - name: Lint, typecheck & generate slopkernels UIRs
       run: |
-        python3 -m ruff check slopkernels/
-        python3 -m mypy slopkernels/__init__.py slopkernels/__main__.py slopkernels/bench.py slopkernels/src
-    - name: Generate all slopkernels UIRs
-      run: DEV=NULL python3 -m slopkernels
+        python3 -m ruff check slopkernels/ & P1=$!
+        python3 -m mypy slopkernels/__init__.py slopkernels/__main__.py slopkernels/bench.py slopkernels/src & P2=$!
+        DEV=NULL python3 -m slopkernels & P3=$!
+        wait $P1 && wait $P2 && wait $P3
     - name: Run slopkernels tests
       run: python3 -m pytest slopkernels/test/ -n=auto -q --durations=10
 
