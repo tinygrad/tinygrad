@@ -5,7 +5,7 @@ import argparse, functools, json, math, multiprocessing.connection as mp_conn, o
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -20,6 +20,7 @@ from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
 from tinygrad.helpers import ALL2ALL, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
+from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
 from tinygrad.runtime.support.hcq2 import hcq_compile
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
@@ -58,12 +59,15 @@ _KNAME_WEIGHT: dict[str, int] = {
 class BenchResult:
   name: str; median_us: float; min_us: float; gb_s: float; bw_pct: float; tflops: float; tflops_pct: float  # noqa: E702
 
+ArgSpec = tuple[tuple[int, ...], DType] | int | tuple[str, int, int]
+
 @dataclass(frozen=True)
 class KernelSpec:
-  kname: str; out_shape: tuple[int, ...]; arg_specs: tuple[tuple[tuple[int, ...], DType] | int, ...]; kw: tuple[tuple[str, int | float], ...]  # noqa: E702
+  kname: str; out_shape: tuple[int, ...]; arg_specs: tuple[ArgSpec, ...]; kw: tuple[tuple[str, int | float], ...]  # noqa: E702
 
 VerifyFn = Callable[[Tensor], None]
 FastSetupFn = Callable[[], tuple[tuple[Tensor | UOp, ...], VerifyFn]]
+E2EEntry = tuple[str, int, int, Callable[[], tuple[Tensor, dict[str, int], int]]]
 _SPECIALIZED_CACHE: dict[tuple[str, tuple[tuple[str, int | float], ...]], UOp] = {}
 _PRECOMPILED_HCQ: dict[tuple[str, KernelSpec], tuple[UOp, tuple[int, ...]]] = {}
 _WORKER_UIRS: dict[str, UOp] = {}
@@ -285,29 +289,59 @@ def _iq_lut(t:int, dev:str|tuple[str, ...]) -> tuple[UOp, int]:
   words = tuple((v >> (32 * i)) & 0xffffffff for v in grid for i in range(nw))
   return Tensor(np.array(words, dtype=np.uint32), device=dev).realize().uop, len(words)
 
+def _exec_span_s(linked:UOp, ctx:ExecContext) -> float:
+  """Execute a linked LINEAR and return true GPU wall-clock span (max(end) - min(start)), capturing inter-kernel barriers."""
+  tot = 0.0
+  for raw in linked.src:
+    c = raw.without_after
+    ets = pm_exec.rewrite(c, ctx)
+    if (info := c.arg.hcq) is not None:
+      slots = {d: cast(Buffer, c.src[1 + i].buffer) for d, i in info.slots}
+      st_en = [(slots[d].host.view(fmt="Q")[p[0]], slots[d].host.view(fmt="Q")[p[1]], Device[d].timestamp_divider)
+               for d, _, _, p, *_ in info.kernels if p]
+      if st_en: tot += float(max(en for _, en, _ in st_en) - min(st for st, _, _ in st_en)) / st_en[0][2] / 1e6
+      else: tot += sum(map(unwrap, ets[1:]))
+    else: tot += sum(map(unwrap, ets))
+  return tot
+
+def _scan_amd_spills(dev:str) -> tuple[int, int, list[tuple[int, str]]]:
+  """Inspect compiled AMD ELF descriptors in to_program_cache for VGPR spills (private_segment_size > 0)."""
+  if not dev.startswith("AMD"): return 0, 0, []
+  try: from tinygrad.runtime.ops_amd import _amd_program_image
+  except ImportError: return 0, 0, []
+  spills: list[tuple[int, str]] = []
+  for prg in to_program_cache.values():
+    if len(prg.src) > 3 and isinstance(lib := prg.src[3].arg, bytes) and lib[:4] == b"\x7fELF" and lib[18:20] == b"\xe0\x00":
+      data, _ = _amd_program_image(dev, lib)
+      if data.private_segment_size > 0:
+        spills.append((int(data.private_segment_size), str(getattr(prg.src[0].arg, "name", prg.src[0].arg))))
+  spills.sort(key=lambda x: (-x[0], x[1]))
+  return len(spills), (spills[0][0] if spills else 0), spills
+
 def _time_spec(spec:KernelSpec, raw_args:tuple[Tensor | UOp, ...], verify:VerifyFn|None, warmup:int, iters:int,
                flush_fn:Callable[[], None], ws:_BenchWorkspace, dev:str) -> tuple[float, float]:
   Device[dev].synchronize()
   if (pre := _PRECOMPILED_HCQ.get((dev, spec))) is not None:
     hcq_lin, ext_slots = pre
     out = ws.out_tensor(spec.out_shape)
-    externs = [out.uop.base if s == 0 else (a.uop.base if isinstance(a := raw_args[s - 1], Tensor) else a.base) for s in ext_slots]
+    externs = [out.uop.base if s == 0 else (a.uop.base if isinstance(a := raw_args[s - 1], Tensor) else (a if a.is_bound_var else a.base))
+               for s in ext_slots]
     linked = link_linear(hcq_lin, externs)
   else:
     out = _krun(spec.kname, spec.out_shape, dev, *raw_args, axis=None, **dict(spec.kw))
     linear, exts = out.linear_with_externs()
-    linked = link_linear(compile_linear(linear, beam=0, profile=True, cache=True), list(exts))
-  ctx = ExecContext({}, update_stats=False, wait=True, cache=True)
-  def _run_once() -> float:
-    return sum(sum(map(unwrap, pm_exec.rewrite(c, ctx)[c.arg.hcq is not None:])) for raw in linked.src for c in (raw.without_after,))
-  _run_once()
+    externs = list(exts)
+    linked = link_linear(compile_linear(linear, beam=0, profile=True, cache=True), externs)
+  var_vals = {f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}
+  ctx = ExecContext(var_vals, tuple(externs), update_stats=False, wait=True, cache=True)
+  _exec_span_s(linked, ctx)
   if verify is not None: verify(out)
   elif not math.isfinite(first := float(out.flatten()[:1].float().item())): raise RuntimeError(f"non-finite benchmark output: {first}")
-  for _ in range(max(0, warmup - 1)): _run_once()
+  for _ in range(max(0, warmup - 1)): _exec_span_s(linked, ctx)
   times_us: list[float] = []
   for _ in range(iters):
     flush_fn()
-    times_us.append(_run_once() * 1e6)
+    times_us.append(_exec_span_s(linked, ctx) * 1e6)
   return statistics.median(times_us), min(times_us)
 
 # ******** zero-semaphore parallel UIR emit + specialize + deduplicated compilation ********
@@ -324,13 +358,17 @@ def _worker_specialize(task:tuple[int, KernelSpec, str, Renderer, dict[str, Any]
     k = uir.specialize(**dict(spec.kw))
     k_dev, o = _bind_alloc_device(k, dev), UOp.alloc(spec.out_shape, dtypes.float32, device=dev)
     used = {p.arg.slot for p in k_dev.toposort() if p.op is Ops.PARAM}
-    d_args = [UOp.const(0) if i not in used else (UOp.const(a) if isinstance(a, int) else UOp.new_buffer(dev, prod(a[0]), a[1]).reshape(a[0]))
-              for i, a in enumerate(spec.arg_specs, 1)]
+    d_args: list[UOp] = []
+    for i, a in enumerate(spec.arg_specs, 1):
+      if i not in used: d_args.append(UOp.const(0))
+      elif isinstance(a, int): d_args.append(UOp.const(a))
+      elif isinstance(a[0], str): d_args.append(UOp.variable(a[0], a[1], a[2]).bind(a[1]))
+      else: d_args.append(UOp.new_buffer(dev, prod(a[0]), a[1]).reshape(a[0]))
     linear, externs = Tensor(o.after(k_dev.call(o, *d_args))).linear_with_externs()
-    buf_to_slot = {d_args[i].base: i + 1 for i in range(len(d_args)) if d_args[i].op is not Ops.CONST}
+    buf_to_slot = {(a if a.is_bound_var else a.base): i + 1 for i, a in enumerate(d_args) if a.op is not Ops.CONST}
     sinks = [(to_program_key(c.body, ren), c.body) for c in linear.toposort()
              if c.op is Ops.CALL and c.body.op is Ops.SINK and isinstance(c.body.arg, KernelInfo)]
-    return idx, k, linear, tuple(buf_to_slot.get(e.base, 0) for e in externs), sinks
+    return idx, k, linear, tuple(buf_to_slot.get(e if e.is_bound_var else e.base, 0) for e in externs), sinks
 
 def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any, UOp]:
   key, ast, ren, ctx = task
@@ -521,8 +559,17 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         rng_m = np.random.default_rng(17 + n_exp + t_tok)
         sel_np = np.where(rng_m.random(m_tot) < 0.65, rng_m.integers(0, min(2, n_exp), size=(m_tot,)),
                           rng_m.integers(0, n_exp, size=(m_tot,))).astype(np.int32)
+      elif route_mode == "pad16":  # variable-length symbolic-T prefill: only 16 tokens active, rest padded -1
+        sel_np = np.full((m_tot,), -1, dtype=np.int32)
+        act = min(16 * topk, m_tot)
+        sel_np[:act] = np.random.default_rng(31 + n_exp + t_tok).integers(0, n_exp, size=(act,), dtype=np.int32)
+      elif route_mode == "pad0": sel_np = np.full((m_tot,), -1, dtype=np.int32)
+      elif route_mode == "pad_oob":  # multi-GPU row_mask: valid experts + -1 (below) + n_exp (above local_experts)
+        sel_np = np.random.default_rng(41 + n_exp + t_tok).integers(0, n_exp, size=(m_tot,), dtype=np.int32)
+        sel_np[1::3] = -1
+        sel_np[2::3] = n_exp
       else:
-        sel_np = (np.arange(topk, dtype=np.int32) % n_exp if t_tok == 1 else
+        sel_np = (((np.arange(topk, dtype=np.int32) * 37 + 5) % n_exp) if t_tok == 1 else
                   np.random.default_rng(7 + n_exp + t_tok).integers(0, n_exp, size=(m_tot,), dtype=np.int32))
       sel = Tensor(sel_np, dtype=dtypes.int32, device=dev).realize()
       x, x_np_z = _make_x(x_rows, mk, dtypes.float32, 0.011, zero_row)
@@ -530,21 +577,32 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       col_slices = _check_col_slices(mn, CR)
       def _verify(out:Tensor) -> None:
         out_np, tol = out.numpy(), ((8e-2, 8e-2) if (target[0] == 12 and t_tok >= 16) else (4e-2, 5e-2))
+        uses_moe_fp8 = target[0] == 12 and t_tok >= 16 and qname in _OTF_FP8_QUANTS and mn >= 64 and mn % 64 == 0 and mk >= 256
+        if route_mode == "pad0":
+          if not uses_moe_fp8: np.testing.assert_allclose(out_np, 0.0, rtol=0.0, atol=1e-6)
+          return
         slots = list(range(min(m_tot, 16))) + (list(range(m_tot // 2, m_tot // 2 + 4)) if m_tot > 40 else []) + (
           list(range(m_tot - 4, m_tot)) if m_tot > 20 else [])
         got_r, ref_r = [], []
         for s_i in slots:
           eid, xr = int(sel_np[s_i]), s_i // x_share
-          w_ref = np.concatenate([_dequant_rows_np(tile_np, qtype, (eid * mn + s) * row_bytes, cnt, row_bytes, mk) for s, cnt in col_slices], axis=0)
-          x_r = x_np_z[xr] if x_np_z is not None else _eval_nonuniform_np(xr * mk, mk, dtypes.float32, 0.5, 0.011, 0.3, bias=0.15)
-          got_r.append(np.concatenate([out_np[s_i, s:s + cnt] for s, cnt in col_slices], axis=0))
-          ref_r.append(x_r @ w_ref.T)
-        _assert_close(np.stack(got_r), np.stack(ref_r), rtol=tol[0], atol=tol[1])
+          if eid < 0 or eid >= n_exp:
+            if not uses_moe_fp8:
+              got_r.append(np.concatenate([out_np[s_i, s:s + cnt] for s, cnt in col_slices], axis=0))
+              ref_r.append(np.zeros(got_r[-1].shape, dtype=np.float32))
+          else:
+            w_ref = np.concatenate([_dequant_rows_np(tile_np, qtype, (eid * mn + s) * row_bytes, cnt, row_bytes, mk)
+                                    for s, cnt in col_slices], axis=0)
+            x_r = x_np_z[xr] if x_np_z is not None else _eval_nonuniform_np(xr * mk, mk, dtypes.float32, 0.5, 0.011, 0.3, bias=0.15)
+            got_r.append(np.concatenate([out_np[s_i, s:s + cnt] for s, cnt in col_slices], axis=0))
+            ref_r.append(x_r @ w_ref.T)
+        if got_r: _assert_close(np.stack(got_r), np.stack(ref_r), rtol=tol[0], atol=tol[1])
       return (w_u8, x, sel, lut), _verify
-    n_act = 1 if route_mode == "single_last" else min(m_tot, n_exp)
+    n_act = 0 if route_mode == "pad0" else 1 if route_mode == "single_last" else min(16 * topk if route_mode == "pad16" else m_tot, n_exp)
+    eff_m = 0 if route_mode == "pad0" else (min(16 * topk, m_tot) if route_mode == "pad16" else m_tot)
     _add(f"{'moe_prefill' if t_tok >= 16 else 'moe_gemv'}_{qname}_{f'T{t_tok}_' if t_tok > 1 else ''}E{n_exp}k{topk}_{mn}x{mk}"
          f"{'_down' if down_proj else ''}{f'_{route_mode}' if route_mode != 'uniform' else ''}{'_zrow' if zero_row else ''}{label_suffix}",
-         n_act * per_e_words * w_dt.itemsize, 2 * m_tot * mn * mk, _setup, spec)
+         n_act * per_e_words * w_dt.itemsize, 2 * eff_m * mn * mk, _setup, spec)
 
   def _add_dense(w_dt:DType, m:int, n:int, k:int) -> None:
     vc = 4 if k % 128 == 0 else 1
@@ -582,10 +640,12 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   def _add_fa_pre(fh:int, fhkv:int, fm:int, fn:int, fd:int, *, b:int=1, valid_len:int|None=None,
                   q_start_from_end:int=1, valid_kv_offset:int=0, score_mode:str="", nan_tail:bool=False) -> None:
     vlen_arg = fn if valid_len is None else valid_len
+    v_hi, q_spec = max(fn, vlen_arg, 1), (("q_len", 1, fm) if q_start_from_end == 0 else fm)
     kw: dict[str, int | float] = dict(B=b, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=fn // 32,
                                       valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end)
     spec = KernelSpec(f"{arch}_flash_attn", (b, fh, fm, fd),
-                      (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), vlen_arg, fm), tuple(sorted(kw.items())))
+                      (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), ("valid_kv_len", 0, v_hi), q_spec),
+                      tuple(sorted(kw.items())))
     eff_vlen = (vlen_arg + valid_kv_offset) if q_start_from_end == 1 else (vlen_arg + valid_kv_offset + fm)
     q_start = (eff_vlen - fm) if q_start_from_end == 1 else (vlen_arg + valid_kv_offset)
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
@@ -613,7 +673,9 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       else:
         q = ws.nonuniform((b, fh, fm, fd), dtypes.float16, scale=0.2, freq=0.029, phase=0.3)
         kv = ws.nonuniform((2, b, fhkv, fn, fd), dtypes.float16, scale=0.2, freq=0.031, phase=0.7)
-      return (q, kv, UOp.const(vlen_arg), UOp.const(fm)), lambda out: _verify_sdpa_heads(
+      v_arg = UOp.variable("valid_kv_len", 0, v_hi).bind(vlen_arg)
+      q_arg = UOp.variable("q_len", 1, fm).bind(fm) if q_start_from_end == 0 else UOp.const(fm)
+      return (q, kv, v_arg, q_arg), lambda out: _verify_sdpa_heads(
         out.numpy(), b, fh, fhkv, fm, fn, fd, eff_vlen, True, q_start, q_np_all, kv_np_all,
         (0.029, 0.3), (0.031, 0.7), 2e-2 if score_mode else 5e-3, nan_tail)
     _add(f"flash_attn_prefill_{f'B{b}_' if b > 1 else ''}H{fh}_KV{fhkv}_M{fm}_N{fn}{f'_V{eff_vlen}' if eff_vlen != fn else ''}_D{fd}"
@@ -623,9 +685,11 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   def _add_fa_dec(fh:int, fhkv:int, ctx:int, fd:int, *, b:int=1, valid_len:int|None=None, valid_kv_offset:int=0, nan_tail:bool=False) -> None:
     vlen_arg = (ctx - valid_kv_offset) if valid_len is None else valid_len
     eff_vlen, c_val = vlen_arg + valid_kv_offset, min(max(8, 64 // (b * fhkv)), 64, ceildiv(ctx, 64))
+    v_hi = max(ctx, vlen_arg, 1)
     kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset)
     spec = KernelSpec("amd_flash_decode", (b, fh, 1, fd),
-                      (((b, fh, 1, fd), dtypes.float16), ((2, b, fhkv, ctx, fd), dtypes.float16), vlen_arg), tuple(sorted(kw.items())))
+                      (((b, fh, 1, fd), dtypes.float16), ((2, b, fhkv, ctx, fd), dtypes.float16), ("valid_kv_len", 0, v_hi)),
+                      tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       q_np_all: np.ndarray | None = None
       kv_np_all: np.ndarray | None = None
@@ -637,7 +701,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       else:
         q = ws.nonuniform((b, fh, 1, fd), dtypes.float16, scale=0.2, freq=0.037, phase=0.3)
         kv = ws.nonuniform((2, b, fhkv, ctx, fd), dtypes.float16, scale=0.2, freq=0.041, phase=1.1)
-      return (q, kv, UOp.const(vlen_arg)), lambda out: _verify_sdpa_heads(
+      return (q, kv, UOp.variable("valid_kv_len", 0, v_hi).bind(vlen_arg)), lambda out: _verify_sdpa_heads(
         out.numpy(), b, fh, fhkv, 1, ctx, fd, eff_vlen, False, 0, q_np_all, kv_np_all, (0.037, 0.3), (0.041, 1.1), 5e-3, nan_tail)
     _add(f"flash_attn_decode_{f'B{b}_' if b > 1 else ''}H{fh}_KV{fhkv}_N{ctx}{f'_V{eff_vlen}' if eff_vlen != ctx else ''}_D{fd}"
          f"{f'_off{valid_kv_offset}' if valid_kv_offset else ''}{'_nantail' if (nan_tail and eff_vlen < ctx) else ''}",
@@ -648,8 +712,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     kw: dict[str, int | float] = dict(batch=b, heads=gh, tokens=gt, v_tiles=gv // 4, k_blks=gd_k // 32, alpha_k=ak, arch=target[0])
     spec = KernelSpec("amd_gated_delta", (b, gh, gt, gv),
                       (((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gv), dtypes.float32),
-                       ((b, gh, gt), dtypes.float32), ((b, gh, gt, ak), dtypes.float32), ((b, gh, gv, gd_k), dtypes.float32), start_pos),
-                      tuple(sorted(kw.items())))
+                       ((b, gh, gt), dtypes.float32), ((b, gh, gt, ak), dtypes.float32), ((b, gh, gv, gd_k), dtypes.float32),
+                       ("start_pos", 0, 1024)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       q = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.043, phase=0.3)
       k = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.047, phase=0.5)
@@ -676,7 +740,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
             ref[t] = st @ q0[t]
           _assert_close(out_np[bi, hi], ref, rtol=3e-3, atol=5e-4)
           _assert_close(st_np[bi, hi], st, rtol=3e-3, atol=5e-4)
-      return (q, k, v, beta, alpha, state, UOp.const(start_pos)), _verify
+      return (q, k, v, beta, alpha, state, UOp.variable("start_pos", 0, 1024).bind(start_pos)), _verify
     _add(f"gated_delta_{'kda_' if ak > 1 else ''}{f'B{b}_' if b > 1 else ''}H{gh}_T{gt}_{f'D{gd_k}' if gv == gd_k else f'K{gd_k}_V{gv}'}"
          f"{'_sp0' if start_pos == 0 else ''}{'_wa' if wide_alpha else ''}",
          b * gh * (2 * gv * gd_k + gt * (2 * gd_k + 2 * gv + ak + 1)) * 4, b * gh * gt * 6 * gv * gd_k, _setup, spec)
@@ -733,6 +797,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     ("MXFP4", 3, 4096, 4096), ("Q6_K", 3, 4096, 4096), ("IQ3_XXS", 2, 4096, 4096),
   ): _add_qlinear(qn, m, n, k, dtypes.float32)
   for qn in ("Q4_K", "IQ4_XS"): _add_qlinear(qn, 1, 4096, 4096, dtypes.float32, arch_override=0, label_suffix="_sym")
+  _add_qlinear("Q4_K", 4, 4096, 4096, dtypes.float32, arch_override=0, label_suffix="_sym")
   for qn, m, n, k, grps in (
     ("Q8_0", 1, 128, 512, 8), ("Q4_K", 2, 128, 1024, 8), ("Q4_K", 3, 96, 1280, 3), ("Q4_K", 4, 128, 1024, 8),
     ("IQ3_XXS", 4, 128, 2048, 3), ("IQ4_XS", 5, 256, 2048, 3), ("MXFP4", 8, 128, 1024, 16),
@@ -740,19 +805,20 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   for qn in _ALL_QUANTS: _add_qlinear(qn, 4, 4096, 4096, dtypes.float32)
   for qn, m, n, k in (
     ("Q4_K", 5, 4096, 3328), ("IQ4_XS", 7, 4096, 4096), ("Q4_K", 8, 4096, 4096), ("MXFP4", 8, 4096, 4096), ("Q8_0", 11, 4096, 4096),
-    ("Q4_K", 13, 2048, 1280), ("Q4_K", 15, 4096, 4096), ("IQ3_XXS", 4, 4096, 1024), ("IQ3_XXS", 8, 4096, 4096), ("Q4_K", 4, 1028, 2048),
+    ("Q4_K", 13, 2048, 1280), ("Q4_K", 15, 4096, 4096), ("Q4_K", 17, 4096, 4096), ("Q4_K", 24, 4096, 4096),
+    ("IQ3_XXS", 4, 4096, 1024), ("IQ3_XXS", 8, 4096, 4096), ("Q4_K", 4, 1028, 2048),
     ("Q4_K", 4, 62, 2048), ("Q4_K", 4, 14336, 4096), ("IQ4_XS", 4, 5120, 17408), ("Q8_0", 4, 1024, 1056), ("MXFP4", 7, 2880, 2880),
     ("NVFP4", 5, 2048, 1088), ("IQ4_NL", 4, 2048, 1152),
   ): _add_qlinear(qn, m, n, k, dtypes.float32)
   _add_qlinear("Q4_K", 4, 4096, 4096, dtypes.float32, zero_row=True)
   for qn in _ALL_QUANTS: _add_qlinear(qn, 32, 4096, 4096, dtypes.float16); _add_qlinear(qn, 128, 4096, 4096, dtypes.float16)  # noqa: E702
   for qn in ("Q8_0", "Q4_K", "IQ4_XS", "IQ3_XXS", "MXFP4", "NVFP4"): _add_qlinear(qn, 16, 4096, 4096, dtypes.float16)
-  for qn in _OTF_FP8_QUANTS: _add_qlinear(qn, 512, 4096, 4096, dtypes.float16); _add_qlinear(qn, 1024, 4096, 4096, dtypes.float16)  # noqa: E702
-  for qn in ("IQ4_NL", "IQ1_S", "NVFP4"): _add_qlinear(qn, 512, 4096, 4096, dtypes.float16)
+  for qn in _OTF_FP8_QUANTS: _add_qlinear(qn, 1024, 4096, 4096, dtypes.float16)
+  for qn in ("Q8_0", "Q6_K", "Q4_K", "IQ4_XS", "MXFP4", "IQ4_NL", "IQ1_S", "NVFP4"): _add_qlinear(qn, 512, 4096, 4096, dtypes.float16)
   for qn in ("Q4_K", "IQ4_XS", "MXFP4"): _add_qlinear(qn, 2048, 4096, 4096, dtypes.float16)
   for qn, m, n, k in (
-    ("Q4_K", 48, 4096, 4096), ("Q4_K", 80, 4096, 4096), ("Q4_K", 112, 2176, 1280), ("Q4_K", 192, 4096, 4096), ("Q4_K", 320, 4096, 4096),
-    ("Q4_K", 528, 4096, 3328), ("Q4_K", 1040, 2176, 1280), ("Q4_K", 1088, 4096, 4096), ("Q4_K", 64, 2048, 512), ("Q4_K", 128, 2064, 4096),
+    ("Q4_K", 48, 4096, 4096), ("Q4_K", 192, 4096, 4096), ("Q4_K", 320, 4096, 4096),
+    ("Q4_K", 528, 4096, 3328), ("Q4_K", 1088, 4096, 4096), ("Q4_K", 64, 2048, 512), ("Q4_K", 128, 2064, 4096),
     ("Q4_K", 128, 2112, 4096), ("Q4_K", 128, 4112, 4096), ("Q4_K", 128, 1024, 4096), ("IQ4_XS", 128, 1024, 4096), ("Q8_0", 128, 1536, 7168),
     ("Q4_K", 128, 512, 4096), ("Q4_K", 32, 16, 256), ("IQ3_XXS", 32, 16, 256), ("IQ2_S", 32, 16, 256), ("Q4_K", 32, 48, 768),
     ("Q4_K", 32, 1024, 512), ("Q4_K", 32, 1024, 1536), ("Q4_K", 128, 14336, 4096), ("Q4_K", 128, 4096, 14336), ("IQ4_XS", 128, 5120, 17408),
@@ -785,6 +851,9 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="skewed")
   _add_moe("IQ4_XS", 128, 8, 1024, 2048, t_tok=128, route_mode="skewed")
   _add_moe("Q4_K", 512, 8, 512, 1024, t_tok=64, route_mode="single_last")
+  _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="pad16")
+  _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="pad0")
+  _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=4, route_mode="pad_oob")
   _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, zero_row=True)
 
   # ---- 3. Dense GEMV (f16, bf16, f32) ----
@@ -813,8 +882,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       (32, 8, 256, 2048, 128, 1, None, 1), (40, 8, 256, 2048, 128, 1, None, 1), (24, 4, 256, 2048, 128, 1, None, 1),
       (28, 4, 256, 2048, 128, 1, None, 1), (64, 8, 256, 2048, 128, 1, None, 1),
       (32, 8, 64, 2048, 128, 1, None, 1), (24, 8, 96, 1024, 128, 1, 777, 1), (32, 8, 128, 2048, 128, 1, None, 1),
-      (28, 4, 160, 1024, 128, 1, 513, 1), (32, 8, 512, 2048, 128, 1, None, 1), (32, 8, 544, 2048, 128, 1, None, 1),
-      (32, 8, 1024, 2048, 128, 1, None, 1), (32, 8, 512, 2048, 64, 1, None, 1), (64, 8, 512, 4096, 128, 1, None, 1),
+      (32, 8, 512, 2048, 128, 1, None, 1), (32, 8, 1024, 2048, 128, 1, None, 1),
+      (32, 8, 512, 2048, 64, 1, None, 1), (64, 8, 512, 4096, 128, 1, None, 1),
       (32, 8, 256, 2048, 64, 1, None, 1), (16, 4, 256, 2048, 192, 1, None, 1), (24, 4, 256, 2048, 192, 1, None, 1),
       (16, 8, 256, 2048, 256, 1, None, 1), (16, 4, 256, 2048, 256, 1, None, 1), (24, 4, 256, 2048, 256, 1, None, 1),
       (16, 4, 32, 2048, 256, 1, None, 1), (16, 4, 256, 2048, 320, 1, None, 1), (8, 4, 256, 2048, 384, 1, None, 1),
@@ -870,25 +939,237 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   _add_hc(4, 4100, 5, large_mix=True)
   return entries
 
+# ******** real tinygrad/llm/model.py end-to-end layers (dispatch, fusion, L2/L3 & barrier coverage) ********
+
+def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
+  target, cdna = _arch_info(dev)
+  arch = "cdna" if cdna else "rdna4" if target[0] == 12 else "rdna3"
+  def _cfg(dim:int, hidden_dim:int, n_heads:int, n_kv_heads:int, *, num_experts:int=0, num_experts_per_tok:int=0,
+           ssm:SSMConfig|None=None, hc:HCConfig|None=None) -> TransformerConfig:
+    return TransformerConfig(dim=dim, hidden_dim=hidden_dim, n_heads=n_heads, n_kv_heads=n_kv_heads, head_dim=128,
+                             norm_eps=1e-5, rope_theta=500000.0, rope_dim=128, v_head_dim=128, max_context=2048,
+                             vocab_size=32000, num_blocks=1, num_experts=num_experts, num_experts_per_tok=num_experts_per_tok, ssm=ssm, hc=hc)
+  def _np_t(arr:np.ndarray) -> Tensor: return Tensor(arr, device=dev).realize()
+  def _freqs_np(dim:int, end:int, theta:float=500000.0) -> np.ndarray:
+    f = np.outer(np.arange(end, dtype=np.float32), 1.0 / (theta ** (np.arange(0, dim, 2, dtype=np.float32) / dim)))
+    return np.concatenate([np.cos(f), np.sin(f)], axis=-1).astype(np.float32)
+  freqs_t: Tensor | None = None
+  def _e2e_q4k(n_bytes:int, seed:int) -> Tensor:
+    # Realistic zero-mean Q4_K weights (mean ~0, std ~0.02) tiled on GPU and DMA-copied (zero extra compile).
+    rng_e = np.random.default_rng(seed)
+    blks = rng_e.integers(0, 256, size=(127, 144), dtype=np.uint8)
+    blks[:, 0:2], blks[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8), np.array([0.0015], dtype=np.float16).view(np.uint8)
+    tile = blks.reshape(-1)
+    ws._ensure_tiler(n_bytes)
+    assert ws._packed_buf is not None and ws._tiler_src is not None and ws._tiler_linked is not None
+    _buf(ws._tiler_src).copy_from(_buf(_np_t(np.pad(tile, (0, ws.MAX_TILE_SRC - tile.size)))))
+    ctx = ExecContext({"n_bytes": n_bytes, "src_len": int(tile.size), "n_wg": (n_bytes + 255) // 256}, update_stats=False, wait=True, cache=True)
+    for raw in ws._tiler_linked.src: pm_exec.rewrite(raw.without_after, ctx)
+    ws._packed_state, ws._packed_filled = None, 0
+    dst = Tensor.empty(n_bytes, dtype=dtypes.uint8, device=dev).realize()
+    _buf(dst).ensure_allocated().copy_from(_buf(ws._packed_buf).view(n_bytes, 0).ensure_allocated())
+    return dst
+  def _q_lin(lin:Any, seed:int=7) -> None:
+    qtype, w_len, w_dt, _ = _packed_words(lin.out_features, lin.in_features, "Q4_K")
+    lin.ggml_type, lin.packed, lin.shard_axis = qtype, _e2e_q4k(w_len * w_dt.itemsize, seed), None
+    lin.weight = Tensor.empty(lin.out_features, lin.in_features, dtype=dtypes.float16, device=dev).realize()
+  def _q_exp(ew:Any, seed:int=19) -> None:
+    ne, out_f, in_f = int(ew.weight.shape[0]), int(ew.weight.shape[1]), ew.in_features
+    qtype, per_e, w_dt, _ = _packed_words(out_f, in_f, "Q4_K")
+    ew.ggml_type, ew.packed = qtype, _e2e_q4k(ne * per_e * w_dt.itemsize, seed)
+    ew.weight = Tensor.empty(ne, out_f, in_f, dtype=dtypes.float16, device=dev).realize()
+  def _init_blk(blk:Any, is_ssm:bool=False) -> None:
+    nonlocal freqs_t
+    for nm in ("attn_norm", "ffn_norm", "ssm_norm"):
+      if hasattr(blk, nm): getattr(blk, nm).weight = _np_t(np.ones(tuple(int(d) for d in getattr(blk, nm).weight.shape), dtype=np.float32))
+    if is_ssm:
+      blk.conv_state = _np_t(np.zeros((1, blk.ssm_conv_kernel - 1, blk.conv_channels), dtype=np.float32))
+      blk.recurrent_state = _np_t(np.zeros((1, blk.num_v_heads, blk.head_v_dim, blk.head_k_dim), dtype=np.float32))
+    else:
+      blk.cache_kv = _np_t(np.zeros((2, 1, blk.config.n_kv_heads, blk.config.max_context, blk.config.head_dim), dtype=np.float16))
+      if freqs_t is None: freqs_t = _np_t(_freqs_np(128, 2048 + 128))
+      blk.freqs_cis = freqs_t
+
+  blks: dict[str, Any] = {}
+  def _e2e_dense(toks:int) -> tuple[Tensor, dict[str, int], int]:
+    if (blk := blks.get("dense")) is None:
+      blk = blks["dense"] = TransformerBlock(_cfg(4096, 14336, 32, 8))
+      for i, nm in enumerate(("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")): _q_lin(getattr(blk, nm), seed=7 + i)
+      _init_blk(blk)
+    x = ws.nonuniform((1, toks, 4096), dtypes.float32, scale=0.5)
+    sp = UOp.variable("start_pos", 1, blk.config.max_context - toks).bind(1024) if toks < 32 else 0
+    if toks == 1: req, max_k = {"linear_quant": 7, "flash_decode_partial": 1, "flash_decode_combine": 1}, 23
+    elif toks == 4: req, max_k = ({"amd_quant_q8_1": 7, "sdot4_quant": 7} if not cdna else {"linear_quant": 7}), 34
+    else:
+      req = {"linear_quant": 7, **({"linear_quant_fp8_wmma": 5} if arch == "rdna4" else {}), **({f"{arch}_flash_attn": 1} if not cdna else {})}
+      max_k = 34
+    return blk(x, (sp,))[0], req, max_k
+
+  def _e2e_moe(sym_t:bool) -> tuple[Tensor, dict[str, int], int]:
+    if (blk := blks.get("moe")) is None:
+      blk = blks["moe"] = TransformerBlock(_cfg(2048, 1024, 16, 4, num_experts=64, num_experts_per_tok=8))
+      for i, nm in enumerate(("attn_q", "attn_k", "attn_v", "attn_output")): _q_lin(getattr(blk, nm), seed=13 + i)
+      blk.ffn_gate_inp.weight = _np_t(_eval_nonuniform_np(0, 64 * 2048, dtypes.float32, 0.2, 0.017, 0.3).reshape(64, 2048))
+      for i, nm in enumerate(("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")): _q_exp(getattr(blk, nm), seed=19 + i)
+      _init_blk(blk)
+    if sym_t:
+      t_v, sp = UOp.variable("T", 1, 128).bind(16), UOp.variable("start_pos", 0, blk.config.max_context - 128).bind(64)
+      x = ws.nonuniform((1, 128, 2048), dtypes.float32, scale=0.5)[:, :t_v, :]
+      req = {"linear_quant": 7, **({"amd_moe_route": 3} if arch == "rdna4" else {}), **({f"{arch}_flash_attn": 1} if not cdna else {})}
+      return blk(x, (sp,))[0], req, 45
+    x, sp = ws.nonuniform((1, 1, 2048), dtypes.float32, scale=0.5), UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(1024)
+    return blk(x, (sp,))[0], {"linear_quant": 7, "linear_f16_gemv": 1, "flash_decode_partial": 1}, 32
+
+  def _e2e_gdn() -> tuple[Tensor, dict[str, int], int]:
+    ssm = SSMConfig(conv_kernel=4, state_size=128, group_count=16, time_step_rank=32, inner_size=4096)
+    blk = GatedDeltaNetBlock(_cfg(2048, 6144, 16, 4, ssm=ssm), ssm)
+    for i, nm in enumerate(("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_out", "ffn_gate", "ffn_up", "ffn_down")):
+      if hasattr(blk, nm): _q_lin(getattr(blk, nm), seed=29 + i)
+    blk.ssm_conv1d["weight"] = _np_t(np.ones(tuple(int(d) for d in blk.ssm_conv1d["weight"].shape), dtype=np.float32))
+    blk.ssm_dt["bias"] = _np_t(np.zeros(tuple(int(d) for d in blk.ssm_dt["bias"].shape), dtype=np.float32))
+    blk.ssm_a = _np_t(np.full(tuple(int(d) for d in blk.ssm_a.shape), -0.5, dtype=np.float32))
+    _init_blk(blk, is_ssm=True)
+    x = ws.nonuniform((1, 1, 2048), dtypes.float32, scale=0.5)
+    return blk(x, (UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(1024),))[0], {"linear_quant": 7, "gated_delta_scalar": 1}, 34
+
+  def _e2e_hc() -> tuple[Tensor, dict[str, int], int]:
+    # Reuses Llama-3-8B (dim=4096, hidden=14336, H=32, KV=8) + hc_coeffs_1x16384 already compiled in unit ops!
+    blk = TransformerBlock(_cfg(4096, 14336, 32, 8, hc=HCConfig(count=4, sinkhorn_iters=2, eps=1e-6)))
+    if (d_blk := blks.get("dense")) is not None:
+      for nm in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
+        setattr(blk, nm, getattr(d_blk, nm))
+    else:
+      for i, nm in enumerate(("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")): _q_lin(getattr(blk, nm), seed=41 + i)
+    for hcn in ("hc_attn", "hc_ffn"):
+      hc = getattr(blk, hcn)
+      sh = tuple(int(d) for d in hc.fn.weight.shape)
+      hc.fn.weight = _np_t(_eval_nonuniform_np(0, prod(sh), dtypes.float32, 0.1, 0.019, 0.3).reshape(sh))
+      hc.base["weight"] = _np_t(np.zeros(tuple(int(d) for d in hc.base["weight"].shape), dtype=np.float32))
+      hc.scale["weight"] = _np_t(np.ones(tuple(int(d) for d in hc.scale["weight"].shape), dtype=np.float32))
+    _init_blk(blk)
+    x, sp = ws.nonuniform((1, 1, 4, 4096), dtypes.float32, scale=0.5), UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(512)
+    return blk(x, (sp,))[0], {"hc_coeffs": 2, "linear_quant": 7, "flash_decode_partial": 1}, 32
+
+  # Approximate weight+KV bytes and matmul FLOPs per full layer
+  q4_b = 144 / 256
+  return [
+    ("llm_e2e_dense_decode_T1", int((4096 * (4096 + 1024 + 1024 + 4096) + 3 * 4096 * 14336) * q4_b + 2 * 8 * 1024 * 128 * 2),
+     2 * (4096 * 10240 + 3 * 4096 * 14336), lambda: _e2e_dense(1)),
+    ("llm_e2e_dense_batch_T4", int((4096 * 10240 + 3 * 4096 * 14336) * q4_b + 2 * 8 * 1024 * 128 * 2),
+     2 * 4 * (4096 * 10240 + 3 * 4096 * 14336), lambda: _e2e_dense(4)),
+    ("llm_e2e_dense_prefill_T128", int((4096 * 10240 + 3 * 4096 * 14336) * q4_b),
+     2 * 128 * (4096 * 10240 + 3 * 4096 * 14336) + 4 * 32 * 128 * 128 * 128, lambda: _e2e_dense(128)),
+    ("llm_e2e_moe_decode_T1", int((2048 * 5120 + 3 * 8 * 1024 * 2048) * q4_b + 2 * 4 * 1024 * 128 * 2),
+     2 * (2048 * 5120 + 3 * 8 * 1024 * 2048), lambda: _e2e_moe(False)),
+    ("llm_e2e_moe_prefill_symT16", int((2048 * 5120 + 3 * 64 * 1024 * 2048) * q4_b),
+     2 * 16 * (2048 * 5120 + 3 * 8 * 1024 * 2048), lambda: _e2e_moe(True)),
+    ("llm_e2e_gated_delta_decode_T1", int((2048 * (8192 + 4096 + 32 + 32 + 4096) + 3 * 2048 * 6144) * q4_b + 32 * 128 * 128 * 8),
+     2 * (2048 * 16448 + 3 * 2048 * 6144), _e2e_gdn),
+    ("llm_e2e_hc_decode_T1", int((4096 * 10240 + 3 * 4096 * 14336) * q4_b + 2 * 8 * 512 * 128 * 2),
+     2 * (4096 * 10240 + 3 * 4096 * 14336), _e2e_hc),
+  ]
+
+def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, iters:int,
+                     flush_fn:Callable[[], None], verify:bool) -> tuple[list[tuple[str, int, int, float, float]], int, float]:
+  if not e2e_entries: return [], 0, 0.0
+  t0, ren, ctx_d = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
+  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(HCQ_RUNTIME_DEV.device))]))
+  hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
+  built: list[tuple[str, int, int, Tensor, UOp, tuple[UOp, ...], dict[str, int], int]] = []
+  unique_asts: dict[Any, UOp] = {}
+  for name, io_b, flops, fn in e2e_entries:
+    out, req, max_k = fn()
+    linear, externs = out.linear_with_externs()
+    built.append((name, io_b, flops, out, linear, externs, req, max_k))
+    for c in linear.toposort():
+      if c.op is Ops.CALL and c.body.op is Ops.SINK and isinstance(c.body.arg, KernelInfo):
+        if (k := to_program_key(c.body, ren)) not in to_program_cache and k not in unique_asts: unique_asts[k] = c.body
+  n_w = min(max(1, jobs), 16, max(len(unique_asts), len(built)))
+  with (_PipePool(n_w) if n_w > 1 else nullcontext()) as pool:
+    def _run(fn:Callable[[Any], Any], items:list[Any]) -> Iterator[Any]:
+      return pool.imap_unordered(fn, items, chunksize=1) if pool is not None else map(fn, items)
+    if unique_asts:
+      tasks = sorted(((k, a, ren, ctx_d) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
+      for k, prg in _run(_worker_compile, tasks): to_program_cache[k] = prg
+    hcq_tasks = [(i, _sub_programs(b[4], ren), dev_str, hcq_dev_str, ctx_d) for i, b in enumerate(built)
+                 if _compile_cache_key(b[4]) not in compile_cache]
+    for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks): compile_cache[_compile_cache_key(built[i][4])] = hcq_lin
+  compiled: list[tuple[str, int, int, Tensor, UOp, ExecContext, dict[str, int], int]] = []
+  for name, io_b, flops, out, linear, externs, req, max_k in built:
+    linked = link_linear(compile_cache[_compile_cache_key(linear)], list(externs))
+    var_vals = {f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}
+    compiled.append((name, io_b, flops, out, linked, ExecContext(var_vals, externs, update_stats=False, wait=True, cache=True), req, max_k))
+  t_compile = time.perf_counter() - t0
+  out_rows: list[tuple[str, int, int, float, float]] = []
+  for name, io_b, flops, out, linked, ectx, req, max_k in compiled:
+    knames = [kn for raw in linked.src if raw.without_after.arg.hcq is not None for _, kn, *_ in raw.without_after.arg.hcq.kernels]
+    for pat, min_cnt in req.items():
+      if (got_cnt := sum(1 for kn in knames if pat in kn)) < min_cnt:
+        raise AssertionError(f"{name}: expected >= {min_cnt} '{pat}' slopkernels, got {got_cnt} (kernels={knames})")
+    if len(knames) > max_k:
+      raise AssertionError(f"{name}: fusion regression — {len(knames)} kernels > max {max_k} (kernels={knames})")
+    Device[dev].synchronize()
+    _exec_span_s(linked, ectx)
+    if verify:
+      out_n, ob = prod(int(d.arg.val) if isinstance(d, UOp) and d.is_bound_var else int(d) for d in out.shape), out.uop.base.buffer
+      assert isinstance(ob, Buffer)
+      out_np = np.frombuffer(ob.as_memoryview(), dtype=np.float32)[:out_n]
+      if not np.all(np.isfinite(out_np)) or float(np.max(np.abs(out_np))) == 0.0:
+        raise AssertionError(f"{name}: non-finite or all-zero E2E output")
+    for _ in range(max(0, warmup - 1)): _exec_span_s(linked, ectx)
+    times_us: list[float] = []
+    for _ in range(iters):
+      flush_fn()
+      times_us.append(_exec_span_s(linked, ectx) * 1e6)
+    out_rows.append((name, io_b, flops, statistics.median(times_us), min(times_us)))
+  return out_rows, len(unique_asts), t_compile
+
 # ******** summary speed report ********
 
-_CATS: tuple[str, ...] = ("quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
+_CATS: tuple[str, ...] = ("llm_e2e", "quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
                           "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs")
+
+_CORE_LLM_OPS: frozenset[str] = frozenset((
+  "quant_gemv_Q4_K_1x4096x4096", "quant_gemv_Q4_K_1x14336x4096", "quant_gemv_Q4_K_1x4096x14336",
+  "quant_gemv_Q4_K_1x8192x28672", "quant_gemv_Q4_K_1x28672x8192", "quant_gemv_Q4_K_1x151936x4096",
+  "quant_gemv_Q6_K_1x4096x4096", "quant_gemv_Q6_K_1x128256x4096", "quant_gemv_Q8_0_1x4096x4096",
+  "quant_gemv_IQ4_XS_1x4096x4096", "quant_gemv_IQ4_XS_1x5120x17408", "quant_gemv_MXFP4_1x4096x4096",
+  "quant_gemv_MXFP4_1x14336x4096", "quant_gemv_Q4_K_4x4096x4096", "quant_gemv_Q4_K_8x4096x4096",
+  "quant_gemv_Q4_K_17x4096x4096", "quant_gemv_Q4_K_24x4096x4096",
+  "quant_gemm_Q4_K_128x4096x4096", "quant_gemm_Q4_K_128x14336x4096", "quant_gemm_Q4_K_512x4096x4096",
+  "quant_gemm_Q4_K_1024x4096x4096", "quant_gemm_Q6_K_128x4096x4096", "quant_gemm_Q8_0_128x4096x4096",
+  "quant_gemm_IQ4_XS_128x4096x4096", "quant_gemm_MXFP4_128x4096x4096", "quant_gemm_MXFP4_512x4096x4096",
+  "moe_gemv_Q4_K_E64k8_1024x2048", "moe_gemv_Q4_K_E128k8_768x2048", "moe_gemv_Q4_K_E256k8_1024x3584",
+  "moe_gemv_IQ4_XS_E128k8_1536x4096", "moe_gemv_MXFP4_E32k4_2880x2880",
+  "moe_prefill_Q4_K_T128_E64k8_1024x2048", "moe_prefill_Q4_K_T128_E64k8_1024x2048_pad16",
+  "moe_prefill_Q4_K_T128_E128k8_768x2048", "moe_prefill_MXFP4_T64_E32k4_2880x2880",
+  "dense_gemv_half_1x4096x4096", "dense_gemv_half_1x14336x4096", "dense_gemv_bfloat16_1x4096x4096",
+  "flash_attn_prefill_H32_KV8_M256_N2048_D128", "flash_attn_prefill_H32_KV8_M512_N2048_D128",
+  "flash_attn_prefill_H32_KV8_M1024_N2048_D128", "flash_attn_prefill_H24_KV4_M256_N2048_D256",
+  "flash_attn_decode_H32_KV8_N2048_D128", "flash_attn_decode_H32_KV8_N8192_D128",
+  "flash_attn_decode_H32_KV8_N32768_D128", "flash_attn_decode_H24_KV4_N8192_D256",
+  "gated_delta_H32_T1_D128", "gated_delta_H48_T128_D128", "gated_delta_kda_H32_T128_D128_sp0",
+  "hc_coeffs_1x16384", "hc_coeffs_128x16384_it5",
+))
+
+def _is_core_llm(name:str) -> bool: return name.startswith("llm_e2e_") or name in _CORE_LLM_OPS
 
 def _op_category(name:str) -> str:
   if name.startswith("quant_gemv_"):
     return "quant_gemv_batch" if ((m := re.search(r"_(\d+)x\d+x\d+", name)) and int(m.group(1)) >= 4) else "quant_gemv_decode"
-  for pfx, cat in (("quant_gquant_", "quant_gemv_decode"), ("quant_gemm_", "quant_gemm_prefill"), ("moe_gemv_", "moe_decode"),
-                   ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"), ("flash_attn_prefill_", "flash_attn_prefill"),
-                   ("flash_attn_decode_", "flash_attn_decode"), ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs")):
+  for pfx, cat in (("llm_e2e_", "llm_e2e"), ("quant_gquant_", "quant_gemv_decode"), ("quant_gemm_", "quant_gemm_prefill"),
+                   ("moe_gemv_", "moe_decode"), ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"),
+                   ("flash_attn_prefill_", "flash_attn_prefill"), ("flash_attn_decode_", "flash_attn_decode"),
+                   ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs")):
     if name.startswith(pfx): return cat
   return "other"
 
 def _geomean(xs:list[float]) -> float:
   return math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else 0.0
 
-def _print_summary(results:list[BenchResult], peak_bw:float, peak_tf:float,
-                   baseline:dict[str, float]|None=None, gpu_name:str="", elapsed_s:float=0.0, compile_s:float=0.0) -> None:
+def _print_summary(results:list[BenchResult], peak_bw:float, peak_tf:float, baseline:dict[str, float]|None=None,
+                   base_meta:dict[str, Any]|None=None, cur_meta:dict[str, Any]|None=None,
+                   gpu_name:str="", elapsed_s:float=0.0, compile_s:float=0.0) -> None:
   if not results: return
   by_cat: dict[str, list[BenchResult]] = {}
   for r in results: by_cat.setdefault(_op_category(r.name), []).append(r)
@@ -915,10 +1196,23 @@ def _print_summary(results:list[BenchResult], peak_bw:float, peak_tf:float,
     md_rows.append(f"| `{label}` | {len(rs)} | {gm_us:.1f} |{md_cmp} {tot_ms:.2f} | {m_bw:.1f} | {bwp_s.strip()} | {m_tf:.2f} | {tfp_s.strip()} |")
     return f"{label:<24} {len(rs):>4} {gm_us:>13.1f}{cmp_cell} {tot_ms:>11.2f} {m_bw:>10.1f} {bwp_s} {m_tf:>9.2f} {tfp_s}"
   for cat in cats: print(_row(cat, by_cat[cat]), flush=True)
-  print(f"{'-' * width}\n{_row('OVERALL', results)}", flush=True)
+  print("-" * width, flush=True)
+  if core_rs := [r for r in results if _is_core_llm(r.name)]: print(_row("CORE_LLM", core_rs), flush=True)
+  print(_row("OVERALL", results), flush=True)
   if has_cmp and baseline is not None:
     diffs = sorted(((baseline[r.name] / r.median_us, r.name, baseline[r.name], r.median_us)
                     for r in results if r.name in baseline and r.median_us > 0 and baseline[r.name] > 0), reverse=True)
+    n_reg5 = sum(1 for sp, *_ in diffs if sp <= 0.95)
+    n_imp5 = sum(1 for sp, *_ in diffs if sp >= 1.05)
+    if base_meta and cur_meta:
+      b_sp, c_sp = int(base_meta.get("n_spills", 0)), int(cur_meta.get("n_spills", 0))
+      sp_col = "red" if c_sp > b_sp else "green" if c_sp < b_sp else "white"
+      print(f"\nCompare meta: compile {base_meta.get('compile_s', 0):.1f}s -> {cur_meta.get('compile_s', 0):.1f}s | "
+            f"kernels {base_meta.get('n_compiled', 0)} -> {cur_meta.get('n_compiled', 0)} | "
+            f"spills {colored(f'{b_sp} -> {c_sp}', sp_col)} | "
+            f"ops >5% faster: {n_imp5}, >5% slower: {colored(str(n_reg5), 'red' if n_reg5 else 'green')}", flush=True)
+    elif n_reg5 or n_imp5:
+      print(f"\nCompare counts: ops >5% faster: {n_imp5}, >5% slower: {colored(str(n_reg5), 'red' if n_reg5 else 'green')}", flush=True)
     for title, subset, col in (("Top speedups:", [d for d in diffs[:5] if d[0] >= 1.02], "green"),
                                ("Top regressions:", [d for d in reversed(diffs[-5:]) if d[0] <= 0.98], "red")):
       if subset:
@@ -926,7 +1220,8 @@ def _print_summary(results:list[BenchResult], peak_bw:float, peak_tf:float,
         for sp, nm, b_us, c_us in subset:
           print(f"  {colored(f'{(sp - 1) * 100:+6.1f}%', col)}  {nm:<54} {b_us:>8.1f} -> {c_us:>8.1f} us", flush=True)
   if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
-    md = [f"### slopkernels benchmark ({gpu_name}, {len(results)} ops in {elapsed_s:.1f}s, compile {compile_s:.1f}s)",
+    sp_txt = f", spills {cur_meta['n_spills']}" if cur_meta else ""
+    md = [f"### slopkernels benchmark ({gpu_name}, {len(results)} ops in {elapsed_s:.1f}s, compile {compile_s:.1f}s{sp_txt})",
           f"| Category | Ops | Geomean (us) |{' Speedup |' if has_cmp else ''} Total (ms) | Mean GB/s | Mean %BW | Mean TF | Mean %TF |",
           f"| --- | ---: | ---: |{' ---: |' if has_cmp else ''} ---: | ---: | ---: | ---: | ---: |", *md_rows, ""]
     with open(summary_path, "a", encoding="utf-8") as f: f.write("\n".join(md))
@@ -946,27 +1241,27 @@ def main() -> None:
   args = ap.parse_args()
 
   baseline: dict[str, float] | None = None
+  base_meta: dict[str, Any] | None = None
   if args.compare:
     with open(args.compare, encoding="utf-8") as f: raw_b = json.load(f)
+    if isinstance(raw_b, dict): base_meta = raw_b.get("meta")
     baseline = {r["name"]: float(r["median_us"]) for r in (raw_b["results"] if isinstance(raw_b, dict) else raw_b)}
 
   dev, t_start = Device.canonicalize(args.device or Device.DEFAULT), time.perf_counter()
   gpu_name, cus, peak_bw, peak_tf = _peak_specs(dev)
   ws, pat = _BenchWorkspace(dev), (re.compile(args.filter) if args.filter else None)
   entries = [e for e in _build_benchmark_entries(dev, ws) if pat is None or pat.search(e[0])]
+  e2e_entries = [e for e in _build_e2e_entries(dev, ws) if pat is None or pat.search(e[0])]
   jobs = args.jobs if args.jobs > 0 else (PARALLEL.value if PARALLEL.value > 0 else 1)
   n_compiled, t_compile = _precompile_specs([e[4] for e in entries], dev, jobs=jobs)
   flush_fn = _make_cache_flusher(args.flush_mb, dev)
   peak_str = f"{gpu_name} ({cus} CU, {peak_bw:.0f} GB/s, {peak_tf:.1f} TF)" if peak_bw > 0 else f"target={getattr(Device[dev], 'target', None)}"
-  print(f"slopkernels LLM benchmark | DEV={dev} | {peak_str} | ops={len(entries)} jobs={jobs} "
+  print(f"slopkernels LLM benchmark | DEV={dev} | {peak_str} | ops={len(entries) + len(e2e_entries)} jobs={jobs} "
         f"warmup={args.warmup} iters={args.iters} flush={args.flush_mb}MB verify={not args.no_verify}", flush=True)
-  print(f"Compiled {n_compiled} unique kernels in {t_compile:.1f}s.", flush=True)
   if not args.quiet:
     print(f"{'Op':<56} {'Median (us)':>12} {'Min (us)':>10} {'GB/s':>9} {'%BW':>7} {'TFLOPS':>9} {'%TF':>7}\n{'-' * 116}", flush=True)
   results: list[BenchResult] = []
-  for name, io_bytes, flops, setup_fn, spec in entries:
-    raw_args, verify_fn = setup_fn()
-    med_us, min_us = _time_spec(spec, raw_args, None if args.no_verify else verify_fn, args.warmup, args.iters, flush_fn, ws, dev)
+  def _record(name:str, io_bytes:int, flops:int, med_us:float, min_us:float) -> None:
     gb_s = (io_bytes / 1e9) / (med_us / 1e6) if io_bytes > 0 and med_us > 0 else 0.0
     tflops = (flops / 1e12) / (med_us / 1e6) if flops > 0 and med_us > 0 else 0.0
     bw_pct, tf_pct = (100.0 * gb_s / peak_bw if peak_bw > 0 else 0.0), (100.0 * tflops / peak_tf if peak_tf > 0 else 0.0)
@@ -979,12 +1274,24 @@ def main() -> None:
       elif peak_tf > 0 and flops > 0:
         tf_s = colored(tf_s, "green" if tf_pct >= 70 else "yellow" if tf_pct >= 40 else "red")
       print(f"{r.name:<56} {r.median_us:>12.1f} {r.min_us:>10.1f} {bw_s} {tf_s}", flush=True)
+  for name, io_bytes, flops, setup_fn, spec in entries:
+    raw_args, verify_fn = setup_fn()
+    med_us, min_us = _time_spec(spec, raw_args, None if args.no_verify else verify_fn, args.warmup, args.iters, flush_fn, ws, dev)
+    _record(name, io_bytes, flops, med_us, min_us)
+  e2e_rows, n_e2e_comp, t_e2e_comp = _run_e2e_entries(e2e_entries, dev, jobs, args.warmup, args.iters, flush_fn, not args.no_verify)
+  n_compiled, t_compile = n_compiled + n_e2e_comp, t_compile + t_e2e_comp
+  for row in e2e_rows: _record(*row)
   if not args.quiet: print("-" * 116, flush=True)
+  n_spills, max_spill, _ = _scan_amd_spills(dev)
   elapsed_s = time.perf_counter() - t_start
-  _print_summary(results, peak_bw, peak_tf, baseline=baseline, gpu_name=gpu_name, elapsed_s=elapsed_s, compile_s=t_compile)
+  cur_meta = {"gpu": gpu_name, "n_ops": len(results), "n_compiled": n_compiled, "compile_s": round(t_compile, 2),
+              "elapsed_s": round(elapsed_s, 2), "n_spills": n_spills, "max_spill_bytes": max_spill}
+  print(f"Compiled {n_compiled} unique kernels in {t_compile:.1f}s (ELF spills: {n_spills}, max {max_spill}B).", flush=True)
+  _print_summary(results, peak_bw, peak_tf, baseline=baseline, base_meta=base_meta, cur_meta=cur_meta,
+                 gpu_name=gpu_name, elapsed_s=elapsed_s, compile_s=t_compile)
   print(f"\nBenchmarked & verified {len(results)} LLM ops in {elapsed_s:.1f}s (compile {t_compile:.1f}s).", flush=True)
   if args.json:
-    with open(args.json, "w") as f: json.dump([r.__dict__ for r in results], f, indent=2)
+    with open(args.json, "w") as f: json.dump({"meta": cur_meta, "results": [r.__dict__ for r in results]}, f, indent=2)
 
 if __name__ == "__main__":
   from slopkernels.bench import main as _main

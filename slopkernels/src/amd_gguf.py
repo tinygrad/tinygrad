@@ -335,6 +335,14 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
   tid, wg_g, rem = (w_row * waves_k + wave_k) * 32 + lane, rb // (t_outer * row_blks), rb % (t_outer * row_blks)
   t_o, rblk, sub_l, which = rem // row_blks, rem % row_blks, lane % lanes_k, lane // lanes_k
   row_base = ((rblk * w_rows + w_row) * opw + which) * rpw
+  tok = wg_g * t_per_wg + t_o
+  if row_mask is not None:
+    rm_ok = row_mask(tok)
+    rpw_u = rpw if isinstance(rpw, UOp) else UOp.const(rpw, dtypes.weakint)
+    rm_guard = _nat("({{ if (!({0})) {{ if ({1}) for (int _r = 0; _r < (int)({2}); ++_r) ({3})[_r] = 0.0f; return; }} 0; }})",
+                    dtypes.int32, rm_ok, wave_k.eq(0) & sub_l.eq(0), rpw_u, out[tok, row_base], inline=False)
+    raw, x, out = raw.after(rm_guard), x.after(rm_guard), out.after(rm_guard)
+    grids = tuple(g.after(rm_guard) for g in grids)
   is_u8:bool|UOp = (qt in _DOT_U8_QUANTS) if isinstance(qt, int) else functools.reduce(lambda a, b: a | b, (qt.eq(q) for q in _DOT_U8_QUANTS))
   grid = grids[0] if grids else None
   grid_lds = _load_grid_lds(grid, qt, tid, threads) if (lds_grid and grid is not None) else grid
@@ -346,7 +354,6 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
   s = UOp.range(steps, 5)
   grp_raw = sub_l + (wave_k + s * waves_k) * lanes_k
   valid_g, grp = grp_raw < group_count, grp_raw.minimum(group_count - 1)
-  tok = wg_g * t_per_wg + t_o
   xh_v, xs0_v, xs1_v = _load_x_32(x, xtoken(tok) if xtoken is not None else tok, grp, ones_h2, z, is_u8, deps=(s,))
   r_i = UOp.range(rpw, 26)
   wr, sc_r = UOp.alloc((16,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)

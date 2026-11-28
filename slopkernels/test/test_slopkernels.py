@@ -429,5 +429,128 @@ class TestSlopKernelsUIR(unittest.TestCase):
         ref1024 = (x1024.float() @ w8g_ref.T).numpy()
         np.testing.assert_allclose(got1024, ref1024, rtol=5e-2, atol=4e-2 * np.abs(ref1024).max())
 
+  def test_model_e2e_slop_matches_ref(self):
+    """End-to-end tinygrad/llm/model.py numerical equivalence (SLOP=1 vs SLOP=0) + row_mask skip verification."""
+    if (tgt := _amd_target()) is None: self.skipTest("AMD HIP renderer required")
+    from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, Linear, SSMConfig, TransformerBlock, TransformerConfig
+    dev, rng = Tensor.empty(1).device, np.random.default_rng(123)
+    assert isinstance(dev, str)
+    # 1. _direct_gemv_body row_mask early-skip: -1 (below 0) and n_exp (above local_experts) must return exact 0.0
+    mw_u8, _, mw_ref = _make_q8_0(rng, 4 * 64, 256)
+    mw_np = mw_ref.numpy().reshape(4, 64, 256)
+    sel_oob = np.array([2, -1, 4, 0, -1, 3, 5, 1], dtype=np.int32)
+    xm_oob = Tensor(rng.standard_normal((8, 256)).astype(np.float32)).realize()
+    g0 = Tensor([0], dtype=dtypes.uint32).realize()
+    got_oob = _krun("amd_gemv_quant_f32", (8, 64), dev, mw_u8, xm_oob, Tensor(sel_oob, dtype=dtypes.int32).realize(), g0,
+                    qtype=8, tokens=8, x_rows=8, out_features=64, in_features=256, raw_bytes=int(mw_u8.numel()),
+                    group_rows=0, use_sel=1, x_share=1, ndev=1, arch=tgt[0], num_experts=4).numpy()
+    for i, eid in enumerate(sel_oob):
+      if eid < 0 or eid >= 4: np.testing.assert_array_equal(got_oob[i], 0.0)
+      else: np.testing.assert_allclose(got_oob[i], mw_np[int(eid)] @ xm_oob.numpy()[i], rtol=3e-2, atol=3e-2)
+
+    def _q8_lin(lin:Linear) -> None:
+      raw_u8, _, w_ref = _make_q8_0(rng, lin.out_features, lin.in_features)
+      lin.ggml_type, lin.packed, lin.shard_axis, lin.weight = 8, raw_u8, None, w_ref
+
+    def _q8_exp(ew) -> None:
+      ne, of, inf = int(ew.weight.shape[0]), int(ew.weight.shape[1]), ew.in_features
+      raw_u8, _, w_ref = _make_q8_0(rng, ne * of, inf)
+      ew.ggml_type, ew.packed, ew.weight = 8, raw_u8, w_ref.reshape(ne, of, inf)
+
+    def _cfg(**kw) -> TransformerConfig:
+      return TransformerConfig(dim=256, hidden_dim=256, n_heads=8, n_kv_heads=2, head_dim=64, norm_eps=1e-5, rope_theta=10000.0,
+                               rope_dim=64, v_head_dim=64, max_context=64, vocab_size=64, num_blocks=1, **kw)
+
+    def _cmp(fn, rtol:float=4e-2, atol:float=4e-2) -> None:
+      with Context(SLOP=1): got = fn().numpy()
+      with Context(SLOP=0): ref = fn().numpy()
+      np.testing.assert_allclose(got, ref, rtol=rtol, atol=max(atol, rtol * float(np.max(np.abs(ref)))))
+
+    # 2. Dense TransformerBlock: decode T=1 (runtime start_pos), batch T=4, prefill T=32
+    blk = TransformerBlock(_cfg())
+    for nm in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"): _q8_lin(getattr(blk, nm))
+    for nm in ("attn_norm", "ffn_norm"): getattr(blk, nm).weight = Tensor.ones(256).realize()
+    x1 = Tensor(rng.normal(0, 0.3, (1, 1, 256)).astype(np.float32)).realize()
+    blk._init_state(x1)
+    kv0 = Tensor(rng.normal(0, 0.2, tuple(int(d) for d in blk.cache_kv.shape)).astype(np.float16)).realize()
+    blk.freqs_cis = blk.freqs_cis.contiguous().realize()
+    sp_v = UOp.variable("start_pos", 1, 63)
+    def _run_dense_t1():
+      blk.cache_kv = kv0.clone().contiguous().realize()
+      return blk(x1, (sp_v.bind(17),))[0]
+    _cmp(_run_dense_t1)
+    x4 = Tensor(rng.normal(0, 0.3, (1, 4, 256)).astype(np.float32)).realize()
+    def _run_dense_t4():
+      blk.cache_kv = kv0.clone().contiguous().realize()
+      return blk(x4, (sp_v.bind(17),))[0]
+    _cmp(_run_dense_t4)
+    x32 = Tensor(rng.normal(0, 0.3, (1, 32, 256)).astype(np.float32)).realize()
+    def _run_dense_t32():
+      blk.cache_kv = kv0.clone().contiguous().realize()
+      return blk(x32, (0,))[0]
+    _cmp(_run_dense_t32, rtol=8e-2, atol=8e-2)
+
+    # 3. MoE TransformerBlock: decode T=1 and symbolic-T prefill (T=4 of 32 -> sel.pad_to(-1))
+    blkm = TransformerBlock(_cfg(num_experts=4, num_experts_per_tok=2))
+    for nm in ("attn_q", "attn_k", "attn_v", "attn_output"): _q8_lin(getattr(blkm, nm))
+    blkm.ffn_gate_inp.weight = Tensor(rng.normal(0, 0.2, (4, 256)).astype(np.float32)).realize()
+    for nm in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"): _q8_exp(getattr(blkm, nm))
+    for nm in ("attn_norm", "ffn_norm"): getattr(blkm, nm).weight = Tensor.ones(256).realize()
+    blkm._init_state(x1)
+    blkm.freqs_cis = blkm.freqs_cis.contiguous().realize()
+    def _run_moe_t1():
+      blkm.cache_kv = kv0.clone().contiguous().realize()
+      return blkm(x1, (sp_v.bind(17),))[0]
+    _cmp(_run_moe_t1)
+    t_v = UOp.variable("T", 1, 32)
+    def _run_moe_sym():
+      blkm.cache_kv = kv0.clone().contiguous().realize()
+      return blkm(x32[:, :t_v.bind(4), :], (UOp.variable("start_pos", 0, 32).bind(5),))[0].pad_to((1, 32, 256))[:, :4, :]
+    _cmp(_run_moe_sym, rtol=8e-2, atol=8e-2)
+
+    # 4. GatedDeltaNetBlock: decode T=1 at start_pos=0 (state reset) and start_pos=5 (state carry)
+    ssm = SSMConfig(conv_kernel=4, state_size=64, group_count=4, time_step_rank=4, inner_size=256)
+    blkg = GatedDeltaNetBlock(_cfg(ssm=ssm), ssm)
+    for nm in ("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta", "ssm_out", "ffn_gate", "ffn_up", "ffn_down"):
+      if hasattr(blkg, nm): _q8_lin(getattr(blkg, nm))
+    for nm in ("attn_norm", "ffn_norm", "ssm_norm"): getattr(blkg, nm).weight = Tensor.ones(getattr(blkg, nm).weight.shape).realize()
+    blkg.ssm_conv1d["weight"] = Tensor(rng.normal(0, 0.2, tuple(int(d) for d in blkg.ssm_conv1d["weight"].shape)).astype(np.float32)).realize()
+    blkg.ssm_dt["bias"] = Tensor.zeros(blkg.ssm_dt["bias"].shape).realize()
+    blkg.ssm_a = Tensor.full(blkg.ssm_a.shape, -0.5).realize()
+    blkg._init_state(x1)
+    c0 = Tensor(rng.normal(0, 0.2, tuple(int(d) for d in blkg.conv_state.shape)).astype(np.float32)).realize()
+    r0 = Tensor(rng.normal(0, 0.2, tuple(int(d) for d in blkg.recurrent_state.shape)).astype(np.float32)).realize()
+    for sp_g in (0, 5):
+      def _run_gdn(sp_val=sp_g):
+        blkg.conv_state, blkg.recurrent_state = c0.clone().contiguous().realize(), r0.clone().contiguous().realize()
+        return blkg(x1, (UOp.variable("start_pos", 0, 63).bind(sp_val),))[0]
+      _cmp(_run_gdn)
+
+    # 5. HyperConnection (mHC) + dense f16 Linear with bias + grouped Q8_0 Linear
+    blkhc = TransformerBlock(_cfg(hc=HCConfig(count=4, sinkhorn_iters=2, eps=1e-6)))
+    for nm in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"): _q8_lin(getattr(blkhc, nm))
+    for nm in ("attn_norm", "ffn_norm"): getattr(blkhc, nm).weight = Tensor.ones(256).realize()
+    for hcn in ("hc_attn", "hc_ffn"):
+      hc = getattr(blkhc, hcn)
+      hc.fn.weight = Tensor(rng.normal(0, 0.1, tuple(int(d) for d in hc.fn.weight.shape)).astype(np.float32)).realize()
+      hc.base["weight"] = Tensor(rng.normal(0, 0.1, tuple(int(d) for d in hc.base["weight"].shape)).astype(np.float32)).realize()
+      hc.scale["weight"] = Tensor.ones(hc.scale["weight"].shape).realize()
+    xhc = Tensor(rng.normal(0, 0.3, (1, 1, 4, 256)).astype(np.float32)).realize()
+    blkhc._init_state(xhc)
+    blkhc.freqs_cis = blkhc.freqs_cis.contiguous().realize()
+    def _run_hc():
+      blkhc.cache_kv = kv0.clone().contiguous().realize()
+      return blkhc(xhc, (sp_v.bind(11),))[0]
+    _cmp(_run_hc)
+
+    lin_b = Linear(256, 64, bias=True)
+    lin_b.weight = Tensor(rng.normal(0, 0.2, (64, 256)).astype(np.float16)).realize()
+    lin_b.bias = Tensor(rng.normal(0, 0.2, (64,)).astype(np.float16)).realize()
+    _cmp(lambda: lin_b(x1.reshape(1, 256)), rtol=1e-2, atol=1e-2)
+    lin_g = Linear(256, 128, bias=False, groups=2)
+    _q8_lin(lin_g)
+    xg = Tensor(rng.normal(0, 0.3, (1, 2, 256)).astype(np.float32)).realize()
+    _cmp(lambda: lin_g(xg))
+
 if __name__ == "__main__":
   unittest.main()
