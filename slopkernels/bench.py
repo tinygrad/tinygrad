@@ -204,19 +204,23 @@ class _BenchWorkspace:
     linear, externs = Tensor(self._packed_buf.uop.after(kern.call(self._packed_buf.uop, self._tiler_src.uop, b_nb, b_sl, b_wg))).linear_with_externs()
     self._tiler_linked = link_linear(compile_linear(linear, beam=0, profile=False, cache=True), list(externs))
 
-  def packed(self, n_bytes:int, qname:str, seed:int=7) -> tuple[Tensor, np.ndarray]:
-    tile_np = _make_tile_np(qname, seed)
+  def tile_u8(self, n_bytes:int, tile_np:np.ndarray, state_key:tuple[str, int]|None=None) -> Tensor:
     self._ensure_tiler(n_bytes)
     assert self._packed_buf is not None and self._tiler_src is not None and self._tiler_linked is not None
-    if self._packed_state != (qname, seed) or self._packed_filled < n_bytes:
-      if (src_t := self._src_cache.get((qname, seed))) is None:
-        src_t = self._src_cache[(qname, seed)] = Tensor(np.pad(tile_np, (0, self.MAX_TILE_SRC - tile_np.size)), device=self.dev).realize()
+    if state_key is None or self._packed_state != state_key or self._packed_filled < n_bytes:
+      if state_key is None or (src_t := self._src_cache.get(state_key)) is None:
+        src_t = Tensor(np.pad(tile_np, (0, self.MAX_TILE_SRC - tile_np.size)), device=self.dev).realize()
+        if state_key is not None: self._src_cache[state_key] = src_t
       _buf(self._tiler_src).copy_from(_buf(src_t))
       ctx = ExecContext({"n_bytes": n_bytes, "src_len": int(tile_np.size), "n_wg": (n_bytes + 255) // 256},
                         update_stats=False, wait=True, cache=True)
       for raw in self._tiler_linked.src: pm_exec.rewrite(raw.without_after, ctx)
-      self._packed_state, self._packed_filled = (qname, seed), n_bytes
-    return Tensor(UOp.from_buffer(_buf(self._packed_buf).view(n_bytes, 0), dtypes.uint8, self.dev)), tile_np
+      self._packed_state, self._packed_filled = state_key, (n_bytes if state_key is not None else 0)
+    return Tensor(UOp.from_buffer(_buf(self._packed_buf).view(n_bytes, 0), dtypes.uint8, self.dev))
+
+  def packed(self, n_bytes:int, qname:str, seed:int=7) -> tuple[Tensor, np.ndarray]:
+    tile_np = _make_tile_np(qname, seed)
+    return self.tile_u8(n_bytes, tile_np, (qname, seed)), tile_np
 
   def nonuniform(self, shape:tuple[int, ...], dtype:DType, scale:float=0.5, freq:float=0.017, phase:float=0.3, bias:float=0.0) -> Tensor:
     need, key = prod(shape), (dtype, scale, freq, phase, bias)
@@ -334,8 +338,8 @@ def _worker_emit_uir(name:str) -> str:
   slopkernels.get(name)
   return name
 
-def _worker_specialize(task:tuple[int, KernelSpec, str, Renderer, dict[str, Any]]) -> tuple[int, UOp, UOp, tuple[int, ...], list[tuple[Any, UOp]]]:
-  idx, spec, dev, ren, ctx = task
+def _worker_specialize(task:tuple[int, KernelSpec, str, dict[str, Any]]) -> tuple[int, UOp, UOp, tuple[int, ...]]:
+  idx, spec, dev, ctx = task
   with Context(**{**ctx, "ALLOW_DEVICE_USAGE": 0, "SPEC": 0}):
     if (uir := _WORKER_UIRS.get(spec.kname)) is None:
       uir = _WORKER_UIRS[spec.kname] = parse_uir((slopkernels.UIR_DIR / f"{spec.kname}.uir").read_text(encoding="utf-8"))
@@ -350,9 +354,7 @@ def _worker_specialize(task:tuple[int, KernelSpec, str, Renderer, dict[str, Any]
       else: d_args.append(UOp.new_buffer(dev, prod(a[0]), a[1]).reshape(a[0]))
     linear, externs = Tensor(o.after(k_dev.call(o, *d_args))).linear_with_externs()
     buf_to_slot = {(a if a.is_bound_var else a.base): i + 1 for i, a in enumerate(d_args) if a.op is not Ops.CONST}
-    sinks = [(to_program_key(c.body, ren), c.body) for c in linear.toposort()
-             if c.op is Ops.CALL and c.body.op is Ops.SINK and isinstance(c.body.arg, KernelInfo)]
-    return idx, k, linear, tuple(buf_to_slot.get(e if e.is_bound_var else e.base, 0) for e in externs), sinks
+    return idx, k, linear, tuple(buf_to_slot.get(e if e.is_bound_var else e.base, 0) for e in externs)
 
 def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any, UOp]:
   key, ast, ren, ctx = task
@@ -420,38 +422,50 @@ class _PipePool:
         else: busy.remove(c)
         yield from res
 
-def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, float]:
-  if not specs: return 0, 0.0
-  t0, dev = time.perf_counter(), Device.canonicalize(dev)
-  ren = Device.renderer_for(dev)
+def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=None,
+                     priorities:list[int]|None=None) -> tuple[int, float]:
+  """Deduplicate and compile all unique KernelInfo ASTs + HCQ graphs for a batch of linears into tinygrad caches."""
+  if not linears: return 0, 0.0
+  t0, ren, ctx = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
   dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(HCQ_RUNTIME_DEV.device))]))
   hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
-  ctx = {v.key: v.value for v in to_program_context}
+  unique_asts: dict[Any, UOp] = {}
+  for lin in linears:
+    for c in lin.toposort():
+      if c.op is Ops.CALL and c.body.op is Ops.SINK and isinstance(c.body.arg, KernelInfo):
+        if (k := to_program_key(c.body, ren)) not in to_program_cache and k not in unique_asts: unique_asts[k] = c.body
+  n_w = min(max(1, jobs), 16, max(len(unique_asts), len(linears)))
+  with (nullcontext(pool) if pool is not None else (_PipePool(n_w) if n_w > 1 else nullcontext())) as p:
+    def _run(fn:Callable[[Any], Any], items:list[Any], cs:int=1) -> Iterator[Any]:
+      return p.imap_unordered(fn, items, chunksize=cs) if p is not None else map(fn, items)
+    if unique_asts:
+      tasks = sorted(((k, a, ren, ctx) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
+      for key, prg in _run(_worker_compile, tasks): to_program_cache[key] = prg
+    pri = priorities if priorities is not None else list(range(len(linears)))
+    hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for i, lin in enumerate(linears)
+                        if _compile_cache_key(lin) not in compile_cache), key=lambda x: (pri[x[0]], x[0]))
+    for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (max(1, n_w) * 4))):
+      compile_cache[_compile_cache_key(linears[i])] = hcq_lin
+  return len(unique_asts), time.perf_counter() - t0
+
+def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, float]:
+  if not specs: return 0, 0.0
+  t0, dev, ctx = time.perf_counter(), Device.canonicalize(dev), {v.key: v.value for v in to_program_context}
   knames = sorted({s.kname for s in specs}, key=lambda n: (_KNAME_WEIGHT.get(n, 9), n))
   uniq_specs = list(dict.fromkeys(specs))
-  n_workers = min(max(1, jobs), max(len(uniq_specs), len(knames)))
-  with (_PipePool(n_workers) if n_workers > 1 else nullcontext()) as pool:
+  n_w = min(max(1, jobs), max(len(uniq_specs), len(knames)))
+  with (_PipePool(n_w) if n_w > 1 else nullcontext()) as pool:
     def _run(fn:Callable[[Any], Any], items:list[Any], cs:int=1) -> Iterator[Any]:
       return pool.imap_unordered(fn, items, chunksize=cs) if pool is not None else map(fn, items)
     list(_run(_worker_emit_uir, knames))
-    spec_tasks = sorted(((i, sp, dev, ren, ctx) for i, sp in enumerate(uniq_specs)), key=lambda x: (_KNAME_WEIGHT.get(x[1].kname, 9), x[1].kname))
-    unique_asts: dict[Any, UOp] = {}
-    linears_by_idx: dict[int, UOp] = {}
-    ext_by_idx: dict[int, tuple[int, ...]] = {}
-    for idx, k, lin, ext_slots, sinks in _run(_worker_specialize, spec_tasks, max(1, len(spec_tasks) // (n_workers * 4))):
-      sp = uniq_specs[idx]
-      _SPECIALIZED_CACHE[(sp.kname, sp.kw)], linears_by_idx[idx], ext_by_idx[idx] = k, lin, ext_slots
-      for key, ast in sinks:
-        if key not in to_program_cache and key not in unique_asts: unique_asts[key] = ast
-    if unique_asts:
-      compile_tasks = sorted(((k, a, ren, ctx) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
-      for key, prg in _run(_worker_compile, compile_tasks): to_program_cache[key] = prg
-    hcq_tasks = sorted(((idx, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for idx, lin in linears_by_idx.items()
-                        if _compile_cache_key(lin) not in compile_cache), key=lambda x: (_KNAME_WEIGHT.get(uniq_specs[x[0]].kname, 9), x[0]))
-    for idx, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (n_workers * 4))):
-      compile_cache[_compile_cache_key(linears_by_idx[idx])] = hcq_lin
-    for idx, lin in linears_by_idx.items(): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (compile_cache[_compile_cache_key(lin)], ext_by_idx[idx])
-  return len(unique_asts), time.perf_counter() - t0
+    spec_tasks = sorted(((i, sp, dev, ctx) for i, sp in enumerate(uniq_specs)), key=lambda x: (_KNAME_WEIGHT.get(x[1].kname, 9), x[1].kname))
+    linears: list[UOp] = [UOp.const(0)] * len(uniq_specs)
+    exts: list[tuple[int, ...]] = [()] * len(uniq_specs)
+    for idx, k, lin, ext_slots in _run(_worker_specialize, spec_tasks, max(1, len(spec_tasks) // (n_w * 4))):
+      _SPECIALIZED_CACHE[(uniq_specs[idx].kname, uniq_specs[idx].kw)], linears[idx], exts[idx] = k, lin, ext_slots
+    n_comp, _ = _compile_linears(linears, dev, jobs, pool=pool, priorities=[_KNAME_WEIGHT.get(sp.kname, 9) for sp in uniq_specs])
+    for idx, lin in enumerate(linears): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (compile_cache[_compile_cache_key(lin)], exts[idx])
+  return n_comp, time.perf_counter() - t0
 
 # ******** numpy reference verifiers ********
 
@@ -937,18 +951,11 @@ def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
   freqs_t: Tensor | None = None
   def _e2e_q4k(n_bytes:int, seed:int) -> Tensor:
     # Realistic zero-mean Q4_K weights (mean ~0, std ~0.02) tiled on GPU and DMA-copied (zero extra compile).
-    rng_e = np.random.default_rng(seed)
-    blks = rng_e.integers(0, 256, size=(127, 144), dtype=np.uint8)
+    blks = np.random.default_rng(seed).integers(0, 256, size=(127, 144), dtype=np.uint8)
     blks[:, 0:2], blks[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8), np.array([0.0015], dtype=np.float16).view(np.uint8)
-    tile = blks.reshape(-1)
-    ws._ensure_tiler(n_bytes)
-    assert ws._packed_buf is not None and ws._tiler_src is not None and ws._tiler_linked is not None
-    _buf(ws._tiler_src).copy_from(_buf(_np_t(np.pad(tile, (0, ws.MAX_TILE_SRC - tile.size)))))
-    ctx = ExecContext({"n_bytes": n_bytes, "src_len": int(tile.size), "n_wg": (n_bytes + 255) // 256}, update_stats=False, wait=True, cache=True)
-    for raw in ws._tiler_linked.src: pm_exec.rewrite(raw.without_after, ctx)
-    ws._packed_state, ws._packed_filled = None, 0
+    src = ws.tile_u8(n_bytes, blks.reshape(-1))
     dst = Tensor.empty(n_bytes, dtype=dtypes.uint8, device=dev).realize()
-    _buf(dst).ensure_allocated().copy_from(_buf(ws._packed_buf).view(n_bytes, 0).ensure_allocated())
+    _buf(dst).ensure_allocated().copy_from(_buf(src).ensure_allocated())
     return dst
   def _q_lin(lin:Any, seed:int=7) -> None:
     qtype, w_len, w_dt, _ = _packed_words(lin.out_features, lin.in_features, "Q4_K")
@@ -1058,42 +1065,18 @@ def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
 def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, iters:int,
                      flush_fn:Callable[[], None], verify:bool) -> tuple[list[tuple[str, int, int, float, float]], int, float]:
   if not e2e_entries: return [], 0, 0.0
-  t0, ren, ctx_d = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
-  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(HCQ_RUNTIME_DEV.device))]))
-  hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
-  built: list[tuple[str, int, int, Tensor, UOp, tuple[UOp, ...], dict[str, int], int]] = []
-  unique_asts: dict[Any, UOp] = {}
-  for name, io_b, flops, fn in e2e_entries:
-    out, req, max_k = fn()
-    linear, externs = out.linear_with_externs()
-    built.append((name, io_b, flops, out, linear, externs, req, max_k))
-    for c in linear.toposort():
-      if c.op is Ops.CALL and c.body.op is Ops.SINK and isinstance(c.body.arg, KernelInfo):
-        if (k := to_program_key(c.body, ren)) not in to_program_cache and k not in unique_asts: unique_asts[k] = c.body
-  n_w = min(max(1, jobs), 16, max(len(unique_asts), len(built)))
-  with (_PipePool(n_w) if n_w > 1 else nullcontext()) as pool:
-    def _run(fn:Callable[[Any], Any], items:list[Any]) -> Iterator[Any]:
-      return pool.imap_unordered(fn, items, chunksize=1) if pool is not None else map(fn, items)
-    if unique_asts:
-      tasks = sorted(((k, a, ren, ctx_d) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
-      for k, prg in _run(_worker_compile, tasks): to_program_cache[k] = prg
-    hcq_tasks = [(i, _sub_programs(b[4], ren), dev_str, hcq_dev_str, ctx_d) for i, b in enumerate(built)
-                 if _compile_cache_key(b[4]) not in compile_cache]
-    for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks): compile_cache[_compile_cache_key(built[i][4])] = hcq_lin
-  compiled: list[tuple[str, int, int, Tensor, UOp, ExecContext, dict[str, int], int]] = []
+  t0 = time.perf_counter()
+  built = [(name, io_b, flops, out, *out.linear_with_externs(), req, max_k) for name, io_b, flops, fn in e2e_entries for out, req, max_k in (fn(),)]
+  n_comp, _ = _compile_linears([b[4] for b in built], dev, jobs)
+  t_compile, out_rows = time.perf_counter() - t0, []
   for name, io_b, flops, out, linear, externs, req, max_k in built:
     linked = link_linear(compile_cache[_compile_cache_key(linear)], list(externs))
-    var_vals = {f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}
-    compiled.append((name, io_b, flops, out, linked, ExecContext(var_vals, externs, update_stats=False, wait=True, cache=True), req, max_k))
-  t_compile = time.perf_counter() - t0
-  out_rows: list[tuple[str, int, int, float, float]] = []
-  for name, io_b, flops, out, linked, ectx, req, max_k in compiled:
+    ectx = ExecContext({f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}, externs, update_stats=False, wait=True, cache=True)
     knames = [kn for raw in linked.src if raw.without_after.arg.hcq is not None for _, kn, *_ in raw.without_after.arg.hcq.kernels]
     for pat, min_cnt in req.items():
       if (got_cnt := sum(1 for kn in knames if pat in kn)) < min_cnt:
         raise AssertionError(f"{name}: expected >= {min_cnt} '{pat}' slopkernels, got {got_cnt} (kernels={knames})")
-    if len(knames) > max_k:
-      raise AssertionError(f"{name}: fusion regression — {len(knames)} kernels > max {max_k} (kernels={knames})")
+    if len(knames) > max_k: raise AssertionError(f"{name}: fusion regression — {len(knames)} kernels > max {max_k} (kernels={knames})")
     Device[dev].synchronize()
     _exec_span_s(linked, ectx)
     if verify:
@@ -1108,7 +1091,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
       flush_fn()
       times_us.append(_exec_span_s(linked, ectx) * 1e6)
     out_rows.append((name, io_b, flops, statistics.median(times_us), min(times_us)))
-  return out_rows, len(unique_asts), t_compile
+  return out_rows, n_comp, t_compile
 
 # ******** summary speed report ********
 

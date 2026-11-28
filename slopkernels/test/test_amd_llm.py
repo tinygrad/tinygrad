@@ -163,58 +163,45 @@ class TestQ8Quantize(unittest.TestCase):
   def test_q5_linear(self): self._test_quant_linear(13, 176, token_counts=(1, 3, 32))
   def test_q8_0_linear_small_blocks(self): self._test_quant_linear(8, 272, in_features=288, out_features=16, token_counts=(1, 16))
   def test_q6_linear_odd_blocks(self): self._test_quant_linear(14, 210, in_features=768, out_features=3, token_counts=(1, 3, 16))
-  # Exercise the format-specific dot product with a ragged second split-K chunk (WMMA for every format is tested in test_wmma_dequantization_basis).
-  def _test_split_k_and_wmma(self, typ, token_counts=(1,)):
+  # Exercise the format-specific dot product with a ragged second split-K chunk; group large-LUT IQ quants with their basis/MoE/symbolic checks
+  # so each giant Ops.STACK grid compiles once per suite.
+  def _test_split_k_and_wmma(self, typ, token_counts=(1,), basis=False):
     self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1280, out_features=16, token_counts=token_counts)
+    if basis: self._test_wmma_dequantization_basis((typ,))
   def test_q2_k_linear(self): self._test_split_k_and_wmma(10)
   def test_q3_k_linear(self): self._test_split_k_and_wmma(11)
-  # Group each large-LUT IQ quant with its basis/MoE/symbolic checks so each Ops.STACK grid compiles once per suite.
-  def test_iq2_xxs_linear(self):
-    self._test_split_k_and_wmma(16)
-    self._test_wmma_dequantization_basis((16,))
-  def test_iq2_xs_linear(self):
-    self._test_split_k_and_wmma(17, (1, 3))
-    self._test_wmma_dequantization_basis((17,))
-  def test_iq3_xxs_linear(self):
-    self._test_split_k_and_wmma(18)
-    self._test_wmma_dequantization_basis((18,))
+  def test_iq2_xxs_linear(self): self._test_split_k_and_wmma(16, basis=True)
+  def test_iq2_xs_linear(self): self._test_split_k_and_wmma(17, (1, 3), basis=True)
+  def test_iq3_xxs_linear(self): self._test_split_k_and_wmma(18, basis=True)
   def test_iq1_s_linear_and_moe(self):
-    self._test_split_k_and_wmma(19)
+    self._test_split_k_and_wmma(19, basis=True)
     self._test_moe_decode(IQ1_S)
     self._test_quant_linear(IQ1_S, QUANT_SIZES[IQ1_S], in_features=256, out_features=64, token_counts=(16,), bias=True)
-    self._test_wmma_dequantization_basis((19,))
   def test_iq4_nl_linear(self): self._test_split_k_and_wmma(20)
   def test_iq3_s_linear(self):
-    self._test_split_k_and_wmma(21)
+    self._test_split_k_and_wmma(21, basis=True)
     self._test_moe_decode(IQ3_S)
-    self._test_wmma_dequantization_basis((21,))
-    def _no_gemv(name:str):
-      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-      return slopkernels.get(name)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=_no_gemv):
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
       self._test_quant_linear(IQ3_S, QUANT_SIZES[IQ3_S], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
-  def test_iq2_s_linear(self):
-    self._test_split_k_and_wmma(22)
-    self._test_wmma_dequantization_basis((22,))
+  def test_iq2_s_linear(self): self._test_split_k_and_wmma(22, basis=True)
   def test_mxfp4_linear(self): self._test_quant_linear(39, 136, in_features=1056, token_counts=(1, 3))
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
 
+  @staticmethod
+  def _wmma_only(name:str):
+    if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
+    return slopkernels.get(name)
+
   def test_wmma_linear_symbolic(self):
-    def _no_gemv(name:str):
-      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-      return slopkernels.get(name)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=_no_gemv):
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
       # Symbolic padding is shared; cover the Q4/Q5 and IQ4 LUT WMMA kernel families (IQ3_S covered in test_iq3_s_linear).
       for typ in (Q4_K, IQ4_XS):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
 
   def test_mixed_quant_linear_wmma_tiles(self):
-    def _no_gemv(name:str):
-      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-      return slopkernels.get(name)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=_no_gemv):
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
       # Token tiling is independent of the format. Q6 also covers odd super-block counts; the basis test covers every format.
       for typ, tokens, in_features in ((Q8_0, 64, 256), (Q6_K, 32, 768)):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=in_features, out_features=64, token_counts=(tokens,), bias=True)
