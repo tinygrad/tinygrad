@@ -222,6 +222,10 @@ class TestDTypeALU(unittest.TestCase):
       x = Tensor.arange(10, dtype=dt) + Tensor([dt.max-4], dtype=dt)
       self.assertEqual((x < 3).tolist(), [i in (5, 6, 7) for i in range(10)])
 
+  def test_int64_min_const(self):
+    x = Tensor([dtypes.int64.min, 5], dtype=dtypes.int64)
+    self.assertEqual((x > dtypes.int64.min).tolist(), [False, True])
+
   def test_unsigned_narrow_wrap(self):
     for dt in (dtypes.uint8, dtypes.uint16):
       x = Tensor([dt.max, 3], dtype=dt)
