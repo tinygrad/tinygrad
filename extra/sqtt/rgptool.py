@@ -178,9 +178,8 @@ class RGP:
     sqtt_itrace_masked = not all_same([event.itrace for event in sqtt_events])
     sqtt_itrace_se_mask = functools.reduce(lambda a,b: a|b, [int(event.itrace) << event.se for event in sqtt_events], 0) if sqtt_itrace_masked else 0
     load_events = [x for x in profile if isinstance(x, ProfileProgramEvent) and x.device == device_event.device]
-    loads = [(event.base, struct.unpack('<Q', hashlib.md5(event.lib).digest()[:8])*2) for event in load_events if event.base is not None and event.lib is not None]
+    hashes = [struct.unpack('<Q', hashlib.md5(event.lib).digest()[:8])*2 for event in load_events if event.lib is not None]
     code_objects = list(dict.fromkeys([x.lib for x in load_events if x.lib is not None]).keys())
-    if len(loads) == 0: raise RuntimeError('No load events in profile')
     # TODO: tons of stuff hardcoded for 7900xtx
     file_header = sqtt.struct_sqtt_file_header(
       magic_number=sqtt.SQTT_FILE_MAGIC_NUMBER,
@@ -294,18 +293,12 @@ class RGP:
           major_version=0, minor_version=0,
         ),
       ), [(sqtt.struct_sqtt_code_object_database_record(), lib) for lib in code_objects]),
-      RGPChunk(sqtt.struct_sqtt_file_chunk_code_object_loader_events(
-        header=sqtt.struct_sqtt_file_chunk_header(
-          chunk_id=sqtt.struct_sqtt_file_chunk_id(type=sqtt.SQTT_FILE_CHUNK_TYPE_CODE_OBJECT_LOADER_EVENTS),
-          major_version=1, minor_version=0,
-        ),
-      ), [sqtt.struct_sqtt_code_object_loader_events_record(base_address=base, code_object_hash=hash) for base,hash in loads]),
       RGPChunk(sqtt.struct_sqtt_file_chunk_pso_correlation(
         header=sqtt.struct_sqtt_file_chunk_header(
           chunk_id=sqtt.struct_sqtt_file_chunk_id(type=sqtt.SQTT_FILE_CHUNK_TYPE_PSO_CORRELATION),
           major_version=0, minor_version=0,
         ),
-      ), [sqtt.struct_sqtt_pso_correlation_record(api_pso_hash=hash[0], pipeline_hash=hash) for _,hash in loads])
+      ), [sqtt.struct_sqtt_pso_correlation_record(api_pso_hash=h[0], pipeline_hash=h) for h in hashes])
     ]
     return RGP(file_header, chunks)
   def to_bytes(self) -> bytes:
