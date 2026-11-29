@@ -17,6 +17,7 @@ Because release builds ship **only** the static `.uir` files—without `slopkern
 - **No runtime UIR editing**: every kernel is a static templated `.uir` file in `tinygrad/llm/kernels/<name>.uir`. Callers may **only** call `.specialize(**template_params)` on its `addrspace=TEMPLATE` parameters—never rewrite, patch, or edit UIR at runtime.
 - **Pure UOp builders only**: `slopkernels/__init__.py` and `slopkernels/src/*.py` must stay pure `UOp` builders (no `Tensor`, `Buffer`, `Device`, `getenv`, `nn`, or runtime dispatch modules).
 - **Compact & gitignored UIR**: `tinygrad/llm/kernels/` is gitignored and `.uir` files are never tracked in git (enforced by `test_narrow_api_and_purity_boundary`). Total generated UIR size must stay under 1 MB.
+- **Under 2 minutes in CI**: all `slopkernels` CI jobs—including both Mock AMD test suites (`gfx1100`, `gfx1201`) and both real-GPU benchmark suites (`7900xtx`, `9060xt`)—must stay under 2 minutes total wall-clock time. Split unit tests into independent methods for `pytest -n` parallelism and keep MockGPU test shapes minimal while preserving full branch coverage.
 
 ## API
 
@@ -32,5 +33,6 @@ uirs = slopkernels.generate_all()           # regenerates all static templated .
 ```bash
 DEV=NULL python3 -m slopkernels
 DEV="MOCKKFD+AMD::gfx1201" PARALLEL=0 python3 -m pytest slopkernels/test/ -n12
-DEV=AMD python3 -m slopkernels.bench --fast --warmup 2 --iters 5
+DEV=AMD python3 -m slopkernels.bench -q --json /tmp/base.json
+DEV=AMD python3 -m slopkernels.bench -q --compare /tmp/base.json
 ```
