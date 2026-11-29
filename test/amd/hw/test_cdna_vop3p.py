@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-import struct, unittest
+import unittest
 import tinygrad.runtime.autogen.amd.cdna.ins as cdna
+from test.amd.hw.helpers import f2i
 from test.amd.hw.test_cdna_vop3 import run_cdna_lanes
-
-def f32(x:float) -> int: return struct.unpack('<I', struct.pack('<f', x))[0]
 
 class TestCDNAMFMA(unittest.TestCase):
   def test_mfma_f32_32x32x8_f16_layout(self):
@@ -22,9 +21,9 @@ class TestCDNAMFMA(unittest.TestCase):
       cdna.v_mfma_f32_32x32x8_f16(cdna.v[16:31], cdna.v[10:11], cdna.v[12:13], 0),
       *[cdna.s_nop(7)] * 4,
     ]
-    for r in (0, 4):
+    for r in (0, 7, 9, 14):
       out = run_cdna_lanes(code, out_reg=16 + r)
-      self.assertEqual(out, [f32(r//4*8 + l//32*4 + r%4) for l in range(64)], f"v[{16 + r}]")
+      self.assertEqual(out, [f2i(r//4*8 + l//32*4 + r%4) for l in range(64)], f"v[{16 + r}]")
 
 if __name__ == "__main__":
   unittest.main()
