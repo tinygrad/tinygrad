@@ -1428,7 +1428,7 @@ def exec_alu(op:Ops, dtype:DType, operands):
     return tuple([exec_alu(op, dtype, [x[i] if isinstance(x, tuple) else x for x in operands]) for i in range(count)])
   if op in GroupOp.Binary and Invalid in operands: return Invalid
   alu = python_alu[op](*operands)
-  return truncate_fxn(alu) if (truncate_fxn:=truncate.get(dtype)) is not None else alu
+  return alu if alu is Invalid or (truncate_fxn:=truncate.get(dtype)) is None else truncate_fxn(alu)
 
 # ***** pattern matcher *****
 
