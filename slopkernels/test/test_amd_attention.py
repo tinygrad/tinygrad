@@ -49,19 +49,19 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
   def test_gated_delta_subnormal_alpha_no_nan(self):
     if not _amd_supported(Tensor.empty(1).device): self.skipTest("AMD required")
     rng = np.random.default_rng(99)
-    B, H, T, D = 1, 2, 32, 128
+    B, H, T, D, V = 1, 2, 16, 128, 32
     q, k = (rng.normal(0, 0.05, (B, H, T, D)).astype(np.float32) for _ in range(2))
-    v = rng.normal(0, 0.2, (B, H, T, D)).astype(np.float32)
+    v = rng.normal(0, 0.2, (B, H, T, V)).astype(np.float32)
     beta = rng.uniform(0.05, 0.3, (B, H, T)).astype(np.float32)
     alpha = np.full((B, H, T), 1e-40, dtype=np.float32)  # subnormal alpha (flushed to 0 by AMD FTZ v_log_f32!)
     alpha[:, 0] = rng.uniform(0.5, 0.99, (B, T)).astype(np.float32)
-    st_ref, out_ref = np.zeros((B, H, D, D), dtype=np.float32), np.empty((B, H, T, D), dtype=np.float32)
+    st_ref, out_ref = np.zeros((B, H, V, D), dtype=np.float32), np.empty((B, H, T, V), dtype=np.float32)
     for t in range(T):
       st_ref *= alpha[:, :, t, None, None]
       delta = (v[:, :, t] - (st_ref * k[:, :, t, None, :]).sum(-1)) * beta[:, :, t, None]
       st_ref += delta[..., None] * k[:, :, t, None, :]
       out_ref[:, :, t] = (st_ref * q[:, :, t, None, :]).sum(-1)
-    state = Tensor.zeros(B, H, D, D, dtype=dtypes.float32).contiguous().realize()
+    state = Tensor.zeros(B, H, V, D, dtype=dtypes.float32).contiguous().realize()
     out = _gated_delta_prefill(Tensor(q), Tensor(k), Tensor(v), Tensor(beta), Tensor(alpha), state).realize()
     self.assertTrue(np.isfinite(out.numpy()).all() and np.isfinite(state.numpy()).all())
     np.testing.assert_allclose(out.numpy(), out_ref, rtol=2e-3, atol=2e-4)

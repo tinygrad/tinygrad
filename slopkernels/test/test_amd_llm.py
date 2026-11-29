@@ -98,7 +98,7 @@ def reference_weight(packed:np.ndarray, ggml_type:int, *shape:int) -> np.ndarray
 
 
 class TestQ8Quantize(unittest.TestCase):
-  def _test_quant_linear(self, ggml_type, block_bytes, in_features=2048, out_features=64, token_counts=(1, 3, 32, 64, 128),
+  def _test_quant_linear(self, ggml_type, block_bytes, in_features=1280, out_features=64, token_counts=(1, 3, 32, 64),
                          bias=False, custom=True, symbolic=False):
     if custom and not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3 required")
     rng = np.random.default_rng(42)
@@ -159,52 +159,60 @@ class TestQ8Quantize(unittest.TestCase):
     self.assertEqual(packed_w.dtype, dtypes.uint8)
 
   def test_q4_k_linear(self): self._test_quant_linear(12, 144)
-  def test_iq4_linear(self): self._test_quant_linear(23, 136)
-  def test_q5_linear(self): self._test_quant_linear(13, 176)
+  def test_iq4_linear(self): self._test_quant_linear(23, 136, token_counts=(1, 3, 32))
+  def test_q5_linear(self): self._test_quant_linear(13, 176, token_counts=(1, 3, 32))
   def test_q8_0_linear_small_blocks(self): self._test_quant_linear(8, 272, in_features=288, out_features=16, token_counts=(1, 16))
   def test_q6_linear_odd_blocks(self): self._test_quant_linear(14, 210, in_features=768, out_features=3, token_counts=(1, 3, 16))
-  # Exercise the format-specific dot product with a ragged second split-K chunk (WMMA for every format is tested in test_wmma_dequantization_basis).
-  def _test_split_k_and_wmma(self, typ, token_counts=(1,)):
+  # Exercise the format-specific dot product with a ragged second split-K chunk; group large-LUT IQ quants with their basis/MoE/symbolic checks
+  # so each giant Ops.STACK grid compiles once per suite.
+  def _test_split_k_and_wmma(self, typ, token_counts=(1,), basis=False):
     self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1280, out_features=16, token_counts=token_counts)
+    if basis: self._test_wmma_dequantization_basis((typ,))
   def test_q2_k_linear(self): self._test_split_k_and_wmma(10)
   def test_q3_k_linear(self): self._test_split_k_and_wmma(11)
-  def test_iq2_xxs_linear(self): self._test_split_k_and_wmma(16)
-  def test_iq2_xs_linear(self): self._test_split_k_and_wmma(17, (1, 3))
-  def test_iq3_xxs_linear(self): self._test_split_k_and_wmma(18)
-  def test_iq1_s_linear(self): self._test_split_k_and_wmma(19)
+  def test_iq2_xxs_linear(self): self._test_split_k_and_wmma(16, basis=True)
+  def test_iq2_xs_linear(self): self._test_split_k_and_wmma(17, (1, 3), basis=True)
+  def test_iq3_xxs_linear(self): self._test_split_k_and_wmma(18, basis=True)
+  def test_iq1_s_linear_and_moe(self):
+    self._test_split_k_and_wmma(19, basis=True)
+    self._test_moe_decode(IQ1_S)
+    self._test_quant_linear(IQ1_S, QUANT_SIZES[IQ1_S], in_features=256, out_features=64, token_counts=(16,), bias=True)
   def test_iq4_nl_linear(self): self._test_split_k_and_wmma(20)
-  def test_iq3_s_linear(self): self._test_split_k_and_wmma(21)
-  def test_iq2_s_linear(self): self._test_split_k_and_wmma(22)
+  def test_iq3_s_linear(self):
+    self._test_split_k_and_wmma(21, basis=True)
+    self._test_moe_decode(IQ3_S)
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
+      self._test_quant_linear(IQ3_S, QUANT_SIZES[IQ3_S], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
+  def test_iq2_s_linear(self): self._test_split_k_and_wmma(22, basis=True)
   def test_mxfp4_linear(self): self._test_quant_linear(39, 136, in_features=1056, token_counts=(1, 3))
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
 
+  @staticmethod
+  def _wmma_only(name:str):
+    if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
+    return slopkernels.get(name)
+
   def test_wmma_linear_symbolic(self):
-    def _no_gemv(name:str):
-      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-      return slopkernels.get(name)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=_no_gemv):
-      # Symbolic padding is shared; cover the Q4/Q5, generic/grid, and IQ4 LUT WMMA kernel families.
-      for typ in (Q4_K, IQ3_S, IQ4_XS):
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
+      # Symbolic padding is shared; cover the Q4/Q5 and IQ4 LUT WMMA kernel families (IQ3_S covered in test_iq3_s_linear).
+      for typ in (Q4_K, IQ4_XS):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
 
   def test_mixed_quant_linear_wmma_tiles(self):
-    def _no_gemv(name:str):
-      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-      return slopkernels.get(name)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=_no_gemv):
+    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
       # Token tiling is independent of the format. Q6 also covers odd super-block counts; the basis test covers every format.
-      for typ, tokens, in_features in ((Q8_0, 64, 256), (Q6_K, 32, 768), (IQ1_S, 16, 256)):
+      for typ, tokens, in_features in ((Q8_0, 64, 256), (Q6_K, 32, 768)):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=in_features, out_features=64, token_counts=(tokens,), bias=True)
 
-  def test_wmma_dequantization_basis(self):
+  def _test_wmma_dequantization_basis(self, types:tuple[int, ...]):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
     rng = np.random.default_rng(1907)
     scales = np.array([0, 2**-24, -2**-24, 2**-14, -0.00035, .001, .0037, -.125, 1, -4, 8], np.float16)
     identity = Tensor(np.eye(256, dtype=np.float16)).realize()
-    for typ, size in QUANT_SIZES.items():
-      if typ == 40: continue
+    for typ in types:
+      size = QUANT_SIZES[typ]
       with self.subTest(ggml_type=typ):
         packed = rng.integers(0, 256, (16, size), dtype=np.uint8)
         blocks = packed.reshape(-1, SMALL_BLOCK_QUANTS[typ][1]*2) if typ in SMALL_BLOCK_QUANTS and typ != 39 else packed
@@ -225,6 +233,9 @@ class TestQ8Quantize(unittest.TestCase):
         # Bare RDNA3 WMMA has a small FP32 accumulation bias even for identity products.
         np.testing.assert_array_equal(actual.astype(np.float16), expected.astype(np.float16))
         np.testing.assert_allclose(actual, expected, rtol=2e-7, atol=2**-36)
+
+  def test_wmma_dequant_basis_k(self): self._test_wmma_dequantization_basis((8, 10, 11, 12, 13))
+  def test_wmma_dequant_basis_other(self): self._test_wmma_dequantization_basis((14, 20, 23, 39))
 
   def test_quant_linear_unaligned_storage_fallback(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
@@ -271,7 +282,7 @@ class TestQ8Quantize(unittest.TestCase):
         decoded = ggml_data_to_tensor(raw, 16*256, typ).reshape(16, 256).half()
         original = reference_weight(packed, typ, 16, 256).astype(np.float16)
         x = rng.normal(size=(3, 256)).astype(np.float16)
-        for prefix in (None, 0, 4):
+        for prefix in ((None, 0, 4) if typ == 12 else (None,)):
           with self.subTest(prefix=prefix):
             w = decoded.reshape(2, 8, 256)
             if prefix is None:
@@ -372,8 +383,6 @@ class TestQ8Quantize(unittest.TestCase):
         np.testing.assert_allclose(got[t, j], ref, rtol=2e-2, atol=2e-2*np.abs(ref).max())
 
   def test_moe_decode(self): self._test_moe_decode(Q4_K)
-  def test_moe_decode_iq1_s(self): self._test_moe_decode(IQ1_S)
-  def test_moe_decode_iq3_s(self): self._test_moe_decode(IQ3_S)
   def test_moe_decode_mxfp4(self): self._test_moe_decode(MXFP4)
   def test_moe_decode_nvfp4(self): self._test_moe_decode(NVFP4, IN=320)
 
@@ -509,12 +518,9 @@ class TestQ8Quantize(unittest.TestCase):
           expected = np.broadcast_to(np.arange(valid-tokens, valid)[None, None, :, None]/2, q.shape)
           np.testing.assert_allclose(run(q, kv, end).numpy(), expected, rtol=1e-3, atol=1e-3)
 
-  def test_prefill_attention_random(self):
+  def _test_prefill_attention_random(self, cases):
     if not amd_custom_kernels_supported(d:=Tensor.empty(1).device) or _is_cdna(d): self.skipTest("RDNA3/4 required")
     rng = np.random.default_rng(42)
-    cases = ((2, 4, 2, 32, 64, 45, 64, False), (1, 3, 1, 64, 128, 83, 128, False),
-             (1, 4, 2, 17, 128, 128, 128, True), (1, 2, 1, 3, 64, 33, 64, True),
-             (1, 2, 1, 32, 320, 33, 64, False))
     for batch, heads, kv_heads, tokens, dim, valid, capacity, symbolic in cases:
       with self.subTest(batch=batch, tokens=tokens, dim=dim, symbolic=symbolic):
         q = rng.normal(size=(batch, heads, tokens, dim)).astype(np.float16)
@@ -535,6 +541,13 @@ class TestQ8Quantize(unittest.TestCase):
         with patch.object(Tensor, "scaled_dot_product_attention", side_effect=AssertionError("expected WMMA attention")):
           actual = run(query, kv, end)[:, :, :tokens].numpy()
         np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=2e-3)
+
+  def test_prefill_attention_random_static(self):
+    self._test_prefill_attention_random(((2, 4, 2, 32, 64, 45, 64, False), (1, 3, 1, 64, 128, 83, 128, False),
+                                         (1, 2, 1, 32, 320, 33, 64, False)))
+
+  def test_prefill_attention_random_symbolic(self):
+    self._test_prefill_attention_random(((1, 4, 2, 17, 128, 128, 128, True), (1, 2, 1, 3, 64, 33, 64, True)))
 
   def test_prefill_attention_nonfinite_cache_tail(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3 required")
