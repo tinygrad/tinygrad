@@ -1554,6 +1554,10 @@ class TestInvalidIndex(unittest.TestCase):
     c2 = UOp.const((1, Invalid, 1, 1))
     self.assertIs((c1+c2).simplify(), UOp.const((2, Invalid, Invalid, Invalid)))
 
+  def test_where_invalid_vconst(self):
+    cond = UOp.const((True, False, True))
+    self.assertIs(cond.where(UOp.const((Invalid, Invalid, True)), False).simplify(), UOp.const((Invalid, False, True)))
+
   def test_gated_load_keeps_index_valid(self):
     # the load executes even on gated-off iterations: gated_given_valid must not erase its mask (PADTO OOB shape)
     buf = UOp.param(0, dtypes.bool, 17)
