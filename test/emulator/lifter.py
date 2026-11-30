@@ -5,7 +5,6 @@ from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
-
 def _param_like(u:UOp, slot:int) -> UOp: return u.param_like(slot, name=u.arg.name)
 
 def lower_body(sink:UOp, name:str) -> UOp:
@@ -13,7 +12,6 @@ def lower_body(sink:UOp, name:str) -> UOp:
   bufs = sorted((u for u in sink.toposort() if u.op is Ops.PARAM), key=lambda u:u.arg.slot)
   body = sink.substitute({b:_param_like(b, i) for i,b in enumerate(bufs)}, walk=True)
   return body.replace(arg=KernelInfo(name)).call(*bufs)
-
 
 def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
   """Compose instruction CALLs into an explicitly ordered PROGRAM and return its external buffers."""
