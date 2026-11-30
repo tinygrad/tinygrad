@@ -228,7 +228,7 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
     b = UOp.const(-1152.0, dtypes.float32) * sc
     return put_sc(UOp.group(*(wr.after(*deps)[j].store(ws[j] ^ c8080) for j in range(8))), sc, sc, b, b)
   if qt in (Q4_K, Q5_K):
-    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=False)
+    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=True)
     ds, dm = d * sc, dmin * mn
     b = -(dm + UOp.const(1024.0, dtypes.float32) * ds)
     if qt == Q4_K:
@@ -586,7 +586,7 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
   if qt in (Q4_K, Q5_K):
     qr = st_v(ld(raw[base + (4 if qt == Q4_K else 12) + (sub // 2) * 8], 8))
     hr = st_v(ld(raw[base + 4], 8)) if qt == Q5_K else None
-    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=False)
+    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=True)
     ds, dm = d * sc, dmin * mn
     w_st = fill8(lambda j: ((qr[j].load() >> sh) & 0x0f0f0f0f) |
                  ((((hr[j].load() >> sub.cast(dtypes.uint32)) & 0x01010101) << 4) if hr is not None else 0))

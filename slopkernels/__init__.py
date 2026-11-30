@@ -56,7 +56,7 @@ def _b_gemv(wdt:str, xdt:str) -> UOp:
   k_1t = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, fdot2_1t=True)
   k_lds = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, lds_mt=True, ku_l=4)
   use_1t = tok.eq(1) & (inf >= 512) & (inf % 256).eq(0) & ((outf <= 3072) & (inf >= 8192)).logical_not()
-  use_lds = (tok > 1) & (tok <= 8) & (inf % 1024).eq(0) & (outf >= 2048) & (outf % 8).eq(0)
+  use_lds = (tok > 1) & (tok <= 8) & (inf % 1024).eq(0) & (outf >= 1024) & (outf % 8).eq(0)
   return UOp(Ops.WHERE, src=(use_1t, k_1t, UOp(Ops.WHERE, src=(use_lds, k_lds, k_gen))))
 
 def _grid_len(qt:UOp) -> UOp:
@@ -92,7 +92,7 @@ def _b_qgemv() -> UOp:
   xq, xds = UOp.alloc((tok, inf // 32, 8), dtypes.uint32, slot=0), UOp.alloc((tok, inf // 32, 3), dtypes.float32, slot=1)
   k_q8 = _gguf._quant_q8_1_kernel(_p(0, (tok, inf // 32, 8), "u32"), _p(1, (tok, inf // 32, 3), "f32"), _p(2, (xrows, inf), "f32"), tok, inf)
   is_iq3x = qt.eq(_gguf.IQ3_XXS)
-  use_rpw2_s = (eff_tok >= 8) & (eff_tok <= 12) & (outf % 2).eq(0)
+  use_rpw2_s = eff_tok.eq(8) & (outf % 2).eq(0)
   rpw_s = use_rpw2_s.where(2, 1)
   wk_s = use_rpw2_s.where(1, is_iq3x.where((inf >= 2048).where(2, 1), 1))
   wr_s = use_rpw2_s.where((outf % 8).eq(0).where(4, (outf % 4).eq(0).where(2, 1)),
@@ -175,7 +175,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   tok = mb * (mt * 16)
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
   if kg == 1:  # RDNA3: Direct-A + Single-Buffered-B + 1-Stage Reg Prefetch 2D FP16 WMMA + in-WG K-split (wk=2,4,8)
-    c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 64).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
+    c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & (inf % 256).eq(0) & (((tok // 64) * (outf // 32)) >= 96)
     c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
@@ -268,7 +268,7 @@ def _b_flash_decode() -> UOp:
     16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
   gs_d = ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1)
   gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(
-    4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2) & (db <= 4)).where(2, 1))
+    4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, 1, D), "f32"), None, _p(1, (B, H, 1, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
@@ -290,26 +290,11 @@ def _b_flash_decode() -> UOp:
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)
   mb, qfe, vkl, ql, D = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1), _v(3, "valid_kv_len"), _v(4, "q_len"), db * 64
-  o_p = _p(0, (B, H, mb * 32, D), "f32").reshape((B * H, mb * 32, D))
-  q_p = _p(1, (B, H, mb * 32, D), "f16").reshape((B * H, mb * 32, D))
-  kv_p = _p(2, (2, B, H_KV, nb * 32, D), "f16")
-  args = (o_p, q_p, kv_p)
+  args = (_p(0, (B, H, mb * 32, D), "f32").reshape((B * H, mb * 32, D)),
+          _p(1, (B, H, mb * 32, D), "f16").reshape((B * H, mb * 32, D)), _p(2, (2, B, H_KV, nb * 32, D), "f16"))
   vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
   k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
   k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
-  if not rdna4:
-    kvs, bh, M = 3, B * H, mb * 32
-    vkl_s, ql_s = _v(4, "valid_kv_len"), _v(5, "q_len")
-    vkl_se, qs_se = qfe.eq(1).where(vkl_s + voff, vkl_s + voff + ql_s), qfe.eq(1).where(vkl_s + voff - ql_s, vkl_s + voff)
-    pt, st = UOp.alloc((bh, kvs, M, D), dtypes.half, slot=0), UOp.alloc((bh, kvs, M, 2), dtypes.float32, slot=1)
-    k1 = _amd._amd_flash_attention(_p(0, (bh, kvs, M, D), "f16"), _p(2, (bh, M, D), "f16"), _p(3, (2, B, H_KV, nb * 32, D), "f16"),
-                                   valid_kv_len=vkl_se, q_start=qs_se, d_blks=db, rdna4=False, bn_tiles=2,
-                                   stats=_p(1, (bh, kvs, M, 2), "f32"), kv_splits=kvs, reg_pipe=True, wph_ovr=2)
-    k2 = _amd._fa_splitkv_combine(_p(0, (bh, M, D), "f32"), _p(1, (bh, kvs, M, D), "f16"), _p(2, (bh, kvs, M, 2), "f32"), kv_splits=kvs)
-    c1 = k1.call(pt, st, q_p, kv_p, vkl, ql)
-    k_skv = UOp.sink(k2.call(o_p, pt.after(c1), st.after(c1)))
-    cond_skv = db.eq(2) & (mb >= 8) & (nb >= 64) & (bh >= 32) & ((H // H_KV) % 4).eq(0)
-    k_gen = UOp(Ops.WHERE, src=(cond_skv, k_skv, k_gen))
   return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
 
 def _b_hc() -> UOp:
