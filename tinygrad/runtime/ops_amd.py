@@ -445,7 +445,7 @@ class AMDComputeQueue(HWQueue):
   def exec_barrier(self):
     self.pkt3(self.pm4.PACKET3_EVENT_WRITE, self.pm4.EVENT_TYPE(self.soc.CS_PARTIAL_FLUSH) | self.pm4.EVENT_INDEX(EVENT_INDEX_PARTIAL_FLUSH))
     if self.xccs > 1: # xccs meet in the barrier program, a wave on each: once it ends every xcc is done and sees the memory of the others
-      barrier = UOp.extern((0x1000,), dtypes.uint8, self.devs[0], "xcc_barrier").getaddr(self.devs)
+      barrier = UOp.extern((0x1000,), dtypes.uint8, self.devs[0], "xcc_barrier_prog").getaddr(self.devs)
       self.wreg(self.gc.regCOMPUTE_PGM_LO, (barrier + 256) >> 8)
       self.wreg(self.gc.regCOMPUTE_PGM_RSRC1, 0, self.gc.regCOMPUTE_PGM_RSRC2.encode(user_sgpr=2))
       self.wreg(self.gc.regCOMPUTE_USER_DATA_0, barrier)
@@ -773,7 +773,7 @@ class PCIIface(PCIIfaceBase):
       for q, ip in [(d.compute_queue, d.iface.dev_impl.gfx), *[(q, d.iface.dev_impl.sdma) for q in d.sdma_queues.values()]]:
         for b in (q.put_value, q.read_ptr, q.write_ptr): b.host.view(fmt='Q')[0] = 0
         ip.setup_ring(*q.params)
-      if d.xccs > 1: d.xcc_barrier.host.view(fmt='I')[0] = 0
+      if d.xccs > 1: d.xcc_barrier_prog.host.view(fmt='I')[0] = 0
       for tl in (x.timeline.host.view(fmt='Q') for x in (d, Device[d.host])): tl[0] = tl[1] # the host waits on this device too
       d.error_state.host.view(fmt='q')[0] = 0
       if d.is_usb: usb_reset(d)
@@ -867,7 +867,7 @@ class AMDDevice(Compiled):
     names = ("ring", "write_ptr", "doorbell", "put_value")
     Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, f=f: getattr(f(), n) for q, f in queues.items() for n in names}
     Compiled.link_bufs |= {to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
-    Compiled.link_bufs |= {to_name(self.device, "xcc_barrier"): lambda b: self.xcc_barrier}
+    Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
     Compiled.pm_link += PatternMatcher([(UPat(Ops.EXTERN, arg=waves_for(device).arg), lambda d=self: UOp.const(d.scratch_waves, dtypes.u32))])
     if self.is_usb: setup_usb_rules(self)
 
@@ -910,7 +910,7 @@ class AMDDevice(Compiled):
       ctx_save_restore_size=0 if self.is_am() else wg_data_size + ctl_stack_size, debug_memory_size=round_up(self.wave_cnt * 32, 64))
 
   @functools.cached_property
-  def xcc_barrier(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did
+  def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did
     from tinygrad.runtime.autogen.amd.cdna import ins
     from tinygrad.renderer.amd.dsl import v, s
     enter = [ins.buffer_wbl2(sc0=1, sc1=1), ins.s_waitcnt(0x0f70), ins.v_mov_b32_e32(v[0], 0), ins.v_mov_b32_e32(v[1], 1)]
