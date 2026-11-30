@@ -160,10 +160,11 @@ class _TinyJit(Generic[ReturnType]):
       big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l in linears])))
       # the values of the Variables at capture, inputs are replaced every call
       capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs if x.is_bound_var} for _,externs in self._exports])
+      input_vars = {x.unbound() for _,externs in self._exports for x in externs if x.is_variable and x.expr in var_vals}
       del linears, self._exports
 
       if self.prune:
-        big_linear, onetime_linear = prune_linear(big_linear, set(input_buf_uops))
+        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
         run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
         del onetime_linear
