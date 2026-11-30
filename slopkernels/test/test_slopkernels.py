@@ -272,6 +272,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     d_gguf.weight = _rt(w16.view(np.uint8).reshape(-1)).bitcast(dtypes.half).reshape(48, 256)
     self.assertEqual((len(_knames(d_lazy(qx).sigmoid())), _knames(d_f16(qx)), _knames(d_gguf(qx))), (1, ["linear_f16_gemv"], ["linear_f16_gemv"]))
     np.testing.assert_allclose(d_gguf(qx).numpy(), qx_np @ w16.astype(np.float32).T, rtol=3e-3, atol=3e-3)
+    # Wave-uniform 2-byte-aligned _ld_ua (Q8_0 odd N with K=32): must not emit aligned(4) s_load_b128 truncating low 2 address bits
+    w17, w17_ref = _make_q8_0(rng, 17, 32)
+    x17 = rng.standard_normal((1, 32)).astype(np.float32)
+    z0 = Tensor([0], dtype=dtypes.int32).realize()
+    got17 = _qgemv(dev, w17, _rt(x17), z0, z0.bitcast(dtypes.uint32), qtype=8, tokens=1, out_features=17, in_features=32, arch=tgt[0]).numpy()
+    np.testing.assert_allclose(got17, x17 @ w17_ref.T, rtol=1e-2, atol=1e-2)
     # GQA group=6 (e.g. qwen3.8:27b H=24, H_KV=4) must dispatch amd_flash_decode
     blk = TransformerBlock(TransformerConfig(num_blocks=1, dim=256, hidden_dim=256, n_heads=24, n_kv_heads=4, norm_eps=1e-6, vocab_size=64,
                                              head_dim=64, rope_theta=10000.0, rope_dim=64, v_head_dim=64, max_context=128))
@@ -373,11 +379,15 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for i, eid in enumerate(sel_oob):
       if eid < 0 or eid >= 4: np.testing.assert_array_equal(got_oob[i], 0.0)
       else: np.testing.assert_allclose(got_oob[i], mw_np[int(eid)] @ xm_oob[i], rtol=3e-2, atol=3e-2)
+    if tgt[0] in (11, 12):
+      # Exercises cond_moe_sdot (tok <= ne*4), cond_moe_fp8 / cond_moe_r3 (tok > ne*4) with update_stats=True,
+      # and partial tiles (cnt_m=15,1) where LLVM must not sink v_wmma into divergent epilogue branches.
+      for sel_m in (rng.integers(0, 4, size=(16,), dtype=np.int32), np.array([0] * 15 + [1] * 17, dtype=np.int32)):
+        xm_m = rng.standard_normal((len(sel_m), 256)).astype(np.float32)
+        got_m = _qgemv(dev, mw_u8, _rt(xm_m), _rt(sel_m), g0, qtype=8, tokens=len(sel_m), out_features=64, in_features=256,
+                       use_sel=1, arch=tgt[0], num_experts=4).numpy()
+        _close(got_m, np.stack([mw_np[int(e)] @ xm_m[i] for i, e in enumerate(sel_m)]), 6e-2, 5e-2)
     if tgt[0] == 12:
-      sel16, xm16 = rng.integers(0, 4, size=(16,), dtype=np.int32), rng.standard_normal((16, 256)).astype(np.float32)
-      got16 = _qgemv(dev, mw_u8, _rt(xm16), _rt(sel16), g0, qtype=8, tokens=16, out_features=64, in_features=256,
-                     use_sel=1, arch=12, num_experts=4).numpy()
-      _close(got16, np.stack([mw_np[int(e)] @ xm16[i] for i, e in enumerate(sel16)]), 6e-2, 5e-2)
       if not DEV.interface.startswith("MOCK"):  # qm=2 (M>=512) & tok>=1024 FP8 (real GPU only)
         kv512, q512 = rng.standard_normal((2, 1, 2, 512, 64)).astype(np.float16), rng.standard_normal((1, 4, 512, 64)).astype(np.float16)
         got = _krun("rdna4_flash_attn", (1, 4, 512, 64), dev, _rt(q512), _rt(kv512), UOp.const(512), UOp.const(512),
