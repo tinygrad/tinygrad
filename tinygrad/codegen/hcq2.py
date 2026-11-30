@@ -1,16 +1,15 @@
-from typing import cast, Any, Sequence, Callable
+from typing import Any, Sequence, Callable
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, pluralize, unwrap, to_tuple, Context, panic, partition, to_name, flatten, DEBUG, VIZ, ALL2ALL, PROFILE
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, Buffer, BufferSpec, Compiled, HCQ_RUNTIME_DEV, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, GroupOp, graph_rewrite, rewrite_group, exec_alu, uopfunc
-from tinygrad.uop.ops import pm_renumber_slots, CountCtx, sint_to_uop, pm_flatten_linear, AxisType
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
+from tinygrad.uop.ops import pm_renumber_slots, CountCtx, sint_to_uop, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF
 from tinygrad.runtime.support.c import Struct
-from tinygrad.codegen.compile import get_call_arg_uops, get_call_name, get_call_outs_ins, estimate_uop, lower_and_compile
 
 # **** calls
 
@@ -26,6 +25,34 @@ class HCQInfo:
   skip_wait:bool = False # TODO: remove. an rdma copy between nodes is two batches, so waiting on the first alone deadlocks
 
 def all_devices_in(d:Any, c:frozenset[str]) -> bool: return {x.split(":")[0] for x in to_tuple(d)} <= c
+
+def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
+
+def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
+  ast = call.body
+  if call.arg.hcq is not None: return (), ()
+  if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
+  if ast.op is Ops.STORE: return (0,), (1,)
+  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
+  return (), ()
+
+def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|None=None) -> str:
+  def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(prod(uop.shape) * uop.dtype.itemsize, var_vals or {}))
+  def _dev_str(buf:Buffer|UOp) -> str: return ', '.join(d[:7] for d in to_tuple(buf.device))
+
+  ast, arg_uops = call.body, get_call_arg_uops(call)
+  if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
+  if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(arg_uops[0]):>10}, {_dev_str(bufs[0]):>7s} <- {_dev_str(bufs[1]):7s}", "yellow")
+  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(arg_uops[0])}", "yellow")
+  raise NotImplementedError("get_call_name is not implemented")
+
+def estimate_uop(call:UOp) -> Estimates:
+  call = call.without_after
+  if call.arg.hcq is not None: return call.arg.hcq.estimates
+  if (ast:=call.body).op is Ops.PROGRAM and (est:=ast.src[0].arg.estimates): return Estimates(*map(call.bind_symbols, (est.ops, est.lds, est.mem)))
+  if ast.op is Ops.STORE or (ast.op is Ops.NATIVE and ast.arg.code == "encdec"):
+    return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
+  return Estimates()
 
 def get_enqueue_devs(call:UOp) -> tuple[str, ...]:
   if call.op is not Ops.CALL: return () # entries can be AFTER-wrapped calls
@@ -139,6 +166,10 @@ def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> 
     stores.append(view.index(UOp.stack(*offs)).store(UOp.stack(*[w for _, w in grp])).end(*rngs))
   return buf.after(*dep, *stores)
 
+def get_call_kernel_args(call:UOp, prg:UOp, devs:tuple[str, ...]) -> list[UOp]:
+  return [call.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else
+          call.src[1+p.arg.slot].getaddr(devs) for p in prg.kernel_params]
+
 def layout_args(args:Sequence[UOp|int], offset:int=0) -> list[tuple[int, UOp]]:
   words = [a if isinstance(a, UOp) else UOp.const(a, dtypes.u32) for a in args]
   return [(offset + o, w) for (o, _), w in zip(TinyELF.iter_sig(tuple((None, AddrSpace.ALU, w.dtype, ()) for w in words)), words)]
@@ -203,7 +234,7 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   out = UOp.param(1 if push else 0, dtypes.u8, dst.nbytes(), device=device)
   inp = UOp.param(0 if push else 1, dtypes.u8, src.nbytes(), device=device)
   ast = out.index(r:=UOp.range(src.nbytes(), 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
-  return lower_and_compile(call.replace(src=(ast, *args)))
+  return call.replace(src=(ast, *args))
 
 pm_insert_copy_staging = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), split_rdma),
@@ -498,9 +529,6 @@ pm_lift = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
 
-Compiled.pm_encode = PatternMatcher([])
-Compiled.pm_lower = PatternMatcher([])
-
 def lower_call(call:UOp) -> UOp|None:
   if call.arg.hcq is None: return None
 
@@ -514,77 +542,3 @@ def lower_call(call:UOp) -> UOp|None:
   # batch args, link patches wait after the call
   return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
-
-# **** link: allocs to buffers, addresses to consts
-
-Compiled.link_bufs |= {"timeline": lambda b: Device[b.device].timeline}
-Compiled.pm_link = PatternMatcher([])
-
-@dataclass
-class LinkCtx: inputs:list[UOp]; refs:list[UOp] = field(default_factory=list) # noqa: E702
-
-def bufferize_buf(ctx:LinkCtx, b:UOp) -> UOp:
-  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype)
-  dev, spec = Device[b.device], b.arg.spec or BufferSpec(cpu_access=True)
-  r = Buffer(dev.device, max(b.max_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
-  return UOp.from_buffer(r, b.dtype, HCQ_RUNTIME_DEV.device)
-
-def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
-  if b.arg.name is None:
-    if (i:=b.arg.slot) >= len(ctx.inputs) or (a:=ctx.inputs[i]).as_extern(i) is not b:
-      raise RuntimeError(f"extern {i} must match its EXTERN, {b.dtype} {b.shape} on {b.device}, got {ctx.inputs[i:i+1] or 'nothing'}")
-    return UOp.const(a.arg.val, b.dtype) if a.is_bound_var else a
-  owned = Compiled.link_bufs[b.arg.name if b.arg.name in Compiled.link_bufs else to_name(b.device, b.arg.name)]
-  return UOp.from_buffer(owned if isinstance(owned, Buffer) else owned(b), b.dtype, HCQ_RUNTIME_DEV.device)
-
-def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
-  if unwrap_lane(buf:=(v:=unwrap_view(g.src[0]))[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
-  ctx.refs.append(buf) # add to refs
-  return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
-
-def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
-  base, off = unwrap_view(buf)
-  mv = cast(Buffer, base.buffer).ensure_allocated().host.view(fmt='B')
-  for o, data in writes: mv[off + o:off + o + len(data)] = data
-  return UOp(Ops.NOOP)
-
-def fold_words(buf:UOp, offs:UOp, ws:UOp) -> UOp:
-  return _write_host(buf, [(o.val * w.dtype.itemsize, struct.pack(w.dtype.fmt, truncate[w.dtype](w.val))) for o, w in zip(offs.src, ws.src)])
-
-pm_resolve_link = PatternMatcher([
-  # collapse committed const conversions
-  (UPat(Ops.CAST, src=(UPat(Ops.CAST, src=(UPat.cvar(),), name="inner"),), name="c"), lambda c, inner: inner.src[0].cast(c.dtype)),
-  # an alloc and an extern become buffers
-  (UPat(Ops.ALLOC, name="b"), bufferize_buf),
-  (UPat(Ops.EXTERN, name="b"), resolve_extern),
-  # the address of a buffer is a const
-  (UPat(Ops.GETADDR, name="g"), resolve_getaddr),
-  # math on consts is a const
-  (UPat(GroupOp.ALU, src=UPat.cvar().or_casted(), name="a"), lambda a: UOp.const(exec_alu(a.op, a.dtype, [s.val for s in a.src]), a.dtype)),
-  # fold rules
-  (UPat(name="buf").store(UPat(Ops.BINARY, name="blob").or_bitcasted()), lambda buf, blob: _write_host(buf, [(0, blob.arg)])),
-  (UPat(name="buf").index(UPat(Ops.STACK, src=UPat.cvar(), name="offs")).store(UPat(Ops.STACK, src=UPat.cvar().or_casted(), name="ws")), fold_words),
-  (UPat(name="buf").index(UPat.cvar("off")).store(UPat.cvar().or_casted("w")), lambda buf, off, w: fold_words(buf, UOp.stack(off), UOp.stack(w))),
-  # a call keeps the deps that are not written yet
-  (UPat(Ops.AFTER, src=(UPat(Ops.CALL),), allow_any_len=True, name="a"), lambda a: a.src[0].after(*(s for s in a.src[1:] if s.op is not Ops.NOOP))),
-  (UPat(Ops.AFTER, name="a"), lambda a: None if a.without_after.op is Ops.CALL else
-   a.src[0] if all(s.op is Ops.NOOP for s in a.src[1:]) else panic(RuntimeError, f"unresolved link words on {a.src[0].op}")),
-])
-
-# **** compile and link
-
-@rewrite_group(lambda linear,profile,ret=None: f"HCQ Compile {pluralize('Kernel', len(ret.src))}")
-def hcq_compile(linear:UOp, profile:bool) -> UOp:
-  if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
-
-  linear = graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls")
-  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
-  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
-
-@rewrite_group(lambda _,input_uops=None,ret=None: f"HCQ Link {pluralize('Kernel', len(ret.src))}")
-def hcq_link(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
-  linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
-  ctx = LinkCtx(input_uops or [])
-  linked = graph_rewrite(linked, pm_resolve_link+Compiled.pm_link, ctx=ctx, walk=True, name="link")
-  if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear
-  return linked

@@ -6,7 +6,7 @@ from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.uop.ops import UOp
 from tinygrad.runtime.ops_amd import AMDSDMAQueue
-from tinygrad.runtime.support.hcq2 import make_submit
+from tinygrad.codegen.hcq2 import make_submit
 from tinygrad.runtime.support.usb import HALF, CHUNK, SLOT
 from test.null.test_hcq2 import lower_hcq
 import numpy as np

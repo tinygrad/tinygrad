@@ -13,7 +13,7 @@ if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: 
 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key
-from tinygrad.codegen.compile import compile_cache, compile_linear
+from tinygrad.codegen.compile import compile_cache, compile_linear, hcq_compile
 from tinygrad.device import DEV, HCQ_RUNTIME_DEV, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
@@ -22,7 +22,6 @@ from tinygrad.helpers import ALL2ALL, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
-from tinygrad.runtime.support.hcq2 import hcq_compile
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from tinygrad.uop.uir import parse_uir
 
