@@ -94,6 +94,14 @@ class TestHCQ2Schedule(unittest.TestCase):
     gc.collect()
     self.assertEqual(GlobalCounters.mem_used, used)
 
+  def test_jit_chained_kernels(self): # each kernel reads what the previous wrote: a device with several xccs syncs them in between
+    @TinyJit
+    def f(a):
+      for _ in range(32): a = (a.roll(64, 0) + 1).contiguous()
+      return a.realize()
+    x = Tensor.arange(304 * 64).clone().realize()
+    for _ in range(5): np.testing.assert_array_equal(f(x).numpy(), np.roll(np.arange(304 * 64), 64 * 32) + 32)
+
 # the fence and the ffi run on the CPU runtime, which is always available
 @unittest.skipUnless(isinstance(Device["CPU"].renderer, (CStyleLanguage, LLVMRenderer)), "CALL is rendered in C style and LLVM only")
 class TestHCQ2Fence(unittest.TestCase):
