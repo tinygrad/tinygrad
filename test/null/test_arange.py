@@ -1,7 +1,8 @@
 import unittest
 from tinygrad import Tensor, Variable, dtypes, Device
 from tinygrad.helpers import Context
-from tinygrad.codegen.compile import estimate_uop, compile_linear
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.codegen.hcq2 import estimate_uop
 from tinygrad.uop.ops import sym_infer
 from tinygrad.renderer.ptx import PTXRenderer
 

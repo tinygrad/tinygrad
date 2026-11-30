@@ -9,8 +9,8 @@ from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, Buffer
 from tinygrad.dtype import AddrSpace, dtypes, truncate
 from tinygrad.renderer import TinyELF
 from tinygrad.codegen import to_program
-from tinygrad.codegen.compile import compile_linear, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
-from tinygrad.codegen.hcq2 import unwrap_view, unwrap_lane
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.codegen.hcq2 import unwrap_view, unwrap_lane, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
 
 # **************** Helpers ****************
 

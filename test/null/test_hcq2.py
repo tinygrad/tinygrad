@@ -8,9 +8,9 @@ from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
 from tinygrad.engine.realize import run_linear, hcq_link
-from tinygrad.codegen.compile import compile_linear, get_call_arg_uops, lower_and_compile
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
 import tinygrad.codegen.hcq2 as hcq2
-from tinygrad.codegen.hcq2 import HCQInfo
+from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
 
 def lower_hcq(*body:UOp) -> UOp: # body through lower_call, as a linear
   return UOp(Ops.LINEAR, src=(unwrap(hcq2.lower_call(UOp.sink(*body, arg=KernelInfo("test", optimized=True)).call(hcq=HCQInfo(("CPU",))))),))
@@ -43,7 +43,7 @@ def scheduled(*ts:Tensor, **kwargs) -> list[UOp]:
     lin = orig(l, profile)
     batches.extend(c for c in lin.src if c.op is Ops.CALL and c.arg.hcq is not None)
     return lin
-  with patch.object(hcq2, "sched_batches", track): compile_linear(ts[0].linear_with_externs(*ts[1:])[0], **kwargs)
+  with patch("tinygrad.codegen.compile.sched_batches", track): compile_linear(ts[0].linear_with_externs(*ts[1:])[0], **kwargs)
   return batches
 
 def submits(batch:UOp) -> list[UOp]: # the submit calls of a batch sink in order
