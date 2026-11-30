@@ -1398,7 +1398,7 @@ class X86Machine:
     self.code, self.base = code, base
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
-    with Context(DEV="CPU:LLVM", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
+    with Context(DEV="CPU:CLANG", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       self.prg = to_program(lift(self.calls, base, "x86_function"), Device["CPU"].renderer)
 
   @staticmethod
@@ -1447,7 +1447,7 @@ class X86Machine:
     return ctypes.c_double.from_buffer(ctypes.c_uint64(self._xmm[0])).value
 
   def _run(self) -> int:
-    with Context(DEV="CPU:LLVM", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
+    with Context(DEV="CPU", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       args = [self._state[3]] * (max(p.arg.slot for p in self.prg.kernel_params) + 1)
       for p in self.prg.kernel_params: args[p.arg.slot] = self._state[p.arg.slot]
       run_program(self.prg, args)
