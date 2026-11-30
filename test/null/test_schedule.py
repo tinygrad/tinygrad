@@ -457,7 +457,6 @@ class TestSchedule(unittest.TestCase):
     dx = y.sum().gradient(x)[0]
     check_schedule(dx, 0)
 
-  # TODO like openpilot with imagef
   def test_base_change_expand_expand(self):
     a = Tensor.ones(4, 4).contiguous().realize()
     b = a.cast(dtypes.half).expand(2, 4, 4)

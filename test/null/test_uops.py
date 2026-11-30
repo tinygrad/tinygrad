@@ -154,7 +154,6 @@ class TestSafeCast(unittest.TestCase):
     a = UOp.variable("a", 0., 100., dtype=dtypes.half)
     self.assertEqual(a.cast(dtypes.double).cast(dtypes.float).simplify(), a.cast(dtypes.float))
     a = UOp.variable("a", 1, 10, dtype=dtypes.int32)
-    # TODO: double preserves certain int dtypes
     self.assertEqual(a.cast(dtypes.double).cast(dtypes.float).simplify(), a.cast(dtypes.float))
     self.assertEqual(a.cast(dtypes.int64).cast(dtypes.int16).simplify(), a.cast(dtypes.int16))
     a = UOp.variable("a", 1, 10, dtype=dtypes.uint8)

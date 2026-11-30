@@ -87,7 +87,6 @@ class TestTensorCores(unittest.TestCase):
       with self.subTest(tc=tc):
         helper_tc_allclose(tc.dims[0]*3, tc.dims[1]*2, tc.dims[2]*4, tc.dtype_in, tc.dtype_out, tc_select=i, signed=True)
 
-  # TODO: don't skip bf16 for real device (METAL, AMD)
   @Context(ALLOW_TF32=1)
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
   def test_tensor_cores(self):
@@ -292,8 +291,6 @@ class TestTensorCores(unittest.TestCase):
       assert len([uop for uop in tuple(program.src[1].src) if uop.op is Ops.WMMA]) > 0, "tensor core not triggered"
       assert len([x for x in program.src[0].arg.applied_opts if x.op is OptOps.TC]) == 1, "tensor core opt not included"
 
-      # TODO: support this even if numpy doesn't
-      if _to_np_dtype(c.dtype) is None: continue
       # Zero to check that all values are filled
       real_bufs[0].copy_from(Buffer("PYTHON", real_bufs[0].nbytes, initial_value=bytes(real_bufs[0].nbytes)))
       run_program(ast, real_bufs)
