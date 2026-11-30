@@ -18,7 +18,7 @@ from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devi
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
-from tinygrad.engine.realize import get_call_kernel_args
+from tinygrad.codegen.hcq2 import get_call_kernel_args
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 SQTT = ContextVar("SQTT", abs(VIZ.value)>=2)

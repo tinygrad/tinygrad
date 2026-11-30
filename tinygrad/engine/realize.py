@@ -14,10 +14,6 @@ from tinygrad.codegen.hcq2 import unwrap_view, unwrap_lane
 
 # **************** Helpers ****************
 
-def get_call_kernel_args(call:UOp, prg:UOp, devs:tuple[str, ...]) -> list[UOp]:
-  return [call.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else
-          call.src[1+p.arg.slot].getaddr(devs) for p in prg.kernel_params]
-
 def get_call_kernels(call:UOp) -> list[tuple[str, UOp, tuple|None]]:
   if call.arg.hcq is not None: # the submitter itself, then every kernel it enqueues
     kernels:list[tuple[str, UOp, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, call, None)]
