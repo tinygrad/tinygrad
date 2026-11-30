@@ -39,7 +39,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()
   param_sizes = {p.arg.slot:p.dtype.itemsize if p.addrspace is AddrSpace.ALU else 8 for p in prg.arg.params}
   lds_size, scratch_size, gids = 0, 0, set(workgroup_ids)
   arch = next(v for k, v in _arch_map.items() if arch.startswith(k))
-  is_cdna, is_rdna4 = arch == "cdna", arch == "rdna4"
+  is_cdna, is_rdna4, is_rdna3 = arch == "cdna", arch == "rdna4", arch == "rdna3"
   wave32 = not is_cdna
   for u in sink.toposort():
     if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize
@@ -77,6 +77,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()
                             (0 if is_cdna else 1) << amdgpu_kd.COMPUTE_PGM_RSRC1_GFX10_PLUS_MEM_ORDERED_SHIFT)
   desc.compute_pgm_rsrc2 = (int(scratch_size > 0) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_PRIVATE_SEGMENT_SHIFT |
                             2 << amdgpu_kd.COMPUTE_PGM_RSRC2_USER_SGPR_COUNT_SHIFT |
+                            2 << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_VGPR_WORKITEM_ID_SHIFT |
                             int(0 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_X_SHIFT |
                             int(1 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_Y_SHIFT |
                             int(2 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_Z_SHIFT)
