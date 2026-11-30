@@ -11,8 +11,8 @@ from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer.llvmir import LLVMRenderer
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.c import init_c_struct_t
-import tinygrad.runtime.support.hcq2 as hcq2
-from tinygrad.runtime.support.hcq2 import HCQ_DEVS, all_devices_in
+import tinygrad.codegen.hcq2 as hcq2
+from tinygrad.codegen.hcq2 import HCQ_DEVS, all_devices_in
 from test.null.test_hcq2 import compiled_chain, lower_hcq
 from test.helpers import run_schedule
 

@@ -10,7 +10,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import TinyELF
 from tinygrad.codegen import to_program
 from tinygrad.codegen.compile import compile_linear, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
-from tinygrad.runtime.support.hcq2 import hcq_link
+from tinygrad.codegen.hcq2 import hcq_link
 
 # **************** Helpers ****************
 

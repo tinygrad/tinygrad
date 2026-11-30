@@ -22,7 +22,7 @@ from tinygrad.helpers import ALL2ALL, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
-from tinygrad.runtime.support.hcq2 import hcq_compile
+from tinygrad.codegen.hcq2 import hcq_compile
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from tinygrad.uop.uir import parse_uir
 

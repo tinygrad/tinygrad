@@ -95,7 +95,7 @@ pm_beam = PatternMatcher([
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
 
-from tinygrad.runtime.support.hcq2 import hcq_compile # noqa: E402 # down here, hcq2 imports compile
+from tinygrad.codegen.hcq2 import hcq_compile # noqa: E402 # down here, hcq2 imports compile
 
 compile_cache:dict[tuple, UOp] = {}
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:

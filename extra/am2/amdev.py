@@ -11,7 +11,7 @@ from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
 from tinygrad.runtime.support.memory import MemoryManager, AddrSpace, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.runtime.support.hcq2 import HCQInfo, lower_call
+from tinygrad.codegen.hcq2 import HCQInfo, lower_call
 from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE, usb_host
 from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, am_reset, am_boot, am_fini, am_recover
 

@@ -9,8 +9,8 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamAr
 from tinygrad.uop.uir import render_uir, parse_uir
 from tinygrad.engine.realize import run_linear
 from tinygrad.codegen.compile import compile_linear, get_call_arg_uops, lower_and_compile
-import tinygrad.runtime.support.hcq2 as hcq2
-from tinygrad.runtime.support.hcq2 import HCQInfo
+import tinygrad.codegen.hcq2 as hcq2
+from tinygrad.codegen.hcq2 import HCQInfo
 
 def lower_hcq(*body:UOp) -> UOp: # body through lower_call, as a linear
   return UOp(Ops.LINEAR, src=(unwrap(hcq2.lower_call(UOp.sink(*body, arg=KernelInfo("test", optimized=True)).call(hcq=HCQInfo(("CPU",))))),))
