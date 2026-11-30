@@ -132,6 +132,13 @@ class TestCustomKernel(unittest.TestCase):
     tst = tst.custom_kernel(fxn=custom_arange_kernel)[0]
     self.assertTrue((ref == tst).all().item())
 
+  @unittest.skipUnless(dtypes.int64 in Device[Device.DEFAULT].renderer.supported_dtypes(), "an int64 loop counter needs native int64")
+  def test_int64_loop(self):
+    def custom_arange_i64_kernel(C:UOp) -> UOp:
+      i = UOp.range(C.shape[0], 0, dtype=dtypes.int64)
+      return C[i].store(i.cast(C.dtype)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    self.assertEqual(Tensor.empty(4, dtype=dtypes.int32).custom_kernel(fxn=custom_arange_i64_kernel)[0].tolist(), [0, 1, 2, 3])
+
   def test_eye(self):
     ref = Tensor.eye(1024).clone().realize()
     tst = Tensor.empty_like(ref)

@@ -3,7 +3,7 @@ from tinygrad import Tensor
 from tinygrad.helpers import Target, Context
 from tinygrad.codegen import to_program, pack_args
 from tinygrad.uop import Ops
-from tinygrad.uop.ops import UOp, dtypes, graph_rewrite, ProgramInfo
+from tinygrad.uop.ops import UOp, dtypes, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.renderer.x86 import X86Renderer, X86Ops, IselContext
 
 # INDEX on a register value with a constant index extracts a single element (the old GEP)
@@ -55,6 +55,12 @@ class TestIselX86(unittest.TestCase):
       sink = to_program(t.schedule_linear().src[-1].src[0], renderer).src[0]
       for u in sink.toposort():
         if u.op is Ops.BITCAST: self.assertEqual(u.dtype.itemsize, u.src[0].dtype.itemsize)
+
+  def test_int64_range_bound_not_imm32(self):
+    c, o, i = UOp.param(0, dtypes.int32, 4), UOp.range(2, 0), UOp.range(2**31, 1, dtype=dtypes.int64)
+    sink = c[(i&3).cast(dtypes.int)].store((i+o.cast(dtypes.int64)).cast(dtypes.int)).end(i).end(o).sink(arg=KernelInfo(opts_to_apply=()))
+    lin = to_program(sink, X86Renderer(Target(device="CPU", arch="x86_64"))).src[1]
+    self.assertIn(X86Ops.MOVABS, [u.body.arg.code for u in lin.src if u.op is Ops.CALL])
 
 if __name__ == "__main__":
   unittest.main()
