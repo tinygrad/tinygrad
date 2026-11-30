@@ -1916,7 +1916,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
     call = block_calls[block_pc]
     bufs = call.src_without_body
-    values = {ctx.scratch_stride:_c(scratch_size)}
+    values = {_Ctx.scratch_stride:_c(scratch_size)}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
@@ -1944,7 +1944,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
         end = emit_block(pc, end, scopes)
     return end
 
-  ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(ctx.vmem, arg=KernelInfo(name=name))
+  ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
   ret = graph_rewrite(ret, pm_remove_native, name="remove native", enter_calls=True)
   return ret
 
