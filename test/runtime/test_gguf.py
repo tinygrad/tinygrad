@@ -119,8 +119,7 @@ class TestGGUF(unittest.TestCase):
     # Q1_0: 2 bytes fp16 scale + 16 bytes (128 1-bit values)
     block = np.frombuffer(np.float16(2.0).tobytes() + np.packbits(np.random.choice([0, 1], size=128)).tobytes(), dtype=np.uint8).copy()
     expected = np.float16(2.0) * (np.unpackbits(block[2:], bitorder="little").astype(np.int8) * 2 - 1)
-    # TODO: replace 41 with GGMLQuantizationType.Q1_0.value on next gguf-py release
-    np.testing.assert_equal(ggml_data_to_tensor(Tensor(block), 128, 41).numpy().flatten(), expected)
+    np.testing.assert_equal(ggml_data_to_tensor(Tensor(block), 128, GGMLQuantizationType.Q1_0.value).numpy().flatten(), expected)
 
   @staticmethod
   def _build_gguf(tensors, kvs):

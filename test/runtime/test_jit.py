@@ -579,8 +579,8 @@ class TestJitRandom(unittest.TestCase):
 # Explicit inputs to the function are updated in the JIT graph to the new inputs.
 
 # JITs have four tensor types
-#  1. Tensors that are explicit in the input, aka what's passed in. TODO: support lists/dicts/classes, anything get_state works on
-#  2. Tensors that are explicit in the output, aka what's returned. TODO: same as above
+#  1. Tensors that are explicit in the input, aka what's passed in.
+#  2. Tensors that are explicit in the output, aka what's returned.
 #  3. Tensors that are implicit in the input as a closure.
 #  4. Tensors that are implicit in the output because they were assigned to and realized.
 

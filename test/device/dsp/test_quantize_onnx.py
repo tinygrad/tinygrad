@@ -89,7 +89,6 @@ class TestQuantizeOnnx(unittest.TestCase):
     opts = [Opt(op=OptOps.SPLIT, axis=1, arg=(128, AxisType.UPCAST)), Opt(op=OptOps.SPLIT, axis=3, arg=(4, AxisType.UPCAST))]
     sexec(out, opts)
 
-  # TODO: this has to work
   def test_prequant_gemm_intacc_early(self, xi=np.int8, wi=np.int8):
     N = 512
     X = Tensor(np.random.uniform(0, 255, size=(N,N)).astype(xi))

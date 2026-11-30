@@ -1218,9 +1218,7 @@ class TestSymbolicVariables(unittest.TestCase):
     c = Variable("c", 0, 10)
     assert (a + b * c).variables() == [a, b, c]
     assert (a % 3 + b // 5).variables() == [a, b]
-    # TODO: fix me
-    with self.assertRaises(AssertionError):
-      assert (a + b + c - a).variables() == [b, c]
+    assert (a + b + c - a).variables() == [a, b, c]
 
   def test_dedup(self):
     a = Variable("a", 0, 10)

@@ -18,8 +18,7 @@ def proc(i, device, stop_evt):
     # non-zero exit code propagated back to parent
     sys.exit(1)
 
-  # TODO: wait here for global exit if success. fail if it fails
-  # -> We wait on a global Event shared from the parent.
+  # wait on a global Event shared from the parent
   print(f"[child {i:2d}] success")
   stop_evt.wait()
   # Normal successful exit

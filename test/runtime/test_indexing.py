@@ -202,7 +202,6 @@ class TestIndexing(unittest.TestCase):
   def test_index_ind_dtype(self):
     x = Tensor.randn(4, 4)
     # ind_long = torch.randint(4, (4,), dtype=torch.long)
-    # TODO should we spend an extra line to allow for randint other dtypes?
     # copied from randint
     ind_long = (Tensor.rand((4,),)*(4-0)+0).cast(dtypes.int64)
     # ind_int = ind_long.int()
@@ -276,7 +275,6 @@ class TestIndexing(unittest.TestCase):
     a_set_with_scalar[zero] = b
     numpy_testing_assert_equal_helper(a_set_with_number, a_set_with_scalar)
     a[1, zero] = 7.7
-    # TODO: weird inaccuracy Max relative difference: 2.47707621e-08
     # numpy_testing_assert_equal_helper(7.7, a[1, 0])
     np.testing.assert_allclose(7.7, a[1, 0].numpy(), rtol=1e-7)
 
@@ -287,26 +285,8 @@ class TestIndexing(unittest.TestCase):
     with self.assertRaises(IndexError):
       r[zero] = 8.8
     r[...] = 9.9
-    # TODO: weird inaccuracy Max relative difference: 3.85322971e-08
     # numpy_testing_assert_equal_helper(9.9, r)
     np.testing.assert_allclose(9.9, r, rtol=1e-7)
-  '''
-
-  # TODO fancy setitem
-  '''
-  def test_byte_tensor_assignment(self):
-    x = Tensor.arange(0., 16).reshape(4, 4)
-    b = Tensor([True, False, True, False], dtype=dtypes.uint8)
-    value = Tensor([3., 4., 5., 6.])
-
-    with warnings.catch_warnings(record=True) as w:
-      x[b] = value
-      numpy_testing_assert_equal_helper(len(w), 1)
-
-    numpy_testing_assert_equal_helper(x[0], value)
-    numpy_testing_assert_equal_helper(x[1], Tensor.arange(4., 8))
-    numpy_testing_assert_equal_helper(x[2], value)
-    numpy_testing_assert_equal_helper(x[3], Tensor.arange(12., 16))
   '''
 
   def test_variable_with_tensor_index(self):
@@ -353,8 +333,6 @@ class TestIndexing(unittest.TestCase):
     with self.assertRaises(IndexError):
       x[0]
 
-  # TODO fancy setitem
-  '''
   def test_cpu_indices(self):
     idx = Tensor([0, 1])
     b = Tensor.zeros(2)
@@ -365,7 +343,6 @@ class TestIndexing(unittest.TestCase):
     numpy_testing_assert_equal_helper(x, ref)
     out = x[idx]  # index
     numpy_testing_assert_equal_helper(out, Tensor.zeros(2))
-  '''
 
 class TestNumpy(unittest.TestCase):
   def test_empty_tuple_index(self):
@@ -434,8 +411,6 @@ class TestNumpy(unittest.TestCase):
     self.assertTrue((a[:3, :3] == all_(Tensor([2., 3., 4.]))))
   '''
 
-  # TODO fancy setitem
-  '''
   def test_broadcast_subspace(self):
     a = Tensor.zeros((100, 100))
     v = Tensor.arange(0., 100)[:, None]
@@ -443,7 +418,6 @@ class TestNumpy(unittest.TestCase):
     a[b] = v
     expected = b.float().unsqueeze(1).expand(100, 100)
     numpy_testing_assert_equal_helper(a, expected)
-  '''
 
   # TODO fancy setitem
   '''
