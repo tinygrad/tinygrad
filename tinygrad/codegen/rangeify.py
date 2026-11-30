@@ -63,7 +63,7 @@ pm_convert_ranges = PatternMatcher([
 
 def kernel_boundary(x:UOp) -> bool:
   if x.op is Ops.STAGE: return x.arg is not None and x.arg.addrspace is AddrSpace.GLOBAL and not x.arg.removable
-  return x.has_buffer_identity(after_ok=True) or x.op is Ops.MSTACK
+  return x.has_buffer_identity(after_ok=True) or (x.op is Ops.MSTACK and all(s.has_buffer_identity(after_ok=True) for s in x.src))
 
 def call_arg(x:UOp) -> bool:
   if x.op is Ops.RANGE: return x.axis_type is AxisType.DEVICE
