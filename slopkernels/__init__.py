@@ -79,9 +79,10 @@ def _b_qgemv() -> UOp:
   def expert(row:UOp) -> UOp: return p_sel[row].cast(dtypes.weakint) - UOp.range(nd, 10, AxisType.DEVICE) * local_experts
   r3_moe_t2_q4 = arch.eq(11) & is_moe & tok.eq(16) & xrows.eq(2) & qt.eq(_gguf.Q4_K) & (inf <= 2048)
   r4_moe_t2_q4 = arch.eq(12) & is_moe & tok.eq(16) & xrows.eq(2) & qt.eq(_gguf.Q4_K) & (inf <= 2048) & (outf % 4).eq(0)
-  r3_moe_w1 = arch.eq(11) & is_moe & (((tok >= 4) & (tok <= 8) & (((inf <= 2880) & qt.ne(_gguf.Q6_K) & (qt.ne(_gguf.Q8_0) | ((inf <= 2048) & (outf <= 1024)))) |
-                                                                  (qt.eq(_gguf.IQ4_XS) & (outf <= 2048) & (inf <= 4096)))) |
-                                      r3_moe_t2_q4)
+  r3_moe_w1 = arch.eq(11) & is_moe & (
+    ((tok >= 4) & (tok <= 8) & (((inf <= 2880) & qt.ne(_gguf.Q6_K) & (qt.ne(_gguf.Q8_0) | ((inf <= 2048) & (outf <= 1024)))) |
+                                (qt.eq(_gguf.IQ4_XS) & (outf <= 2048) & (inf <= 4096)))) |
+    r3_moe_t2_q4)
   r3_mx_w1 = arch.eq(11) & is_moe.logical_not() & tok.eq(1) & qt.eq(_gguf.MXFP4) & (inf <= 3072)
   r3_mx_wk2 = arch.eq(11) & is_moe.logical_not() & tok.eq(1) & qt.eq(_gguf.MXFP4) & (inf > 3072) & (inf <= 4096)
   r3_q6_4k = arch.eq(11) & is_moe.logical_not() & tok.eq(1) & qt.eq(_gguf.Q6_K) & (inf <= 4096) & (outf % 4).eq(0)
@@ -90,7 +91,8 @@ def _b_qgemv() -> UOp:
   r4_moe_q8 = arch.eq(12) & is_moe & (tok >= 4) & (tok <= 8) & qt.eq(_gguf.Q8_0) & (outf <= 1024) & (inf <= 2048) & (outf % 2).eq(0)
   r4_moe_iq4_e128 = arch.eq(12) & is_moe & (tok >= 4) & (tok <= 8) & qt.eq(_gguf.IQ4_XS) & (outf <= 2048) & (inf >= 4096)
   r4_mx_4k = arch.eq(12) & is_moe.logical_not() & tok.eq(1) & qt.eq(_gguf.MXFP4) & (inf <= 4096)
-  w1 = (inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) | (is_moe & (tok >= 16) & (inf <= 2048)) | r3_moe_w1 | r3_mx_w1 | r4_moe_t2_q4
+  w1 = ((inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) |
+        (is_moe & (tok >= 16) & (inf <= 2048)) | r3_moe_w1 | r3_mx_w1 | r4_moe_t2_q4)
   is_rpw2 = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._RPW2_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_moe_t2 = is_moe & tok.eq(2) & (outf % 4).eq(0) & (inf >= 1024) & (inf <= 4096)
   r3_moe_t2, r4_moe_t2 = is_moe_t2 & arch.eq(11) & qt.ne(_gguf.Q4_K), is_moe_t2 & arch.eq(12)
@@ -105,8 +107,10 @@ def _b_qgemv() -> UOp:
   w_rows_d = (r3_moe_iq4_dn | r4_moe_iq4_e64 | r3_moe_t2 | r3_q6_4k | r4_moe_t2_q4).where(2, 1)
   is_q6_odd = is_moe.logical_not() & tok.eq(1) & qt.eq(_gguf.Q6_K) & (outf % 2).ne(0)
   r3_moe_wk2 = arch.eq(11) & is_moe & (tok >= 4) & (tok <= 8) & (inf <= 2048) & (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.Q6_K))
-  wk_cap = (is_moe & (tok >= 16)).where(4, (r3_q6_4k | r3_iq4_8k | r4_moe_q8 | r4_moe_iq4_e64 | r4_mx_4k).where(
-    4, (r3_moe_wk2 | r3_mx_wk2 | r3_moe_iq4_dn | r3_moe_t2).where(2, (rpw_dec.eq(2) | is_q6_odd | r3_moe_q4_lg | r4_moe_t2 | r4_moe_iq4_e128).where(8, 16))))
+  wk_cap = (is_moe & (tok >= 16)).where(
+    4, (r3_q6_4k | r3_iq4_8k | r4_moe_q8 | r4_moe_iq4_e64 | r4_mx_4k).where(
+      4, (r3_moe_wk2 | r3_mx_wk2 | r3_moe_iq4_dn | r3_moe_t2).where(
+        2, (rpw_dec.eq(2) | is_q6_odd | r3_moe_q4_lg | r4_moe_t2 | r4_moe_iq4_e128).where(8, 16))))
   def _gate(row:UOp, base:UOp, q:int, isz:int) -> UOp:
     return base + is_moe.where(expert(row).maximum(0).minimum(local_experts - 1), 0) * (outf * inf * (_gguf.QUANT_SIZES[q] // isz) // 256)
   k_direct = _gguf._direct_gemv_body(
@@ -125,7 +129,8 @@ def _b_qgemv() -> UOp:
   r3_q4_lg = arch.eq(11) & eff_tok.eq(4) & qt.eq(_gguf.Q4_K) & (outf >= 8192) & (inf <= 4096)
   use_rpw2_s = (eff_tok.eq(8) | iq4_lg_t4) & (outf % 2).eq(0)
   rpw_s = use_rpw2_s.where(2, 1)
-  use_wr = (eff_tok >= arch.eq(12).where(8, 12)) | (arch.eq(12) & eff_tok.eq(4) & ((qt.eq(_gguf.IQ4_XS) & iq4_lg_t4.logical_not()) | qt.eq(_gguf.Q6_K)))
+  use_wr = ((eff_tok >= arch.eq(12).where(8, 12)) |
+            (arch.eq(12) & eff_tok.eq(4) & ((qt.eq(_gguf.IQ4_XS) & iq4_lg_t4.logical_not()) | qt.eq(_gguf.Q6_K))))
   wk_s = (r3_q4_lg | r4_q4_t4).where(4, iq4_lg_t4.where(2, (use_wr | use_rpw2_s).where(1, (k_waves_s + k_steps_s - 1) // k_steps_s)))
   wr_s = (r3_q4_lg | r4_q4_t4).where(1, iq4_lg_t4.where(1, use_rpw2_s.where(
     (outf % 8).eq(0).where(4, (outf % 4).eq(0).where(2, 1)),
@@ -164,7 +169,7 @@ def _b_qgemv() -> UOp:
     t_i, t_e, t_o, t_c = (UOp.alloc((n,), dtypes.int32, slot=slot0 + j) for j, n in enumerate((tok, mt_rt, mt_rt, mt_rt)))
     t_t = UOp.alloc((2,), dtypes.int32, slot=slot0 + 4)
     cr = k_rt.call(t_i, t_e, t_o, t_c, t_t, p_sel)
-    return tuple(a.after(cr) for a in (t_i, t_e, t_o, t_c, t_t))  # type: ignore[return-value]
+    return tuple(a.after(cr) for a in (t_i, t_e, t_o, t_c, t_t))
   def _moe_fp8_pipe(bk_m:int, kt_n:UOp, qts_m:tuple[int, ...], slot0:int) -> UOp:
     tm_m = tm_m128 if bk_m >= 128 else UOp.const(1, dtypes.weakint)
     k_per_qx = bk_m // 16
@@ -275,7 +280,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   tm_sm = use_wn1.where(tok.eq(320).where(5, 2), use_m.where(((tok % 256).eq(0) | (tok >= 1024)).where(4, 2), 4))
   k_fp8_sm = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8_rm, out_features=outf, in_features=kt_128 * 128,
                                                 ggml_type=qt, wm=use_wn1.where(4, use_m.where(4, 2)), wn=use_wn1.where(1, 2),
-                                                wk=wk_sm, single_buf=use_sbuf, tm=tm_sm, tn=use_wn1.where(2, use_m.where(2, 1)), bk=128, qtypes=fp8_qts)
+                                                wk=wk_sm, single_buf=use_sbuf, tm=tm_sm,
+                                                tn=use_wn1.where(2, use_m.where(2, 1)), bk=128, qtypes=fp8_qts)
   wn_sm64 = (tok.eq(256) & (outf < 8192)).where(1, 2)
   tm_sm64 = (tok.eq(256) & (outf < 8192)).where(4, tm_sm)
   k_fp8_sm64 = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8, out_features=outf, in_features=kc_d * 64,
@@ -330,8 +336,10 @@ def _b_flash_decode() -> UOp:
   b1_s = ((db.eq(2) & (G % 4).eq(0) & c_eff.eq(12)).where(b1 // 4, ((db >= 2) & (G % 2).eq(0)).where(b1 // 2, b1)))
   w_cap_d = (db.eq(1) | (db >= 4)).where(16, 8)
   w_cap_s = (c_eff >= 24).where(8, 16)
-  waves_d = (16 * b1_d <= 65536).where(16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
-  waves_s = (16 * b1_s <= 65536).where(16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
+  waves_d = (16 * b1_d <= 65536).where(
+    16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
+  waves_s = (16 * b1_s <= 65536).where(
+    16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
   gs_d = ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1)
   gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2)).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))

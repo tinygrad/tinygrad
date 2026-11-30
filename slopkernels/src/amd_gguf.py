@@ -828,8 +828,10 @@ def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, 
   v0, v1 = _amd_load(xq_g.after(brk_i)[sr_i, grp, 0], 4), _amd_load(xq_g.after(brk_i)[sr_i, grp, 4], 4)
   xq_r = xq_buf.after(xq_buf.after(s, w_done, t_i, brk_i).store(v0.cat(v1)))
   xd_v = xds_g.after(brk_i)[sr_i, grp, 0].load()
-  xs0_v = xds_g.after(brk_i)[sr_i, grp, 1].load() if need_xs is True else (z if need_xs is False else need_xs.where(xds_g.after(brk_i)[sr_i, grp, 1].load(), z))
-  xs1_v = xds_g.after(brk_i)[sr_i, grp, 2].load() if need_xs is True else (z if need_xs is False else need_xs.where(xds_g.after(brk_i)[sr_i, grp, 2].load(), z))
+  xs0_v = (xds_g.after(brk_i)[sr_i, grp, 1].load() if need_xs is True else
+           (z if need_xs is False else need_xs.where(xds_g.after(brk_i)[sr_i, grp, 1].load(), z)))
+  xs1_v = (xds_g.after(brk_i)[sr_i, grp, 2].load() if need_xs is True else
+           (z if need_xs is False else need_xs.where(xds_g.after(brk_i)[sr_i, grp, 2].load(), z)))
   r_d = UOp.range(rpw, 200)
   s0i = s0r.after(s0r.after(s, w_done, t_i, brk_i, r_d)[0].store(z32i))
   s1i = s1r.after(s1r.after(s, w_done, t_i, brk_i, r_d)[0].store(z32i))
@@ -838,7 +840,8 @@ def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, 
                     s1r[0].store(_sudot4(wr_r[r_d, jd + 4].load(), xq_r[jd + 4].load(), s1i.after(jd)[0].load()))).end(jd)
   delta = valid_g.where((s0r.after(d_upd)[0].load().float() * sc_v[r_d, 0].load() + s1r.after(d_upd)[0].load().float() * sc_v[r_d, 1].load()) * xd_v +
                         sc_v[r_d, 2].load() * xs0_v + sc_v[r_d, 3].load() * xs1_v, z)
-  upd = UOp.group(*(acc[r_d, k].store(acc.after(s, w_done, t_i, brk_i)[r_d, k].load() + t_i.eq(k).where(delta, z)) for k in range(bm))).end(r_d, t_i, s)
+  upd = UOp.group(*(acc[r_d, k].store(
+    acc.after(s, w_done, t_i, brk_i)[r_d, k].load() + t_i.eq(k).where(delta, z)) for k in range(bm))).end(r_d, t_i, s)
   acc_done = acc.after(upd)
   t_ep, r_ep = UOp.range(bm, 400), UOp.range(rpw, 401)
   v_sel = UOp.const(0.0, dtypes.float32)
@@ -1097,7 +1100,8 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
         rq, reg = _qraw(raw, q), b_reg_p[q].after(br_map[q][0])
         if q in (Q4_K, Q5_K):
           sub_q = gbg % 8
-          ds0_e, dm0_e, ds1_e, dm1_e = _q4k_pair_scales(_v4(_amd_load(rq[(gn * (in_features // 256) + gbg // 8) * (36 if q == Q4_K else 44)], 4)), sub_q // 2)
+          q4_base = (gn * (in_features // 256) + gbg // 8) * (36 if q == Q4_K else 44)
+          ds0_e, dm0_e, ds1_e, dm1_e = _q4k_pair_scales(_v4(_amd_load(rq[q4_base], 4)), sub_q // 2)
           m_r, j_r = UOp.range(2, rid + 1), UOp.range(4, rid + 2)
           sp = reg[bi, (4 if q == Q4_K else 8) + m_r].load()
           ds_e, ndm_e = m_r.eq(0).where(ds0_e, ds1_e), m_r.eq(0).where(-dm0_e, -dm1_e)
@@ -1277,7 +1281,7 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
       dtypes.int32, v, inline=False))
   pre_ld = _load_b_all(UOp.const(0, dtypes.weakint), (s0_r3,), 25, 24)
   kt = UOp.range(total_kt, 10)
-  br_prev = {q: (UOp.group(pre_ld, kt),) for q in fast_r3}
+  br_prev: dict[int, tuple[UOp, ...]] = {q: (UOp.group(pre_ld, kt),) for q in fast_r3}
   st_cur = _r3b(store_b_lds(UOp.const(0, dtypes.weakint), br_prev, kt, (pre_ld, kt), 44), bid=1)
   r_ld = UOp.range((kt + 1 < total_kt).cast(dtypes.weakint), 11)
   ld_nxt = _load_b_all((kt + 1).minimum(total_kt - 1), (st_cur, kt, r_ld), 30, 29).end(r_ld)
@@ -1345,8 +1349,6 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
   c64, c4b, c80 = UOp.const(0x64006400, dtypes.uint32), UOp.const(0x4b000000, dtypes.uint32), UOp.const(0x80808080, dtypes.uint32)
   slo, shi = UOp.const(0x05010500, dtypes.uint32), UOp.const(0x05030502, dtypes.uint32)
   n1152 = UOp.const(0xe480e480, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
-  n1024 = UOp.const(0xe400e400, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
-  n1056 = UOp.const(0xe420e420, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
   zf_128, zf_32, zf_0 = UOp.const(-8388736.0, dtypes.float32), UOp.const(-8388640.0, dtypes.float32), UOp.const(-8388608.0, dtypes.float32)
   z_f, z_u = UOp.const(0.0, dtypes.float32), UOp.const(0, dtypes.uint32)
   def _ld(p:UOp, n:int|None=None) -> UOp: return _amd_load(p, n) if n is not None else p.load()
@@ -1444,7 +1446,8 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
       small = e < 116
       c_lo = small.where(UOp.const(0x26242000, dtypes.uint32), UOp.const(0x36343000, dtypes.uint32))
       c_hi = small.where(UOp.const(0x2e2c2a28, dtypes.uint32), UOp.const(0x3e3c3a38, dtypes.uint32))
-      sc2, pv = _splat_f_h2(_e8m0_halved(e + small.where(UOp.const(7, dtypes.uint32), UOp.const(3, dtypes.uint32)))), _ld(rq[wb + 1 + lg * 8], 8).bitcast(dtypes.uint32)
+      sc2 = _splat_f_h2(_e8m0_halved(e + small.where(UOp.const(7, dtypes.uint32), UOp.const(3, dtypes.uint32))))
+      pv = _ld(rq[wb + 1 + lg * 8], 8).bitcast(dtypes.uint32)
       sts_m: list[UOp] = []
       for h_i in (0, 1):
         res_m: list[UOp] = []
@@ -1521,7 +1524,8 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
     sel_b = UOp.const(0x07060500, dtypes.uint32) + bi.cast(dtypes.uint32)
     return UOp.group(
       bd[m_r, h_r, bi].store(((_amd_byte_perm(c4b, u0, sel_b).bitcast(dtypes.float32) + zf_v) * sc_v + add_v).cast(dtypes.half)),
-      bd[m_r, h_r, bi + 4].store(((_amd_byte_perm(c4b, u1, sel_b).bitcast(dtypes.float32) + zf_v) * sc_v + add_v).cast(dtypes.half))).end(bi, h_r, m_r)
+      bd[m_r, h_r, bi + 4].store(
+        ((_amd_byte_perm(c4b, u1, sel_b).bitcast(dtypes.float32) + zf_v) * sc_v + add_v).cast(dtypes.half))).end(bi, h_r, m_r)
   b_r = b_buf.after(_qswitch(ggml_type, [(q, _deq_sp(q)) for q in qts]))
   mw_r, hw_r, ti_w = UOp.range(2, 17), UOp.range(2, 18), UOp.range(tm, 19)
   wm_done = acc[ti_w, tj_r].store(UOp.wmma(a_r[mw_r, ti_w, hw_r], b_r[mw_r, hw_r],
@@ -1549,7 +1553,6 @@ def _rdna4_sb_f16_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:UOp, 
   threads, k_groups, k8_cnt, k16_cnt = waves * 32, bk // 32, bk // 8, bk // 16
   k16_pw, b_total, total_kt = k16_cnt // wk, bn * k_groups, in_features // bk
   b_iters = (b_total + threads - 1) // threads
-  swz_m = (k8_cnt - 1).minimum(7) if isinstance(k8_cnt, UOp) else min(k8_cnt - 1, 7)
   n_blks, m_blks = (out_features + bn - 1) // bn, (tok + bm - 1) // bm
   x_u32 = None if x_is_f32 else x.flatten().bitcast(dtypes.uint32)
   gid = UOp.range(m_blks * n_blks, 0, AxisType.GLOBAL)
@@ -1687,7 +1690,8 @@ def _rdna4_sb_f16_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:UOp, 
       dh, dmh, sc0, sc1 = _half(dm & 0xffff), _half(dm >> 16), sc_w & 255, (sc_w >> 8) & 255
       ds0, ndm0, ds1, ndm1 = (sc0 & 15).float() * dh, -(sc0 >> 4).float() * dmh, (sc1 & 15).float() * dh, -(sc1 >> 4).float() * dmh
       sh, k_r, j_r = _sh((sub % 4) * 2), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
-      ds2, dm2, u = _splat_f_h2(k_r.eq(0).where(ds0, ds1)), _splat_f_h2(k_r.eq(0).where(ndm0, ndm1)), (reg[bi, k_r * 4 + j_r].load() >> sh) & 0x03030303
+      ds2, dm2 = _splat_f_h2(k_r.eq(0).where(ds0, ds1)), _splat_f_h2(k_r.eq(0).where(ndm0, ndm1))
+      u = (reg[bi, k_r * 4 + j_r].load() >> sh) & 0x03030303
       f0, f1 = ((_amd_byte_perm(c64, u, sl).reshape((1,)).bitcast(dtypes.half) + n1024) * ds2 + dm2 for sl in (slo, shi))
       return UOp.group(td[k_r, j_r, 0].store(f0), td[k_r, j_r, 1].store(f1)).end(j_r, k_r)
     tr = tmp_h2.after(_qswitch(ggml_type, [(q, fill_q(q)) for q in qts]))
@@ -2140,8 +2144,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
       vs = _v4(_amd_load(r_d[wb + 1 + h64 * 4], 4)) + [r_d[wb].load()]
     elif q == IQ4_XS:
       sub, base = gbg % 8, e_off + (gn * (in_features // 256) + gbg // 8) * 34
-      hdr = _amd_load(r_d[base], 2)
-      vs = _v4(_amd_load(r_d[base + 2 + sub * 4], 4)) + [hdr[0], hdr[1]]
+      hdr_ix = _amd_load(r_d[base], 2)
+      vs = _v4(_amd_load(r_d[base + 2 + sub * 4], 4)) + [hdr_ix[0], hdr_ix[1]]
     else:  # Q2_K
       sub, base = gbg % 8, e_off + gn * ow + (gbg // 8) * tw
       vs = (_v4(_amd_load(r_d[base + 8 + (sub // 4) * 16], 8).bitcast(dtypes.uint32)) +
@@ -2218,7 +2222,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
       dh, dmh, sc0, sc1 = _half(dm & 0xffff), _half(dm >> 16), sc_w & 255, (sc_w >> 8) & 255
       ds0, ndm0, ds1, ndm1 = (sc0 & 15).float() * dh, -(sc0 >> 4).float() * dmh, (sc1 & 15).float() * dh, -(sc1 >> 4).float() * dmh
       sh, k_r, j_r = _sh((sub % 4) * 2), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
-      ds2, dm2, u = _splat_f_h2(k_r.eq(0).where(ds0, ds1)), _splat_f_h2(k_r.eq(0).where(ndm0, ndm1)), (reg[bi, k_r * 4 + j_r].load() >> sh) & 0x03030303
+      ds2, dm2 = _splat_f_h2(k_r.eq(0).where(ds0, ds1)), _splat_f_h2(k_r.eq(0).where(ndm0, ndm1))
+      u = (reg[bi, k_r * 4 + j_r].load() >> sh) & 0x03030303
       f0, f1 = ((_amd_byte_perm(c64, u, sl).reshape((1,)).bitcast(dtypes.half) + n1024) * ds2 + dm2 for sl in (slo, shi))
       return UOp.group(td[k_r, j_r, 0].store(f0), td[k_r, j_r, 1].store(f1)).end(j_r, k_r)
     tr = tmp_h2.after(_qswitch(ggml_type, [(q, fill_q(q)) for q in qts]))
@@ -2927,7 +2932,8 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
       def mx_fn(em:UOp) -> tuple[UOp, tuple[UOp, UOp, UOp]]:
         new_r, mx_rat, upd = _upd_mx_ref(em)
         return new_r, (new_r, mx_rat, upd)
-      return _fp8_dequant_b128(q, get_u, grid if q in (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S) else g_lds_m, bg, gbg, gbg % 8, lane, base_l, put_r, put_r4, _reg_u32, scale_fn, mx_fn, rid)
+      return _fp8_dequant_b128(q, get_u, grid if q in (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S) else g_lds_m, bg, gbg, gbg % 8,
+                               lane, base_l, put_r, put_r4, _reg_u32, scale_fn, mx_fn, rid)
     f_done = _qswitch(ggml_type, [(q, fill_q(q)) for q in qts])
     tr, new_r_u, rat_v, upd = t_out.after(f_done), nr_r.after(f_done)[0].load(), rat_r.after(f_done)[0].load(), upd_r.after(f_done)[0].load()
     r_u = UOp.range((upd & bg.eq(0)).cast(dtypes.weakint), rid + 4)
@@ -3043,7 +3049,8 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
   acc_f = acc.after(b_end)
   # Publish final register ref_r -> sRef ONCE for epilogue (via _nat store + _lds_barrier)!
   r_sf = UOp.range(bg.eq(0).cast(dtypes.weakint), 185)
-  sRef_done = _lds_barrier(sink_r, _lds_st1(sRef.after(b_end, r_sf)[wave_k, bn_i], ref_r.after(b_end, r_sf)[0].load(), sink_r, b_end, r_sf).end(r_sf), bid=4)
+  sRef_done = _lds_barrier(
+    sink_r, _lds_st1(sRef.after(b_end, r_sf)[wave_k, bn_i], ref_r.after(b_end, r_sf)[0].load(), sink_r, b_end, r_sf).end(r_sf), bid=4)
   is_mx = UOp.const(ggml_type == MXFP4, dtypes.bool) if isinstance(ggml_type, int) else ggml_type.eq(MXFP4)
   sRef_u_f = sRef.after(sRef_done)
   has_wk = (wk > 1) if isinstance(wk, UOp) else UOp.const(wk > 1, dtypes.bool)

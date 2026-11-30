@@ -157,7 +157,8 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
     upd = acc[t_r].store(acc.after(s)[t_r].load() + ok.where(dot, UOp.const(0.0, dtypes.float32))).end(t_r, s)
     lds = UOp.alloc((w_rows, tokens, wk), dtypes.float32, addrspace=AddrSpace.LOCAL)
     t_s = UOp.range(tokens, 9)
-    lds_r = lds.after(lds[wr, t_s, wave_k.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[t_s].load(), full_wave=True, dpp=True)).end(t_s).barrier())
+    lds_r = lds.after(lds[wr, t_s, wave_k.valid(lane.eq(0))].store(
+      warp_reduce(acc.after(upd)[t_s].load(), full_wave=True, dpp=True)).end(t_s).barrier())
     t_o, kr = UOp.range(tokens, 10), UOp.range(wk, 12)
     return out[t_o, out_row.valid(wave_k.eq(0) & lane.eq(0))].store(lds_r[wr, t_o, kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
       t_o, lane, wave_k, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
@@ -187,7 +188,8 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   Gw, waves_n, toks_per_w = group // g_split, waves // g_split, WARP_SIZE // lanes_per_tok
   step_stride, u32_pl = waves_n * toks_per_w, (d_blks * 32) // lanes_per_tok
   dpl, scale_l2 = u32_pl * 2, D.cast(dtypes.float32).rsqrt() * LOG2E
-  live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen, PARTIALS.minimum(c_cap) if isinstance(PARTIALS, UOp) else PARTIALS)
+  part_cap = PARTIALS.minimum(c_cap) if isinstance(PARTIALS, UOp) else PARTIALS
+  live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen, part_cap)
   total_steps = (vlen + step_stride - 1) // step_stride
   block_bhkv = UOp.range(B * H_KV, 0, AxisType.GLOBAL)
   block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(live_chunks, 1, AxisType.GLOBAL)
@@ -662,7 +664,8 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
     qk_d1 = _lds_wmma_loop(n_qreg, 2, 111, S_reg, lambda r_i, tni: K_lds_u32[tni * 16 + lane_c, r_i * 2 + lane_g].load(), _qk_qm2)
     r_qk2, q_tmp = UOp.range(q_hi, 112), UOp.alloc((2, 4), dtypes.uint32, addrspace=AddrSpace.REG)
     st_qt = UOp.group(*(q_tmp.after(qk_d1, r_qk2)[qi].store(sQ_r[wave_tot, qi, r_qk2, lane].load()) for qi in range(2)))
-    st_f2 = UOp.group(*(f_buf_u32.after(qk_d1, r_qk2)[tni].store(K_lds_u32[tni * 16 + lane_c, (n_qreg + r_qk2) * 2 + lane_g].load()) for tni in range(2)))
+    st_f2 = UOp.group(*(f_buf_u32.after(qk_d1, r_qk2)[tni].store(
+      K_lds_u32[tni * 16 + lane_c, (n_qreg + r_qk2) * 2 + lane_g].load()) for tni in range(2)))
     sb_f2 = UOp.group(st_qt, st_f2, f_buf_u32[0, 0].store(_sb0(f_buf_u32.after(st_f2)[0, 0].load())))
     fr2, qtr, wt2 = f_buf_u32.after(sb_f2), q_tmp.after(sb_f2), sb_f2
     for tni in range(2):
@@ -730,8 +733,9 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
     ]
   acc_res = UOp.group(*g_sts).end(r_grow)
   if not ds2:
-    b_mid = tok.after(st_v, acc_res)[0].store(_nat("({{ (void)({0}); __asm__ volatile(\"s_wait_dscnt 0\" ::: \"memory\"); __builtin_amdgcn_s_barrier(); 0; }})",
-                                                   dtypes.int32, UOp.const(0, dtypes.int32), inline=False))
+    b_mid = tok.after(st_v, acc_res)[0].store(_nat(
+      "({{ (void)({0}); __asm__ volatile(\"s_wait_dscnt 0\" ::: \"memory\"); __builtin_amdgcn_s_barrier(); 0; }})",
+      dtypes.int32, UOp.const(0, dtypes.int32), inline=False))
 
   k0_next, p_k = (ti + 1) * block_n_sz, UOp.range(KP, 101)
   i_k = (tid + p_k * threads).minimum(KITEMS - 1)
@@ -957,7 +961,8 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
   def store_v_from_reg(tile_idx:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
     assert kv_buf is not None
     v_lds_u32, z32 = v_lds_raw.after(*dep).bitcast(dtypes.uint32).reshape(D, V_CH, 4), UOp.const(0, dtypes.uint32)
-    c_lo, c_hi, n_ctiles, vr_buf, ti = UOp.const(0x05040100, dtypes.uint32), UOp.const(0x07060302, dtypes.uint32), d_blks * 8, kv_buf.after(*dep), UOp.range(vp, rid)
+    c_lo, c_hi = UOp.const(0x05040100, dtypes.uint32), UOp.const(0x07060302, dtypes.uint32)
+    n_ctiles, vr_buf, ti = d_blks * 8, kv_buf.after(*dep), UOp.range(vp, rid)
     tbid = tid + ti * threads
     ok, tbid_s = tbid < v_items, tbid.minimum(v_items - 1)
     c0, pid = (tbid_s % n_ctiles) * 8, tbid_s // n_ctiles
@@ -1209,7 +1214,8 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   l_nxt = l_acc.after(t_r)[0].load() + _fast_log2(a_t.maximum(UOp.const(1e-30, dtypes.float32)))
   L_r = L_buf.after(UOp.group(l_acc[0].store(l_nxt), L_buf.after(sup_r, it_k)[t_r].store(l_nxt)).end(t_r))
   L_ref, L_last = L_r[7].load(), L_r[15].load()
-  gv_st = UOp.group(*(s_gvec.after(sup_r)[is_kda.where(idx, 0), is_kda.where(c_loc_k, 0).valid(is_kda & k_ok), is_kda.where(k_col, 0)].store(_fast_exp2(val))
+  gv_st = UOp.group(*(s_gvec.after(sup_r)[is_kda.where(idx, 0), is_kda.where(c_loc_k, 0).valid(is_kda & k_ok),
+                                          is_kda.where(k_col, 0)].store(_fast_exp2(val))
                       for idx, val in ((0, L_ref), (1, L_last - L_ref), (2, L_last))))
   ch8_k, slot4, w_en, rp = k_col // 8, (k_col % 8) // 2, k_ok & (k_col & 1).eq(0), UOp.range(8, 211)
   c20, cn20 = UOp.const(20.0, dtypes.float32), UOp.const(-20.0, dtypes.float32)
@@ -1307,7 +1313,9 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   v_tmp_r = v_tmp.after(v_tmp.after(b3, ch, r_vp)[e_vp].store(
     (tg_v < tokens).where(_amd_load(v_f[bh, tg_v.minimum(tokens - 1), v_col]), z0)).end(e_vp, r_vp))
   x_init, qs_init, j_s = buf_a.after(b3, ch).store(buf_a.const_like(0.0)), buf_b.after(b3, ch).store(buf_b.const_like(0.0)), UOp.range(kt_w, 25)
-  sb_h = f8_to_frag_fn(lambda e: s_cur[j_s, e].load() * is_kda.where(sgv_r[0, is_kda.where(ch, 0), is_kda.where((kw * kt_w + j_s) * 16 + row_of(e), 0)].load(), o1), (j_s,), 244)
+  sb_h = f8_to_frag_fn(
+    lambda e: s_cur[j_s, e].load() * is_kda.where(sgv_r[0, is_kda.where(ch, 0), is_kda.where((kw * kt_w + j_s) * 16 + row_of(e), 0)].load(), o1),
+    (j_s,), 244)
   xq_done = UOp.group(wmma_st(buf_a, skq_frag(0, ch, kw * kt_w + j_s), sb_h, buf_a.after(x_init, j_s)),
                       wmma_st(buf_b, skq_frag(1, ch, kw * kt_w + j_s), sb_h, buf_b.after(qs_init, j_s))).end(j_s)
   x_p, qs_p, s_xq_1d, n_peers = buf_a.after(xq_done), buf_b.after(xq_done), s_M.after(b3, ch), k_split - 1
@@ -1351,8 +1359,9 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   skt_u = (skt_8[ch, k_row_u, lane_g ^ k_col_r], skt_8[ch, k_row_u, k_col_r].cat(skt_8[ch, k_row_u, 1 ^ k_col_r]))
   e_su = UOp.range(8, 251)
   du_v = buf_a.after(wmma_st(buf_a, skt_u, dd_frag, buf_a.after(buf_a.after(b_dd, j_u).store(buf_a.const_like(0.0)))))
-  s_u_kda = s_reg[j_u, e_su].store(s_cur.after(b_dd, j_u)[j_u, e_su].load() * sgv_r[is_kda.where(2, 0), is_kda.where(ch, 0), is_kda.where(k_ubase + row_of(e_su), 0)].load() +
-                                   du_v[e_su].load() * sgv_r[is_kda.where(1, 0), is_kda.where(ch, 0), is_kda.where(k_ubase + row_of(e_su), 0)].load()).end(e_su, j_u)
+  s_u_kda = s_reg[j_u, e_su].store(
+    s_cur.after(b_dd, j_u)[j_u, e_su].load() * sgv_r[is_kda.where(2, 0), is_kda.where(ch, 0), is_kda.where(k_ubase + row_of(e_su), 0)].load() +
+    du_v[e_su].load() * sgv_r[is_kda.where(1, 0), is_kda.where(ch, 0), is_kda.where(k_ubase + row_of(e_su), 0)].load()).end(e_su, j_u)
   s_sc = s_reg[j_u, e_su].store(s_cur.after(b_dd, j_u)[j_u, e_su].load() * sg_r[ch, 15].load()).end(e_su)
   s_u_gdn = wmma_st(s_reg[j_u], skt_u, dd_frag, s_reg.after(s_sc)[j_u]).end(j_u)
   s_u_done = UOp(Ops.WHERE, src=(is_kda, s_u_kda, s_u_gdn))
@@ -1408,7 +1417,8 @@ def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:U
   if arch == "amd":
     return _gated_delta_scalar_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos, rdna4=use_dpp)
   is_r3 = arch.eq(11) if isinstance(arch, UOp) else (arch == "rdna3")
-  use_sc2 = (is_r3 & tokens.eq(1) & (k_blks >= 4)) | (rdna4 & tokens.eq(1) & k_blks.eq(2))
+  tok_eq1 = tokens.eq(1) if isinstance(tokens, UOp) else (tokens == 1)
+  use_sc2 = (is_r3 & tok_eq1 & (k_blks >= 4)) | (rdna4 & tok_eq1 & k_blks.eq(2))
   use_sc4w8 = rdna4 & (tokens >= 4) & (tokens <= 8) & (k_blks >= 4) & (alpha_k > 1) & (v_tiles % 8).eq(0)
   use_sc4w2 = rdna4 & (tokens >= 4) & (tokens <= 8) & (k_blks >= 4) & (v_tiles % 2).eq(0)
   w_cnt4: int|UOp = use_sc4w8.where(8, use_sc4w2.where(2, 1)) if isinstance(use_sc4w8, UOp) else (8 if use_sc4w8 else (2 if use_sc4w2 else 1))
@@ -1417,7 +1427,8 @@ def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:U
   k_sc2 = _gated_delta_scalar_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos,
                                      rdna4=use_dpp, r_blk=2, w_cnt=2)
   k_sc = UOp(Ops.WHERE, src=(use_sc2, k_sc2, k_sc4)) if isinstance(use_sc2, UOp) else (k_sc2 if use_sc2 else k_sc4)
-  can_wmma = ((tokens >= 16) | (rdna4 & (tokens >= 8) & (alpha_k > 1))) & (v_tiles % 8).eq(0) & (k_blks >= 2) & (k_blks % 2).eq(0) & (k_blks <= 8) & (alpha_k.eq(1) | alpha_k.eq(k_blks * 32))
+  can_wmma = (((tokens >= 16) | (rdna4 & (tokens >= 8) & (alpha_k > 1))) & (v_tiles % 8).eq(0) &
+              (k_blks >= 2) & (k_blks % 2).eq(0) & (k_blks <= 8) & (alpha_k.eq(1) | alpha_k.eq(k_blks * 32)))
   if isinstance(arch, UOp): can_wmma = (arch >= 11) & can_wmma
   k_wmma = _gated_delta_wmma_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos, rdna4=rdna4)
   return UOp(Ops.WHERE, src=(can_wmma, k_wmma, k_sc))
@@ -1439,7 +1450,8 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
     sum_u = sum_u + (idx4 < n_v4).where(v4[0] * v4[0] + v4[1] * v4[1] + v4[2] * v4[2] + v4[3] * v4[3], 0.0)
   upd = acc[0].store(acc.after(it_s)[0].load() + sum_u).end(it_s)
   lds = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL)
-  lds_r, wk = lds.after(lds[wave.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[0].load(), full_wave=True, dpp=True)).barrier()), UOp.range(waves, 6)
+  lds_r = lds.after(lds[wave.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[0].load(), full_wave=True, dpp=True)).barrier())
+  wk = UOp.range(waves, 6)
   rms = (lds_r[wk].load().reduce(wk, arg=(Ops.ADD, 0)) * (1.0 / features.cast(dtypes.float32)) + norm_eps).rsqrt()
   is_comb = lane < 16
   idx, which = is_comb.where(lane + 8, (lane - 16).minimum(7).maximum(0)), is_comb.where(2, (lane < 20).where(0, 1))
