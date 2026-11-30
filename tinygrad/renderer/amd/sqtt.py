@@ -33,6 +33,7 @@ def add_other_simd(cls:type[Enum], ranges:list[tuple[str, int, int, int]]) -> No
       cls._value2member_map_[value] = obj = object.__new__(cls)
       obj._value_ = value
       obj._name_ = f"OTHER_{category}_{value - start + base_cycle}"
+      cls._member_map_[obj._name_] = obj
 
 class InstOp(Enum):
   """SQTT instruction operation types for RDNA3 (gfx1100).
