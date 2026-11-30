@@ -92,7 +92,7 @@ def _b_qgemv() -> UOp:
   xq, xds = UOp.alloc((tok, inf // 32, 8), dtypes.uint32, slot=0), UOp.alloc((tok, inf // 32, 3), dtypes.float32, slot=1)
   k_q8 = _gguf._quant_q8_1_kernel(_p(0, (tok, inf // 32, 8), "u32"), _p(1, (tok, inf // 32, 3), "f32"), _p(2, (xrows, inf), "f32"), tok, inf)
   is_iq3x = qt.eq(_gguf.IQ3_XXS)
-  use_rpw2_s = eff_tok.eq(8) & (outf % 2).eq(0)
+  use_rpw2_s = gr.eq(0) & eff_tok.eq(8) & (outf % 2).eq(0)
   rpw_s = use_rpw2_s.where(2, 1)
   wk_s = use_rpw2_s.where(1, is_iq3x.where((inf >= 2048).where(2, 1), 1))
   wr_s = use_rpw2_s.where((outf % 8).eq(0).where(4, (outf % 4).eq(0).where(2, 1)),
@@ -110,7 +110,7 @@ def _b_qgemv() -> UOp:
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   k_align = qt.eq(_gguf.MXFP4).where(64, qt.eq(_gguf.Q8_0).where(128, 256))
-  cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | (tok > ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
+  cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
                    (outf >= 64) & (outf % 64).eq(0) & (inf >= 256) & (inf % k_align).eq(0) & ((outf * inf) >= 65536))
   cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= ne_safe * 4) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
   cond_moe_fp8 = arch.eq(12) & cond_moe_base & is_otf
@@ -138,13 +138,13 @@ def _b_qgemv() -> UOp:
     ti_m, te_m, to_m, tc_m, tt_m = _route_call(slot0)
     xt_m, xsc_m = UOp.alloc((xrows, kt_n * k_per_qx, 2, 2), dtypes.uint32, slot=slot0 + 5), UOp.alloc((xrows, kt_n), dtypes.float32, slot=slot0 + 6)
     k_qxm = _gguf._rdna4_quant_x_uniq_kernel(_p(0, (xrows, kt_n * k_per_qx, 2, 2), "u32"), _p(1, (xrows, kt_n), "f32"),
-                                             _p(2, (xrows, kt_n * bk_m), "f32"), bk=bk_m)
+                                             _p(2, (xrows, kt_n * bk_m), "f32"), _p(3, (2,), "i32"), bk=bk_m)
     k_fp8m = _gguf._rdna4_gemm_fp8_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, kt_n * k_per_qx, 2, 2), "u32"),
                                           _p(3, (xrows, kt_n), "f32"), _p(4, (gl,), "u32"), _p(5, (tok,), "i32"),
                                           _p(6, (mt_rt,), "i32"), _p(7, (mt_rt,), "i32"), _p(8, (mt_rt,), "i32"),
                                           _p(9, (2,), "i32"), out_features=outf, in_features=kt_n * bk_m, ggml_type=qt,
                                           x_share=xs, tm=tm_m, qtypes=qts_m, bk=bk_m)
-    cqm = k_qxm.call(xt_m, xsc_m, p_x)
+    cqm = k_qxm.call(xt_m, xsc_m, p_x, tt_m)
     return UOp.sink(k_fp8m.call(p_out, p_raw, xt_m.after(cqm), xsc_m.after(cqm), p_grid, ti_m, te_m, to_m, tc_m, tt_m))
   k_moe_fp8_pipe = UOp(Ops.WHERE, src=((inf % 128).eq(0),
                                        _moe_fp8_pipe(128, kt_m, tuple(sorted(_gguf.OTF_FP8_QUANTS)), 2),
@@ -177,7 +177,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
   if kg == 1:  # RDNA3: Direct-A + Single-Buffered-B + 1-Stage Reg Prefetch 2D FP16 WMMA + in-WG K-split (wk=2,4,8)
     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
-    c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & (inf % 256).eq(0) & (((tok // 64) * (outf // 32)) >= 96)
+    c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & (inf % 64).eq(0) & (((tok // 64) * (outf // 32)) >= 96)
     c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
     use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
@@ -190,7 +190,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     is_r3_fast = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
     bk = use_wk.where(use_w4.where(256, 128), c_lg.where(
       ((inf % 128).eq(0) & (tok >= 256) & is_r3_fast & qt.ne(_gguf.IQ1_S)).where(128, 64),
-      c_md.where(128, (inf % 64).eq(0).where(64, 32))))
+      c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
     wk = use_wk.where(use_w8.where(8, use_w4.where(4, 2)), 1)
     bm_r3 = wm * tm * 16
     return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
@@ -227,7 +227,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
                                                   ggml_type=qt, wm=use_m.where(4, 2), wn=wn_sm64, tm=tm_sm64, tn=use_m.where(2, 1), bk=64,
                                                   qtypes=(_gguf.MXFP4,))
   k_fp8_w = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8, out_features=outf, in_features=kc_d * 64,
-                                               ggml_type=qt, wm=8, tm=tok.eq(256).where(2, 4), tn=4, bk=64, qtypes=fp8_w_qts)
+                                               ggml_type=qt, wm=8, tm=4, tn=4, bk=64, qtypes=fp8_w_qts)
   use_w = (tok >= 1024) & ((tok % 512).eq(0) | (tok >= 2048)) & qt.ne(_gguf.IQ2_XS) & qt.ne(_gguf.IQ2_XXS)
   cqrm = k_qx_rm.call(xt_rm, xsc_rm, p_x)
   cra = k_ramax.call(xsc_d, p_x)
