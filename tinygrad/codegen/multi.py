@@ -92,7 +92,7 @@ def alu_multi(root:UOp):
   def can_handle(m:UOp) -> bool:
     # same sharding (peel the UNSHARD), or a whole unsharded value of the full tile shape (takes its per-shard
     # sub-view), or a broadcast scalar
-    if m.sharding: return m.sharding == target.sharding
+    if m.sharding: return m.sharding == target.sharding and m.ndim == target.ndim
     return m.shape == () or m.shape == target.shape
   if all(can_handle(m) for m in root.src):
     # every src either has the target sharding or is whole on every shard: run the alu per-shard
