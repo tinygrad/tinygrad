@@ -54,7 +54,6 @@ from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.codegen import to_program, to_program_config
-from tinygrad.renderer import Renderer
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar, VIZ
 from tinygrad.runtime.autogen import hsa
 from test.emulator.lifter import lower_body as shared_lower_body, instruction_block as shared_instruction_block, cfg_regions as shared_cfg_regions
@@ -493,7 +492,7 @@ class _Ctx:
     op_name = op.name
     src0_off, vdst_off = self.inst_field(type(inst).src0), self.inst_field(type(inst).vdst)
     src0_reg = (src0_off >= _c(256)).where(src0_off - _c(256), _c(0))  # VGPR index or 0
-    src1_off, src2_off = self.optional_field(inst, 'src1'), self.optional_field(inst, 'src2')
+    src1_off, src2_off, literal = self.optional_field(inst, 'src1'), self.optional_field(inst, 'src2'), self.optional_field(inst, 'literal')
     src1_reg = (src1_off >= _c(256)).where(src1_off - _c(256), src1_off) if src1_off is not None else _c(0)
     src2_reg = (src2_off >= _c(256)).where(src2_off - _c(256), src2_off) if src2_off is not None else _c(0)
     exec_val = self.rexec()
@@ -501,9 +500,9 @@ class _Ctx:
     srcs = {
       'SRC0': src0_reg, 'VDST': vdst_off, 'EXEC_LO': exec_lo, 'EXEC': exec_val.cast(dtypes.uint64),
       '_vgpr': self.vgpr, '_wave_size': self.wave_size, 'SRC1': src1_reg, 'SRC2': src2_reg,
-      'S0': self.rsrc_dyn(src0_off, _c(0, dtypes.int)) if 'WRITELANE' in op_name else src0_reg,
-      'S1': self.rsrc_dyn(src1_off, _c(0, dtypes.int)) if src1_off is not None else _c(0),
-      'S2': self.rsrc_dyn(src2_off, _c(0, dtypes.int)) if src2_off is not None else _c(0),
+      'S0': self.rsrc_dyn(src0_off, _c(0, dtypes.int), literal=literal) if 'WRITELANE' in op_name else src0_reg,
+      'S1': self.rsrc_dyn(src1_off, _c(0, dtypes.int), literal=literal) if src1_off is not None else _c(0),
+      'S2': self.rsrc_dyn(src2_off, _c(0, dtypes.int), literal=literal) if src2_off is not None else _c(0),
     }
     _, assigns = parse_pcode(pcode, srcs)
     stores = []
@@ -735,6 +734,8 @@ def _dpp16_ctrl(lane: UOp, dpp: int, row_mask: int, bank_mask: int, wave_size: i
     elif op == 'row_mirror': src_lane = row_base + (_c(15, dtypes.int) - lane_in_row)
     elif op == 'row_half_mirror': src_lane = row_base + ((lane_in_row & _c(8, dtypes.int)) | (_c(7, dtypes.int) - (lane_in_row & _c(7, dtypes.int))))
     elif op == 'row_bcast': src_lane = row_base
+    elif op in ('row_share', 'row_newbcast'): src_lane = row_base + _c(arg, dtypes.int)
+    elif op == 'row_xmask': src_lane = row_base + (lane_in_row ^ _c(arg, dtypes.int))
     elif op == 'wave_shl': src_lane, valid = lane_i + _c(arg, dtypes.int), lane_i < _c(wave_size - arg, dtypes.int)
     elif op == 'wave_rol': src_lane = (lane_i + _c(arg, dtypes.int)) % _c(wave_size, dtypes.int)
     elif op == 'wave_shr': src_lane, valid = lane_i - _c(arg, dtypes.int), lane_i >= _c(arg, dtypes.int)
@@ -743,10 +744,13 @@ def _dpp16_ctrl(lane: UOp, dpp: int, row_mask: int, bank_mask: int, wave_size: i
   return src_lane, enabled, valid
 
 def _load_dpp16_src0(ctx: _Ctx, inst, lane: UOp, fallback: UOp) -> UOp:
-  """Load a DPP16-swizzled src0 value from vsrc0."""
+  """Load a DPP16-swizzled src0 value from vsrc0 (snapshotting vsrc0 first so vdst==vsrc0 never aliases)."""
+  vsrc0_reg = ctx.inst_field(type(inst).vsrc0)
+  snap, sl = UOp.alloc((ctx.wave_size,), dtypes.uint32, 0, AddrSpace.REG), ctx.range()
+  snap = snap.after(snap.index(sl).store(ctx.rvgpr_dyn(vsrc0_reg, sl)).end(sl))
   src_lane, enabled, valid = _dpp16_ctrl(lane, _iattr(inst, 'dpp'), _iattr(inst, 'row_mask', 0xf), _iattr(inst, 'bank_mask', 0xf), ctx.wave_size)
   safe_src_lane = (enabled & valid).where(src_lane, _c(0, dtypes.int))
-  swizzled = ctx.rvgpr_dyn(ctx.inst_field(type(inst).vsrc0), safe_src_lane)
+  swizzled = snap.index(safe_src_lane).load()
   invalid = _c(0, fallback.dtype) if _iattr(inst, 'bc') else fallback
   return enabled.where(valid.where(swizzled, invalid), fallback)
 
@@ -1188,8 +1192,8 @@ def _compile_mfma(inst: irc.VOP3P|irc.VOP3PX2, ctx: _Ctx) -> UOp:
   c_mn, c_grp = mn_idx(compute_lane), grp_idx(compute_lane)
   b_off = _c(n_a_elems, dtypes.int)
   def out_ab(out_reg: int) -> tuple[UOp, UOp]:  # A/B tmp base indices for one output element of this lane
-    if M == 32:  # 16 outputs per lane: rows (lane//32)*16 + blocks of 4 within the wave
-      m_base = c_grp * _c(16, dtypes.int) + _c(out_reg, dtypes.int)
+    if M == 32:  # 16 outputs per lane: row (out_reg//4)*8 + (lane//32)*4 + out_reg%4
+      m_base = c_grp * _c(4, dtypes.int) + _c(out_reg//4*8 + out_reg%4, dtypes.int)
       return m_base * _c(K, dtypes.int), b_off + c_mn * _c(K, dtypes.int)
     if M == 4:  # each group of 4 lanes computes an independent 4x4 block
       a_base = c_grp * _c(M * K, dtypes.int) + _c(out_reg * K, dtypes.int)
@@ -1421,6 +1425,38 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
                     |irc.DS|irc.FLAT|irc.GLOBAL|irc.SCRATCH, ctx: _Ctx) -> UOp:
   """Unified memory operation compiler for DS, FLAT, GLOBAL, SCRATCH."""
   exec_mask, op_name = ctx.rexec(), _op_name(inst)
+  if op_name in ('GLOBAL_LOAD_TR_B128', 'GLOBAL_LOAD_TR_B64'):
+    # RDNA4 transpose loads ignore EXEC (whole-wave mode): all lanes participate in reading and writing.
+    addr_reg, vdst_reg = ctx.inst_field(type(inst).vaddr), ctx.inst_field(type(inst).vdst)  # type: ignore[union-attr]
+    saddr_reg = ctx.optional_field(inst, 'saddr')
+    offset64 = ctx.inst_field_signed(type(inst).ioffset).cast(dtypes.uint64)  # type: ignore[union-attr]
+    use_saddr = (saddr_reg < _c(124)) if saddr_reg is not None else UOp.const(False)
+    saddr_base = _u64(ctx.rsgpr_dyn(saddr_reg), ctx.rsgpr_dyn(saddr_reg + _c(1))) if saddr_reg is not None else _c(0, dtypes.uint64)
+    mem_u8, full_exec = ctx.vmem.bitcast(dtypes.uint8), _c((1 << ctx.wave_size) - 1, exec_mask.dtype)
+    def lane_addr(l: UOp) -> UOp:
+      vaddr_base = _u64(ctx.rvgpr_dyn(addr_reg, l), ctx.rvgpr_dyn(addr_reg + _c(1), l))
+      return use_saddr.where(saddr_base + ctx.rvgpr_dyn(addr_reg, l).cast(dtypes.uint64), vaddr_base) + offset64
+    def ld_u8(a: UOp) -> UOp: return mem_u8.index(a).load().cast(dtypes.uint32)
+    def ld_u16(a: UOp) -> UOp: return ld_u8(a) | (ld_u8(a + _c(1, dtypes.uint64)) << _c(8))
+    addrs = [lane_addr(_c(i)) for i in range(ctx.wave_size)]
+    vals: list[list[UOp]] = []
+    if op_name == 'GLOBAL_LOAD_TR_B128':
+      # 8-lane groups, 16-bit elements: lane (grp + col) receives u16 elements from lanes grp..grp+7 at byte offset col*2.
+      for i in range(ctx.wave_size):
+        grp, off = i & ~7, _c((i & 7) * 2, dtypes.uint64)
+        vals.append([ld_u16(addrs[grp + 2*d] + off) | (ld_u16(addrs[grp + 2*d + 1] + off) << _c(16)) for d in range(4)])
+    else:
+      # 16-lane groups, 8-bit elements: lane (grp + half*8 + col) receives bytes from lanes grp+half*4..+3 (d0) and grp+8+half*4..+3 (d1).
+      for i in range(ctx.wave_size):
+        grp, half, off = i & ~15, (i >> 3) & 1, _c(i & 7, dtypes.uint64)
+        d0 = d1 = _c(0)
+        for k in range(4):
+          d0 = d0 | (ld_u8(addrs[grp + half * 4 + k] + off) << _c(k * 8))
+          d1 = d1 | (ld_u8(addrs[grp + 8 + half * 4 + k] + off) << _c(k * 8))
+        vals.append([d0, d1])
+    reads = UOp(Ops.STACK, src=tuple(v for lv in vals for v in lv))
+    return UOp.sink(*(ctx.wvgpr_dyn(vdst_reg + _c(d), _c(i), vals[i][d], full_exec, after=reads)
+                      for i in range(ctx.wave_size) for d in range(len(vals[i]))))
   pcode = get_pcode(inst.op)
   # CDNA and RDNA4 FLAT/SCRATCH pcode compute addresses from raw components, but make_addr already handles this.
   # Strip the addr computation line and use pre-computed ADDR directly (rename 'addr' -> 'ADDR' in remaining pcode).
@@ -1722,10 +1758,10 @@ def emu_consts(sgpr:UOp, wave_size:int):
   init_floats = UOp.group(*[sgpr.index(i).store(_c(v)) for i,v in F32_INLINE.items()])
   return UOp.sink(init_ints, init_floats, *([sgpr.index(124).store(_c(0))] if wave_size == 32 else []))
 
-instruction_cache:dict[tuple, list[tuple[int, int, tuple[UOp, UOp|None]]]] = {}
+instruction_cache:dict[tuple[str, type[Inst]], list[tuple[int, int, tuple[UOp, UOp|None]]]] = {}
 
-def instruction_call(inst:Inst, arch:str, renderer:Renderer) -> tuple[UOp, UOp|None]:
-  entries = instruction_cache.setdefault((arch, type(inst), inst.size(), type(renderer), renderer.target, *(x.value for x in to_program_config)), [])
+def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
+  entries = instruction_cache.setdefault((arch, type(inst)), [])
   inst_bytes = inst.to_bytes()
   bits = int.from_bytes(inst_bytes, "little")
   for base, mask, ret in entries:
@@ -1737,10 +1773,10 @@ def instruction_call(inst:Inst, arch:str, renderer:Renderer) -> tuple[UOp, UOp|N
     name = f"{_op_name(inst).lower()}_{base.to_bytes(len(inst_bytes), 'little').hex()}"
     call = shared_lower_body(sink, name)
     ret = call, ctx.branch_cond
-    entries.append(ctx.canonical_mask(inst_bytes)+(ret,))
+    entries.append((base, mask, ret))
   call, cond = ret
   words = {_Ctx.inst_word(i):_c((bits >> (32*i)) & 0xffffffff) for i in range(inst.size()//4)}
-  if call is not None: call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
+  call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
   return call, cond.substitute(words) if cond is not None else None
 
 RENDER = ContextVar("RENDER", 0) # render lifted ast back to assembly
@@ -1764,7 +1800,7 @@ pm_remove_native = PatternMatcher([
 PC_INSTS = ("S_GETPC", "S_SETPC")
 
 @rewrite_group(replay="emu_process_replay")
-def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -> UOp:
+def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   insts = amd_decode(code, arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
@@ -1802,6 +1838,19 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
   route = UOp.param(6, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
   taken, fallthrough = [UOp.param(i, dtypes.int, name=name, addrspace=AddrSpace.ALU) for i,name in enumerate(("taken", "fallthrough"), 7)]
   buffers[route] = (routes, 1)
+  # construct basic blocks
+  block_calls:dict[int, UOp] = {}
+  for block_pc, offs in cfg["blocks"].items():
+    cond, instructions = UOp.const(True), []
+    for off in offs:
+      call, branch_cond = instruction_call(insts[off], arch)
+      if branch_cond is not None: cond = branch_cond
+      instructions.append(call)
+    if routed:
+      target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
+      instructions.append(shared_lower_body(route[0].store(target).sink(), "emu_branch"))
+    body, bufs = shared_instruction_block(instructions)
+    block_calls[block_pc] = body.call(*bufs)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)
@@ -1827,21 +1876,13 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
-    cond = UOp.const(True)
-    instructions = []
-    for off in cfg["blocks"][block_pc]:
-      call, branch_cond = instruction_call(insts[off], arch, renderer)
-      if branch_cond is not None: cond = branch_cond
-      if call is not None: instructions.append(call)
-    values = {ctx.scratch_stride:_c(scratch_size)}
+    call = block_calls[block_pc]
+    bufs = call.src_without_body
+    values = {_Ctx.scratch_stride:_c(scratch_size)}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-      instructions.append(shared_lower_body(route[0].store(target).sink(), "emu_branch"))
-    if not instructions: return end
-    body, bufs = shared_instruction_block(instructions)
     args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
@@ -1852,7 +1893,7 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
                                                             1, dtype=dtypes.int),)
     call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
                  if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
-    block = UOp.group(body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves"))
+    block = UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves"))
     return block.call(*args)
   ret = shared_emit_cfg(regions, routes, active, _c(n_waves, dtypes.int), axes, emit_block, initialized, (wg,))
   ret = ret.end(wg).sink(ctx.vmem, arg=KernelInfo(name=name, optimized=True))
@@ -1880,11 +1921,11 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
     renderer = Device['CPU'].renderer
     if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
-      dispatch_cache[key] = to_program(lift(code, arch, renderer, dispatch, f"emu {name}"), renderer)
+      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
       relift_lib = code
       for relift_count in range(1, RELIFT.value+1):
         try:
-          ret = to_program(lift(relift_lib, arch, Device["AMD"].renderer, dispatch, f"relift_{relift_count} {name}"), Device["AMD"].renderer)
+          ret = to_program(lift(relift_lib, arch, dispatch, f"relift_{relift_count} {name}"), Device["AMD"].renderer)
         except Exception:
           print("relift err", traceback.format_exc())
           break
