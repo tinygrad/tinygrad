@@ -13,7 +13,7 @@ from tinygrad.helpers import colored, ansilen, printable, Target, is_image_shape
 if TYPE_CHECKING:
   from tinygrad.device import Buffer, BufferSpec, MultiBuffer
   from tinygrad.renderer import Estimates
-  from tinygrad.runtime.support.hcq2 import HCQInfo
+  from tinygrad.codegen.hcq2 import HCQInfo
 
 class AxisType(Enum):
   def __repr__(self): return str(self)

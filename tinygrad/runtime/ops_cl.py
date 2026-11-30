@@ -8,8 +8,7 @@ from tinygrad.device import BufferStorage, BufferSpec, HostAllocator, Compiled, 
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.engine.realize import get_call_kernel_args
-from tinygrad.runtime.support.hcq2 import HWQueue, ccall, encode_cmdbuf, make_program
+from tinygrad.codegen.hcq2 import HWQueue, ccall, encode_cmdbuf, make_program, get_call_kernel_args
 
 CC_CB = c.CFUNCTYPE[None, [c.POINTER[ctypes.c_char], c.POINTER[None], cl.size_t, c.POINTER[None]]]
 BP_CB = c.CFUNCTYPE[None, [cl.cl_program, c.POINTER[None]]]
