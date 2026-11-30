@@ -897,7 +897,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   assert isinstance(value_dim, UOp)
   is_kda = alpha_k > 1
   D, BH, k_tiles, v_tiles = k_blks * 32, batch * heads, k_blks * 2, value_dim // 4
-  use_nv4_r3 = (BH >= 32) & (BH <= 64) & (tokens >= 64) & (tokens <= 256) & k_blks.eq(4) & (v_tiles <= 32) & (v_tiles % 16).eq(0) & alpha_k.eq(1)
+  use_nv4_r3 = (BH >= 32) & (BH <= 48) & (tokens >= 64) & (tokens <= 256) & k_blks.eq(4) & (v_tiles <= 32) & (v_tiles % 16).eq(0) & alpha_k.eq(1)
   use_nv4_r4 = k_blks.eq(4) & (v_tiles % 16).eq(0) & (
     (is_kda.logical_not() & (((BH >= 64) & (tokens <= 64)) | ((v_tiles >= 64) & (tokens <= 128)))) |
     (is_kda & (tokens >= 16) & (tokens <= 256)))

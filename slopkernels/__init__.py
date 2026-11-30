@@ -102,7 +102,8 @@ def _b_qgemv() -> UOp:
                                   w_rows=wr_s, waves_k=wk_s, group_rows=gr, rpw=rpw_s)
   cq8 = k_q8.call(xq, xds, p_x)
   k_sdot4_pipe = UOp.sink(k_sd.call(p_out, p_raw, xq.after(cq8), xds.after(cq8), p_grid))
-  cond_sdot4 = (arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) & (eff_tok <= 24) & (xrows >= tok) & xs.eq(1)
+  cond_sdot4 = ((arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) &
+                (eff_tok <= gr.eq(0).where(24, 15)) & (xrows >= tok) & xs.eq(1))
   # Routed MoE prefill pipelines: shared amd_moe_route + RDNA4 FP8 WMMA / RDNA3 SDOT4 MoE / RDNA3 FP16 WMMA
   ne_safe = ne.maximum(1)
   kt_m, kt_m64 = (inf // 128).maximum(1), (inf // 64).maximum(1)

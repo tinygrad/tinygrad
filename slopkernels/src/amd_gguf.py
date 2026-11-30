@@ -22,7 +22,7 @@ OTF_FP8_QUANTS = {Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3
 _RPW2_QUANTS = {IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ3_S}
 _LDS_GRID_QUANTS = {IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS}
 _WMMA_TBL_QUANTS = {IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS, IQ3_S}
-_R3_FAST_B_QUANTS = {Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ1_S}
+_R3_FAST_B_QUANTS = {Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ1_S}
 IQ4NL_LUT = (0xbfad9881, 0xf6eaddcf, 0x26190d01, 0x71594535)
 IQ4NL_U8_LUT = tuple(x ^ 0x80808080 for x in IQ4NL_LUT)
 _IQ4NL_VALS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
@@ -112,7 +112,7 @@ def _sign_h2(s2:UOp) -> UOp: return ((s2 & 1) << 15) | ((s2 & 2) << 30)
 def _iq_signed_word(w:UOp, s:UOp) -> UOp:
   ones = ((s.cast(dtypes.uint32) & 15) * 0x00204081) & 0x01010101
   return (w ^ (ones * 255)) + ones
-def _q5_scales(raw:UOp, base:UOp, sub:UOp, stream:bool=True) -> tuple[UOp, UOp, UOp, UOp]:
+def _q5_scales(raw:UOp, base:UOp, sub:UOp, stream:bool|UOp=True) -> tuple[UOp, UOp, UOp, UOp]:
   w0, w1, w2, w3 = _v4(_amd_load(raw[base], 4, stream=stream))
   lo, sh = sub < 4, _sh((sub & 3) * 8)
   b0, b4, b8 = (w1 >> sh) & 255, (w2 >> sh) & 255, (w3 >> sh) & 255
@@ -228,7 +228,7 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
     b = UOp.const(-1152.0, dtypes.float32) * sc
     return put_sc(UOp.group(*(wr.after(*deps)[j].store(ws[j] ^ c8080) for j in range(8))), sc, sc, b, b)
   if qt in (Q4_K, Q5_K):
-    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=True)
+    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=stream_w)
     ds, dm = d * sc, dmin * mn
     b = -(dm + UOp.const(1024.0, dtypes.float32) * ds)
     if qt == Q4_K:
@@ -586,7 +586,7 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
   if qt in (Q4_K, Q5_K):
     qr = st_v(ld(raw[base + (4 if qt == Q4_K else 12) + (sub // 2) * 8], 8))
     hr = st_v(ld(raw[base + 4], 8)) if qt == Q5_K else None
-    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=True)
+    sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=stream_w)
     ds, dm = d * sc, dmin * mn
     w_st = fill8(lambda j: ((qr[j].load() >> sh) & 0x0f0f0f0f) |
                  ((((hr[j].load() >> sub.cast(dtypes.uint32)) & 0x01010101) << 4) if hr is not None else 0))
@@ -977,7 +977,7 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
   lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
   tid, col, lg, wave_k, wave_mn = wave * 32 + lane, lane % 16, lane // 16, wave % wk, wave // wk
   wave_m, wave_n = wave_mn // wn, wave_mn % wn
-  grid = _load_grid_lds(grids[0], ggml_type, tid, threads, expand_iq3x=False) if grids else None
+  grid = _load_grid_lds(grids[0], ggml_type, tid, threads) if grids else None
   b_elems = bn * k8_cnt * 8
   has_wk = wk > 1 if isinstance(wk, UOp) else UOp.const(wk > 1, dtypes.bool)
   red_f32_elems = has_wk.where(wm * wn * wk * tm * tn * 256, 0)
