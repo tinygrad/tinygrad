@@ -1879,6 +1879,17 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   route = UOp.param(6, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
   taken, fallthrough = [UOp.param(i, dtypes.int, name=name, addrspace=AddrSpace.ALU) for i,name in enumerate(("taken", "fallthrough"), 7)]
   buffers[route] = (routes, 1)
+  block_calls:dict[int, list[UOp]] = {}
+  for block_pc, offs in cfg["blocks"].items():
+    cond, instructions = UOp.const(True), []
+    for off in offs:
+      call, branch_cond = instruction_call(insts[off], arch)
+      if branch_cond is not None: cond = branch_cond
+      instructions.append(call)
+    if routed:
+      target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
+      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+    block_calls[block_pc] = instructions
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)
@@ -1904,19 +1915,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
-    cond = UOp.const(True)
-    instructions = []
-    for off in cfg["blocks"][block_pc]:
-      call, branch_cond = instruction_call(insts[off], arch)
-      if branch_cond is not None: cond = branch_cond
-      instructions.append(call)
+    instructions = block_calls[block_pc]
     values = {ctx.scratch_stride:_c(scratch_size)}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
     body, bufs = instruction_block(instructions)
     args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
