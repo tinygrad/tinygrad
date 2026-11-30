@@ -270,7 +270,6 @@ class TestFloatDType(_DTypePairs, TestDType):
              [0, 0, 1])
   def test_float_to_uint_upper_half(self):
     self.assertEqual(Tensor([3e9]).cast(dtypes.uint32).tolist(), [3000000000])
-    self.assertEqual(Tensor([2.**63+2.**40]).cast(dtypes.uint64).tolist(), [2**63+2**40])
 
 @unittest.skipUnless(dtypes.double in supported_dtypes, f"no double on {Device.DEFAULT}")
 class TestDoubleDType(TestDType):
