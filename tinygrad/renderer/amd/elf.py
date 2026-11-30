@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen.amd.rdna3.ins import s_code_end # same encoding as
 from tinygrad.runtime.autogen.amd.cdna.ins import s_nop as s_nop_cdna
 
 _arch_map = {"gfx9": "cdna", "gfx10": "rdna3", "gfx11": "rdna3", "gfx12": "rdna4"}
-def assemble_linear(prg:UOp, lin:UOp, arch:str) -> bytes:
+def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()) -> bytes:
   insts = [u.body.arg.code for u in lin.src]
 
   # ** scan for max vgpr/sgpr/accvgpr
@@ -37,7 +37,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str) -> bytes:
   # ** scan sink for metadata
   sink = prg.src[0]
   param_sizes = {p.arg.slot:p.dtype.itemsize if p.addrspace is AddrSpace.ALU else 8 for p in prg.arg.params}
-  lds_size, scratch_size, gids = 0, 0, set()
+  lds_size, scratch_size, gids = 0, 0, set(workgroup_ids)
   arch = next(v for k, v in _arch_map.items() if arch.startswith(k))
   is_cdna, is_rdna4 = arch == "cdna", arch == "rdna4"
   wave32 = not is_cdna

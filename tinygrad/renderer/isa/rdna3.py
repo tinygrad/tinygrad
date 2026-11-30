@@ -6,7 +6,6 @@ from tinygrad.helpers import Target
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
-from tinygrad.renderer.cstyle import HIPRenderer
 import tinygrad.renderer.amd.dsl as dsl
 import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
 from tinygrad.renderer.isa import IselContext, ISARenderer, vreg, regs, vdef, rdef, register_choices, physical_reg
@@ -34,15 +33,16 @@ CMP_INS = {op: {enc: {dt: getattr(RDNA3Ops, f"v_cmp_{fop if dt in dtypes.floats 
 SGPR = tuple(UOp.placeholder((1,), dtypes.uint32, i, AddrSpace.REG, name=f"s{i}") for i in range(32))
 VGPR = tuple(UOp.placeholder((1,), dtypes.uint32, 256+i, AddrSpace.REG, name=f"v{i}") for i in range(32))
 KERNARG_PTR, WGIDS  = SGPR[:2], SGPR[2:5]
-VGPR_BLOCKS = {n:tuple(zip(*[VGPR[i:] for i in range(n)])) for n in range(2, 8, 2)}
 
-# basically just MLIR, should these be part of main UOp IR?
+def basereg(x:UOp): return rdef(x).arg.slot-256
+def vgpr_block(width:int) -> tuple[UOp, ...]: return tuple(UOp(Ops.STACK, src=VGPR[i:i+width]) for i in range(1, len(VGPR)-width+1))
+
 class PseudoOps(Enum):
-  PACK_REGS = auto()
+  PACK_REGS = auto(); EXTRACT_REG = auto()
 
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   if physical_reg(x) is not None: return (x,)
-  return vreg(x.arg.slot, x.dtype, VGPR, name="buffer")
+  return vreg(x.arg.slot, x.dtype, VGPR[1:], name="buffer")
 
 def const(v, dtype=dtypes.uint32): return UOp.cconst(v, dtype)
 def is_const(x:UOp) -> bool: return x.op is Ops.CONST or x.op in (Ops.CAST, Ops.BITCAST) and is_const(x.src[0])
@@ -69,30 +69,31 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   if (dst:=vdef(x)) is not None:
     if physical_reg(dst) is None: return None
     defs = tuple(p for choices in register_choices(x).values() for p in ctx.vreg(x.dtype, choices))
-  elif x.max_numel() * x.dtype.itemsize > 4: # STACK, WMMA, 64bit alu
-    nregs = (x.max_numel() * x.dtype.itemsize) // 4
-    defs = ctx.vreg(x.dtype, VGPR_BLOCKS[nregs])
   else: defs = ctx.vreg(x.dtype, SGPR[12:] if x.body.arg.code.func is RDNA3Ops.SMEM else VGPR[1:])
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
 def byte_offset(idx:UOp, size:int=4) -> UOp:
   return const(const_val(idx)*size, dtypes.int32) if is_const(idx) else idx << const(size.bit_length()-1, dtypes.int32)
 
-def load(x:UOp, idx:UOp) -> UOp:
+def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   if idx.addrspace is AddrSpace.REG:
     buf = idx.src[0] if idx.op is Ops.INDEX else idx
     assert x.max_numel() == 1
     return UOp.ins(copy_op(x.dtype), (buf,), x.dtype)
   else:
-    return UOp.ins(RDNA3Ops.global_load_b32, (byte_offset(idx.src[1]), idx.src[0]), x.dtype)
+    width = x.max_numel()
+    if width > 1 and x.dtype.itemsize != 4: raise NotImplementedError(f"wide load of {x.dtype}")
+    op = getattr(RDNA3Ops, f"global_load_b{width*32}")
+    dst = ctx.vreg(x.dtype, vgpr_block(width), x.shape) if width > 1 else ()
+    return UOp.ins(op, (byte_offset(idx.src[1]), idx.src[0]), x.dtype, *dst)
 
 def store(x:UOp, idx:UOp, val:UOp) -> UOp:
   if idx.addrspace is AddrSpace.REG:
     buf = idx.src[0] if idx.op is Ops.INDEX else idx
     assert val.max_numel() == 1
-    return UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf,)), buf.dtype, *regbuf_reg(buf.without_after)))
+    return UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, *regbuf_reg(buf.without_after)))
   else:
-    op = getattr(RDNA3Ops, f"global_store_b{8 * val.dtype.itemsize}")
+    op = getattr(RDNA3Ops, f"global_store_b{8 * val.dtype.itemsize * val.max_numel()}")
     return UOp.ins(op, (byte_offset(idx.src[1], val.dtype.itemsize), idx.src[0], val), dtypes.void)
 
 # ---- lowering passes ----
@@ -156,6 +157,8 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.BARRIER), lambda: UOp.ins(RDNA3Ops.s_barrier, (), dtypes.void)),
   (UPat((Ops.PARAM, Ops.SPECIAL), name="x"), abi),
   (UPat(Ops.CALL, name="x"), alloc_vregs),
+  (UPat(Ops.STACK, dtypes.int32s+(dtypes.float32,), name="x"), lambda ctx,x:
+    UOp.ins(PseudoOps.PACK_REGS, x.src, x.dtype, *ctx.vreg(x.dtype, vgpr_block(len(x.src)), x.shape)) if len(x.shape) == 1 else None),
 ])
 
 def lower_range(x:UOp) -> tuple[UOp, list[UOp]]:
@@ -182,7 +185,6 @@ vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3
 def constants_to_move(src:list[UOp], reg_only:tuple[int, ...]):
   literal = None
   for i,s in enumerate(src):
-    if s.op is Ops.STACK and all(is_const(c) for c in s.src): yield i,s
     if not is_const(s): continue
     if i in reg_only: yield i,s
     elif dsl._needs_literal(val:=imm(s)):
@@ -192,14 +194,11 @@ def constants_to_move(src:list[UOp], reg_only:tuple[int, ...]):
 
 def realize_operands(x:UOp):
   op, src = x.body.arg.code, list(x.src_without_body)
+  if isinstance(op, PseudoOps): return None
   if (reg_only:=vgpr_operands.get(op.func)) is None: return None
   if op.func is RDNA3Ops.VOP2 and op in commutative and is_const(src[1]) and not is_const(src[0]): src.reverse()
   moves = []
   for i,s in constants_to_move(src, reg_only):
-    # realize constant stack as pack op so regalloc is simple, individual copy ops expanded after
-    if s.op is Ops.STACK:
-      nregs = s.max_numel() * s.dtype
-      return UOp.ins(PseudoOps.PACK_REGS, (s,), s.dtype, *ctx.vreg(x.dtype, VGPR_BLOCKS[nregs]))
     if s.dtype.itemsize > 4: raise NotImplementedError(f"cannot materialize {s.dtype} in a single VGPR")
     value = s if s.dtype.itemsize == 4 else const(bitcast(const_val(s), s.dtype, uint_by_size[s.dtype.itemsize]))
     src[i] = UOp.ins(RDNA3Ops.v_mov_b32_e32, (value,), s.dtype, *vreg(i, s.dtype, VGPR[1:], name=x.key.hex()))
@@ -207,28 +206,42 @@ def realize_operands(x:UOp):
   return (ret:=x.replace(src=(x.body, *src))), [*moves, ret]
 
 pre_regalloc_matcher = PatternMatcher([
+  (UPat(Ops.INDEX, src=(UPat(Ops.CALL, name="vec"), UPat.var("i")), name="x"), lambda x,vec,i:
+    ((mov:=UOp.ins(PseudoOps.EXTRACT_REG, (vec,i), x.dtype, *vreg(0, x.dtype, VGPR[1:], name=x.key.hex()))), [mov])
+    if vec.max_numel() > 0 and is_const(i) else None),
   (UPat(Ops.CALL, name="x"), realize_operands),
   (UPat(Ops.RANGE, name="x"), lower_range),
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
 ])
 
 post_regalloc_matcher = PatternMatcher([
-  (UPat.native(PseudoOps.PACK_REGS, name="x"), lambda x: (x, [])),
-  (UPat(Ops.SINK, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.s_endpgm, (), dtypes.void)])),
+  # ***** packed register pseudo ops ******
+  (UPat(Ops.CALL, src=(UPat(), UPat.var("base"), UPat.var("idx")), name="x"), lambda x,base,idx:
+    None if x.body.arg.code != PseudoOps.EXTRACT_REG else
+    (x, [UOp.ins(copy_op(x.dtype), (VGPR[basereg(base)+const_val(idx)],), x.dtype, *regs(x))])),
+  (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
+    (x, [UOp.ins(copy_op(x.dtype), (s,), x.dtype, VGPR[basereg(x)+i]) for i,s in enumerate(x.src_without_body)])),
+  # ***** control flow *****
   (UPat(Ops.RANGE, name="x"), lambda x: (x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void),
                                                   UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)])),
   (UPat(Ops.END, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[1].src[0], x.src[2]), dtypes.void),
                                                 UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void), x])),
+  # ***** other *****
+  (UPat(Ops.SINK, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.s_endpgm, (), dtypes.void)])),
   (UPat((Ops.CONST, Ops.CAST, Ops.BITCAST, Ops.AFTER, Ops.BUFFER, Ops.PARAM, Ops.SPECIAL, Ops.STACK), name="x"), lambda x: (x, [])),
 ])
 
 def encode(x:UOp):
   def encfield(x:UOp):
+    x = x.without_after
     if is_const(x): return imm(x)
     r = rdef(x)
     assert r is not None, x
     off = r.arg.slot
-    return dsl.v[off-256] if off >= 256 else dsl.s[off:off+1] if x.dtype.itemsize == 8 else dsl.s[off]
+    if off >= 256:
+      base = off-256
+      return dsl.v[base:base+x.max_numel()-1] if x.max_numel() > 1 else dsl.v[base]
+    return dsl.s[off:off+1] if x.dtype.itemsize == 8 else dsl.s[off]
 
   op, src = x.body.arg.code, x.src_without_body
   if op.func is RDNA3Ops.SMEM: return op(sdata=encfield(x), sbase=dsl.s[0:1], offset=encfield(src[1]))
@@ -247,6 +260,7 @@ def encode(x:UOp):
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
+  has_shared, shared_max = False, 0
   pre_isel_matcher = pre_isel_matcher
   isel_matcher = isel_matcher
   extra_matcher = extra_matcher
@@ -259,7 +273,7 @@ class RDNA3Renderer(ISARenderer):
     if target.arch.split(",")[0] != "gfx1100": raise RuntimeError(f"RDNA3Renderer only supports gfx1100, got {target.arch}")
     super().__init__(target)
     from tinygrad.renderer.tc import get_amd
-    self.shared_max, self.tensor_cores = HIPRenderer.shared_max, get_amd(target.arch)
+    self.tensor_cores = get_amd(target.arch)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s}
   def asm_str(self, uops:list[UOp], function_name:str) -> str: return '\n'.join(str(encode(u)) for u in uops)
@@ -287,4 +301,4 @@ class RDNA3Renderer(ISARenderer):
         target = ends[rng] if call.body.arg.code is RDNA3Ops.s_cbranch_vccz else starts[rng]
         inst = call.body.arg.code(simm16=((target-pc-inst.size())//4)&0xffff)
       out.append(UOp.native(inst).call())
-    return assemble_linear(prg, lin.replace(src=tuple(out)), self.target.arch)
+    return assemble_linear(prg, lin.replace(src=tuple(out)), self.target.arch, (0, 1, 2))

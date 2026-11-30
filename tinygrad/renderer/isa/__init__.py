@@ -15,12 +15,12 @@ def regbuf_reg(u:UOp) -> tuple[UOp, ...]:
   from tinygrad.renderer.isa.x86 import regbuf_reg as x86_regbuf
   return x86_regbuf(u)
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...], name:str="vreg") -> tuple[UOp, ...]:
-  return UOp.param(slot, dtype, name=name, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...], name:str="vreg", shape=()) -> tuple[UOp, ...]:
+  return UOp.param(slot, dtype, shape, name=name, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
 
 class IselContext:
   def __init__(self): self.reg_n = itertools.count()
-  def vreg(self, dtype:DType, choices:tuple[UOp, ...]): return vreg(next(self.reg_n), dtype, choices)
+  def vreg(self, dtype:DType, choices:tuple[UOp, ...], shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
@@ -32,6 +32,7 @@ def regs(u:UOp) -> tuple[UOp, ...]:
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
+  if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG: return u
   operands = regs(u)
   return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
 

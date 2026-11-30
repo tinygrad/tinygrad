@@ -6,6 +6,8 @@ from tinygrad.renderer.isa import ISARenderer, vdef, LinearContext, register_cho
 # ops that participate in register allocation
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
 
+def lanes(r:UOp) -> tuple[UOp, ...]: return r.src if r.op is Ops.STACK else (r,)
+
 class LinearScanRegallocContext:
   # returns the uop that defines the virtual register
   def vdef(self, v:UOp) -> UOp: return self.uops[self.live_range[v][0]]
@@ -36,12 +38,14 @@ class LinearScanRegallocContext:
     live_ins: list[dict[UOp, UOp]] = [] # mapping from virtual to real at loop entry
 
     def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
-      live_inv = {v:k for k,v in live.items()}
-      # allocate the best register. Registers not in live or not used again are free and have priority,
-      # otherwise pick the one with the furthest next use. Regs that appear first in cons have priority in case of a tie
-      reg,vreg = max(((r,live_inv.get(r)) for r in cons),
-                    key=lambda rv: next((j-i for j in ([] if rv[1] is None else lr[rv[1]]) if j >= i), len(uops)))
-      return live.pop(vreg) if vreg is not None else reg
+      owners = {lane:v for v,r in live.items() for lane in lanes(r)}
+      next_use = {v:next((j for j in lr[v] if j >= i), len(uops)) for v in live}
+      def available_until(r:UOp): return min((next_use[owners[lane]] for lane in lanes(r) if lane in owners), default=len(uops))
+      reg = max(cons, key=available_until)
+      if reg.op is Ops.STACK and available_until(reg) < len(uops): raise RuntimeError("no free contiguous register block")
+      for lane in lanes(reg):
+        if lane in owners: live.pop(owners[lane], None)
+      return reg
 
     # assign register to spilled virtual and record load to be emitted before current uop, also assign it a stack slot
     def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
@@ -67,7 +71,7 @@ class LinearScanRegallocContext:
             if ren.is_two_address(u) and j == 0:
               uses = tuple(live.get(src) if (src:=vdef(s)) is not None else None for s in u.src_without_body)
               cons = ((uses[0],) if uses[0] in cons else ()) + tuple(r for r in cons if r not in uses)
-            live[v] = alloc(cons, i+1)
+            live[v] = alloc(cons, i if cons[0].op is Ops.STACK else i+1)
           self.reals.setdefault(i, {})[v] = live[v]
 
       # loop prologue, avoid loading inside the loop
@@ -78,8 +82,10 @@ class LinearScanRegallocContext:
         live_in: dict[UOp, UOp] = {}
         for v in sorted_uses:
           # if all the possible registers are already in live_in there's no space for this var
-          if set(choices[v]).issubset(live_in.values()): continue
-          if v not in live: live[v] = fill(v, i)
+          occupied = {lane for r in live_in.values() for lane in lanes(r)}
+          available = tuple(r for r in choices[v] if occupied.isdisjoint(lanes(r)))
+          if not available: continue
+          if v not in live: live[v] = fill(v, i, available)
           live_in[v] = live[v]
         live_ins.append(live_in)
 
@@ -96,14 +102,19 @@ class LinearScanRegallocContext:
 
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)
+  def assigned(v:UOp):
+    r = ctx.reals[i][v]
+    if r.op is not Ops.STACK: return r
+    base = r.src[0]
+    return UOp.param(base.arg.slot, v.dtype, v.shape, name=base.arg.name, addrspace=v.addrspace)
   nsrc = []
   for j,s in enumerate(x.src):
     # v here is the virtual defined by the original s as s is the rewritten version
-    if (v:=vdef(ctx.uops[i].src[j])) in ctx.reals.get(i, {}): nsrc.append(ctx.reals[i][v].cast(s.dtype))
+    if (v:=vdef(ctx.uops[i].src[j])) in ctx.reals.get(i, {}): nsrc.append(assigned(v).cast(s.dtype))
     else: nsrc.append(s)
   nx = x.replace(src=tuple(nsrc))
   if (defs:=ctx.defs[i]):
-    r = tuple(ctx.reals[i][v] for v in defs)
+    r = tuple(assigned(v) for v in defs)
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else UOp.ins(nx.body.arg.code, nx.src_without_body, nx.dtype, *r)
 
   before = [ctx.ren.fill(ctx.spills[v], ctx.vdef(v), r) for v,r in ctx.insert_before.get(i, [])]
