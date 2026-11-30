@@ -14,11 +14,11 @@ from tinygrad.helpers import Context
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
 from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg, run_program
 
-REGS = UOp.param(0, dtypes.uint64, 16, name="regs", volatile=True)
-XMM = UOp.param(1, dtypes.uint64, 256, name="xmm", volatile=True)  # 32 vector registers, up to 64 bytes each
-FLAGS = UOp.param(2, dtypes.uint64, 6, name="flags", volatile=True)
-VMEM = UOp.param(3, dtypes.uint8, 1 << 48, name="vmem", volatile=True)
-MASKS = UOp.param(4, dtypes.uint64, 8, name="masks", volatile=True)
+REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
+XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
+FLAGS = UOp.param(2, dtypes.uint64, 6, name="flags")
+VMEM = UOp.param(3, dtypes.uint8, 1 << 48, name="vmem")
+MASKS = UOp.param(4, dtypes.uint64, 8, name="masks")
 STATE = (REGS, XMM, FLAGS, VMEM, MASKS)
 GPR_NAMES = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 CF, PF, AF, ZF, SF, OF = range(6)

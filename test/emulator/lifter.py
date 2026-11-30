@@ -1,15 +1,12 @@
 """Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
 
-def _param_like(u:UOp, slot:int) -> UOp:
-  ret = u.param_like(slot, name=u.arg.name)
-  return ret.replace(arg=replace(ret.arg, volatile=True)) if u.op is Ops.PARAM and u.arg.volatile and not ret.arg.volatile else ret
+def _param_like(u:UOp, slot:int) -> UOp: return u.param_like(slot, name=u.arg.name)
 
 def lower_body(sink:UOp, name:str) -> UOp:
   """Turn an instruction/body SINK into a CALL with its PARAMs collected and renumbered."""
