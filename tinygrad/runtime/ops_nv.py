@@ -139,7 +139,7 @@ class NVComputeQueue(NVQueue):
     progs = [nv_build_program(u.body, self.devs)[0] for u in self.lin.src if u.op is Ops.CALL and u.body.op is Ops.PROGRAM]
     slm, t = max([p.slm for p in progs], default=0), Device.target_for(self.devs[0])
     self.lmem_per_tpc = round_up(round_up(slm * 32, 0x200) * t.get("warps_per_sm", 0) * t.get("sm_per_tpc", 0), 0x8000)
-    self.lmem_size = self.lmem_per_tpc * t.get("tpc_per_gpc", 0) * t.get("gpcs", 0)
+    self.lmem_size = max(0x200000, self.lmem_per_tpc * t.get("tpc_per_gpc", 0) * t.get("gpcs", 0))
     self.qmd_sz = round_up(QMD(self.devs[0]).sz * 4, 256)
     self.stride = self.qmd_sz + max([p.kernargs_size for p in progs], default=0)
     self.qmd_buf = UOp.alloc((len(progs) * self.stride,), dtypes.uint8, device=self.devs[0], name=to_name("qmd", self.queue))
