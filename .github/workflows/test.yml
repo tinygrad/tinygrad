@@ -468,6 +468,7 @@ jobs:
           - 'CPU:LLVM'
           - 'CPU:LVP'
           - 'CPU:X86'
+          - 'MOCK+CPU:X86'
           - 'CL'
           - 'WEBGPU'
 
@@ -484,7 +485,7 @@ jobs:
       with:
         key: linux-${{ matrix.dev }}
         deps: "testing_unit${{ contains(matrix.dev, 'LVP') && ' mesa' || '' }}"
-        llvm: ${{ contains(matrix.dev, 'LLVM') || contains(matrix.dev, 'LVP') || contains(matrix.dev, 'CLANG') }}
+        llvm: ${{ contains(matrix.dev, 'LLVM') || contains(matrix.dev, 'LVP') || contains(matrix.dev, 'CLANG') || matrix.dev == 'MOCK+CPU:X86' }}
         webgpu: ${{ matrix.dev == 'WEBGPU' }}
         opencl: ${{ matrix.dev == 'CL' }}
     - name: Set env
