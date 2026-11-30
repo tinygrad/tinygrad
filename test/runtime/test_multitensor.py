@@ -350,6 +350,11 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual((a+b).uop.axis, 1)
     np.testing.assert_equal((a+b).numpy(), [[11.,22.,33.,44.]])
 
+  def test_add_shards_of_different_ranks(self):
+    v = Tensor([10, 20, 30, 40]).shard(devices_2, 0)
+    m = Tensor([[1, 2, 3, 4], [5, 6, 7, 8]]).shard(devices_2, 0)
+    self.assertEqual((v+m).tolist(), [[11, 22, 33, 44], [15, 26, 37, 48]])
+
   def test_shard_reduce(self):
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=1), [3.,3.], n=6)
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=0), [2.,2.,2.], n=6)
