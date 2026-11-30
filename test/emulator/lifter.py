@@ -33,8 +33,7 @@ def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=(
     linear.extend(nodes)
     linear.append(call.replace(src=(call.body, *args)))
     if any(b in call.src[1:] for b in ordering_buffers): seen.clear()
-  return UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block", optimized=True)),
-                              UOp(Ops.LINEAR, src=(*linear, sink)))), bufs
+  return UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink)))), bufs
 
 @uopfunc
 def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
