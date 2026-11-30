@@ -210,15 +210,10 @@ def _b_qgemv() -> UOp:
     (arch.eq(12) & ((((outf >= 2048) & (inf >= 4096) & (outf % 2).eq(0)) | ((outf < 2048) & (inf >= 4096)) |
                      ((outf <= 1024) & (inf <= 2048) & (outf % 4).eq(0)))))))
   cond_iq4_lds = cond_iq4_lds_dense | cond_iq4_lds_moe
-  gv_sb_qts = (_gguf.Q8_0,)
-  is_sb_gv = qt.eq(_gguf.Q8_0)
-  cond_r4_sb_gv = (arch.eq(12) & is_moe.logical_not() & gr.eq(0) & is_sb_gv & (inf >= 256) & (inf % 256).eq(0) &
-                   (outf >= 64) & (xrows >= tok) & xs.eq(1) &
-                   (((tok >= 7) & (tok <= 24)) | tok.eq(4)))
-  wk_gv = (tok >= 17).where(8, 4)
-  k_r4_sb_gv = _gguf._rdna4_sb_f16_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf,
-                                          ggml_type=_gguf.Q8_0, wn=1, wk=wk_gv, tm=(tok + 15) // 16, bk=256, x_is_f32=True,
-                                          stream_w=False, qtypes=gv_sb_qts)
+  cond_r4_sb_gv = (arch.eq(12) & is_moe.logical_not() & gr.eq(0) & qt.eq(_gguf.Q8_0) & (inf >= 256) & (inf % 256).eq(0) &
+                   (outf >= 64) & (xrows >= tok) & xs.eq(1) & (((tok >= 7) & (tok <= 24)) | tok.eq(4)))
+  k_r4_sb_gv = _gguf._rdna4_sb_f16_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, ggml_type=_gguf.Q8_0,
+                                          wn=1, wk=(tok >= 17).where(8, 4), tm=(tok + 15) // 16, bk=256, x_is_f32=True, stream_w=False)
   k_sel = UOp(Ops.WHERE, src=(cond_r4_sb_gv, k_r4_sb_gv, UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe,
                                                                              UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))))
   return UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(cond_moe_sdot, k_moe_sdot_pipe,

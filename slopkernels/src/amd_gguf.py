@@ -44,17 +44,19 @@ def _qraw_u32(raw:UOp) -> UOp: return raw if raw.dtype == dtypes.uint32 else raw
 def _sh(x:int|UOp) -> int|UOp: return x.cast(dtypes.uint32) if isinstance(x, UOp) else x
 def _v4(v:UOp) -> list[UOp]: return [v[0], v[1], v[2], v[3]]
 def _ld_ua(ptr:UOp, n:int, stream:bool|UOp=False) -> list[UOp]:
+  al = min(4, ptr.dtype.itemsize)
   reg, tok = UOp.alloc((n,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   if isinstance(stream, UOp):
-    code = (f"({{{{ typedef unsigned int _u{n} __attribute__((ext_vector_type({n}), aligned(4))); "
+    code = (f"({{{{ typedef unsigned int _u{n} __attribute__((ext_vector_type({n}), aligned({al}))); "
             f"*((_u{n}*)({{0}})) = ({{2}}) ? __builtin_nontemporal_load((const _u{n}*)({{1}})) : *((const _u{n}*)({{1}})); 0; }}}})" if n > 1 else
-            "({{ typedef unsigned int _u1 __attribute__((aligned(4))); "
+            f"({{{{ typedef unsigned int _u1 __attribute__((aligned({al}))); "
             "*({0}) = ({2}) ? __builtin_nontemporal_load((const _u1*)({1})) : *((const _u1*)({1})); 0; }})")
     rr = reg.after(tok[0].store(UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(reg[0], ptr, stream, inline=False)))
     return [rr[i].load() for i in range(n)]
   ld_e = f"__builtin_nontemporal_load((const _u{n}*)({{1}}))" if stream else f"*((const _u{n}*)({{1}}))"
-  code = (f"({{{{ typedef unsigned int _u{n} __attribute__((ext_vector_type({n}), aligned(4))); *((_u{n}*)({{0}})) = {ld_e}; 0; }}}})" if n > 1 else
-          f"({{{{ typedef unsigned int _u1 __attribute__((aligned(4))); *({{0}}) = "
+  code = (f"({{{{ typedef unsigned int _u{n} __attribute__((ext_vector_type({n}), aligned({al}))); "
+          f"*((_u{n}*)({{0}})) = {ld_e}; 0; }}}})" if n > 1 else
+          f"({{{{ typedef unsigned int _u1 __attribute__((aligned({al}))); *({{0}}) = "
           f"{'__builtin_nontemporal_load((const _u1*)({1}))' if stream else '*((const _u1*)({1}))'}; 0; }}}})")
   rr = reg.after(tok[0].store(UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(reg[0], ptr, inline=False)))
   return [rr[i].load() for i in range(n)]
@@ -2072,17 +2074,17 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
   block_m, block_n = gid // n_blks, gid % n_blks
   lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
   wave_m, wave_n, tid, col, lg = wave // wn, wave % wn, wave * 32 + lane, lane % 16, lane // 16
-  # Zero out unrouted (sel < 0 or sel >= num_experts) rows ONLY when total_valid < tok_tot (0 overhead on normal prefill!).
-  r_zo = UOp.range((total_tiles[1].load().cast(dtypes.weakint) < tok_tot).cast(dtypes.weakint), 87)
+  # Zero out unrouted (sel < 0 or sel >= num_experts) rows when total_valid < tok_tot.
+  has_oob = total_tiles[1].load().cast(dtypes.weakint) < tok_tot
   zo_tot = bm * bn
   zo_i = UOp.range((zo_tot + threads - 1) // threads, 89)
   zp = tid + zo_i * threads
   zp_ok, zp_s = zp < zo_tot, zp.minimum(zo_tot - 1)
   zr, zc = block_m * bm + zp_s // bn, block_n * bn + zp_s % bn
-  zr_ok = zp_ok & (zr < tok_tot) & (zc < out_features)
+  zr_ok = has_oob & zp_ok & (zr < tok_tot) & (zc < out_features)
   ze = zr_ok.where(sel[zr.valid(zr_ok)].load(), UOp.const(0, dtypes.int32))
   z_inv = zr_ok & ((ze < 0) | (ze >= num_experts.cast(dtypes.int32)))
-  zo_done = out[zr.valid(z_inv), zc.valid(z_inv)].store(UOp.const(0.0, out.dtype)).end(zo_i, r_zo)
+  zo_done = out[zr.valid(z_inv), zc.valid(z_inv)].store(UOp.const(0.0, out.dtype)).end(zo_i)
   guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles.after(zo_done)[0].load(), inline=False)
   exp_id = tile_exp.after(guard)[block_m].load().cast(dtypes.weakint)
   cnt_m = tile_cnt.after(guard)[block_m].load().cast(dtypes.weakint)
@@ -2258,13 +2260,15 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
                      store_a(UOp.const(0, dtypes.weakint), kt_c, gdep + (kt, r_st), 55)).end(r_st).barrier()
   r_ld = UOp.range(do_ld.cast(dtypes.weakint), 12)
   b_ld = _qswitch(ggml_type, [(q, load_b_q(q, kt_ld, gdep + (st_all, kt, r_ld), 30)) for q in qts]).end(r_ld)
-  r_cmp = UOp.range((do_cmp & (wave_m * tm * 16 < cnt_m)).cast(dtypes.weakint), 14)
+  r_cmp = UOp.range(do_cmp.cast(dtypes.weakint), 14)
   B_r, A_r = B_lds.after(st_all, kt, r_cmp)[0], A_lds.after(st_all, kt, r_cmp)[0]
   k_s, tm_r, tn_r = UOp.range(bk // 16, 15), UOp.range(tm, 16), UOp.range(tn, 17)
   nr, mr = (wave_n * tn + tn_r) * 16 + col, (wave_m * tm + tm_r) * 16 + col
   b_f = B_r[nr, (k_s * 2) ^ (nr & swz_m)].cat(B_r[nr, (k_s * 2 + 1) ^ (nr & swz_m)])
   a_f = A_r[mr, (k_s * 2) ^ (mr & swz_m)].cat(A_r[mr, (k_s * 2 + 1) ^ (mr & swz_m)])
-  cmp_done = acc[tm_r, tn_r].store(UOp.wmma(b_f, a_f, acc.after(st_all, kt, r_cmp, k_s)[tm_r, tn_r], *WMMA_ARG)).end(tn_r, tm_r, k_s, r_cmp)
+  cmp_w = acc[tm_r, tn_r].store(UOp.wmma(b_f, a_f, acc.after(st_all, kt, r_cmp, k_s)[tm_r, tn_r], *WMMA_ARG)).end(tn_r, tm_r, k_s)
+  ti_p, tj_p = UOp.range(tm, 18), UOp.range(tn, 19)
+  cmp_done = acc[ti_p, tj_p, 7].store(_pin_f32(acc.after(cmp_w)[ti_p, tj_p, 7].load(), cmp_w)).end(tj_p, ti_p, r_cmp)
   lp = UOp.group(cmp_done, b_ld).barrier().end(kt)
   acc_f = acc.after(lp)
   mi_o, tj_o, e_o = UOp.range(tm, 190), UOp.range(tn, 191), UOp.range(8, 192, AxisType.UPCAST)
@@ -2312,8 +2316,7 @@ def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:
                            tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *, out_features:UOp,
                            in_features:UOp, ggml_type:int|UOp, x_share:int|UOp=1, tm:int|UOp=1,
                            qtypes:tuple[int, ...]|None=None, bk:int=128) -> UOp:
-  # RDNA4 MoE FP8 WMMA kernel: bk=256 uses wm=2, wn=2 (4 waves, BM=32, BN=32, b_iters=2, full-superblock L2-friendly!);
-  # bk=128 uses wm=2, wn=4 (8 waves, BM=32, BN=64); bk=64 uses wm=1, wn=4 (4 waves).
+  # RDNA4 MoE FP8 WMMA kernel: bk=128 uses wm=2, wn=4 (8 waves, BM=32*tm, BN=64); bk=64 uses wm=1, wn=4 (4 waves, BM=16, BN=64).
   qts = qtypes if qtypes is not None else ((ggml_type,) if isinstance(ggml_type, int) else tuple(sorted(OTF_FP8_QUANTS)))
   wm, wn, bn = (2, 4, 64) if bk == 128 else (1, 4, 64)
   waves, threads, k_per, kg_n = wm * wn, wm * wn * 32, bk // 16, bk // 32
@@ -2434,19 +2437,19 @@ def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:
 
   def _wmma_body(kt_cur:UOp, W_r:UOp, Wsc_r:UOp, dep:tuple[UOp, ...]) -> UOp:
     mi_r = UOp.range(tm, 130)
-    r_act = UOp.range((((wave_m * tm + mi_r) * 16) < cnt_m).cast(dtypes.weakint), 131)
     sr_i = src_r[mi_r].load()
     wsc_v = [Wsc_r[wave_n * 16 + lg * 8 + e].load() for e in range(8)]
-    sa_deps = (*dep, mi_r, r_act)
+    sa_deps = (*dep, mi_r)
     sa = sub_acc.after(sub_acc.after(*sa_deps).store(sub_acc.const_like(0.0)))
     kg_r = UOp.range(k_per, 101)
     bv = _amd_load(xt_g[sr_i, kt_cur * k_per + kg_r, lg, 0], 2).bitcast(dtypes.fp8e4m3)
-    w_f8 = UOp.stack(W_r[wave_n * 16 + col, kg_r * 4 + lg * 2].load(), W_r[wave_n * 16 + col, kg_r * 4 + lg * 2 + 1].load()).bitcast(dtypes.fp8e4m3)
+    w_f8 = UOp.stack(W_r[wave_n * 16 + col, kg_r * 4 + lg * 2].load(),
+                     W_r[wave_n * 16 + col, kg_r * 4 + lg * 2 + 1].load()).bitcast(dtypes.fp8e4m3)
     w_op = sub_acc.store(UOp.wmma(w_f8, bv, sa.after(kg_r), *WMMA_ARG)).end(kg_r)
     xs_v = xsc_g[sr_i, kt_cur].load()
     upd = UOp.group(*(acc[mi_r, e].store(acc.after(*sa_deps)[mi_r, e].load() +
                                          sub_acc.after(w_op)[e].load() * (wsc_v[e] * xs_v)) for e in range(8)))
-    return upd.end(r_act, mi_r)
+    return upd.end(mi_r)
 
   if single_buf:
     # Single-buffered pipelined loop (<9KB LDS -> 2x occupancy + 0% bank conflicts!): preload kt=0, then store -> bar -> load(next) + wmma -> bar.
@@ -2457,7 +2460,9 @@ def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:
     r_ld = UOp.range((kt1 + 1 < k_tiles).cast(dtypes.weakint), 11)
     ld_nxt = load_b_reg((kt1 + 1).minimum(k_tiles - 1), gdep + (b1, kt1, r_ld), 34).end(r_ld)
     fl = _wmma_body(kt1, B_u32.after(b1)[0], Bsc_lds.after(b1)[0], (b1, kt1))
-    lp = _lds_barrier(sink_r, ld_nxt, fl, bid=3).end(kt1)
+    mi_p = UOp.range(tm, 131)
+    fl_p = acc[mi_p, 7].store(_pin_f32(acc.after(fl)[mi_p, 7].load(), fl)).end(mi_p)
+    lp = _lds_barrier(sink_r, ld_nxt, fl_p, bid=3).end(kt1)
   else:
     kt = UOp.range(k_tiles + 1, 10)
     kt_ld, kt_c, do_cmp, do_st = kt.minimum(k_tiles - 1), (kt - 1).maximum(0), kt > 0, kt < k_tiles
@@ -2466,7 +2471,8 @@ def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:
     r_cmp = UOp.range(do_cmp.cast(dtypes.weakint), 12)
     fl = _wmma_body(kt_c, B_u32.after(*gdep, s0_m, kt, r_cmp, br_v)[bc], Bsc_lds.after(*gdep, s0_m, kt, r_cmp, br_v)[bc],
                     gdep + (s0_m, kt, r_cmp, br_v))
-    cmp_done = acc[0, 7].store(_pin_f32(acc.after(fl)[0, 7].load(), fl)).end(r_cmp)
+    mi_p = UOp.range(tm, 131)
+    cmp_done = acc[mi_p, 7].store(_pin_f32(acc.after(fl)[mi_p, 7].load(), fl)).end(mi_p, r_cmp)
     r_st = UOp.range(do_st.cast(dtypes.weakint), 11)
     st_w = store_b_lds(bn_b, {q: w_reg_m[q].after(br_v) for q in qts}, kt_ld, gdep + (s0_m, kt, r_st, br_v), 48).end(r_st)
     lp = _lds_barrier(sink_r, cmp_done, st_w, bid=2).end(kt)
