@@ -168,7 +168,10 @@ def getenv(key:str) -> int: ...
 @overload
 def getenv(key:str, default:T) -> T: ...
 @functools.cache
-def getenv(key:str, default:Any=0): return type(default)(os.getenv(key, default))
+def getenv(key:str, default:Any=0):
+  v = os.getenv(key, default)
+  if isinstance(default, bool) and isinstance(v, str): return v.strip().lower() in ("1", "true", "yes", "on")
+  return type(default)(v)
 
 def temp(x:str, append_user:bool=False) -> str:
   return (pathlib.Path(tempfile.gettempdir()) / (f"{x}.{getpass.getuser()}" if append_user else x)).as_posix()

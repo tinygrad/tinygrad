@@ -1,6 +1,7 @@
-import unittest, gc, ctypes, gzip, timeit, pickle
+import unittest, gc, ctypes, gzip, timeit, pickle, os
+from unittest.mock import patch
 from tinygrad import Variable
-from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, mv_address, count, all_same
+from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, mv_address, count, all_same, getenv
 from tinygrad.tensor import is_numpy_ndarray
 from tinygrad.helpers import merge_dicts, strip_parens, prod, round_up, fetch, fully_flatten, from_mv, to_mv, time_to_str, cdiv, cmod, getbits
 from tinygrad.helpers import ceildiv, ansistrip, get_shape, polyN, disable_gc
@@ -77,6 +78,21 @@ class TestContextVars(unittest.TestCase):
     with Context(D=3):
       ...
     assert D.value == 2, f"Expected D to be 2, but was {D.value}. Indicates that Context.__exit__ did not restore to the correct value."
+
+class TestGetenvBool(unittest.TestCase):
+  def test_bool_false_strings(self):
+    for val in ("0", "false", "False", "no", "off", ""):
+      with patch.dict(os.environ, {"TINYGRAD_TEST_BOOL": val}):
+        getenv.cache_clear()
+        self.assertIs(getenv("TINYGRAD_TEST_BOOL", False), False)
+    getenv.cache_clear()
+
+  def test_bool_true_strings(self):
+    for val in ("1", "true", "True", "yes", "on"):
+      with patch.dict(os.environ, {"TINYGRAD_TEST_BOOL": val}):
+        getenv.cache_clear()
+        self.assertIs(getenv("TINYGRAD_TEST_BOOL", False), True)
+    getenv.cache_clear()
 
 class TestAllSame(unittest.TestCase):
   def test_empty(self): self.assertTrue(all_same([]))
