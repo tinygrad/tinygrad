@@ -548,12 +548,11 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
     max_wph = UOp.const(1, dtypes.weakint)
   else:
     gqa_w = (gqa_group % 8).eq(0).where(8, gqa_w4)
-    max_wph = (gqa_w.eq(2).where(4, 8) // gqa_w).maximum(1)
+    max_wph = (8 // gqa_w).maximum(1)
   n_hg = BH // gqa_w
   def _wph_ok(k:int) -> UOp:
     c = (max_wph >= k) & (m_qm_tot % k).eq(0)
-    if qm == 2: return c & (n_hg * (m_qm_tot // k) >= 64)
-    return (c & ((d_blks > 2) | (gqa_w < 4) | (n_hg * (m_qm_tot // k) >= 64))) if not ds2 else c
+    return (c & (n_hg * (m_qm_tot // k) >= 64)) if qm == 2 else c
   w_per_head = _wph_ok(8).where(8, _wph_ok(4).where(4, _wph_ok(2).where(2, 1)))
   total_waves, block_m_sz, block_n_sz = gqa_w * w_per_head * waves_d, w_per_head * qm * WMMA_M, tn * WMMA_N
   threads, m_blks_eff, TD_w = total_waves * WARP_SIZE, M // block_m_sz, (d_blks * 4) // waves_d
@@ -832,7 +831,7 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
     assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp) and isinstance(physical_n, UOp)
     gqa_group = BH // (B * H_KV)
     use_dsplit = (d_blks >= 5) | ((d_blks >= 3) & (gqa_group % 6).eq(0))
-    use_qm2 = (d_blks <= 2) & (M >= 256) & (gqa_group >= 4) & ((gqa_group % 4).eq(0) | (M >= 512))
+    use_qm2 = (d_blks <= 2) & (M >= 256) & (gqa_group >= 4) & (BH * M >= 32 * 256) & ((gqa_group % 4).eq(0) | (M >= 512))
     return UOp(Ops.WHERE, src=(use_dsplit,
       _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, ds2=True),
       UOp(Ops.WHERE, src=(use_qm2,
@@ -849,14 +848,14 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
   use_wd, gqa_base = waves_d > 1, (gqa_group % 4).eq(0).where(4, (gqa_group % 2).eq(0).where(2, 1))
   gqa_w = use_wd.where((gqa_group % 2).eq(0).where(2, 1), gqa_base)
   w_per_head = (UOp.const(wph_ovr, dtypes.weakint) if wph_ovr is not None else
-                use_wd.where((d_blks >= 6).where(1, 2), (gqa_w >= 4).where(1, 2)))
+                use_wd.where((d_blks >= 6).where(1, 2), UOp.const(2, dtypes.weakint)))
   waves_m = gqa_w * w_per_head
   total_waves, block_m_sz, block_n_sz = waves_m * waves_d, w_per_head * WMMA_M, bn_tiles * WMMA_N
   threads, m_blks_eff, TN, TD, K_CH, V_CH = total_waves * WARP_SIZE, M // block_m_sz, bn_tiles, d_blks * 4, d_blks * 8, bn_tiles * 2
   TD_w, SCALE_L2, zw = TD // waves_d, D.cast(dtypes.float32).rsqrt() * LOG2E, UOp.const(0, dtypes.weakint)
 
-  block_hg = UOp.range(BH // gqa_w, 1, AxisType.GLOBAL)
-  block_mk = UOp.range(m_blks_eff * kv_splits, 0, AxisType.GLOBAL)
+  block_hg = UOp.range(BH // gqa_w, 0 if kv_splits == 1 else 1, AxisType.GLOBAL)
+  block_mk = UOp.range(m_blks_eff * kv_splits, 1 if kv_splits == 1 else 0, AxisType.GLOBAL)
   block_m_raw = block_mk // kv_splits if kv_splits > 1 else block_mk
   block_kv = block_mk % kv_splits if kv_splits > 1 else zw
   block_m = m_blks_eff - 1 - block_m_raw
@@ -1080,20 +1079,20 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   assert isinstance(value_dim, UOp)
   is_kda = alpha_k > 1
   D, BH, k_tiles, v_tiles = k_blks * 32, batch * heads, k_blks * 2, value_dim // 4
-  use_nv4_r3 = (BH <= 64) & (tokens <= 256) & k_blks.eq(4) & (v_tiles <= 32) & (v_tiles % 16).eq(0) & alpha_k.eq(1)
+  use_nv4_r3 = (BH >= 32) & (BH <= 64) & (tokens >= 64) & (tokens <= 256) & k_blks.eq(4) & (v_tiles <= 32) & (v_tiles % 16).eq(0) & alpha_k.eq(1)
   use_nv4_r4 = k_blks.eq(4) & (v_tiles % 16).eq(0) & (
     (is_kda.logical_not() & (((BH >= 64) & (tokens <= 64)) | ((v_tiles >= 64) & (tokens <= 128)))) |
     (is_kda & (tokens >= 16) & (tokens <= 256)))
   use_nv4 = use_nv4_r4 if rdna4 is True else (use_nv4_r3 if rdna4 is False else UOp(Ops.WHERE, src=(rdna4, use_nv4_r4, use_nv4_r3)))
   ks_r3 = use_nv4_r3.where(2, (k_tiles >= 8).where(4, 2))
-  ks_r4 = (is_kda & (tokens < 16) & (k_tiles >= 4)).where(4, 2)
+  ks_r4 = (is_kda & ((k_blks >= 6) | ((tokens < 16) & (k_tiles >= 4)))).where(4, 2)
   k_split = ks_r4 if rdna4 is True else (ks_r3 if rdna4 is False else UOp(Ops.WHERE, src=(rdna4, ks_r4, ks_r3)))
   n_vsub = use_nv4.where(4, 2)
   v_wgs = (v_tiles // (n_vsub * 4)).maximum(1)
   kt_w, waves = k_tiles // k_split, n_vsub * k_split
   sc_r3 = use_nv4_r3.where(2, is_kda.where((k_blks >= 6).where(1, 2), (k_blks >= 6).where(2, 4)))
   sc_r4 = is_kda.where(((k_blks >= 6) | (tokens < 16)).where(1, 2),
-    ((tokens >= 512) & (k_blks <= 4)).where(4,
+    ((k_blks <= 4) & ((tokens >= 512) | (k_blks <= 2) | (v_tiles <= 16))).where(4,
       ((k_blks >= 6) | ((BH >= 48) & (tokens <= 128) & (v_tiles <= 32))).where(1, 2)))
   sup_ch = sc_r4 if rdna4 is True else (sc_r3 if rdna4 is False else UOp(Ops.WHERE, src=(rdna4, sc_r4, sc_r3)))
   threads, sup_tok = waves * WARP_SIZE, sup_ch * 16
@@ -1409,7 +1408,7 @@ def _gated_delta_scalar_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UO
 @functools.cache
 def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, *,
                                 k_blks:UOp, alpha_k:UOp, start_pos:UOp, arch:str|UOp="rdna4") -> UOp:
-  _, _, tokens, value_dim = core.shape
+  batch, heads, tokens, value_dim = core.shape
   assert isinstance(value_dim, UOp)
   v_tiles = value_dim // 4
   rdna4: bool|UOp = arch.eq(12) if isinstance(arch, UOp) else (arch == "rdna4")
@@ -1418,17 +1417,13 @@ def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:U
     return _gated_delta_scalar_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos, rdna4=use_dpp)
   is_r3 = arch.eq(11) if isinstance(arch, UOp) else (arch == "rdna3")
   tok_eq1 = tokens.eq(1) if isinstance(tokens, UOp) else (tokens == 1)
-  use_sc2 = (is_r3 & tok_eq1 & (k_blks >= 4)) | (rdna4 & tok_eq1 & k_blks.eq(2))
-  use_sc4w8 = rdna4 & (tokens >= 4) & (tokens <= 8) & (k_blks >= 4) & (alpha_k > 1) & (v_tiles % 8).eq(0)
-  use_sc4w2 = rdna4 & (tokens >= 4) & (tokens <= 8) & (k_blks >= 4) & (v_tiles % 2).eq(0)
-  w_cnt4: int|UOp = use_sc4w8.where(8, use_sc4w2.where(2, 1)) if isinstance(use_sc4w8, UOp) else (8 if use_sc4w8 else (2 if use_sc4w2 else 1))
+  use_sc2 = is_r3 & tok_eq1 & (k_blks >= 4) & ((batch * heads) <= 32)
   k_sc4 = _gated_delta_scalar_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos,
-                                     rdna4=use_dpp, r_blk=4, w_cnt=w_cnt4)
+                                     rdna4=use_dpp, r_blk=4, w_cnt=1)
   k_sc2 = _gated_delta_scalar_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos,
                                      rdna4=use_dpp, r_blk=2, w_cnt=2)
   k_sc = UOp(Ops.WHERE, src=(use_sc2, k_sc2, k_sc4)) if isinstance(use_sc2, UOp) else (k_sc2 if use_sc2 else k_sc4)
-  can_wmma = (((tokens >= 16) | (rdna4 & (tokens >= 8) & (alpha_k > 1))) & (v_tiles % 8).eq(0) &
-              (k_blks >= 2) & (k_blks % 2).eq(0) & (k_blks <= 8) & (alpha_k.eq(1) | alpha_k.eq(k_blks * 32)))
+  can_wmma = (tokens >= 16) & (v_tiles % 8).eq(0) & (k_blks >= 2) & (k_blks % 2).eq(0) & (k_blks <= 8) & (alpha_k.eq(1) | alpha_k.eq(k_blks * 32))
   if isinstance(arch, UOp): can_wmma = (arch >= 11) & can_wmma
   k_wmma = _gated_delta_wmma_kernel(core, q, k, v, beta, alpha, state, k_blks=k_blks, alpha_k=alpha_k, start_pos=start_pos, rdna4=rdna4)
   return UOp(Ops.WHERE, src=(can_wmma, k_wmma, k_sc))
