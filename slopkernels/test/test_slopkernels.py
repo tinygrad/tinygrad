@@ -9,7 +9,7 @@ from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
 
 import slopkernels
-from slopkernels.bench import _krun
+from slopkernels.bench import _krun, _rel_attn_ref
 
 
 def _amd_target() -> tuple[int, ...]|None:
@@ -192,6 +192,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
                _rt(rng.normal(0, 0.2, (24,)).astype(np.float32)), _rt(rng.uniform(0.5, 1.5, (3,)).astype(np.float32)))
     got_hc = _krun("amd_hc_coeffs", (2, 24), dev, *hc_args, tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6).numpy()
     np.testing.assert_allclose(got_hc[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
+
+  def test_flash_decode_rel(self):
+    dev, _ = self._require_amd()
+    rng = np.random.default_rng(29)
+    for sp, window, E, D, G, C, Hkv, N in ((250, 100, 100, 64, 3, 4, 2, 256), (4000, 0, 24, 128, 4, 8, 8, 4096)):
+      with self.subTest(sp=sp, window=window, E=E, D=D, G=G, C=C, H_KV=Hkv, N=N):
+        kv = Tensor(rng.standard_normal((2, 1, Hkv, N, D)).astype(np.float16)).realize()
+        q = Tensor(rng.standard_normal((1, Hkv * G, 1, D)).astype(np.float16)).realize()
+        rel = Tensor(rng.standard_normal((1, Hkv * G, 1, E)).astype(np.float32)).realize()
+        sink = Tensor(rng.standard_normal((1, Hkv * G, 1)).astype(np.float32)).realize()
+        got = _krun("amd_flash_decode_rel", (1, Hkv * G, 1, D), dev, q, kv, rel, sink, UOp.const(sp), B=1, H_KV=Hkv, G=G, d_blks=D // 64,
+                    n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E).numpy()
+        ref = _rel_attn_ref(q.numpy(), kv.numpy(), rel.numpy(), sink.numpy(), sp, window)
+        np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
@@ -497,6 +511,27 @@ class TestSlopKernelsUIR(unittest.TestCase):
     hc.scale["weight"] = Tensor.ones(hc.scale["weight"].shape).realize()
     xhc = _rt(rng.normal(0, 0.3, (1, 1, 4, 128)).astype(np.float32))
     _cmp(lambda: hc(xhc, lambda h: (h * 0.5, None))[0])
+
+  def test_flash_decode_rel_e2e(self):
+    self._require_amd()
+    from tinygrad import nn
+    from tinygrad.llm import model as llm_model
+    from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
+    ra = RelAttnConfig(length=4, extent=16, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
+    cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=6, n_kv_heads=2, norm_eps=1e-5, vocab_size=32, head_dim=64,
+                            rope_theta=10000.0, rope_dim=0, v_head_dim=64, max_context=256, rel_attn=ra, sliding_window=100)
+    rng, outs = np.random.default_rng(0), []
+    ws = [rng.standard_normal(w.shape).astype(np.float32) * 0.3 for w in nn.state.get_parameters(RelAttentionBlock(cfg))]
+    x, cache = _rt(rng.standard_normal((1, 1, 64)).astype(np.float32)), rng.standard_normal((2, 1, 2, 256, 64)).astype(np.float16)
+    with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
+      for slop in (1, 0):
+        blk = RelAttentionBlock(cfg)
+        for w, a in zip(nn.state.get_parameters(blk), ws): w.assign(_rt(a))
+        blk._init_state(x)
+        blk.cache_kv.assign(_rt(cache))
+        with Context(SLOP=slop): outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 255).bind(250),)).clone().numpy())
+    self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
+    np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
 if __name__ == "__main__":
   unittest.main()

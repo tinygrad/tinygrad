@@ -51,7 +51,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 }
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
-  "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
+  "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
 }
 
 @dataclass(frozen=True)
@@ -476,6 +476,21 @@ def _verify_sdpa_np(out_np:np.ndarray, q_np:np.ndarray, k_np:np.ndarray, v_np:np
   probs = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
   _assert_close(out_np, (probs / np.sum(probs, axis=-1, keepdims=True)) @ v_np, rtol=rtol, atol=atol)
 
+def _rel_attn_ref(q:np.ndarray, kv:np.ndarray, rel:np.ndarray, sink:np.ndarray, start_pos:int, window:int) -> np.ndarray:
+  (_, H, T, D), N, E = q.shape, kv.shape[3], rel.shape[-1]
+  out = np.zeros(q.shape, dtype=np.float32)
+  for t in range(T):
+    L = min(start_pos + 1 + t, N)
+    j = np.arange(max(0, L - window) if window else 0, L)
+    k, v = (np.repeat(kv[i][:, :, j].astype(np.float32), H // kv.shape[2], axis=1) for i in range(2))
+    dist = L - 1 - j
+    s = np.einsum("bhd,bhnd->bhn", q[:, :, t].astype(np.float32), k) / np.sqrt(D)
+    s = s + np.where(dist < E, rel[:, :, t][..., np.minimum(dist, E - 1)], 0.0)
+    m = np.maximum(s.max(-1), sink[:, :, t])
+    p = np.exp(s - m[..., None])
+    out[:, :, t] = np.einsum("bhn,bhnd->bhd", p, v) / (p.sum(-1) + np.exp(sink[:, :, t] - m))[..., None]
+  return out
+
 # ******** exhaustive adversarial benchmark suite ********
 
 def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int, int, FastSetupFn, KernelSpec]]:
@@ -705,6 +720,22 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          f"{f'_off{valid_kv_offset}' if valid_kv_offset else ''}{'_nantail' if (nan_tail and eff_vlen < ctx) else ''}",
          b * (2 * fhkv * eff_vlen * fd * 2 + fh * fd * 6), 4 * b * fh * eff_vlen * fd, _setup, spec)
 
+  def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int) -> None:
+    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64,
+                                      C=min(max(8, 64 // fhkv), 64, ceildiv(ctx, 64)), valid_kv_offset=1, window=window, extent=ext)
+    spec = KernelSpec("amd_flash_decode_rel", (1, fh, 1, fd), (((1, fh, 1, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
+                      ((1, fh, 1, ext), dtypes.float32), ((1, fh, 1), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
+    nkv = min(vlen, window) if window else vlen
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      rng_r = np.random.default_rng(137 + ctx + window)
+      q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, 1, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
+      rel_np, sink_np = rng_r.normal(0, 1, (1, fh, 1, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, 1)).astype(np.float32)
+      args = tuple(Tensor(a, device=dev).realize() for a in (q_np, kv_np, rel_np, sink_np))
+      return (*args, UOp.variable("valid_kv_len", 0, ctx).bind(vlen - 1)), lambda out: _assert_close(
+        out.numpy(), _rel_attn_ref(q_np, kv_np, rel_np, sink_np, vlen - 1, window), 5e-3, 5e-3)
+    _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}",
+         2 * fhkv * nkv * fd * 2 + fh * (fd * 6 + ext * 4), 4 * fh * nkv * fd, _setup, spec)
+
   def _add_gd(gh:int, gt:int, gd_k:int, ak:int, *, b:int=1, gd_v:int|None=None, start_pos:int=1, wide_alpha:bool=False) -> None:
     gv = gd_k if gd_v is None else gd_v
     kw: dict[str, int | float] = dict(batch=b, heads=gh, tokens=gt, v_tiles=gv // 4, k_blks=gd_k // 32, alpha_k=ak, arch=target[0])
@@ -907,6 +938,9 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     (15, 3, 1024, 128, 3, 777, 0), (32, 8, 2048, 128, 4, None, 0), (32, 8, 2048, 128, 8, None, 0), (16, 4, 1024, 128, 16, None, 0),
     (8, 1, 4096, 128, 1, None, 0),
   ): _add_fa_dec(fh, fhkv, ctx, fd, b=b, valid_len=vl, valid_kv_offset=voff, nan_tail=(vl is not None and (vl + voff) < ctx and ctx <= 2048))
+  # relative attention decode (Inkling: sliding window layers and global layers with sink)
+  for fh, fhkv, ctx, fd, vl, win, ext in ((24, 8, 16384, 128, 10000, 1024, 1024), (24, 8, 16384, 128, 10000, 0, 1024),
+                                          (24, 8, 2048, 128, 1000, 1024, 1024)): _add_fa_dec_rel(fh, fhkv, ctx, fd, vl, win, ext)
 
   # ---- 6. Gated Delta Net & KDA (scalar + WMMA, sp=0 NaN state reset, partial super-chunks, wide alpha) ----
   for gh, gt, gk, gv, ak, b, sp in (
