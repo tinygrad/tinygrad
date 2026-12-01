@@ -1,5 +1,6 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, ALL2ALL, PROFILE, pluralize, SCACHE
+from tinygrad.helpers import diskcache_get, diskcache_put
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV
@@ -77,10 +78,13 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
   key = (linear, beam, bool(validate), profile, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), *[x.value for x in to_program_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
+  if cache and SCACHE >= 2 and (hit:=diskcache_get("compile_cache", disk_key:={"key": linear.key, "config": repr(key[1:])})) is not None:
+    return schedule_cache.setdefault(key, hit)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
   ret = hcq_compile(lower_and_compile(ret), profile)
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret
+  if cache and SCACHE >= 2 and ret is not linear: diskcache_put("compile_cache", disk_key, ret)
   return ret
