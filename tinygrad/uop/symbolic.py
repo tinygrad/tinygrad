@@ -1,7 +1,7 @@
 # all of symbolic lives here now
 import math
 from collections import defaultdict
-from tinygrad.uop.ops import Ops, PatternMatcher, UPat, UOp, GroupOp, BottomUpGate, exec_alu, promo_dtype, identity_element
+from tinygrad.uop.ops import Ops, PatternMatcher, UPat, UOp, GroupOp, AxisType, BottomUpGate, exec_alu, promo_dtype, identity_element
 from tinygrad.dtype import PyConst, ConstFloat, dtypes, can_lossless_cast, Invalid, bitcast, truncate
 from tinygrad.helpers import partition, all_same, prod, flatten, IMAGE, dedup, ceildiv
 from tinygrad.uop.divandmod import div_and_mod_symbolic
@@ -122,6 +122,7 @@ def after_deps(x:UOp) -> UOp:
   while stack:
     if (y:=stack.pop()) in seen: continue
     seen.add(y)
+    if y.op is Ops.RANGE and y.axis_type is AxisType.DEVICE: continue
     if y.op in GroupOp.Effect|{Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.LINEAR, Ops.STAGE, Ops.LOAD}: deps[y] = None
     elif y.op is Ops.REDUCE: deps[UOp(Ops.NOOP).after(y.src[0]).end(*y.src[1:])] = None
     else: stack.extend(reversed(y.src))
