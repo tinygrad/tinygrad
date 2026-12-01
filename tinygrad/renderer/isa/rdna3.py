@@ -35,6 +35,8 @@ LO_INS = {Ops.ADD: RDNA3Ops.v_add_co_u32, Ops.SUB: RDNA3Ops.v_sub_co_u32}
 HI_INS = {Ops.ADD: RDNA3Ops.v_add_co_ci_u32, Ops.SUB: RDNA3Ops.v_sub_co_ci_u32}
 SHIFT_INS = {Ops.SHL: {2:RDNA3Ops.v_lshlrev_b16, 4:RDNA3Ops.v_lshlrev_b32_e32, 8:RDNA3Ops.v_lshlrev_b64},
   Ops.SHR: {2:RDNA3Ops.v_lshrrev_b16, 4:RDNA3Ops.v_lshrrev_b32_e32, 8:RDNA3Ops.v_lshrrev_b64}}
+WMMA_INS = {(dtypes.half, dtypes.float):RDNA3Ops.v_wmma_f32_16x16x16_f16, (dtypes.half, dtypes.half):RDNA3Ops.v_wmma_f16_16x16x16_f16,
+            (dtypes.bfloat16, dtypes.float):RDNA3Ops.v_wmma_f32_16x16x16_bf16}
 S_CMP = { Ops.CMPNE:RDNA3Ops.s_xor_b32, Ops.XOR:RDNA3Ops.s_xor_b32, Ops.OR: RDNA3Ops.s_or_b32, Ops.AND:RDNA3Ops.s_and_b32,
           Ops.CMPLT: RDNA3Ops.s_and_not1_b32, Ops.CMPEQ:RDNA3Ops.s_xnor_b32 }
 
@@ -187,9 +189,6 @@ def gated_load(idx:UOp, alt:UOp, gate:UOp) -> UOp:
   return UOp(Ops.STACK, src=tuple(gate.where(lane(ld, i), lane(alt, i)) for i in range(n)))
 
 PERM_LO16_HI16 = 0x05040100 # v_perm_b32 byte select: lo half of src1 into [15:0], lo half of src0 into [31:16]
-def pack16(v:UOp) -> UOp:
-  return UOp(Ops.STACK, src=tuple(UOp.ins(RDNA3Ops.v_perm_b32, (hi, lo, const(PERM_LO16_HI16)), dtypes.uint32)
-                                  for lo,hi in zip(v.src[::2], v.src[1::2]+v.src[-1:])))
 
 def route_cast(y:UOp, x:UOp) -> UOp|None:
   s, d, narrow = y.dtype, x.dtype, dtypes.int8s+dtypes.int16s
@@ -208,7 +207,8 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.EXP2, dtypes.double, src=(UPat.var("d"),)), xexp2),
   (UPat(Ops.LOG2, dtypes.double, src=(UPat.var("d"),)), xlog2),
   (UPat(Ops.SUB, dtypes.double, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: a + b * const(-1, dtypes.double)),
-  (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x)),
+  (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x) if not dtypes.is_float(x.dtype) else
+    (x.bitcast(u:=dtypes.uints[x.dtype.itemsize.bit_length()-1]) ^ const(1 << (u.itemsize*8-1), u)).bitcast(x.dtype)),
   (UPat(Ops.RECIP, (dtypes.float32, dtypes.double), (UPat.var("b"),)), recip),
   (UPat(Ops.SQRT, dtypes.double, (UPat.var("x"),)), sqrt64),
   (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD), dtypes.ints, (UPat.var("x"), UPat.cvar("d")), name="u"),
@@ -242,9 +242,10 @@ pre_isel_matcher = PatternMatcher([
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
   (UPat(Ops.MAX, dtypes.int16s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
   (UPat(GroupOp.ALU-{Ops.WHERE}, dtypes.int8s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
-  # **** 16 bit vectors are packed in pairs ****
-  (UPat(Ops.STORE, src=(UPat.var("idx"), UPat(Ops.STACK, (dtypes.half, dtypes.bfloat16)+dtypes.int16s, name="v")), name="x"),
-    lambda x,idx,v: x.replace(src=(idx, pack16(v)))),
+  # **** vectors ****
+  (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="v"), UPat.var("i"))), lambda v,i: v.src[const_val(i)] if is_const(i) else None),
+  (UPat(Ops.BITCAST, src=(UPat(Ops.STACK, name="v"),), name="x"), lambda v,x:
+    UOp(Ops.STACK, src=tuple(s.bitcast(x.dtype) for s in v.src)) if v.dtype.itemsize == x.dtype.itemsize else None),
   # **** 64 bit decomp ****
   (UPat((Ops.SHR, Ops.SHL), src=(UPat.var("val"), UPat.var("n", dtypes.int64s+(dtypes.double,))), name="x"),
     lambda val,n,x: x.replace(src=(val, n.cast(dtypes.uint32)))),
@@ -284,6 +285,11 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.BARRIER), lambda: UOp.ins(RDNA3Ops.s_barrier, (), dtypes.void)),
   (UPat((Ops.PARAM, Ops.SPECIAL), name="x"), abi),
   (UPat(Ops.CALL, name="x"), alloc_vregs),
+  (UPat(Ops.WMMA, name="x"), lambda ctx,x:
+    UOp.ins(WMMA_INS[(x.arg[1], x.dtype)], x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(8, VGPR[1:]), x.shape))),
+  # **** 16 bit STACKs are packed in pairs into u32 registers ****
+  (UPat(Ops.STACK, (dtypes.half, dtypes.bfloat16)+dtypes.int16s, name="v"), lambda v: UOp(Ops.STACK, src=tuple(
+    UOp.ins(RDNA3Ops.v_perm_b32, (hi, lo, const(PERM_LO16_HI16)), dtypes.uint32) for lo,hi in zip(v.src[::2], v.src[1::2]+v.src[-1:])))),
   (UPat(Ops.STACK, dtypes.int32s+(dtypes.float32,), name="x"), lambda ctx,x:
     UOp.ins(PseudoOps.PACK_REGS, x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(len(x.src), VGPR[1:]), x.shape)) if len(x.shape) == 1 else None),
 ])
@@ -365,7 +371,7 @@ post_regalloc_matcher = PatternMatcher([
 ENC_FIELDS: dict[type, tuple[str, ...]] = {RDNA3Ops.SOP1:("sdst", "ssrc0"), RDNA3Ops.SOP2:("sdst", "ssrc0", "ssrc1"), RDNA3Ops.SOPP:("",),
   RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP1:("vdst", "src0"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"),
   RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"),
-  **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD)}}
+  **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD, RDNA3Ops.VOP3P)}}
 ENC_FIXED = {RDNA3Ops.SOPP:{"simm16":0}, RDNA3Ops.SMEM:{"sbase":dsl.s[0:1]}, RDNA3Ops.VOP3SD:{"sdst":dsl.VCC_LO}}
 
 def encfield(x:UOp):
