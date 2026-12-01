@@ -74,7 +74,7 @@ def hcq_compile(linear:UOp, profile:bool) -> UOp:
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
-def targets_of(u:UOp) -> list[Target]:
+def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device})]
 
@@ -83,7 +83,7 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   key = (linear, beam, bool(validate), profile, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
          *[x.value for x in to_program_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
-  disk_key = {"key": linear.key + repr((key[1:], targets_of(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
+  disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
   if linear.op is Ops.SINK: linear = create_linear(linear)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run

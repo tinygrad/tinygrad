@@ -12,7 +12,7 @@ from tinygrad.uop.ops import KernelInfo, AxisType
 from tinygrad.mixin import Mixin
 from tinygrad.codegen import create_linear, contiguous_mops_to_view
 from tinygrad.engine.realize import run_linear, capturing, link_linear
-from tinygrad.codegen.compile import compile_linear, targets_of
+from tinygrad.codegen.compile import compile_linear, get_targets
 from tinygrad.device import Buffer
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
@@ -251,7 +251,7 @@ class Tensor(Mixin):
     """Compile a function from `Tensor.export` to a LINEAR of compiled calls without binding its externs. It reads the targets in DEV."""
 
     # validate all targets are set
-    targets_of(fn)
+    get_targets(fn)
 
     with Context(ALLOW_DEVICE_USAGE=0): return compile_linear(fn, validate=VALIDATE_WITH_CPU, cache=True)
 
