@@ -6,7 +6,8 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import Ops, UOp, uopfunc, KernelInfo
 from tinygrad.engine.realize import link_linear, run_linear, hcq_link
-from tinygrad.codegen.compile import compile_linear, lower_and_compile, compile_cache
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen import schedule_cache
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer.llvmir import LLVMRenderer
 from tinygrad.runtime.autogen import libc
@@ -38,9 +39,9 @@ class TestHCQ2Schedule(unittest.TestCase):
     ins = [(Tensor.full((23,), float(i)).contiguous().realize(), Tensor.full((23,), 2.0).contiguous().realize()) for i in range(6)]
     for a, b in ins[:3]: f(a, b).tolist() # warm the jit and the copyout
 
-    before = len(compile_cache)
+    before = len(schedule_cache)
     for i, (a, b) in enumerate(ins[3:], 3): self.assertEqual(f(a, b).tolist(), [i * 3.0] * 23)
-    self.assertEqual(len(compile_cache), before)
+    self.assertEqual(len(schedule_cache), before)
 
   def test_jit_symbolic(self):
     @TinyJit
