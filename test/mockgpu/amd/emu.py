@@ -66,7 +66,7 @@ from tinygrad.runtime.autogen.amd.cdna.str_pcode import PCODE as PCODE_CDNA
 from tinygrad.runtime.autogen.amd.rdna3 import ins as ir3
 from tinygrad.runtime.autogen.amd.rdna4 import ins as ir4
 from tinygrad.runtime.autogen.amd.cdna import ins as irc
-from tinygrad.renderer.amd.dsl import VCC_LO, EXEC_LO, SCC, ttmp, Inst
+from tinygrad.renderer.amd.dsl import VCC_LO, EXEC_LO, SCC, M0, ttmp, Inst
 from tinygrad.runtime.autogen.amd.common import Fmt, OpType
 from test.amd.helpers import decode_dpp16
 from test.mockgpu.amd.pcode import parse_pcode, _FUNCS, _set_bits, _to_bool, _to_u32, _val_to_bits, _ftz_f32, _bitreverse, _countbits
@@ -541,10 +541,12 @@ class _Ctx:
     lane_stores, scalar_stores, slice_stores = [], [], []
     vcc_val, exec_val = None, None
     for dest, val in assigns:
-      # VGPR bit-slice assignment: VGPR[lane][reg][hi:lo] -> read-modify-write with optional condition
-      if dest.startswith('VGPR[') and re.search(r'\[\d+:\d+\]', dest):
-        hi_bit, lo_bit = int(val[2]), int(val[3])
-        new_val = _set_bits(self.vgpr.index(val[0]).load(), _val_to_bits(val[1]), hi_bit - lo_bit + 1, lo_bit).cast(dtypes.uint32)
+      # VGPR assignment: VGPR[lane][reg], or bit-slice VGPR[lane][reg][hi:lo] -> read-modify-write with optional condition
+      if dest.startswith('VGPR['):
+        if len(val) == 2: new_val = _val_to_u32(val[1])
+        else:
+          hi_bit, lo_bit = int(val[2]), int(val[3])
+          new_val = _set_bits(self.vgpr.index(val[0]).load(), _val_to_bits(val[1]), hi_bit - lo_bit + 1, lo_bit).cast(dtypes.uint32)
         active = _lane_active(exec_mask, lane) & _to_bool(val[4]) if len(val) > 4 else _lane_active(exec_mask, lane)
         lane_stores.append(self.vgpr.index(val[0].valid(active)).store(new_val))
       elif 'D0' in dest and '[laneId]' in dest: continue  # per-lane mask bits are written via VCC/EXEC assigns instead
@@ -866,6 +868,9 @@ def _compile_vop12(inst: ir3.VOP1 | ir3.VOP1_SDST | ir3.VOP1_DPP16 | ir3.VOP2 | 
     d0 = _cond_hi16(write_hi_half, ctx.rvgpr_dyn(vdst_reg, lane))
     s0, src0_off = _load_vsrc0(ctx, inst, lane, bits, literal, is_f64, is_float, d0)
     srcs: dict[str, UOp | int] = {'S0': s0, 'D0': d0, 'OPSEL': _c(0)}
+    if 'MOVREL' in op_name or 'SWAPREL' in op_name:
+      if hasattr(type(inst), 'vsrc0'): raise NotImplementedError(f"{op_name} with DPP")
+      srcs.update(SRC0=ctx.inst_field(type(inst).src0) - _c(256), DST=vdst_reg, M0=ctx.rsgpr_dyn(_c(M0.offset)))
   else:
     vsrc1_reg = ctx.inst_field(type(inst).vsrc1)
     vsrc1_hi = bits['s0'] == 16 and not isinstance(inst, irc.VOP2) and (vsrc1_reg >= _c(128))
