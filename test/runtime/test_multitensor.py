@@ -355,6 +355,17 @@ class TestMultiTensor(unittest.TestCase):
     m = Tensor([[1, 2, 3, 4], [5, 6, 7, 8]]).shard(devices_2, 0)
     self.assertEqual((v+m).tolist(), [[11, 22, 33, 44], [15, 26, 37, 48]])
 
+  def test_add_reversed_shard_coordinate(self):
+    rng = 1 - UOp.range(2, 0, AxisType.DEVICE)
+    a = Tensor([1, 2, 3, 4]).shard(devices_2, 0)
+    b = Tensor(Tensor([10, 20, 30, 40]).uop.copy_to_device(devices_2)._shard(0, rng).unshard(0, rng))
+    self.assertEqual((a+b).tolist(), [11, 22, 33, 44])
+    self.assertEqual((b+a).tolist(), [11, 22, 33, 44])
+    # mixed axes: the first sharded src's coordinate is on a different axis than the output's
+    x, y = a.reshape(2, 2), b.reshape(2, 2).T
+    self.assertEqual((y+x).tolist(), [[11, 32], [23, 44]])
+    self.assertEqual(Tensor.stack(y, x).tolist(), [[[10, 30], [20, 40]], [[1, 2], [3, 4]]])
+
   def test_shard_reduce(self):
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=1), [3.,3.], n=6)
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=0), [2.,2.,2.], n=6)
