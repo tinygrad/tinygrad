@@ -14,8 +14,8 @@ from tinygrad.uop.ops import ParamArg, PatternMatcher, UPat, dtype_from_uop, exe
 from tinygrad.codegen.late.coalesce import memory_coalescing
 from tinygrad.renderer import Renderer
 from tinygrad.uop.weak import pm_lower_weak
-from tinygrad.uop.spec import spec_program, spec_shared, type_verify
-from tinygrad.uop.symbolic import sym, pm_remove_invalid
+from tinygrad.uop.spec import spec_shared, type_verify
+from tinygrad.uop.symbolic import sym
 from test.helpers import eval_uop, to_uops_list
 
 class TestDTypeFromUOp(unittest.TestCase):
@@ -60,15 +60,6 @@ class TestDTypeFromUOp(unittest.TestCase):
     for u in (UOp(Ops.STACK, src=(value, invalid)), UOp(Ops.ADD, src=(value, invalid)),
               UOp.const(True).where(value, invalid), UOp(Ops.CMPLT, src=(invalid, value)), UOp(Ops.CMPLT, src=(value, invalid)),
               UOp.param(0, dtypes.float32, 4).index(invalid)): type_verify(u, spec_shared)
-    gate, value = UOp.param(0, dtypes.bool, ()), UOp.param(1, dtypes.float, ())
-    self.assertIs((out:=graph_rewrite(gate.where(value, UOp.invalid()), pm_remove_invalid)).src[2], UOp.const(0, dtypes.float))
-    type_verify(out.sink(), spec_program)
-
-  def test_remove_invalid_stack_lanes(self):
-    stack = UOp(Ops.STACK, src=(UOp.const(1, dtypes.half), UOp.invalid()))
-    out = graph_rewrite(stack, pm_remove_invalid)
-    self.assertEqual(out.src, (UOp.const(1, dtypes.half), UOp.const(0, dtypes.half)))
-    type_verify(out.sink(), spec_program)
 
 class TestInvalidTensor(unittest.TestCase):
   def test_uop_where_keeps_invalid_bare(self):
