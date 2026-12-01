@@ -1,4 +1,4 @@
-import unittest, itertools
+import unittest
 from tinygrad import Tensor
 from tinygrad.helpers import Target, Context
 from tinygrad.codegen import to_program, pack_args
@@ -12,7 +12,7 @@ def lane(y:UOp, i:int) -> UOp: return y.index(UOp.cconst(i, dtypes.int))
 class TestIselX86(unittest.TestCase):
   def isel_rewrite(self, x:UOp):
     x = pack_args(x, ProgramInfo.from_sink(x).params)
-    return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, init_ctx=itertools.count, bottom_up=True)
+    return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, bottom_up=True)
 
   def test_cmove(self):
     a = UOp.variable("a", 0, 0, dtypes.int32)
