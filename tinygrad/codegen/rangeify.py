@@ -321,6 +321,7 @@ split_kernels = PatternMatcher([
 def get_kernel_graph(tsink:UOp) -> UOp:
   # convert movement ops to ranges
   tsink = run_rangeify(tsink)
+  tsink = graph_rewrite(tsink, pm_no_indexing_calls, name="remove indexing from call args")
 
   # cleanups for speed and runability
   tsink = graph_rewrite(tsink,
