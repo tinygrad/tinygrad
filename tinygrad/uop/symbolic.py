@@ -85,6 +85,7 @@ def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
   return lift[0].uprod(*lift[1:]).where(ret, i) if lift else ret
 
 pm_data_invalid = PatternMatcher([
+  # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)
   (invalid_pat.broadcast(name="s"), lambda i,s: i.expand(s.shape)),
   (UPat(GroupOp.Unary|{Ops.CAST, Ops.BITCAST}, src=(invalid_pat,)), lambda i: i),
   (UPat(GroupOp.Unary|{Ops.CAST, Ops.BITCAST}, src=(invalid_gate,), name="op"),
