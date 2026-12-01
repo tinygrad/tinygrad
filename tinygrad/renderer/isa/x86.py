@@ -287,7 +287,7 @@ def load_const(x:UOp) -> UOp:
 isel_matcher = PatternMatcher([
   (UPat().backedge(UPat(), UPat.var("m", dtypes.bool), name="x"), lambda x,m: UOp.ins(X86Ops.JNE, (x.src[1], x.src[0], test_gate(m)), x.dtype)),
   # function abi constraints
-  (UPat(Ops.PARAM), lambda: RDI),
+  (UPat(Ops.PARAM, name="x"), lambda x: RDI if x.addrspace is not AddrSpace.REG else None),
   (UPat(Ops.REFPARAM, name="x"), lambda x: x.src[1]),
   # conditional moves between addresses, lea both srcs
   (UPat.var("m").where(UPat((Ops.INDEX, Ops.SHRINK), name="a"), UPat((Ops.INDEX, Ops.SHRINK), name="b")), lambda m,a,b:
@@ -388,8 +388,8 @@ isel_matcher = PatternMatcher([
   (UPat.var("a").store(UPat.var("val")), lambda a,val:
     UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, *regbuf_reg(buf.without_after)))
     if is_regbuf((buf := a.src[0] if a.op is Ops.INDEX else a)) else None),
-  (UPat.var("a").load().named("x"), lambda a,x:
-    UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if is_regbuf((buf:=a.src[0] if a.op is Ops.INDEX else a)) else None),
+  (UPat.var("a").load().named("x"), lambda a,x: UOp.ins(copy_op(x.dtype), (regbuf_reg(buf.without_after)[0].after(buf),), x.dtype)
+    if is_regbuf((buf:=a.src[0] if a.op is Ops.INDEX else a)) else None),
   # index on a buffer (or the stack pointer) computes an address, addresses are 64bit values
   (UPat((Ops.INDEX, Ops.SHRINK), name="x"), lambda x: lea(x) if not _is_vec_xmm(x.src[0]) and x.addrspace is not AddrSpace.REG else None),
   # TODO: fuse stores, very few cases -- store cmp becomes setcc, store gep int becomes vpextr, store bitcast to int becomes vmovd/q

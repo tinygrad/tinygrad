@@ -1,19 +1,12 @@
 import itertools
-from tinygrad.dtype import DType, AddrSpace, dtypes
+from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher
 from tinygrad.renderer import Renderer
 
 def physical_reg(u:UOp) -> UOp|None:
-  if u.arg.name and u.arg.name[0] in 'sv' and u.arg.name[1:].isdigit():
-    slot = int(u.arg.name[1:]) + (256 if u.arg.name[0] == 'v' else 0)
-    return UOp.placeholder((1,), dtypes.uint32, slot, AddrSpace.REG, name=u.arg.name)
+  from tinygrad.renderer.isa.rdna3 import physical_reg as rdna3_reg
   from tinygrad.renderer.isa.x86 import physical_reg as x86_reg
-  return x86_reg(u)
-
-def regbuf_reg(u:UOp) -> tuple[UOp, ...]:
-  if (r:=physical_reg(u)) is not None: return (r,)
-  from tinygrad.renderer.isa.x86 import regbuf_reg as x86_regbuf
-  return x86_regbuf(u)
+  return r if (r:=rdna3_reg(u)) is not None else x86_reg(u)
 
 def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...], name:str="vreg", shape=()) -> tuple[UOp, ...]:
   return UOp.param(slot, dtype, shape, name=name, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
@@ -24,7 +17,7 @@ class IselContext:
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
-  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
+  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (r,) if (r:=physical_reg(u)) is not None else ()
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
   return src.src if src.op is Ops.AFTER else (src,)
