@@ -54,23 +54,16 @@ if not getenv("LATE_ALLREDUCE", 1): replace_allreduce = _early_allreduce + repla
 
 # ***** multi functions *****
 
-def shard_srcs(msrcs:tuple[UOp, ...], axis:int) -> list[UOp]:
-  # normalize srcs to local shards on axis
+def shard_srcs(msrcs:tuple[UOp, ...], axis:int, sharding_rng:UOp) -> list[UOp]:
+  # normalize srcs to local shards on axis, indexed by the shard coordinate sharding_rng
   devices = [x.device for x in msrcs if x.device is not None]
   assert all_same(devices), f"all buffers must have the same device {devices}"
-  # without devices the sharding range comes from the UNSHARD itself (e.g. a LOCAL thread range);
-  # device shards range over the devices instead
-  if len(devices): sharding_rng = UOp.range(len(devices[0]), 0, AxisType.DEVICE)
-  else:
-    sharding_rng = next((m.src[1] for m in msrcs if m.op is Ops.UNSHARD), None)
-    assert sharding_rng is not None, "shard_srcs requires a device or a sharding range"
-
   out_shape = _broadcast_shape(*[x.shape for x in msrcs])
   srcs:list[UOp] = []
   for mlb in msrcs:
     src_axis = axis - (len(out_shape)-len(mlb.shape))
-    if mlb.axis == src_axis:
-      # same axis, just copy through
+    if mlb.sharding == ((src_axis, sharding_rng),):
+      # same axis and shard coordinate, just copy through
       srcs.append(mlb.src[0])
     else:
       # otherwise every shard gets the full copy, sharded iff this src has the axis (broadcast srcs stay whole)
@@ -101,7 +94,7 @@ def alu_multi(root:UOp):
   # resharding: single-axis fallback via shard_srcs
   axis = root.axis
   assert axis is not None
-  srcs = shard_srcs(root.src, axis)
+  srcs = shard_srcs(root.src, axis, target.src[1])
   return srcs[0].alu(root.op, *srcs[1:]).unshard(axis, target.src[1])
 
 def reduce_multi(root:UOp, multi:UOp):
@@ -169,7 +162,7 @@ def stack_multi(root:UOp):
   # resharding: single-axis fallback
   axis = root.axis
   assert axis is not None
-  return UOp(Ops.STACK, src=tuple(shard_srcs(root.src, axis-1))).unshard(axis, multis[0].src[1])
+  return UOp(Ops.STACK, src=tuple(shard_srcs(root.src, axis-1, multis[0].src[1]))).unshard(axis, multis[0].src[1])
 
 def index_multi(root:UOp, multi:UOp):
   # INDEX on UNSHARD: resolve each sharded axis into this range's own contiguous block.
