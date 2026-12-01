@@ -1,7 +1,7 @@
 # schedule tests that pass on NULL backend (no copyout needed)
 import unittest
 from typing import cast
-from tinygrad import nn, dtypes, Device, Tensor, getenv
+from tinygrad import nn, dtypes, Device, Tensor, Variable, getenv
 from tinygrad.helpers import Context, all_same, GlobalCounters
 from tinygrad.uop.ops import UOp, Ops, GroupOp, UPat, KernelInfo
 from tinygrad.dtype import AddrSpace
@@ -303,6 +303,8 @@ class TestSchedule(unittest.TestCase):
       return GlobalCounters.global_ops
     # a materialized sum keeps only the axes it depends on, so expanding before or after the reduce costs the same
     self.assertEqual(ops(x.expand(8, 32, 16).sum(-1).softmax(-1)), ops(x.sum(-1).expand(8, 32).softmax(-1)))
+    v = Variable("v", 1, 10).bind(8)
+    self.assertEqual(ops(x.expand(v, 32, 16).sum(-1).softmax(-1)), ops(x.sum(-1).expand(v, 32).softmax(-1)))
 
   def test_scaled_dot_product_attention_multireduce_fusion(self):
     q = Tensor.empty(32,8,16,8).realize()
