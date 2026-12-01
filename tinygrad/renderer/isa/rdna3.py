@@ -150,12 +150,12 @@ def i64_to_f64(x:UOp) -> UOp:
   hi_dt = smux(x.dtype, dtypes.int32, dtypes.uint32)
   return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(hi_dt).double() * const(2**32, dtypes.double)
 
-# v_rcp is approximate, newton steps r += r*(1-b*r) refine it to a correctly rounded reciprocal
+# v_rcp is approximate, newton steps r += r*(1-b*r) refine it, div_fixup restores 0/inf/nan
 def recip(b:UOp) -> UOp:
   r = UOp.ins(OP_INS[Ops.RECIP][b.dtype], (b,), b.dtype)
   for _ in range(b.dtype.itemsize // 4):
     r = r.alu(Ops.MULACC, (b * const(-1, b.dtype)).alu(Ops.MULACC, r, const(1, b.dtype)), r)
-  return r
+  return UOp.ins(getattr(RDNA3Ops, f"v_div_fixup_{DT_ISA[b.dtype]}"), (r, b, const(1, b.dtype)), b.dtype)
 
 def sqrt64(x:UOp) -> UOp:
   y = UOp.ins(RDNA3Ops.v_sqrt_f64_e32, (x,), x.dtype)
@@ -191,6 +191,15 @@ def pack16(v:UOp) -> UOp:
   return UOp(Ops.STACK, src=tuple(UOp.ins(RDNA3Ops.v_perm_b32, (hi, lo, const(PERM_LO16_HI16)), dtypes.uint32)
                                   for lo,hi in zip(v.src[::2], v.src[1::2]+v.src[-1:])))
 
+def route_cast(y:UOp, x:UOp) -> UOp|None:
+  s, d, narrow = y.dtype, x.dtype, dtypes.int8s+dtypes.int16s
+  if d in dtypes.int64s and dtypes.is_float(s): return f64_to_i64(y.double(), d)
+  if s in dtypes.int64s and dtypes.is_float(d): return i64_to_f64(y).cast(d)
+  if dtypes.half in (s, d) and dtypes.float32 not in (s, d): return y.float().cast(d)
+  if dtypes.is_float(s) and d in narrow: return y.cast(smux(d, dtypes.int32, dtypes.uint32)).cast(d)
+  if dtypes.is_float(d) and s in narrow: return y.cast(smux(s, dtypes.int32, dtypes.uint32)).cast(d)
+  return None
+
 # **** lowering passes ****
 dwints = dtypes.int8s + dtypes.int16s + dtypes.int32s
 extra_matcher = PatternMatcher([
@@ -215,29 +224,13 @@ extra_matcher = PatternMatcher([
 ]) + pm_manual_bf16_cast + create_non_native_float_pats((dtypes.bfloat16,)) + pm_validate_wmma_rdna3
 
 pre_isel_matcher = PatternMatcher([
-  # **** float -> int ****
-  (UPat.var("y", dtypes.half).cast((dtypes.double,)+dtypes.int32s+dtypes.int64s, name="x"),
-    lambda y,x: y.float().cast(x.dtype)),
-  (UPat.var("y", dtypes.double).cast(dtypes.half), lambda y: y.float().half()),
-  (UPat.var("y", (dtypes.float32, dtypes.half)).cast(dtypes.ints, name="x"),
-    lambda y,x: y.cast(smux(x.dtype, dtypes.int32, dtypes.uint32)).cast(x.dtype)),
-  (UPat.var("y", dtypes.double).cast(dtypes.int16s+dtypes.int8s, name="x"),
-    lambda y,x: y.float().cast(smux(x.dtype, dtypes.int32, dtypes.uint32)).cast(x.dtype)),
-  (UPat.var("y", dtypes.double).cast(dtypes.int64s, name="x"), lambda y,x: f64_to_i64(y, x.dtype)),
-  # **** int -> float ****
-  (UPat.var("y", dtypes.int32s).cast(dtypes.half), lambda y: y.float().half()),
-  (UPat.var("y", dtypes.int8s).cast(dtypes.half),
-    lambda y: y.cast(smux(y.dtype, dtypes.int16, dtypes.uint16)).half()),
-  (UPat.var("y", dtypes.int8s+dtypes.int16s).cast((dtypes.float32,dtypes.double), name="x"),
-    lambda y,x: y.cast(smux(y.dtype, dtypes.int32, dtypes.uint32)).cast(x.dtype)),
-  (UPat.var("y", dtypes.int64s).cast((dtypes.float, dtypes.half), name="x"),
-    lambda y,x: y.double().float().cast(x.dtype)),
-  (UPat.var("x", dtypes.int64s).cast(dtypes.float64), i64_to_f64),
   # **** general casts ****
   (UPat.cvar("c").cast((dtypes.double,)+dtypes.int64s, name="x"), lambda c,x: const64(x)),
   (UPat.var("x", dtype=dtypes.ints).cast(dtypes.int64s, name="c"),
     lambda x,c: x.bitcast(c.dtype) if x.dtype in dtypes.int64s else
     pack(y:=x.cast(smux(x.dtype, dtypes.int32, dtypes.uint32)), const(0) if dtypes.is_unsigned(x.dtype) else y >> 31, dt=c.dtype)),
+  # **** casts without a v_cvt route through f64 (int64), f32 (half) or a 32 bit int (8/16 bit ints) ****
+  (UPat.var("y").cast(name="x"), route_cast),
   # **** gated loads ****
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").load(UPat.var("alt"), UPat.var("gate")), gated_load),
   # **** bool mask boundaries ****
@@ -255,10 +248,8 @@ pre_isel_matcher = PatternMatcher([
   # **** 64 bit decomp ****
   (UPat((Ops.SHR, Ops.SHL), src=(UPat.var("val"), UPat.var("n", dtypes.int64s+(dtypes.double,))), name="x"),
     lambda val,n,x: x.replace(src=(val, n.cast(dtypes.uint32)))),
-  (UPat((Ops.AND, Ops.OR, Ops.XOR), dtypes.int64s+(dtypes.double,), (UPat.var("a"), UPat.var("b")), name="x"),
-    lambda x,a,b: pack(gep(a,0).alu(x.op, gep(b,0)), gep(a,1).alu(x.op, gep(b,1)), dt=x.dtype)),
-  (UPat(Ops.WHERE, dtypes.int64s+(dtypes.double,), (UPat.var("m"), UPat.var("a"), UPat.var("b"))),
-    lambda m,a,b: pack(m.where(gep(a,0), gep(b,0)), m.where(gep(a,1), gep(b,1)), dt=a.dtype)),
+  (UPat((Ops.AND, Ops.OR, Ops.XOR, Ops.WHERE), dtypes.int64s+(dtypes.double,), name="x"), lambda x: pack(*[UOp(x.op,
+    src=tuple(gep(s,i) if s.dtype.itemsize == 8 else s for s in x.src)) for i in range(2)], dt=x.dtype)),
   # *** int8 alu *****
   (UPat(GroupOp.Comparison, src=(UPat(dtype=dwints), UPat()), name="x"), lambda x: recast(x, smux(x.src[0].dtype, dtypes.int32, dtypes.uint32))),
 ])
