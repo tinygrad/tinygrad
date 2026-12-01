@@ -326,11 +326,11 @@ def _b_ordered_expert_sum() -> UOp:
   return _amd._ordered_expert_sum_kernel(_p(0, (w * f,), "f32"), _p(1, (k1 * w * f,), "f32"), _p(2, (k2 * w * f,), "f32"),
                                          _p(3, (k1 * w,), "f32"), _p(4, (k2 * w,), "f32"), width=w, features=f, k1=k1, k2=k2)
 
-def _b_res_mix() -> UOp:
+def _b_res_mix(xs_dt:str) -> UOp:
   tok, st, dim, tot = _t("tokens"), _t("streams", 1, 16), _t("dim", 256, 8192), _t("total_rows")
   eps, neps = _t("eps", 0.0, 1.0, dtypes.float32), _t("norm_eps", 0.0, 1.0, dtypes.float32)
   cnt, start = _v(4, "count"), _v(5, "start")
-  return _amd._res_mix_kernel(_p(0, (tok * dim,), "f32"), _p(1, (dim,), "f32"), _p(2, (dim,), "f32"), _p(3, (tot * st * dim,), "f16"),
+  return _amd._res_mix_kernel(_p(0, (tok * dim,), "f32"), _p(1, (dim,), "f32"), _p(2, (dim,), "f32"), _p(3, (tot * st * dim,), xs_dt),
                               tokens=tok, streams=st, dim=dim, eps=eps, norm_eps=neps, count=cnt, start=start)
 
 def _b_pool_index() -> UOp:
@@ -368,7 +368,7 @@ def _b_mla_combine() -> UOp:
                                   rows=rows, heads=H, parts=P, v_dim=V)
 
 def _b_kda_decode() -> UOp:
-  H, hv, R, T, slots = _t("heads", 1, 256), _t("hv", 32, 256), _t("conv_r", 1, 16), _t("tokens", 1, 64), _t("slots", 1, 64)
+  H, hv, R, T, slots, inp = _t("heads", 1, 256), _t("hv", 32, 256), _t("conv_r", 1, 16), _t("tokens", 1, 64), _t("slots", 1, 64), _t("in_place", 0, 1)
   lb, eps = _t("lb", -100.0, 100.0, dtypes.float32), _t("eps", 0.0, 1.0, dtypes.float32)
   sp, tok, sl, ssl = _v(24, "start_pos"), _v(25, "token"), _v(26, "slot"), _v(27, "src_slot")
   inn, ngrp = H * hv, T * H * (hv // 32)
@@ -379,7 +379,7 @@ def _b_kda_decode() -> UOp:
     _p(13, (inn * (R + 1),), "f32"), _p(14, (inn * (R + 1),), "f32"), _p(15, (inn * (R + 1),), "f32"),
     _p(16, (T * inn,), "f32"), _p(17, (inn,), "f32"), _p(18, (H,), "f32"), _p(19, (hv,), "f32"),
     _p(20, (slots * H * hv * hv,), "f32"), _p(21, (R * inn,), "f32"), _p(22, (R * inn,), "f32"), _p(23, (R * inn,), "f32"),
-    heads=H, hv=hv, conv_r=R, tokens=T, start_pos=sp, lb=lb, eps=eps, token=tok, slot=sl, src_slot=ssl)
+    heads=H, hv=hv, conv_r=R, tokens=T, in_place=inp, start_pos=sp, lb=lb, eps=eps, token=tok, slot=sl, src_slot=ssl)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -390,7 +390,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_ordered_expert_sum": _b_ordered_expert_sum,
-  "amd_res_mix_norm": _b_res_mix,
+  **{f"amd_res_mix_norm_{dt}": functools.partial(_b_res_mix, dt) for dt in ("f16", "f32")},
   "amd_pool_index": _b_pool_index,
   "amd_indexer_scores": _b_indexer_scores,
   "amd_mla_wmma": _b_mla_wmma,

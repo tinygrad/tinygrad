@@ -1534,8 +1534,7 @@ def _mla_wmma_kernel(out:UOp, stats:UOp, q:UOp, cache:UOp, idx:UOp, *, batch:UOp
   arow = [_ds_bpermute((ph * 8 + j) * 4, alpha, inline=False) for j in range(8)]
   oi = UOp.range(v_dim // 64, 6, AxisType.LOOP)
   vdim = part * (v_dim // 4) + (oi // 2) * 32 + 2 * col + oi % 2
-  vfrag = UOp.stack(*(halves(lds_k[k * RW + vdim // 2].load())[0].where(oi.eq(0), halves(lds_k[k * RW + vdim // 2].load())[1])
-                      if False else (lds_k[k * RW + vdim // 2].load() >> ((oi % 2) * 16)).cast(dtypes.uint16).bitcast(dtypes.half) for k in ks))
+  vfrag = UOp.stack(*((lds_k[k * RW + vdim // 2].load() >> ((oi % 2) * 16)).cast(dtypes.uint16).bitcast(dtypes.half) for k in ks))
   a_new = UOp.wmma(pfrag, vfrag, UOp.stack(*(acc_reg.after(kb)[oi, j].load() * arow[j] for j in range(8))), WMMA_ARG[0], WARP_SIZE)
   acc_st = UOp.group(*(acc_reg[oi, j].store(a_new[j]) for j in range(8))).end(oi)
   upd = UOp.group(m_reg[0].store(mn), l_reg[0].store(ln), acc_st).end(kb)
@@ -1617,27 +1616,31 @@ KDA_ROWS = 8
 
 def _kda_decode_kernel(z:UOp, q8:UOp, scale:UOp, xsum:UOp, state:UOp, cq:UOp, ck:UOp, cv:UOp, q:UOp, k:UOp, v:UOp, gate:UOp, beta:UOp,
                        wq:UOp, wk:UOp, wv:UOp, alpha:UOp, dt_bias:UOp, ssm_a:UOp, norm_w:UOp, s_in:UOp, cq_in:UOp, ck_in:UOp, cv_in:UOp, *,
-                       heads:UOp, hv:UOp, conv_r:UOp, tokens:UOp, start_pos:UOp, lb:UOp, eps:UOp, token:UOp, slot:UOp, src_slot:UOp) -> UOp:
-  W, zero, initial = hv // KDA_ROWS, UOp.const(0.0, dtypes.float32), start_pos.eq(0)
+                       heads:UOp, hv:UOp, conv_r:UOp, tokens:UOp, in_place:UOp, start_pos:UOp, lb:UOp, eps:UOp,
+                       token:UOp, slot:UOp, src_slot:UOp) -> UOp:
+  W, zero, initial, inp = hv // KDA_ROWS, UOp.const(0.0, dtypes.float32), start_pos.eq(0), in_place.ne(0)
   head, wave, lane = UOp.range(heads, 0, AxisType.GLOBAL), UOp.range(W, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   t = wave * WARP_SIZE + lane
   tc, live = t.minimum(hv - 1), t < hv
   ch, inner = head * hv + tc, heads * hv
   def row_x(x:UOp, i:UOp, stride:UOp) -> UOp: return x[token * stride + i]
-  def conv_silu(c_buf:UOp, x_buf:UOp, w_buf:UOp, c_out:UOp) -> tuple[UOp, UOp]:
-    acc = _reg((1,), 0.0)
-    ri = UOp.range(conv_r, 3, AxisType.LOOP)
-    cv_i = initial.where(zero, c_buf[ri * inner + ch].load().float())
-    a_u = acc[0].store(acc.after(ri)[0].load() + cv_i * w_buf[ch * (conv_r + 1) + ri].load().float()).end(ri)
+  def conv_silu(c_src:UOp, x_buf:UOp, w_buf:UOp, c_out:UOp, rid:int) -> tuple[UOp, UOp]:
+    win = UOp.alloc((conv_r,), dtypes.float32, addrspace=AddrSpace.REG)
+    ri = UOp.range(conv_r, rid, AxisType.LOOP)
+    cv_i = initial.where(zero, inp.where(c_out[ri * inner + ch].load().float(), c_src[ri * inner + ch].load().float()))
+    w_st = win[ri].store(cv_i).end(ri)
+    win_r = win.after(w_st)
+    ri1 = UOp.range(conv_r, rid + 1, AxisType.LOOP)
+    acc = (win_r[ri1].load() * w_buf[ch * (conv_r + 1) + ri1].load().float()).reduce(ri1, arg=(Ops.ADD, 0))
     xn = row_x(x_buf, ch, inner).load().float()
-    val = (acc.after(a_u)[0].load() + xn * w_buf[ch * (conv_r + 1) + conv_r].load().float()).silu()
-    ri2 = UOp.range(conv_r, 4, AxisType.LOOP)
-    nxt = (ri2 + 1 < conv_r).where(initial.where(zero, c_buf.after(a_u)[(ri2 + 1).minimum(conv_r - 1) * inner + ch].load().float()), xn)
-    st = c_out[ri2 * inner + ch.valid(live)].store(nxt.cast(c_out.dtype)).end(ri2)
+    val = (acc + xn * w_buf[ch * (conv_r + 1) + conv_r].load().float()).silu()
+    ri2 = UOp.range(conv_r, rid + 2, AxisType.LOOP)
+    nxt = (ri2 + 1 < conv_r).where(win_r[(ri2 + 1).minimum(conv_r - 1)].load(), xn)
+    st = c_out.after(w_st)[ri2 * inner + ch.valid(live)].store(nxt.cast(c_out.dtype)).end(ri2)
     return val, st
-  qv, st_q = conv_silu(cq_in, q, wq, cq)
-  kv, st_k = conv_silu(ck_in, k, wk, ck)
-  vv, st_v = conv_silu(cv_in, v, wv, cv)
+  qv, st_q = conv_silu(cq_in, q, wq, cq, 30)
+  kv, st_k = conv_silu(ck_in, k, wk, ck, 33)
+  vv, st_v = conv_silu(cv_in, v, wv, cv, 36)
   al = (((row_x(alpha, ch, inner).load().float() + dt_bias[ch].load().float()) * ssm_a[head].load().float().abs()).sigmoid() * lb).exp()
   lds = UOp.alloc((4, hv), dtypes.float32, addrspace=AddrSpace.LOCAL)
   lds = lds.after(UOp.group(*[lds[j, tc.valid(live)].store(x) for j, x in enumerate((qv, kv, vv, al))]).barrier())
@@ -1656,19 +1659,22 @@ def _kda_decode_kernel(z:UOp, q8:UOp, scale:UOp, xsum:UOp, state:UOp, cq:UOp, ck
   rj = UOp.range(KDA_ROWS, 8, AxisType.LOOP)
   r = wave * KDA_ROWS + rj
   s_in_base, s_out_base = ((src_slot * heads + head) * hv + r) * hv, ((slot * heads + head) * hv + r) * hv
+  dec_reg = UOp.alloc((nc,), dtypes.float32, addrspace=AddrSpace.REG)
   ci4 = UOp.range(nc, 9, AxisType.LOOP)
   c4 = lane + 32 * ci4
-  dec4 = initial.where(zero, s_in[s_in_base + c4].load().float()) * lds[3, c4].load()
-  sk = warp_reduce((dec4 * lds[1, c4].load() * rk).reduce(ci4, arg=(Ops.ADD, 0)), full_wave=True)
+  s_val = initial.where(zero, inp.where(state[s_in_base + c4].load().float(), s_in[s_in_base + c4].load().float()))
+  dec_st = dec_reg[ci4].store(s_val * lds[3, c4].load()).end(ci4)
+  dec_r = dec_reg.after(dec_st)
   ci5 = UOp.range(nc, 10, AxisType.LOOP)
   c5 = lane + 32 * ci5
-  dec5 = initial.where(zero, s_in[s_in_base + c5].load().float()) * lds[3, c5].load()
-  sq = warp_reduce((dec5 * lds[0, c5].load() * rq).reduce(ci5, arg=(Ops.ADD, 0)), full_wave=True)
-  delta = (lds[2, r].load() - sk) * b
+  sk = warp_reduce((dec_r[ci5].load() * lds[1, c5].load() * rk).reduce(ci5, arg=(Ops.ADD, 0)), full_wave=True)
   ci6 = UOp.range(nc, 11, AxisType.LOOP)
   c6 = lane + 32 * ci6
-  dec6 = initial.where(zero, s_in[s_in_base + c6].load().float()) * lds[3, c6].load()
-  s_st = state[s_out_base + c6].store((dec6 + delta * lds[1, c6].load() * rk).cast(state.dtype)).end(ci6)
+  sq = warp_reduce((dec_r[ci6].load() * lds[0, c6].load() * rq).reduce(ci6, arg=(Ops.ADD, 0)), full_wave=True)
+  delta = (lds[2, r].load() - sk) * b
+  ci7 = UOp.range(nc, 13, AxisType.LOOP)
+  c7 = lane + 32 * ci7
+  s_st = state.after(dec_st)[s_out_base + c7].store((dec_r[ci7].load() + delta * lds[1, c7].load() * rk).cast(state.dtype)).end(ci7)
   co = sq + delta * kq
   r_end = UOp.group(s_st, cl[r.valid(lane.eq(0))].store(co), ss_reg[0].store(ss_reg.after(rj)[0].load() + co * co)).end(rj)
   bar = UOp.group(r_end, ss[wave.valid(lane.eq(0))].store(ss_reg.after(r_end)[0].load())).barrier()
