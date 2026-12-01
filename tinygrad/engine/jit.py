@@ -7,11 +7,11 @@ from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen import create_linear
+from tinygrad.codegen import create_linear, canonical_alloc_slots
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
 from tinygrad.nn.state import get_parameters
 from tinygrad.uop.movement import mop_cleanup
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 def prune_linear(linear:UOp, needed:set[UOp]) -> tuple[UOp, UOp]:
   kept, onetime = [], []
@@ -41,9 +41,7 @@ def jit_lower(linear:UOp, held_bufs:set[UOp], input_uops:list[UOp]) -> tuple[UOp
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
   held = tuple(u for u in linear.toposort() if u.op is Ops.BUFFER)
   linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
-  allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
-  linear = linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True)
-  linear = compile_linear(linear, beam=getenv("JITBEAM", BEAM.value), cache=True)
+  linear = compile_linear(canonical_alloc_slots(linear), beam=getenv("JITBEAM", BEAM.value), cache=True)
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View compiled linear")
   return linear, held
 
