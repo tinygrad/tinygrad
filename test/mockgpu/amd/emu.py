@@ -869,6 +869,7 @@ def _compile_vop12(inst: ir3.VOP1 | ir3.VOP1_SDST | ir3.VOP1_DPP16 | ir3.VOP2 | 
     s0, src0_off = _load_vsrc0(ctx, inst, lane, bits, literal, is_f64, is_float, d0)
     srcs: dict[str, UOp | int] = {'S0': s0, 'D0': d0, 'OPSEL': _c(0)}
     if 'MOVREL' in op_name or 'SWAPREL' in op_name:
+      if hasattr(type(inst), 'vsrc0'): raise NotImplementedError(f"{op_name} with DPP")
       srcs.update(SRC0=ctx.inst_field(type(inst).src0) - _c(256), DST=vdst_reg, M0=ctx.rsgpr_dyn(_c(M0.offset)))
   else:
     vsrc1_reg = ctx.inst_field(type(inst).vsrc1)
