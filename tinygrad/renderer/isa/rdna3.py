@@ -29,6 +29,8 @@ insdefs = {
 OP_INS = {op: {ISA_DT[dt]: getattr(RDNA3Ops, name) for dt,name in (item.split("=") for item in spec.split())} for op,spec in insdefs.items()}
 CMP_INS = {op: {enc: {dt: getattr(RDNA3Ops, f"v_cmp_{fop if dt in dtypes.floats else iop}_{name}_e{enc}") for name,dt in ISA_DT.items()}
                 for enc in (32, 64)} for op,(fop,iop) in {Ops.CMPLT:("lt", "lt"), Ops.CMPEQ:("eq", "eq"), Ops.CMPNE:("neq", "ne")}.items()}
+LO_INS = {Ops.ADD: RDNA3Ops.v_add_co_u32, Ops.SUB: RDNA3Ops.v_sub_co_u32}
+HI_INS = {Ops.ADD: RDNA3Ops.v_add_co_ci_u32, Ops.SUB: RDNA3Ops.v_sub_co_ci_u32}
 
 class PseudoOps(Enum):
   PACK_REGS = auto(); EXTRACT_REG = auto()
@@ -53,6 +55,8 @@ def copy_op(dt:DType):
   if dt.itemsize == 4: return getattr(RDNA3Ops, "v_mov_b32_e32")
   raise NotImplementedError(dt)
 def recast(u:UOp, dt:DType) -> UOp: return UOp(u.op, src=tuple(s.cast(dt) for s in u.src)).bitcast(u.dtype)
+def gep(u:UOp, idx:int) -> UOp: return UOp.ins(PseudoOps.EXTRACT_REG, (u, const(idx)), dtypes.uint32)
+def pack(*src: UOp, dt:DType): return UOp.ins(PseudoOps.PACK_REGS, src, dt)
 
 def abi(ctx:IselContext, x:UOp) -> UOp|None:
   if x.op is Ops.SPECIAL:
@@ -69,8 +73,11 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
     if physical_reg(dst) is None: return None
     defs = tuple(p for choices in register_choices(x).values() for p in ctx.vreg(x.dtype, choices))
   else:
-    writes_sgpr = x.body.arg.code.func is RDNA3Ops.SMEM or x.dtype is dtypes.bool
-    defs = ctx.vreg(x.dtype, SGPR[12:] if writes_sgpr else VGPR[1:])
+    op = x.body.arg.code
+    writes_sgpr = (not isinstance(op, PseudoOps) and op.func is RDNA3Ops.SMEM) or x.dtype is dtypes.bool
+    width = max(1, x.max_numel() * x.dtype.itemsize // 4)
+    choices = SGPR[12:] if writes_sgpr else vgpr_block(width) if width > 1 else VGPR[1:]
+    defs = ctx.vreg(x.dtype, choices)
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
 def byte_offset(idx:UOp, size:int=4) -> UOp:
@@ -95,6 +102,11 @@ def store(x:UOp, idx:UOp, val:UOp) -> UOp:
   else:
     op = getattr(RDNA3Ops, f"global_store_b{8 * val.dtype.itemsize * val.max_numel()}")
     return UOp.ins(op, (byte_offset(idx.src[1], val.dtype.itemsize), idx.src[0], val), dtypes.void)
+
+def arith64(x:UOp, a:UOp, b:UOp):
+  lo = UOp.ins(LO_INS[x.op], (gep(a,0), gep(b,0)), dtypes.uint32)
+  hi = UOp.ins(HI_INS[x.op], (gep(a,1).after(lo), gep(b,1).after(lo)), dtypes.uint32)
+  return pack(lo, hi, dt=x.dtype)
 
 # ---- lowering passes ----
 dwints = dtypes.int8s + dtypes.int16s + dtypes.int32s
@@ -141,7 +153,8 @@ pre_isel_matcher = pm_float_to_int + pm_int_to_float + PatternMatcher([
 isel_matcher = PatternMatcher([
   # **** bool ****
   (UPat.cvar("x").cast(dtypes.bool), lambda x: UOp.ins(RDNA3Ops.s_mov_b32, src=(const((1 << 32) - 1 if x.val else 0),))),
-  # **** 64 bit ****
+  # **** 64 bit non-native alu ****
+  (UPat((Ops.ADD, Ops.SUB), dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), arith64),
   # **** alu ****
   (UPat(GroupOp.Comparison, name="x"), lambda x: UOp.ins(CMP_INS[x.op][64][x.src[0].dtype], x.src, dtypes.bool)),
   (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(RDNA3Ops.v_ashrrev_i32_e32, x.src[::-1], x.dtype)),
@@ -201,7 +214,7 @@ def realize_operands(x:UOp):
   moves = []
   for i,s in constants_to_move(src, reg_only):
     if s.dtype.itemsize == 8:
-      _regs = vreg(i, s.dtype, vgpr_block(2), name=x.key.hex()) # NOTE: should this be shaped?
+      _regs = vreg(i, s.dtype, vgpr_block(2), name=x.key.hex())
       bits = bitcast(const_val(s), s.dtype, dtypes.uint64)
       pack = UOp.ins(PseudoOps.PACK_REGS, (const(bits & 0xFFFFFFFF), const((bits >> 32) & 0xFFFFFFFF)), s.dtype, *_regs)
       src[i] = pack.bitcast(s.dtype)
@@ -225,9 +238,9 @@ post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
   (UPat(Ops.CALL, src=(UPat(), UPat.var("base"), UPat.var("idx")), name="x"), lambda x,base,idx:
     None if x.body.arg.code != PseudoOps.EXTRACT_REG else
-    (x, [UOp.ins(copy_op(x.dtype), (VGPR[basereg(base)+const_val(idx)],), x.dtype, *regs(x))])),
+    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (VGPR[basereg(base)+const_val(idx)],), dtypes.uint32, *regs(x))])),
   (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
-    (x, [UOp.ins(copy_op(s.dtype), (s,), s.dtype, VGPR[basereg(x)+i]) for i,s in enumerate(x.src_without_body)])),
+    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, VGPR[basereg(x)+i]) for i,s in enumerate(x.src_without_body)])),
   # ***** control flow *****
   (UPat(Ops.RANGE, name="x"), lambda x: (x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void),
                                                   UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)])),
@@ -260,6 +273,10 @@ def encode(x:UOp):
     return op(**fields)
   if op.func is RDNA3Ops.VOP2: return op(vdst=encfield(x), src0=encfield(src[0]), vsrc1=encfield(src[1]))
   if op.func is RDNA3Ops.VOP1: return op(vdst=encfield(x), src0=encfield(src[0]))
+  if op.func is RDNA3Ops.VOP3SD:
+    fields = dict(vdst=encfield(x), sdst=dsl.VCC_LO, src0=encfield(src[0]), src1=encfield(src[1]))
+    if op in HI_INS.values(): fields['src2'] = dsl.VCC_LO
+    return op(**fields)
   if op.func in {RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST}: return op(vdst=encfield(x), **{f"src{i}":encfield(s) for i,s in enumerate(src)})
   if op.func is RDNA3Ops.VOPC: return op(src0=encfield(src[0]), vsrc1=encfield(src[1]))
   if op.func is RDNA3Ops.SOPP: return op(simm16=0)
@@ -274,7 +291,7 @@ class RDNA3Renderer(ISARenderer):
   extra_matcher = extra_matcher
   post_regalloc_matcher = post_regalloc_matcher
   pre_regalloc_matcher = pre_regalloc_matcher
-  code_for_op = {x: lambda: None for x in ( Ops.SQRT, Ops.LOG2, Ops.EXP2, Ops.SUB, Ops.RECIP, Ops.TRUNC, Ops.CMPLT,
+  code_for_op = {x: lambda: None for x in ( Ops.SQRT, Ops.LOG2, Ops.EXP2, Ops.SUB, Ops.NEG, Ops.RECIP, Ops.TRUNC, Ops.CMPLT,
                                               Ops.CMPEQ, Ops.CMPNE, Ops.XOR, Ops.SHR, Ops.SHL, Ops.MAX)}
 
   def __init__(self, target: Target):
