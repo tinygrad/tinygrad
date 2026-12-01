@@ -20,15 +20,14 @@ regCOMPUTE_NUM_THREAD_X = 0x1ba7 + amd_gpu.GC_BASE__INST0_SEG0
 regGRBM_GFX_INDEX = 0x2200 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_BASE = 0x39e8 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna4": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
-regSQ_THREAD_TRACE_WPTR = 0x39ef + amd_gpu.GC_BASE__INST0_SEG1
-regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_WPTR = {"rdna3": 0x39ef, "rdna4": 0x39ef, "cdna4": 0x2339}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_STATUS = {"rdna3": 0x39f4, "rdna4": 0x39f4, "cdna4": 0x233a}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
 regCPG_PERFCOUNTER1_LO = 0x3000 + amd_gpu.GC_BASE__INST0_SEG1
 regGUS_PERFCOUNTER_HI = 0x3643 + amd_gpu.GC_BASE__INST0_SEG1
 
-# RDNA 4
-regSQ_THREAD_TRACE_BUF0_BASE_LO = 0x39e7 + amd_gpu.GC_BASE__INST0_SEG1
-regSQ_THREAD_TRACE_BUF0_BASE_HI = regSQ_THREAD_TRACE_BUF0_BASE
+# CDNA 4
+regSQ_THREAD_TRACE_MODE = 0x2336 + amd_gpu.GC_BASE__INST0_SEG1
 
 class SQTT_EVENTS:
   THREAD_TRACE_FINISH = 0x00000037
@@ -165,7 +164,11 @@ class PM4Executor(AMDQueue):
     _ = (info >> 8) & 0b1 # mem_engine
 
     if mem_space == 0 and mem_op == 1: mval = val # hack for memory barrier, should properly handle (req_req, reg_done)
-    elif mem_space == 0: mval = self.gpu.regs[addr_hi<<32|addr_lo]
+    elif mem_space == 0:
+      reg = addr_hi<<32|addr_lo
+      # ops_amd polls the gfx9 status by its uconfig offset, mesa polls the full address
+      if MOCKGPU_ARCH == "cdna4" and reg == regSQ_THREAD_TRACE_STATUS - pm4.PACKET3_SET_UCONFIG_REG_START: reg = regSQ_THREAD_TRACE_STATUS
+      mval = self.gpu.regs[reg]
     elif mem_space == 1: mval = to_mv(self.gpu.translate_addr(addr_lo + (addr_hi << 32)), 4).cast('I')[0]
 
     mval &= mask
@@ -181,7 +184,8 @@ class PM4Executor(AMDQueue):
   def _exec_set_reg(self, n, off):
     reg = off + self._next_dword()
     for i in range(n):
-      self.gpu.regs[reg] = self._next_dword()
+      self.gpu.regs[reg] = val = self._next_dword()
+      if MOCKGPU_ARCH == "cdna4" and reg == regSQ_THREAD_TRACE_MODE and getbits(val, 21, 22) == 0: self._sqtt_finish()
       reg += 1
 
   def _exec_dispatch_direct(self, n):
@@ -224,22 +228,22 @@ class PM4Executor(AMDQueue):
     wptr[0] = buf_sz
     self.ib_executor = PM4Executor(self.gpu, self.gpu.translate_addr((addr_hi << 32) | addr_lo), buf_sz * 4, rptr, wptr)
 
+  def _sqtt_finish(self):
+    old_idx = self.gpu.regs.grbm_index
+    for se in range(self.gpu.regs.n_se):
+      self.gpu.regs.grbm_index = 0b011 << 29 | se << 16 # select se, broadcast sa and instance
+      self.gpu.regs[regSQ_THREAD_TRACE_STATUS] = 1 << (16 if MOCKGPU_ARCH == "cdna4" else 12) # FINISH_PENDING==0 FINISH_DONE==1 BUSY==0
+      if MOCKGPU_ARCH == "rdna3":
+        buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
+      else: buf_addr = 0 # no trace data is emulated
+      self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = (buf_addr // 32) & 0x1FFFFFFF
+    self.gpu.regs.grbm_index = old_idx
+
   def _exec_event_write(self, n):
     assert n == 0
     event_dw = self._next_dword()
     match (event_dw & 0xFF): # event type
-      case SQTT_EVENTS.THREAD_TRACE_FINISH:
-        old_idx = self.gpu.regs.grbm_index
-        for se in range(self.gpu.regs.n_se):
-          self.gpu.regs.grbm_index = 0b011 << 29 | se << 16 # select se, broadcast sa and instance
-          self.gpu.regs[regSQ_THREAD_TRACE_STATUS] = 1 << 12 # FINISH_PENDING==0 FINISH_DONE==1 BUSY==0
-          if MOCKGPU_ARCH == "rdna3":
-            buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
-          else:
-            buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
-          self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
-        self.gpu.regs.grbm_index = old_idx
+      case SQTT_EVENTS.THREAD_TRACE_FINISH: self._sqtt_finish()
       case _: pass # NOTE: for now most events aren't emulated
 
 class SDMAExecutor(AMDQueue):

@@ -535,6 +535,15 @@ jobs:
         run: DEV=MOCKKFD+AMD:LLVM python -m pytest -n=auto test/amd/ --durations 20
       - name: Run SQTT profiling tests
         run: SQTT_BUFFER_SIZE=16 VIZ=-2 python3 -m pytest -n=auto test/amd/test_sqtt_profiler.py
+      - name: Run AMD renderer tests (gfx950)
+        run: DEV=MOCKKFD+AMD:HIP:gfx950 python -m pytest -n=auto test/amd/ --durations 20
+      - name: Run AMD renderer tests (AMD:LLVM gfx950)
+        run: DEV=MOCKKFD+AMD:LLVM:gfx950 python -m pytest -n=auto test/amd/ --durations 20
+      - name: Run SQTT profiling tests (gfx950)
+        env:
+          # DEV pins the arch, so target_for doesn't merge the opened device's props: give the mock's profiling props in DEV
+          DEV: MOCKKFD+AMD:HIP:gfx950:se=4,cu=152,cu_per_sa=19,wgp_mask=528798390689295
+        run: SQTT_BUFFER_SIZE=16 VIZ=-2 python3 -m pytest -n=auto test/amd/test_sqtt_profiler.py
       - name: Run AMD emulated tests on NULL backend
         env:
           AMD: 0
