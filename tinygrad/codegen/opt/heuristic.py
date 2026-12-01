@@ -77,11 +77,14 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             if MV_ROWS_PER_THREAD > 1: k.apply_opt(Opt(OptOps.SPLIT, global_idx, (MV_ROWS_PER_THREAD, AxisType.UPCAST)))
             return k
 
-  # are we grouping? (requires local shape support)
-  if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
-    for axis in k.axes_of(AxisType.WEAK, reduce=True)[:3]:
+  # are we grouping? (requires local shape support) a long reduce of fewer than 256 outputs groups more, up to 4096 threads (a thread still 16
+  # or more of it): 16 threads an output don't fill the gpu
+  if resolve((outs:=prod(k.full_shape[i] for i in k.upcastable_dims())) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
+    sizes = [sz for sz in (256, 128, 64, 32) if outs*sz <= 4096 and k.ren.target.device != "QCOM"] + [16]
+    for axis, sz in itertools.product(k.axes_of(AxisType.WEAK, reduce=True)[:3], sizes):
+      if sz > 16 and resolve(k.full_shape[axis] < 16*sz, True): continue
       try:
-        k.apply_opt(Opt(OptOps.SPLIT, axis, (16, AxisType.LOCAL, True)))
+        k.apply_opt(Opt(OptOps.SPLIT, axis, (sz, AxisType.LOCAL, True)))
         break
       except KernelOptError: pass
 
@@ -172,11 +175,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     else:
       # prioritize making expand axes local
       local_axis_ranking = [(any(k.rngs[axis] not in b.src[1].get_idx().backward_slice for b in k.bufs), axis) \
-                              for axis in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False) if k.rngs[axis].src[0].op is Ops.CONST]
+                              for axis in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False)]
       to_local: list[tuple[UOp, int]] = []
       for _, axis in sorted(local_axis_ranking, key=lambda x: (-x[0], -x[1])):
         local_size = prod(sz for _, sz in to_local)
-        local_sz: int|None = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2]) if k.full_shape[axis] % x == 0 and local_size * x <= 128), None)
+        local_sz: int|None = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2])
+                                   if k.rngs[axis].src[0].divides(x) is not None and local_size * x <= 128), None)
         if local_sz is not None: to_local.append((k.rngs[axis], local_sz))
       for rng, local_sz in sorted(to_local[:3], key=lambda x: k.rngs.index(x[0])):
         k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (local_sz, AxisType.LOCAL)))
