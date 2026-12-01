@@ -1,7 +1,7 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc, SCACHE
+from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
 from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
@@ -36,13 +36,12 @@ def jit_lower(linear:UOp, held_bufs:set[UOp], input_uops:list[UOp]) -> tuple[UOp
   # parametrize input buffers: map each input buffer UOp to a PARAM with the correct slot index
   linear = linear.substitute({u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_uops)}, walk=True)
   # storage no one outside the jit holds is scratch: it's planned and bound at link
-  scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, i, device=u.device) for i,u in enumerate(linear.toposort())
-             if u.op is Ops.BUFFER and u not in held_bufs}
+  scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.BUFFER and u not in held_bufs}
   linear = memory_plan_rewrite(linear.substitute(scratch, walk=True))
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
   held = tuple(u for u in linear.toposort() if u.op is Ops.BUFFER)
   linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
-  linear = compile_linear(linear, beam=getenv("JITBEAM", BEAM.value), cache=SCACHE >= 2)
+  linear = compile_linear(linear, beam=getenv("JITBEAM", BEAM.value))
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View compiled linear")
   return linear, held
 
