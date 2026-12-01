@@ -1,7 +1,6 @@
-import functools
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, ALL2ALL, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import diskcache_get, diskcache_put, BASEDIR, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import diskcache_get, diskcache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
@@ -75,9 +74,6 @@ def hcq_compile(linear:UOp, profile:bool) -> UOp:
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
-@functools.cache
-def source_mtime() -> int: return max(p.stat().st_mtime_ns for p in BASEDIR.rglob("*.py"))
-
 def targets_of(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device})]
@@ -87,7 +83,7 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   key = (linear, beam, bool(validate), profile, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
          *[x.value for x in to_program_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
-  disk_key = {"key": linear.key + repr((key[1:], targets_of(linear), source_mtime())).encode()} if cache and SCACHE >= 2 and not profile else None
+  disk_key = {"key": linear.key + repr((key[1:], targets_of(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
   if linear.op is Ops.SINK: linear = create_linear(linear)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
