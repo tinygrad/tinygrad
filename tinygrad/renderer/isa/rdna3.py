@@ -14,6 +14,7 @@ from tinygrad.renderer.tc import pm_validate_wmma_rdna3
 
 ISA_DT = dict(f16=dtypes.float16, f32=dtypes.float32, f64=dtypes.float64, i16=dtypes.int16, i32=dtypes.int32, i64=dtypes.int64,
               u16=dtypes.uint16, u32=dtypes.uint32, u64=dtypes.uint64)
+DT_ISA = {v:k for k,v in ISA_DT.items()}
 insdefs = {
   Ops.MAX: "f16=v_max_f16_e64 f32=v_max_f32_e32 f64=v_max_f64 i32=v_max_i32_e32 u32=v_max_u32_e32",
   Ops.ADD: "f16=v_add_f16_e64 f32=v_add_f32_e32 f64=v_add_f64 i16=v_add_nc_i16 u16=v_add_nc_u16 i32=v_add_nc_i32 u32=v_add_nc_u32_e32",
@@ -31,6 +32,10 @@ CMP_INS = {op: {enc: {dt: getattr(RDNA3Ops, f"v_cmp_{fop if dt in dtypes.floats 
                 for enc in (32, 64)} for op,(fop,iop) in {Ops.CMPLT:("lt", "lt"), Ops.CMPEQ:("eq", "eq"), Ops.CMPNE:("neq", "ne")}.items()}
 LO_INS = {Ops.ADD: RDNA3Ops.v_add_co_u32, Ops.SUB: RDNA3Ops.v_sub_co_u32}
 HI_INS = {Ops.ADD: RDNA3Ops.v_add_co_ci_u32, Ops.SUB: RDNA3Ops.v_sub_co_ci_u32}
+SHIFT_INS = {Ops.SHL: {2:RDNA3Ops.v_lshlrev_b16, 4:RDNA3Ops.v_lshlrev_b32_e32, 8:RDNA3Ops.v_lshlrev_b64},
+  Ops.SHR: {2:RDNA3Ops.v_lshrrev_b16, 4:RDNA3Ops.v_lshrrev_b32_e32, 8:RDNA3Ops.v_lshrrev_b64}}
+S_CMP = { Ops.CMPNE:RDNA3Ops.s_xor_b32, Ops.XOR:RDNA3Ops.s_xor_b32, Ops.OR: RDNA3Ops.s_or_b32, Ops.AND:RDNA3Ops.s_and_b32,
+          Ops.CMPLT: RDNA3Ops.s_and_not1_b32, Ops.CMPEQ:RDNA3Ops.s_xnor_b32 }
 
 class PseudoOps(Enum):
   PACK_REGS = auto(); EXTRACT_REG = auto()
@@ -108,6 +113,23 @@ def arith64(x:UOp, a:UOp, b:UOp):
   hi = UOp.ins(HI_INS[x.op], (gep(a,1).after(lo), gep(b,1).after(lo)), dtypes.uint32)
   return pack(lo, hi, dt=x.dtype)
 
+def mul64(x:UOp, a:UOp, b:UOp) -> UOp:
+  def _mad(a:UOp, b:UOp, c:UOp=const(0, dtypes.uint64)):
+    return UOp.ins(RDNA3Ops.v_mad_u64_u32, (a,b,c), dtypes.uint64)
+  p1 = _mad(gep(a,1), gep(b,0)) << 32
+  p2 = _mad(gep(a,0), gep(b,1)) << 32
+  return _mad(gep(a,0), gep(b,0), p1 + p2).bitcast(x.dtype)
+
+def f64_to_i64(y:UOp, dt:DType) -> UOp:
+  hi_dt = smux(dt, dtypes.int32, dtypes.uint32)
+  hi = UOp.ins(RDNA3Ops.v_floor_f64_e32, (y.trunc() * const(2**-32, dtypes.double),), dtypes.double)
+  lo = y.trunc() - hi * const(2**32, dtypes.double)
+  return pack(lo.cast(dtypes.uint32), hi.cast(hi_dt), dt=dt)
+
+def i64_to_f64(x:UOp) -> UOp:
+  hi_dt = smux(x.dtype, dtypes.int32, dtypes.uint32)
+  return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(hi_dt).double() * const(2**32, dtypes.double)
+
 # ---- lowering passes ----
 dwints = dtypes.int8s + dtypes.int16s + dtypes.int32s
 extra_matcher = PatternMatcher([
@@ -115,6 +137,8 @@ extra_matcher = PatternMatcher([
     to_storage_scalar(c.val, dtypes.bfloat16), dtypes.uint16).bitcast(dtypes.bfloat16)),
   (UPat(Ops.EXP2, dtypes.double, src=(UPat.var("d"),)), xexp2),
   (UPat(Ops.LOG2, dtypes.double, src=(UPat.var("d"),)), xlog2),
+  (UPat(Ops.SUB, dtypes.double, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: a + b * const(-1, dtypes.double)),
+  (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x)),
   # expand unsupported instruction forms
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
@@ -131,7 +155,7 @@ pm_float_to_int = PatternMatcher([
     lambda y,x: y.cast(smux(x.dtype, dtypes.int32, dtypes.uint32)).cast(x.dtype)),
   (UPat.var("y", dtypes.double).cast(dtypes.int16s+dtypes.int8s, name="x"),
     lambda y,x: y.float().cast(smux(x.dtype, dtypes.int32, dtypes.uint32)).bitcast(x.dtype)),
-  # (UPat.var("y", dtypes.double).cast(dtypes.int64s).named("x"), lambda y,x: f64_to_i64(y, x.dtype)),
+  (UPat.var("y", dtypes.double).cast(dtypes.int64s, name="x"), lambda y,x: f64_to_i64(y, x.dtype)),
 ])
 
 pm_int_to_float = PatternMatcher([
@@ -142,28 +166,50 @@ pm_int_to_float = PatternMatcher([
     lambda y,x: y.cast(smux(y.dtype, dtypes.int32, dtypes.uint32)).cast(x.dtype)),
   (UPat.var("y", dtypes.int64s).cast((dtypes.float, dtypes.half), name="x"),
     lambda y,x: y.double().float().cast(x.dtype)),
-  # (UPat.var("x", dtypes.int64s).cast(dtypes.float64), i64_to_f64),
+  (UPat.var("x", dtypes.int64s).cast(dtypes.float64), i64_to_f64),
 ])
 
 pre_isel_matcher = pm_float_to_int + pm_int_to_float + PatternMatcher([
+  # **** casts ****
+  (UPat.var("x", dtype=dtypes.ints).cast(dtypes.int64s, name="c"),
+    lambda x,c: x.bitcast(c.dtype) if x.dtype in dtypes.int64s else
+    pack(x, const(0) if c.dtype is dtypes.uint64 else x >> 31, dt=c.dtype)),
+  # **** bool mask boundaries ****
+  (UPat(Ops.STORE, src=(UPat.var("idx"), UPat.var("val", dtype=dtypes.bool))),
+    lambda idx,val: idx.store(val.where(const(1, dtypes.uint8), const(0, dtypes.uint8)))),
+  # **** i16/i32 *****
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
   (UPat(Ops.MAX, dtypes.int16s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
+  # **** 64 bit decomp ****
+  (UPat((Ops.SHR, Ops.SHL), src=(UPat.var("val"), UPat.var("n", dtypes.int64s+(dtypes.double,))), name="x"),
+    lambda val,n,x: x.replace(src=(val, n.cast(dtypes.uint32)))),
+  (UPat((Ops.AND, Ops.OR, Ops.XOR), dtypes.int64s+(dtypes.double,), (UPat.var("a"), UPat.var("b")), name="x"),
+    lambda x,a,b: pack(gep(a,0).alu(x.op, gep(b,0)), gep(a,1).alu(x.op, gep(b,1)), dt=x.dtype)),
+  (UPat(Ops.WHERE, dtypes.int64s+(dtypes.double,), (UPat.var("m"), UPat.var("a"), UPat.var("b"))),
+    lambda m,a,b: pack(m.where(gep(a,0), gep(b,0)), m.where(gep(a,1), gep(b,1)), dt=a.dtype))
 ])
 
 isel_matcher = PatternMatcher([
   # **** bool ****
-  (UPat.cvar("x").cast(dtypes.bool), lambda x: UOp.ins(RDNA3Ops.s_mov_b32, src=(const((1 << 32) - 1 if x.val else 0),))),
+  (UPat.cvar("x").cast(dtypes.bool), lambda x: UOp.ins(RDNA3Ops.s_mov_b32, (const((1 << 32) - 1 if x.val else 0),), dtypes.bool)),
+  (UPat(GroupOp.Comparison|{Ops.AND, Ops.OR, Ops.XOR}, dtypes.bool, (UPat(dtype=dtypes.bool), UPat()), name="x"),
+    lambda x: UOp.ins(S_CMP[x.op], x.src, dtypes.bool)),
   # **** 64 bit non-native alu ****
+  (UPat(Ops.MUL, dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), mul64),
   (UPat((Ops.ADD, Ops.SUB), dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), arith64),
   # **** alu ****
   (UPat(GroupOp.Comparison, name="x"), lambda x: UOp.ins(CMP_INS[x.op][64][x.src[0].dtype], x.src, dtypes.bool)),
-  (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(RDNA3Ops.v_ashrrev_i32_e32, x.src[::-1], x.dtype)),
-  (UPat(Ops.SHL, name="x"), lambda x: UOp.ins(RDNA3Ops.v_lshlrev_b32_e32, x.src[::-1], x.dtype)),
-  (UPat(Ops.SHR, name="x"), lambda x: UOp.ins(RDNA3Ops.v_lshrrev_b32_e32, x.src[::-1], x.dtype)),
+  (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(
+    RDNA3Ops.v_ashrrev_i64 if x.dtype is dtypes.int64 else RDNA3Ops.v_ashrrev_i32_e32, x.src[::-1], x.dtype)),
+  (UPat((Ops.SHL, Ops.SHR), name="x"), lambda x: UOp.ins(SHIFT_INS[x.op][x.dtype.itemsize], x.src[::-1], x.dtype)),
   (UPat(tuple(OP_INS.keys()), name="x"), lambda x: UOp.ins(OP_INS[x.op][x.dtype], x.src, x.dtype)),
   (UPat((Ops.AND, Ops.OR, Ops.XOR), name="x"), lambda x: UOp.ins(getattr(RDNA3Ops, f"v_{x.op.name.lower()}_b32_e32"), x.src, x.dtype)),
   (UPat.var("pred").where(UPat.var("a"), UPat.var("b")).named("x"),
     lambda pred,a,b,x: UOp.ins(RDNA3Ops.v_cndmask_b32_e64, (b,a,pred), x.dtype)),
+  # **** casts ****
+  (UPat.var("y", dtypes.int32s+(dtypes.float32,dtypes.double)).cast((dtypes.float32,dtypes.double)+dtypes.int32s, name="x"),
+    lambda y,x: y.bitcast(x.dtype) if y.dtype in dtypes.int32s and x.dtype in dtypes.int32s else
+    UOp.ins(getattr(RDNA3Ops, f"v_cvt_{DT_ISA[x.dtype]}_{DT_ISA[y.dtype]}_e32"), (y,), x.dtype)),
   # **** memory ops *****
   (UPat.var("idx").store(UPat.var("val"), allow_any_len=True).named("x"), store),
   (UPat.var("idx").load(name="x", allow_any_len=True), load),
@@ -202,7 +248,7 @@ def constants_to_move(src:list[UOp], reg_only:tuple[int, ...]):
     if not is_const(s): continue
     if i in reg_only: yield i,s
     elif dsl._needs_literal(val:=imm(s)):
-      bits = val & 0xffffffff
+      bits = (val if isinstance(val, int) else bitcast(val, s.dtype, uint_by_size[s.dtype.itemsize])) & 0xffffffff
       if s.dtype.itemsize > 4 or literal not in (None, bits): yield i,s
       else: literal = bits
 
@@ -210,6 +256,7 @@ def realize_operands(x:UOp):
   op, src = x.body.arg.code, list(x.src_without_body)
   if isinstance(op, PseudoOps): return None
   if (reg_only:=vgpr_operands.get(op.func)) is None: return None
+  src = [s.cast(x.dtype) if s.dtype in dtypes.weaks else s for s in src]
   if op.func is RDNA3Ops.VOP2 and op in commutative and is_const(src[1]) and not is_const(src[0]): src.reverse()
   moves = []
   for i,s in constants_to_move(src, reg_only):
@@ -261,8 +308,7 @@ def encode(x:UOp):
     if off >= 256:
       base, width = off-256, max(1, (x.max_numel() * x.dtype.itemsize)//4)
       return dsl.v[base] if width == 1 else dsl.v[base:base+width-1]
-    else:
-      return dsl.s[off:off+1] if x.dtype.itemsize == 8 else dsl.s[off]
+    else: return dsl.s[off:off+1] if x.dtype.itemsize == 8 else dsl.s[off]
 
   op, src = x.body.arg.code, x.src_without_body
   if op.func is RDNA3Ops.SMEM: return op(sdata=encfield(x), sbase=dsl.s[0:1], offset=encfield(src[1]))
@@ -271,11 +317,12 @@ def encode(x:UOp):
     if x.dtype is dtypes.void: fields['data'] = encfield(src[2])
     else: fields['vdst'] = encfield(x)
     return op(**fields)
+  if op.func is RDNA3Ops.SOP2: return op(sdst=encfield(x), ssrc0=encfield(src[0]), ssrc1=encfield(src[1]))
   if op.func is RDNA3Ops.VOP2: return op(vdst=encfield(x), src0=encfield(src[0]), vsrc1=encfield(src[1]))
   if op.func is RDNA3Ops.VOP1: return op(vdst=encfield(x), src0=encfield(src[0]))
   if op.func is RDNA3Ops.VOP3SD:
     fields = dict(vdst=encfield(x), sdst=dsl.VCC_LO, src0=encfield(src[0]), src1=encfield(src[1]))
-    if op in HI_INS.values(): fields['src2'] = dsl.VCC_LO
+    if op in HI_INS.values() or len(src) > 2: fields['src2'] = dsl.VCC_LO if op in HI_INS.values() else encfield(src[2])
     return op(**fields)
   if op.func in {RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST}: return op(vdst=encfield(x), **{f"src{i}":encfield(s) for i,s in enumerate(src)})
   if op.func is RDNA3Ops.VOPC: return op(src0=encfield(src[0]), vsrc1=encfield(src[1]))
