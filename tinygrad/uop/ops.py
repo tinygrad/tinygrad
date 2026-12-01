@@ -1326,7 +1326,8 @@ def uopfunc(fn:Callable[..., UOp]) -> Callable[..., UOp]: # sugar for body.call(
   def outlined(*args, name:str|None=None, **kwargs) -> UOp:
     bound = inspect.signature(fn).bind(*args, **kwargs).arguments
     ins = {n: a for n, a in bound.items() if isinstance(a, UOp)}
-    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots, init_ctx=CountCtx, walk=True)
+    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots,
+                      init_ctx=itertools.count, walk=True)
     assert f.op is Ops.SINK, f"expected a sink, got {f.op}"
     if f.arg is None: f = f.replace(arg=KernelInfo(name or fn.__name__))
     with Context(TRACK_MATCH_STATS=0): return f.call(*ins.values())
@@ -1760,12 +1761,6 @@ if TRACK_MATCH_STATS or PROFILE:
 # A pure Python sentinel, but *typed* as UOp so it fits all the dict annotations
 SENTINEL: Final[UOp] = cast(UOp, object())
 class BottomUpGate(Exception): pass
-
-# common graph rewrite ctx constructors
-
-class CountCtx(itertools.count): pass
-
-class MapCtx(dict): pass
 
 class RewriteContext:
   def __init__(self, pm, bpm, ctx=None, enter_calls=False):
