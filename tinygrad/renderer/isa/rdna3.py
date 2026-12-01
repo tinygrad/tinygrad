@@ -55,7 +55,8 @@ def regbuf_reg(x:UOp, i:int=0) -> tuple[UOp, ...]:
 def regbuf(idx:UOp) -> tuple[UOp, tuple[UOp, ...]]:
   buf = idx.src[0] if idx.op is Ops.INDEX else idx
   return buf, regbuf_reg(buf.without_after, const_val(idx.src[1]) if idx.op is Ops.INDEX else 0)
-def basereg(x:UOp): return rdef(x).arg.slot-256
+SLOTS = {r.arg.slot:r for r in SGPR+VGPR}
+def reg_at(x:UOp, i:int=0) -> UOp: return SLOTS[unwrap(rdef(x)).arg.slot+i]
 def wide_choices(width:int, choices:tuple[UOp,...], align:int=1) -> tuple[UOp, ...]:
   return tuple(UOp(Ops.STACK, src=choices[i:i+width]) for i in range(0, len(choices)-width+1) if choices[i].arg.slot%align == 0)
 def vgprs(dt:DType) -> tuple[UOp, ...]: return VGPR[1:] if dt.itemsize <= 4 else wide_choices(2, VGPR[1:])
@@ -70,22 +71,21 @@ def copy_op(dt:DType):
   if dt.itemsize == 4: return getattr(RDNA3Ops, "v_mov_b32_e32")
   raise NotImplementedError(dt)
 def vcopy(x:UOp, dt:DType|None=None, *defs:UOp) -> UOp:
-  if (dt:=dt or x.dtype).itemsize == 8: return const64(x, *defs) if is_const(x) else UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
+  if (dt:=dt or x.dtype).itemsize == 8:
+    if is_const(x): return const64(x, *defs)
+    else: return UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
   return UOp.ins(RDNA3Ops.v_mov_b32_e32, (x,), dt, *defs)
 def recast(u:UOp, dt:DType) -> UOp: return UOp(u.op, src=tuple(s.cast(dt) for s in u.src)).cast(u.dtype)
 
-def abi(ctx:IselContext, x:UOp) -> UOp|None:
-  if x.addrspace is AddrSpace.REG: return None
-  if x.op is Ops.SPECIAL:
-    if x.arg[:-1] == 'lidx':
-      return UOp.ins(RDNA3Ops.v_bfe_u32, (VGPR[0], const(10*int(x.arg[-1])), const(10)), dtypes.uint32).cast(x.dtype)
-    return UOp.ins(copy_op(x.dtype), (WGIDS[int(x.arg[-1])],), x.dtype)
-  # TODO: count arg sizes
-  if x.addrspace is AddrSpace.ALU:
-    sval = UOp.ins(RDNA3Ops.s_load_b32 if x.dtype.itemsize <= 4 else RDNA3Ops.s_load_b64, (KERNARG_PTR[0], const(x.arg.slot*8)), x.dtype)
-    return vcopy(sval) if x.dtype.itemsize <= 4 else pack(vcopy(gep(sval,0)), vcopy(gep(sval,1)), dt=x.dtype)
-  else:
-    return UOp.ins(RDNA3Ops.s_load_b64, (KERNARG_PTR[0], const(x.arg.slot*8)), dtypes.uint64)
+def special(x:UOp) -> UOp:
+  if x.arg[:-1] == 'lidx': return UOp.ins(RDNA3Ops.v_bfe_u32, (VGPR[0], const(10*int(x.arg[-1])), const(10)), dtypes.uint32).cast(x.dtype)
+  return UOp.ins(copy_op(x.dtype), (WGIDS[int(x.arg[-1])],), x.dtype)
+
+# packed args are loaded from the kernarg segment into sgprs
+ARG_LOAD = UPat(Ops.PARAM).bitcast().index(UPat.var("i")).load(name="x")
+def kernarg(x:UOp, i:UOp) -> UOp:
+  op = RDNA3Ops.s_load_b32 if x.dtype.itemsize <= 4 else RDNA3Ops.s_load_b64
+  return UOp.ins(op, (KERNARG_PTR[0], const(const_val(i)*x.dtype.itemsize)), x.dtype)
 
 def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   if x.dtype is dtypes.void: return None
@@ -231,6 +231,8 @@ pre_isel_matcher = PatternMatcher([
     pack(y:=x.cast(smux(x.dtype, dtypes.int32, dtypes.uint32)), const(0) if dtypes.is_unsigned(x.dtype) else y >> 31, dt=c.dtype)),
   # **** casts without a v_cvt route through f64 (int64), f32 (half) or a 32 bit int (8/16 bit ints) ****
   (UPat.var("y").cast(name="x"), route_cast),
+  # **** buffer pointers stay in sgprs ****
+  (UPat(Ops.REFPARAM, src=(UPat.var("s"), ARG_LOAD), name="r"), lambda r,s,x,i: r.replace(src=(s, kernarg(x, i)))),
   # **** gated loads ****
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").load(UPat.var("alt"), UPat.var("gate")), gated_load),
   # **** bool mask boundaries ****
@@ -279,11 +281,13 @@ isel_matcher = PatternMatcher([
   (UPat.var("y").cast(name="x"), lambda y,x: UOp.ins(op, (y,), x.dtype)
     if (op:=getattr(RDNA3Ops, f"v_cvt_{DT_ISA.get(x.dtype)}_{DT_ISA.get(y.dtype)}_e32", None)) else None),
   # **** memory ops *****
+  (ARG_LOAD, lambda x,i: vcopy(kernarg(x, i))),
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().store(UPat.var("val"), allow_any_len=True).named("x"), store),
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().load(name="x", allow_any_len=True), load),
   # **** general/ABI ****
   (UPat(Ops.BARRIER), lambda: UOp.ins(RDNA3Ops.s_barrier, (), dtypes.void)),
-  (UPat((Ops.PARAM, Ops.SPECIAL), name="x"), abi),
+  (UPat(Ops.SPECIAL, name="x"), special),
+  (UPat(Ops.REFPARAM, name="x"), lambda x: x.src[1]),
   (UPat(Ops.CALL, name="x"), alloc_vregs),
   (UPat(Ops.WMMA, name="x"), lambda ctx,x:
     UOp.ins(WMMA_INS[(x.arg[1], x.dtype)], x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(8, VGPR[1:]), x.shape))),
@@ -356,9 +360,9 @@ post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
   (UPat(Ops.CALL, src=(UPat(), UPat.var("base"), UPat.var("idx")), name="x"), lambda x,base,idx:
     None if x.body.arg.code != PseudoOps.EXTRACT_REG else
-    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (VGPR[basereg(base)+const_val(idx)],), dtypes.uint32, *regs(x))])),
+    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (reg_at(base, const_val(idx)),), dtypes.uint32, *regs(x))])),
   (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
-    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, VGPR[basereg(x)+i]) for i,s in enumerate(x.src_without_body)])),
+    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, reg_at(x, i)) for i,s in enumerate(x.src_without_body)])),
   # ***** control flow *****
   (UPat(Ops.RANGE, name="x"), expand_range),
   (UPat(Ops.END, name="x"), expand_end),
@@ -388,7 +392,7 @@ def encode(x:UOp):
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
-  has_shared, shared_max = False, 0
+  has_shared, shared_max, packed_args = False, 0, True
   pre_isel_matcher = pre_isel_matcher
   isel_matcher = isel_matcher
   extra_matcher = extra_matcher
