@@ -321,6 +321,66 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_ordered_expert_sum() -> UOp:
+  w, f, k1, k2 = _t("width", 1, 64), _t("features", 128), _t("k1", 1, 64), _t("k2", 1, 64)
+  return _amd._ordered_expert_sum_kernel(_p(0, (w * f,), "f32"), _p(1, (k1 * w * f,), "f32"), _p(2, (k2 * w * f,), "f32"),
+                                         _p(3, (k1 * w,), "f32"), _p(4, (k2 * w,), "f32"), width=w, features=f, k1=k1, k2=k2)
+
+def _b_res_mix() -> UOp:
+  tok, st, dim, tot = _t("tokens"), _t("streams", 1, 16), _t("dim", 256, 8192), _t("total_rows")
+  eps, neps = _t("eps", 0.0, 1.0, dtypes.float32), _t("norm_eps", 0.0, 1.0, dtypes.float32)
+  cnt, start = _v(4, "count"), _v(5, "start")
+  return _amd._res_mix_kernel(_p(0, (tok * dim,), "f32"), _p(1, (dim,), "f32"), _p(2, (dim,), "f32"), _p(3, (tot * st * dim,), "f16"),
+                              tokens=tok, streams=st, dim=dim, eps=eps, norm_eps=neps, count=cnt, start=start)
+
+def _b_pool_index() -> UOp:
+  rows, cols, k, valid = _t("rows"), _t("cols", 1, 1 << 22), _t("k", 1, 8192), _v(2, "valid")
+  return _amd._pool_index_kernel(_p(0, (rows * k,), "i32"), _p(1, (rows * cols,), "f32"), rows=rows, cols=cols, k=k, valid=valid)
+
+def _b_indexer_scores() -> UOp:
+  rows, nh, hd, cl = _t("rows"), _t("n_heads", 16, 256), _t("head_dim", 16, 256), _t("cache_len", 1, 1 << 22)
+  sl, arch, valid, start, out_n = _t("seq_len"), _t("arch", 11, 12), _v(4, "valid"), _v(5, "start"), _t("out_n", 1, 1 << 22)
+  return _amd._indexer_scores_kernel(_p(0, (rows, out_n), "f32"), _p(1, (rows * nh * hd,), "f16"), _p(2, (rows // sl * cl * hd,), "f16"),
+                                     _p(3, (rows * nh,), "f32"), rows=rows, n_heads=nh, head_dim=hd, cache_len=cl, seq_len=sl,
+                                     rdna4=arch.eq(12), valid=valid, start=start)
+
+def _b_mla_wmma() -> UOp:
+  B, H, T, D, N, V, K, sp = (_t("batch", 1, 64), _t("heads", 1, 32), _t("seq_len"), _t("dim", 64, 2048), _t("cache_len", 1, 1 << 22),
+                             _t("v_dim", 128, 2048), _t("idx_len", 0, 8192), _t("split", 1, 64))
+  sc, start, rows = _t("scale", 0.0, 100.0, dtypes.float32), _v(5, "start"), _v(6, "rows")
+  idx_n = K.maximum(1)
+  return _amd._mla_wmma_kernel(_p(0, (B * T * H * sp * V,), "f32"), _p(1, (B * T * H * sp * 2,), "f32"), _p(2, (B * H * T * D,), "f32"),
+                               _p(3, (B * N * D,), "f16"), _p(4, (B * T * idx_n,), "i32"),
+                               batch=B, heads=H, seq_len=T, dim=D, cache_len=N, v_dim=V, idx_len=K, split=sp, scale=sc, start=start, rows=rows)
+
+def _b_mla_topk_partial() -> UOp:
+  B, H, T, D, N, P, V, K = (_t("batch", 1, 64), _t("heads", 1, 256), _t("seq_len"), _t("dim", 64, 2048), _t("cache_len", 1, 1 << 22),
+                            _t("parts", 1, 64), _t("v_dim", 32, 2048), _t("idx_len", 0, 8192))
+  sc, start = _t("scale", 0.0, 100.0, dtypes.float32), _v(5, "start")
+  idx_n = K.maximum(1)
+  return _amd._mla_topk_partial(_p(0, (B * T * H * P * V,), "f32"), _p(1, (B * T * H * P * 2,), "f32"), _p(2, (B * H * T * D,), "f32"),
+                                _p(3, (B * N * D,), "f16"), _p(4, (B * T * idx_n,), "i32"),
+                                batch=B, heads=H, seq_len=T, dim=D, cache_len=N, parts=P, v_dim=V, idx_len=K, scale=sc, start=start)
+
+def _b_mla_combine() -> UOp:
+  rows, H, P, V = _t("rows"), _t("heads", 1, 256), _t("parts", 1, 64), _t("v_dim", 32, 2048)
+  return _amd._mla_combine_kernel(_p(0, (rows * H * V,), "f32"), _p(1, (rows * H * P * V,), "f32"), _p(2, (rows * H * P * 2,), "f32"),
+                                  rows=rows, heads=H, parts=P, v_dim=V)
+
+def _b_kda_decode() -> UOp:
+  H, hv, R, T, slots = _t("heads", 1, 256), _t("hv", 32, 256), _t("conv_r", 1, 16), _t("tokens", 1, 64), _t("slots", 1, 64)
+  lb, eps = _t("lb", -100.0, 100.0, dtypes.float32), _t("eps", 0.0, 1.0, dtypes.float32)
+  sp, tok, sl, ssl = _v(24, "start_pos"), _v(25, "token"), _v(26, "slot"), _v(27, "src_slot")
+  inn, ngrp = H * hv, T * H * (hv // 32)
+  return _amd._kda_decode_kernel(
+    _p(0, (T * inn,), "f16"), _p(1, (ngrp * 8,), "u32"), _p(2, (ngrp,), "f32"), _p(3, (ngrp * 2,), "f32"),
+    _p(4, (slots * H * hv * hv,), "f32"), _p(5, (R * inn,), "f32"), _p(6, (R * inn,), "f32"), _p(7, (R * inn,), "f32"),
+    _p(8, (T * inn,), "f32"), _p(9, (T * inn,), "f32"), _p(10, (T * inn,), "f32"), _p(11, (T * inn,), "f32"), _p(12, (T * H,), "f32"),
+    _p(13, (inn * (R + 1),), "f32"), _p(14, (inn * (R + 1),), "f32"), _p(15, (inn * (R + 1),), "f32"),
+    _p(16, (T * inn,), "f32"), _p(17, (inn,), "f32"), _p(18, (H,), "f32"), _p(19, (hv,), "f32"),
+    _p(20, (slots * H * hv * hv,), "f32"), _p(21, (R * inn,), "f32"), _p(22, (R * inn,), "f32"), _p(23, (R * inn,), "f32"),
+    heads=H, hv=hv, conv_r=R, tokens=T, start_pos=sp, lb=lb, eps=eps, token=tok, slot=sl, src_slot=ssl)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -329,6 +389,14 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_ordered_expert_sum": _b_ordered_expert_sum,
+  "amd_res_mix_norm": _b_res_mix,
+  "amd_pool_index": _b_pool_index,
+  "amd_indexer_scores": _b_indexer_scores,
+  "amd_mla_wmma": _b_mla_wmma,
+  "amd_mla_topk_partial": _b_mla_topk_partial,
+  "amd_mla_combine": _b_mla_combine,
+  "amd_kda_decode": _b_kda_decode,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
