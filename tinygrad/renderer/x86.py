@@ -304,8 +304,7 @@ def _xmm_sz(x: UOp) -> X86Ops:
 
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]|None:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
-  if x.dtype is dtypes.void:
-    return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
+  if x.dtype is dtypes.void: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
   constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in regs(x))
   if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
   elif vdef(x) is not None: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
