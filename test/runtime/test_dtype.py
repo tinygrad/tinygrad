@@ -83,6 +83,9 @@ class TestDType(unittest.TestCase):
       t = Tensor(list(range(8))).cast(self.DTYPE).reshape(2, 4).contiguous()
       self.assertEqual(t.max(axis=1).tolist(), t[:, -1].tolist())
 
+  def test_pad_vector_rows(self):
+    self.assertEqual(Tensor([1]*8, dtype=self.DTYPE).reshape(2, 4).pad(((1, 0), (0, 0))).contiguous().tolist(), [[0]*4, [1]*4, [1]*4])
+
   @unittest.skipIf(Device.DEFAULT == "PYTHON", "skip for now")
   @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, (PTXRenderer, NIRRenderer)), "skip for now")
   def test_uint_overflow(self):
