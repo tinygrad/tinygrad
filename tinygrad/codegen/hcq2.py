@@ -1,5 +1,5 @@
 from typing import Any, Sequence, Callable
-import itertools, ctypes, struct, time
+import bisect, itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
@@ -28,12 +28,14 @@ def all_devices_in(d:Any, c:frozenset[str]) -> bool: return {x.split(":")[0] for
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
+QUEUE_FUNCTIONS = {"encdec": "ENCDEC:0", "host_wait": "COMPUTE:0"}
+
 def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   ast = call.body
   if call.arg.hcq is not None: return (), ()
   if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
   if ast.op is Ops.STORE: return (0,), (1,)
-  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
+  if ast.op is Ops.NATIVE and ast.arg.code in QUEUE_FUNCTIONS: return (0,), tuple(range(1, len(get_call_arg_uops(call))))
   return (), ()
 
 def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|None=None) -> str:
@@ -44,6 +46,7 @@ def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|N
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
   if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(arg_uops[0]):>10}, {_dev_str(bufs[0]):>7s} <- {_dev_str(bufs[1]):7s}", "yellow")
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(arg_uops[0])}", "yellow")
+  if ast.op is Ops.NATIVE and ast.arg.code in QUEUE_FUNCTIONS: return colored(ast.arg.code, "yellow")
   raise NotImplementedError("get_call_name is not implemented")
 
 def estimate_uop(call:UOp) -> Estimates:
@@ -56,7 +59,7 @@ def estimate_uop(call:UOp) -> Estimates:
 
 def get_enqueue_devs(call:UOp) -> tuple[str, ...]:
   if call.op is not Ops.CALL: return () # entries can be AFTER-wrapped calls
-  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return ()
+  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code in QUEUE_FUNCTIONS): return ()
   runs_on = call.device if call.body.op is Ops.STORE and all_devices_in(call.device, HCQ_DEVS - UVM_DEVS) else get_call_arg_uops(call)[0].device
   devs = tuple(Device.canonicalize(d) for d in to_tuple(runs_on))
   if not all_devices_in(devs, HCQ_DEVS) or (call.body.op is Ops.STORE and all_devices_in(devs, UVM_DEVS)): return ()
@@ -246,23 +249,29 @@ pm_insert_copy_staging = PatternMatcher([
 class DepsTracker:
   def __init__(self, queue_of:Sequence[Any]):
     self.queue_of = queue_of
-    self.ranges:dict[tuple[UOp, int|None], list[tuple[int, int, bool, int]]] = defaultdict(list) # per (base, lane): (start, end, is_write, tag)
+    self.ranges:dict[tuple[UOp, int|None], list[tuple[int, int, bool, int]]] = defaultdict(list)
+    self.longest:dict[tuple[UOp, int|None], int] = defaultdict(int)
+
+  def overlapping(self, key:tuple[UOp, int|None], start:int, end:int) -> list[tuple[int, int, bool, int]]:
+    rs = self.ranges[key]
+    return [r for r in rs[bisect.bisect_right(rs, (start - self.longest[key],)):bisect.bisect_left(rs, (end,))] if start < r[1]]
 
   def access_resources(self, accesses:Sequence[tuple[UOp, bool]], tag:int) -> list[int]: # (buffer, is_write) accesses -> earlier tags to wait on
     lanes = [(*unwrap_lane(b), b, is_write) for b, is_write in accesses]
     spans = [((base, lane), off, off + b.max_numel() * b.dtype.itemsize, is_write) for base, lane, off, b, is_write in lanes]
 
     # a write waits for the overlapping reads and writes, a read for the overlapping writes
-    waits = [t for key, start, end, is_write in spans for lo, hi, was_write, t in self.ranges[key]
-             if lo < end and start < hi and (is_write or was_write)]
+    waits = [t for key, start, end, is_write in spans for _, _, was_write, t in self.overlapping(key, start, end) if is_write or was_write]
 
     # a write owns its span: the earlier accesses keep only the parts outside it.
     for key, start, end, is_write in spans:
-      if is_write:
-        self.ranges[key] = [(lo, hi, w, t) for a, b, w, t in self.ranges[key] for lo, hi in ((a, min(b, start)), (max(a, end), b)) if lo < hi]
-      else: self.ranges[key] = [r for r in self.ranges[key] if r[:3] != (start, end, False) or self.queue_of[r[3]] != self.queue_of[tag]]
-      self.ranges[key].append((start, end, is_write, tag))
-    return dedup(waits)
+      if is_write: old = self.overlapping(key, start, end)
+      else: old = [r for r in self.overlapping(key, start, end) if r[:3] == (start, end, False) and self.queue_of[r[3]] == self.queue_of[tag]]
+      kept = [(lo, hi, w, t) for a, b, w, t in old for lo, hi in ((a, min(b, start)), (max(a, end), b)) if lo < hi] if is_write else []
+      for r in old: del self.ranges[key][bisect.bisect_left(self.ranges[key], r)]
+      for r in kept + [(start, end, is_write, tag)]: bisect.insort(self.ranges[key], r)
+      self.longest[key] = max(self.longest[key], end - start)
+    return sorted(set(waits))
 
 @dataclass
 class BatchCtx:
@@ -388,7 +397,7 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
-    if c.body.op is Ops.NATIVE: return "ENCDEC:0"
+    if c.body.op is Ops.NATIVE: return QUEUE_FUNCTIONS[c.body.arg.code]
     return f"COPY:{copy_of.get((c.src[1].device, c.src[2].device), 0)}"
 
   devs = [get_enqueue_devs(c) for c in l.src]
@@ -410,6 +419,8 @@ class HWQueue:
     (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
      lambda ctx, dst, src: ctx.copy(dst, src, src.max_numel() * src.dtype.itemsize)),
     (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
+    (UPat(Ops.CALL, src=(UPat.native("host_wait"), UPat(name="dst")), allow_any_len=True),
+     lambda ctx, dst: (ctx.wait(dst, UOp.const(1, dtypes.u32)), ctx.memory_barrier())),
 
     # ins
     (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),

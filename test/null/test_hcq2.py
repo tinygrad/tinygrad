@@ -1,4 +1,4 @@
-import unittest
+import random, unittest
 from types import SimpleNamespace
 from collections import defaultdict
 from unittest.mock import patch
@@ -63,8 +63,8 @@ def word(u:UOp) -> tuple[UOp, int]:
   return hcq2.unwrap_view(u)
 
 T = 5 # the timeline value the last submitted batch of every device signals
-def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[list, dict, dict]:
-  qs, cs, mem = queues(batch), calls(batch), defaultdict(int)
+def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None, mem:defaultdict|None=None) -> tuple[list, dict, dict]:
+  qs, cs, mem = queues(batch), calls(batch), defaultdict(int) if mem is None else mem
   for d in batch.arg.hcq.device:
     mem[word(hcq2.timeline(d))] = (done or {}).get(d, T)
     mem[word(hcq2.timeline(d).index(1))] = T
@@ -77,8 +77,8 @@ def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[
     for q in (list(qs) if prio is None else prio):
       if not (cmds:=qs[q]): continue
       c = cmds[0]
-      if (name:=ins_name(c)) is not None and name.startswith("wait"):
-        sig, target = mem[word(c.src[1])], val(c.src[2])
+      if (name:=ins_name(c)) is not None and name.startswith(("wait", "host_wait")):
+        sig, target = mem[word(c.src[1])], 1 if name == "host_wait" else val(c.src[2])
         if sig != target if name == "wait_eq" else sig < target: continue
       elif name == "store":
         mem[w:=word(c.src[1])] = val(c.src[2])
@@ -131,6 +131,18 @@ class TestHCQ2Deps(unittest.TestCase):
     b, tracker = UOp.param(0, dtypes.uint8, 16, device="NULL"), hcq2.DepsTracker("AABAA")
     for tag, view in enumerate([b, b, b, b.shrink(((0, 8),))]): self.assertEqual(tracker.access_resources([(view, False)], tag), [])
     self.assertEqual(tracker.access_resources([(b, True)], 4), [1, 2, 3])
+
+  def test_overlaps_as_a_scan(self):
+    b, rng, ref = UOp.param(0, dtypes.uint8, 64, device="NULL"), random.Random(0), []
+    tracker = hcq2.DepsTracker("AB" * 150)
+    for tag in range(300):
+      start = rng.randrange(64)
+      end, write = rng.randrange(start + 1, 65), rng.random() < 0.3
+      want = sorted({t for lo, hi, w, t in ref if lo < end and start < hi and (write or w)})
+      if write: ref = [(lo, hi, w, t) for a, c, w, t in ref for lo, hi in ((a, min(c, start)), (max(a, end), c)) if lo < hi]
+      else: ref = [r for r in ref if r[:3] != (start, end, False) or "AB"[r[3] % 2] != "AB"[tag % 2]]
+      ref.append((start, end, write, tag))
+      self.assertEqual(tracker.access_resources([(b.shrink(((start, end),)), write)], tag), want)
 
   def test_aliases_do_not_wait_on_themselves(self):
     b = UOp.param(0, dtypes.uint8, 16, device="NULL")
@@ -194,6 +206,21 @@ class TestHCQ2Schedule(unittest.TestCase):
       b = self.batch(self.x.to("CPU"))
     copy, = calls(b)
     self.assertIn(copy, queues(b)[("NULL", "COMPUTE:0")])
+
+  def test_a_wait_after_a_result(self):
+    table = Tensor.empty(4, dtype=dtypes.uint32).realize()
+    y = (self.x + 1).contiguous()
+    wait = UOp.native("host_wait").call(table.uop, y.uop)
+    b = unwrap(scheduled((y + Tensor(table.uop.after(wait)).float()).contiguous())[0])
+    (wait,) = [c for c in queues(b)[("NULL", "COMPUTE:0")] if ins_name(c) == "host_wait"]
+    for prio in rotations(b):
+      host = defaultdict(int)
+      self.assertEqual([x for x in run(b, prio=prio, mem=host)[0] if isinstance(x, int)], [0])
+      host[word(wait.src[1])] = 1
+      self.assertEqual([x for x in run(b, prio=prio, mem=host)[0] if isinstance(x, int)], [0, 1])
+    q = SimpleNamespace(log=[], wait=lambda d, v: q.log.append(("wait", d, v)), memory_barrier=lambda: q.log.append(("memory_barrier",)))
+    hcq2.HWQueue.q_rewrite.rewrite(wait, ctx=q)
+    self.assertEqual(q.log, [("wait", wait.src[1], UOp.const(1, dtypes.uint32)), ("memory_barrier",)])
 
   def test_a_host_kernel_splits_the_batch(self):
     self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)
