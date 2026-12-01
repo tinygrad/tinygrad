@@ -150,6 +150,23 @@ def i64_to_f64(x:UOp) -> UOp:
   hi_dt = smux(x.dtype, dtypes.int32, dtypes.uint32)
   return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(hi_dt).double() * const(2**32, dtypes.double)
 
+# **** integer division ****
+def mulhi(a:UOp, b:UOp) -> UOp: return UOp.ins(RDNA3Ops.v_mul_hi_u32, (a, b), dtypes.uint32)
+def flip(v:UOp, s:UOp) -> UOp: return (v ^ s).alu(Ops.SUB, s)
+
+# truncated division: one newton approximation step and two correction steps
+def idiv(x:UOp, a:UOp, b:UOp) -> UOp:
+  if signed:=dtypes.is_int(x.dtype) and not dtypes.is_unsigned(x.dtype):
+    sa, sb = a.cast(dtypes.int32) >> 31, b.cast(dtypes.int32) >> 31
+    a, b, s = flip(a.cast(dtypes.int32), sa), flip(b.cast(dtypes.int32), sb), (sa ^ sb).bitcast(dtypes.uint32)
+  a, b = a.cast(dtypes.uint32), b.cast(dtypes.uint32)
+  z = (b.float().reciprocal() * (2**32 - 2**10)).cast(dtypes.uint32)
+  z = z + mulhi(z, const(0, dtypes.int32).alu(Ops.SUB, (b * z).bitcast(dtypes.int32)).bitcast(dtypes.uint32))
+  q = mulhi(a, z)
+  r = a.alu(Ops.SUB, q * b)
+  for _ in range(2): q, r = (r < b).where(q, q + 1), (r < b).where(r, r.alu(Ops.SUB, b))
+  return (flip(q, s) if signed else q).cast(x.dtype)
+
 def lane(x:UOp, i:int) -> UOp: return x.src[i] if x.op is Ops.STACK else x.index(const(i, dtypes.int32))
 def gated_load(idx:UOp, alt:UOp, gate:UOp) -> UOp:
   ld = idx.replace(src=(idx.src[0], gate.where(idx.src[1], const(0, idx.src[1].dtype)), *idx.src[2:])).load()
@@ -167,6 +184,8 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x)),
   (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD), dtypes.ints, (UPat.var("x"), UPat.cvar("d")), name="u"),
     lambda ctx,u,x,d: None if (q:=fast_idiv(ctx, x, d.val)) is None else q if u.op is Ops.TRUNCDIV else x - d*q),
+  (UPat(Ops.TRUNCMOD, dwints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.alu(Ops.SUB, b * a.alu(Ops.TRUNCDIV, b))),
+  (UPat(Ops.TRUNCDIV, dwints, (UPat.var("a"), UPat.var("b")), name="x"), idiv),
   # expand unsupported instruction forms
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
