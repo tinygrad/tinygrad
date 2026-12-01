@@ -517,7 +517,7 @@ jobs:
 
   drivertests:
     name: PCI Driver Tests (DEV=${{ matrix.dev }})
-    runs-on: ${{ matrix.dev == 'AMD' && '9060xt' || '5060' }}
+    runs-on: ${{ matrix.dev == 'AMD' && '9070xt' || '5060' }}
     strategy:
       fail-fast: false
       matrix:

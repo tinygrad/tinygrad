@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ['7900xtx', '9060xt']
+        runner: ['7900xtx', '9070xt']
     timeout-minutes: 5
     defaults:
       run:
