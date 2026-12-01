@@ -306,8 +306,7 @@ def _xmm_sz(x: UOp) -> X86Ops:
 
 def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   # no register definition
-  if x.dtype is dtypes.void: return None
-  if vdef(x) is not None: return None
+  if x.dtype is dtypes.void or vdef(x) is not None: return None
   defs = ctx.vreg(x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
