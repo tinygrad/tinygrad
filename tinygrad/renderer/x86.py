@@ -214,9 +214,9 @@ def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   if physical_reg(x) is not None: return (x,)
   return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
-def reg_req(cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons)
+def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
 # a value moved into a register constrained to cons
-def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, reg_req(cons))
+def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, reg_req(x.dtype, cons))
 def base(x:UOp, i:int) -> UOp: return s.src[0] if (s:=x.src[i]).op is Ops.INDEX else s
 def lane(x:UOp, i:int) -> int: return s.src[1].src[0].val if (s:=x.src[i]).op is Ops.INDEX else 0
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
@@ -260,7 +260,7 @@ def idiv(x:UOp) -> UOp:
   ext = [] if x.dtype in dtypes.int8s else [pin(val, (RDX,))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
   dividend = pin(x.src[0].cast(dividend_dtype), (RAX,))
-  defs = (reg_req((RAX,)),) + ((reg_req((RDX,)),) if ext else ())
+  defs = (reg_req(x.dtype, (RAX,)),) + ((reg_req(x.dtype, (RDX,)),) if ext else ())
   divisor = pin(x.src[1], tuple(r for r in WGPR if r not in (RAX, RDX)))
   idiv = UOp.ins(op, (dividend, divisor) + tuple(ext), x.dtype, *defs)
   # this move "cleanses" the register constraints (rax/rdx) of idiv
@@ -303,10 +303,12 @@ def _xmm_sz(x: UOp) -> X86Ops:
   return X86Ops.VMOVSS
 
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]|None:
-  # no register definition
-  if x.dtype is dtypes.void or x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return None
-  if (constraints:=regs(x))[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
-  elif vdef(x) is not None: return None
+  if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
+  if x.dtype is dtypes.void:
+    return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
+  constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in regs(x))
+  if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
+  elif vdef(x) is not None: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
   else: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
