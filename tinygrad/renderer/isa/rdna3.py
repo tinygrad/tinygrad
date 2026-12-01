@@ -10,7 +10,7 @@ from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
 from tinygrad.codegen.decomp.op import fast_idiv
 import tinygrad.renderer.amd.dsl as dsl
 import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
-from tinygrad.renderer.isa import IselContext, ISARenderer, vreg, regs, vdef, rdef, register_choices
+from tinygrad.renderer.isa import IselContext, ISARenderer, LinearContext, vreg, regs, vdef, rdef, register_choices
 from tinygrad.renderer.cstyle import create_non_native_float_pats, pm_manual_bf16_cast
 from tinygrad.renderer.tc import pm_validate_wmma_rdna3
 
@@ -42,11 +42,13 @@ S_CMP = { Ops.CMPNE:RDNA3Ops.s_xor_b32, Ops.XOR:RDNA3Ops.s_xor_b32, Ops.OR: RDNA
           Ops.CMPLT: RDNA3Ops.s_and_not1_b32, Ops.CMPEQ:RDNA3Ops.s_xnor_b32 }
 
 class PseudoOps(Enum):
-  PACK_REGS = auto(); EXTRACT_REG = auto()
+  PACK_REGS = auto(); EXTRACT_REG = auto(); SPILL = auto(); FILL = auto()
 
 SGPR = tuple(UOp.placeholder((1,), dtypes.uint32, i, AddrSpace.REG, name=f"s{i}") for i in range(106))
 VGPR = tuple(UOp.placeholder((1,), dtypes.uint32, 256+i, AddrSpace.REG, name=f"v{i}") for i in range(256))
 KERNARG_PTR, WGIDS  = SGPR[:2], SGPR[2:5]
+# v0 holds the workitem ids, the last vgprs hold spilled sgprs one per lane
+VREGS, LANE_VGPRS = VGPR[1:252], VGPR[252:]
 PHYSICAL = {r.arg.name:r for r in SGPR+VGPR}
 
 def physical_reg(x:UOp) -> UOp|None: return PHYSICAL.get(x.arg.name)
@@ -58,9 +60,12 @@ def regbuf(idx:UOp) -> tuple[UOp, tuple[UOp, ...]]:
   return buf, regbuf_reg(buf.without_after, const_val(idx.src[1]) if idx.op is Ops.INDEX else 0)
 SLOTS = {r.arg.slot:r for r in SGPR+VGPR}
 def reg_at(x:UOp, i:int=0) -> UOp: return SLOTS[unwrap(rdef(x)).arg.slot+i]
+def lanes(r:UOp) -> tuple[UOp, ...]: return r.src if r.op is Ops.STACK else (r,)
+def is_sgpr(r:UOp) -> bool: return lanes(r)[0].arg.slot < 256
+def dwords(x:UOp) -> int: return max(1, x.max_numel() * x.dtype.itemsize // 4)
 def wide_choices(width:int, choices:tuple[UOp,...], align:int=1) -> tuple[UOp, ...]:
   return tuple(UOp(Ops.STACK, src=choices[i:i+width]) for i in range(0, len(choices)-width+1) if choices[i].arg.slot%align == 0)
-def vgprs(dt:DType) -> tuple[UOp, ...]: return VGPR[1:] if dt.itemsize <= 4 else wide_choices(2, VGPR[1:])
+def vgprs(dt:DType) -> tuple[UOp, ...]: return VREGS if dt.itemsize <= 4 else wide_choices(2, VREGS)
 def smux(dt:DType, sdt:DType, udt:DType) -> DType: return udt if dtypes.is_unsigned(dt) else sdt
 def const(v, dtype=dtypes.uint32): return UOp.cconst(v, dtype)
 def is_const(x:UOp) -> bool: return x.op is Ops.CONST or x.op in (Ops.CAST, Ops.BITCAST) and is_const(x.src[0])
@@ -97,7 +102,7 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
     op = x.body.arg.code
     writes_sgpr = (not isinstance(op, PseudoOps) and op.func is RDNA3Ops.SMEM) or x.dtype is dtypes.bool
     width = max(1, x.max_numel() * x.dtype.itemsize // 4)
-    choices = SGPR[5:] if writes_sgpr else VGPR[1:]
+    choices = SGPR[5:] if writes_sgpr else VREGS
     defs = ctx.vreg(x.dtype, choices if width == 1 else wide_choices(width, choices, align=2 if writes_sgpr else 1))
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
@@ -121,7 +126,7 @@ def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   width = max(1, x.max_numel() * x.dtype.itemsize // 4)
   if (sz:=x.max_numel() * x.dtype.itemsize) < 4: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
   else: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_b{width*32}")
-  dst = ctx.vreg(x.dtype, wide_choices(width, VGPR[1:]), x.shape) if width > 1 else ()
+  dst = ctx.vreg(x.dtype, wide_choices(width, VREGS), x.shape) if width > 1 else ()
   return UOp.ins(op, mem_src(idx, x.dtype.itemsize), x.dtype, *dst)
 
 def store(x:UOp, idx:UOp, val:UOp) -> UOp:
@@ -299,23 +304,25 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.REFPARAM, name="x"), lambda x: x.src[1]),
   (UPat(Ops.CALL, name="x"), alloc_vregs),
   (UPat(Ops.WMMA, name="x"), lambda ctx,x:
-    UOp.ins(WMMA_INS[(x.arg[1], x.dtype)], x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(8, VGPR[1:]), x.shape))),
+    UOp.ins(WMMA_INS[(x.arg[1], x.dtype)], x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(8, VREGS), x.shape))),
   # **** 16 bit STACKs are packed in pairs into u32 registers ****
   (UPat(Ops.STACK, (dtypes.half, dtypes.bfloat16)+dtypes.int16s, name="v"), lambda v: UOp(Ops.STACK, src=tuple(
     UOp.ins(RDNA3Ops.v_perm_b32, (hi, lo, const(PERM_LO16_HI16)), dtypes.uint32) for lo,hi in zip(v.src[::2], v.src[1::2]+v.src[-1:])))),
   (UPat(Ops.STACK, dtypes.int32s+(dtypes.float32,), name="x"), lambda ctx,x:
-    UOp.ins(PseudoOps.PACK_REGS, x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(len(x.src), VGPR[1:]), x.shape)) if len(x.shape) == 1 else None),
+    UOp.ins(PseudoOps.PACK_REGS, x.src, x.dtype, *ctx.vreg(x.dtype, wide_choices(len(x.src), VREGS), x.shape)) if len(x.shape) == 1 else None),
 ])
 
 def lower_range(x:UOp) -> tuple[UOp, list[UOp]]:
-  idx = UOp.ins(RDNA3Ops.v_mov_b32_e32, (const(0),), x.dtype, *vreg(0, x.dtype, VGPR[1:], name=x.key.hex()))
+  idx = UOp.ins(RDNA3Ops.v_mov_b32_e32, (const(0),), x.dtype, *vreg(0, x.dtype, VREGS, name=x.key.hex()))
   rng = x.replace(src=x.src+(idx,))
   return idx.after(rng), [idx, rng]
 
+# the exit compare goes before the END, regalloc can reload loop registers right before it
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
   inc = UOp.ins(RDNA3Ops.v_add_nc_u32_e32, (const(1), c), c.dtype, *regs(c.src[0]))
-  end = x.replace(src=(x.src[0], c.src[1], inc))
-  return end, [inc, end]
+  msk = UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (c.src[1].src[0], inc), dtypes.void)
+  end = x.replace(src=(x.src[0], c.src[1], msk))
+  return end, [inc, msk, end]
 
 def imm(x:UOp):
   val = const_val(x)
@@ -342,9 +349,9 @@ def realize_operands(x:UOp):
 
 # lane at byte offset b of a vector register: move its dword, then shift sub dword lanes down
 def extract(x:UOp, vec:UOp, b:int) -> tuple[UOp, list[UOp]]:
-  mov = UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4)), x.dtype, *vreg(0, x.dtype, VGPR[1:], name=x.key.hex()))
+  mov = UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4)), x.dtype, *vreg(0, x.dtype, VREGS, name=x.key.hex()))
   if b % 4 == 0: return mov, [mov]
-  sh = UOp.ins(RDNA3Ops.v_lshrrev_b32_e32, (const(b%4*8), mov), x.dtype, *vreg(1, x.dtype, VGPR[1:], name=x.key.hex()))
+  sh = UOp.ins(RDNA3Ops.v_lshrrev_b32_e32, (const(b%4*8), mov), x.dtype, *vreg(1, x.dtype, VREGS, name=x.key.hex()))
   return sh, [mov, sh]
 
 pre_regalloc_matcher = PatternMatcher([
@@ -360,10 +367,26 @@ def expand_range(x:UOp):
   jmp = UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)
   return x, [x, msk, jmp]
 
-def expand_end(x:UOp):
-  msk = UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[1].src[0], x.src[2]), dtypes.void)
-  jmp = UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void)
-  return x, [x, msk, jmp]
+def expand_end(x:UOp): return x, [x, UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void)]
+
+def wide(rs:tuple[UOp, ...]) -> UOp:
+  return rs[0] if len(rs) == 1 else UOp.param(rs[0].arg.slot, dtypes.uint32, (len(rs),), name=rs[0].arg.name, addrspace=AddrSpace.REG)
+
+# sgprs move to a lane of LANE_VGPRS, vgprs move to scratch at most 4 dwords at a time
+def spill_fill(x:UOp) -> tuple[UOp, list[UOp]]:
+  slot, spill = const_val(x.src[-1]), x.body.arg.code is PseudoOps.SPILL
+  rs = tuple(reg_at(x.src[1], i) for i in range(dwords(x.src[1]))) if spill else lanes(regs(x)[0])
+  ops = []
+  for i in range(0, len(rs), 1 if is_sgpr(rs[0]) else 4):
+    if is_sgpr(rs[0]):
+      v, l = LANE_VGPRS[(slot+i)//32], const((slot+i)%32)
+      if spill: ops.append(UOp.ins(RDNA3Ops.v_writelane_b32, (rs[i], l), dtypes.uint32, v))
+      else: ops.append(UOp.ins(RDNA3Ops.v_readlane_b32, (v, l), dtypes.uint32, rs[i]))
+    else:
+      op, r = getattr(RDNA3Ops, f"scratch_{'store' if spill else 'load'}_b{32*len(rs[i:i+4])}"), wide(rs[i:i+4])
+      if spill: ops.append(UOp.ins(op, (const(slot+4*i), r), dtypes.void))
+      else: ops.append(UOp.ins(op, (const(slot+4*i),), dtypes.uint32, r))
+  return x, ops
 
 post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
@@ -372,6 +395,7 @@ post_regalloc_matcher = PatternMatcher([
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (reg_at(base, const_val(idx)),), dtypes.uint32, *regs(x))])),
   (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, reg_at(x, i)) for i,s in enumerate(x.src_without_body)])),
+  (UPat(Ops.CALL, name="x"), lambda x: spill_fill(x) if x.body.arg.code in (PseudoOps.SPILL, PseudoOps.FILL) else None),
   # ***** control flow *****
   (UPat(Ops.RANGE, name="x"), expand_range),
   (UPat(Ops.END, name="x"), expand_end),
@@ -383,13 +407,14 @@ post_regalloc_matcher = PatternMatcher([
 # (dst, *srcs) field names per encoding, dst is only set when the instruction has a result
 ENC_FIELDS: dict[type, tuple[str, ...]] = {RDNA3Ops.SOP1:("sdst", "ssrc0"), RDNA3Ops.SOP2:("sdst", "ssrc0", "ssrc1"), RDNA3Ops.SOPP:("",),
   RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP1:("vdst", "src0"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"),
-  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"), RDNA3Ops.DS:("vdst", "addr", "offset0", "", "data0"),
+  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"), RDNA3Ops.SCRATCH:("vdst", "offset", "data"),
+  RDNA3Ops.DS:("vdst", "addr", "offset0", "", "data0"),
   **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD, RDNA3Ops.VOP3P)}}
 ENC_FIXED = {RDNA3Ops.SOPP:{"simm16":0}, RDNA3Ops.SMEM:{"sbase":dsl.s[0:1]}, RDNA3Ops.VOP3SD:{"sdst":dsl.VCC_LO}}
 
 def encfield(x:UOp):
   if is_const(x:=x.without_after): return imm(x)
-  return dsl.Reg(unwrap(rdef(x)).arg.slot, max(1, x.max_numel() * x.dtype.itemsize // 4))
+  return dsl.Reg(unwrap(rdef(x)).arg.slot, dwords(x))
 
 def encode(x:UOp):
   op, src = x.body.arg.code, x.src_without_body
@@ -400,9 +425,22 @@ def encode(x:UOp):
   if x.dtype is not dtypes.void: fields[dst] = encfield(x)
   return op(**fields)
 
+
+class RDNA3LinearContext(LinearContext):
+  def __init__(self, ren:ISARenderer): super().__init__(ren); self.lanes = 0
+  # sgprs get lanes of LANE_VGPR, vgprs get per workitem scratch bytes
+  def assign_spill_slot(self, r:UOp) -> int:
+    if is_sgpr(r):
+      if (slot:=self.lanes) + len(lanes(r)) > 32*len(LANE_VGPRS): raise RuntimeError("out of sgpr spill lanes")
+      self.lanes += len(lanes(r))
+    elif (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
+    else: self.stack_size += 4*len(lanes(r))
+    return slot
+
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
   has_shared, shared_max, packed_args = True, 65536, True
+  linear_ctx_type = RDNA3LinearContext
   pre_isel_matcher = pre_isel_matcher
   isel_matcher = isel_matcher
   extra_matcher = extra_matcher
@@ -418,6 +456,8 @@ class RDNA3Renderer(ISARenderer):
     self.tensor_cores = get_amd(target.arch)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s}
+  def spill(self, spill_slot:int, x:UOp) -> UOp: return UOp.ins(PseudoOps.SPILL, (x, const(spill_slot)), dtypes.void)
+  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: return UOp.ins(PseudoOps.FILL, (const(spill_slot),), x.dtype, reg)
   def asm_str(self, uops:list[UOp], function_name:str) -> str: return '\n'.join(str(encode(u)) for u in uops)
 
   def render(self, uops:list[UOp]) -> str:
@@ -425,23 +465,29 @@ class RDNA3Renderer(ISARenderer):
 
   def asm(self, prg:UOp, lin:UOp) -> bytes:
     insts:list[tuple[UOp|None, dsl.Inst]] = []
-    starts, ends, out, lds = {}, {}, list[UOp](), dict[UOp, int]()
+    starts, ends, out, lds, scratch = {}, {}, list[UOp](), dict[UOp, int](), 0
     for b in sorted([u for u in prg.src[0].toposort() if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL], key=lambda b: b.arg.slot):
       lds[b] = sum(b.max_numel() * b.dtype.itemsize for b in lds)
+    WAITCNT = RDNA3Ops.s_waitcnt(simm16=0)
     for u in lin.src:
       if u.op is Ops.RANGE: starts[u] = len(insts); continue
       if u.op is Ops.END: ends[u.src[1]] = len(insts); continue
       if u.op is not Ops.CALL: raise RuntimeError(f"cannot assemble {u.op}")
-      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, RDNA3Ops.s_waitcnt(simm16=0)))
+      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT))
       if op.func is RDNA3Ops.DS:
         addr, off, buf, *data = u.src_without_body
         u = u.replace(src=(u.body, addr, const(const_val(off) + lds[buf.without_after]), buf, *data))
       insts.append((u, encode(u)))
-      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS) and u.dtype is not dtypes.void: insts.append((None, RDNA3Ops.s_waitcnt(simm16=0)))
+      if op.func is RDNA3Ops.SCRATCH: scratch = max(scratch, const_val(u.src[1]) + 16)
+      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void: insts.append((None, WAITCNT))
     pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
     for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):
         target = pcs[ends[call.src[1]] if call.body.arg.code is RDNA3Ops.s_cbranch_vccz else starts[call.src[1]]]
         inst = call.body.arg.code(simm16=((target-pcs[len(out)+1])//4)&0xffff)
       out.append(UOp.native(inst).call())
+    # the elf sizes the private segment from a scratch buffer in the sink
+    if scratch:
+      buf = UOp.placeholder((scratch,), dtypes.uint8, -1, AddrSpace.LOCAL, name="scratch")
+      prg = prg.replace(src=(prg.src[0].replace(src=prg.src[0].src + (buf,)), *prg.src[1:]))
     return assemble_linear(prg, lin.replace(src=tuple(out)), self.target.arch, (0, 1, 2))
