@@ -88,10 +88,10 @@ class TestExport(unittest.TestCase):
       linear = create_linear(fn)
       self.assertEqual(len(linear.src), 1)
       with Context(SCACHE=0, SPLIT_REDUCEOP=1): self.assertEqual(len(create_linear(fn).src), 2)
-      self.assertIs(create_linear(fn), linear)  # disabled cache didn't overwrite the planned entry
+      self.assertIs(create_linear(fn), linear)  # disabled cache didn't overwrite the entry
       schedule_cache.clear()
       with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=1): self.assertEqual(len(create_linear(fn).src), 2)
-      self.assertEqual(len(create_linear(fn).src), 2)  # use the rebuilt schedule, not the old planned entry
+      self.assertEqual(len(create_linear(fn).src), 2)  # use the rebuilt schedule, not the old entry
 
 if __name__ == "__main__":
   unittest.main()
