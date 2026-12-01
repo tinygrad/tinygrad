@@ -7,7 +7,7 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, ...]:
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, UOp]:
   return UOp.param(slot, dtype, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
@@ -33,7 +33,7 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
     self.ren, self.stack_size = ren, 0
-    slots = [p.arg.slot+1 for u in uops for p in register_choices(u) if physical_reg(p) is None]
+    slots = [p.arg.slot+1 for u in uops for p in register_choices(u)]
     self.vregs = itertools.count(max([0]+slots))
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
