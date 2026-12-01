@@ -1397,8 +1397,8 @@ def _pool_index_kernel(index:UOp, scores:UOp, *, rows:UOp, cols:UOp, k:UOp, vali
   prefix, left = pref_r.after(d)[0].load(), left_r.after(d)[0].load()
   c = UOp.range(npc, 21, AxisType.LOOP)
   kv = key(c)
-  shift_hi = (32 - 8 * d).cast(dtypes.uint32)
-  match = d.eq(0) | (kv >> shift_hi).eq(prefix)
+  shift_hi = (32 - 8 * d.maximum(1)).cast(dtypes.uint32)
+  match = d.eq(0).where(UOp.const(True, dtypes.bool), (kv >> shift_hi).eq(prefix))
   digit = ((kv >> (24 - 8 * d).cast(dtypes.uint32)) & 255).cast(dtypes.weakint)
   add = _nat("__hip_atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);", dtypes.void,
              hist.after(d).index(d * 256 + digit), match.cast(dtypes.int32), inline=False)
@@ -1407,8 +1407,8 @@ def _pool_index_kernel(index:UOp, scores:UOp, *, rows:UOp, cols:UOp, k:UOp, vali
   lane_sum = hd[d * 256 + 255 - lane * 8 - j1].load().reduce(j1, arg=(Ops.ADD, 0))
   incl = _wave_scan(lane_sum, lane)
   cum_r, dsel_r, bef_r = (UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG) for _ in range(3))
-  cum_r = cum_r.after(cum_r[0].store(incl - lane_sum))
-  dsel_r, bef_r = dsel_r.after(dsel_r[0].store(zero)), bef_r.after(bef_r[0].store(zero))
+  cum_r = cum_r.after(cum_r.after(d)[0].store(incl - lane_sum))
+  dsel_r, bef_r = dsel_r.after(dsel_r.after(d)[0].store(zero)), bef_r.after(bef_r.after(d)[0].store(zero))
   j2 = UOp.range(8, 23, AxisType.LOOP)
   cv, dv, bv = cum_r.after(j2)[0].load(), dsel_r.after(j2)[0].load(), bef_r.after(j2)[0].load()
   bj = hd[d * 256 + 255 - lane * 8 - j2].load()
@@ -1437,20 +1437,21 @@ def _pool_index_kernel(index:UOp, scores:UOp, *, rows:UOp, cols:UOp, k:UOp, vali
   ci, ok = ci_raw.minimum(per - 1), ci_raw < per
   n = (ci_raw < npc).where(wc1[ci, lane].load(), zero)
   incl_w = _wave_scan(n, lane)
-  b1 = UOp.group(wc1[ci.valid(ok), lane].store(incl_w - n), ct[ci.valid(ok & lane.eq(W - 1))].store(incl_w)).end(r1).barrier()
+  b1 = UOp.group(wc1[ci.valid(ok), lane].store(incl_w - n), ct.after(ph)[ci.valid(ok & lane.eq(W - 1))].store(incl_w)).end(r1).barrier()
   wpre, ct1 = wc1.after(b1), ct.after(b1)
   carry = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-  carry = carry.after(carry[0].store(zero))
+  carry = carry.after(carry.after(ph)[0].store(zero))
   r2 = UOp.range(npass, 8, AxisType.LOOP)
   cv2, bi = carry.after(r2)[0].load(), lane + r2 * W
   n2 = (bi < per).where(ct1[bi.minimum(per - 1)].load(), zero)
   incl2 = _wave_scan(n2, lane)
-  st_b = UOp.group(cb[bi.valid(wave.eq(0) & (bi < per))].store(cv2 + incl2 - n2), carry[0].store(cv2 + _readlane(incl2, W - 1))).end(r2)
-  cb1 = cb.after(cb[per.valid(wave.eq(0) & lane.eq(0))].store(carry.after(st_b)[0].load()).barrier())
+  st_b = UOp.group(cb.after(ph)[bi.valid(wave.eq(0) & (bi < per))].store(cv2 + incl2 - n2),
+                   carry[0].store(cv2 + _readlane(incl2, W - 1))).end(r2)
+  cb1 = cb.after(cb.after(st_b)[per.valid(wave.eq(0) & lane.eq(0))].store(carry.after(st_b)[0].load()).barrier())
   c3 = UOp.range(npc, 9, AxisType.LOOP)
   pk = pred(c3)
   pos = cb1[c3].load() + wpre[c3, wave].load() + _popcount(_ballot(pk) & ((UOp.const(1, dtypes.uint32) << lane.cast(dtypes.uint32)) - 1))
-  wr = picks[(pk & (base_v + pos < k)).where((base_v + pos).cast(dtypes.weakint), k)].store((t + c3 * THREADS).cast(dtypes.int32)).end(c3)
+  wr = picks.after(ph)[(pk & (base_v + pos < k)).where((base_v + pos).cast(dtypes.weakint), k)].store((t + c3 * THREADS).cast(dtypes.int32)).end(c3)
   ph_end = UOp.group(wr, base_r[0].store(cb1[per].load())).barrier().end(ph)
   picks = picks.after(ph_end)
   jj = UOp.range((k + THREADS - 1) // THREADS, 15, AxisType.LOOP)
@@ -1459,7 +1460,7 @@ def _pool_index_kernel(index:UOp, scores:UOp, *, rows:UOp, cols:UOp, k:UOp, vali
     arg=KernelInfo(name="pool_index", opts_to_apply=()))
 
 def _indexer_scores_kernel(out:UOp, q:UOp, keys:UOp, w:UOp, *, rows:UOp, n_heads:UOp, head_dim:UOp, cache_len:UOp, seq_len:UOp,
-                           rdna4:UOp, valid:UOp, start:UOp) -> UOp:
+                           out_n:UOp, rdna4:bool, valid:UOp, start:UOp) -> UOp:
   WAVES, row_blk = 4, rows.minimum(16)
   kb, rg = UOp.range((valid + 16 * WAVES - 1) // (16 * WAVES), 0, AxisType.GLOBAL), UOp.range((rows + row_blk - 1) // row_blk, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(WAVES, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -1467,23 +1468,23 @@ def _indexer_scores_kernel(out:UOp, q:UOp, keys:UOp, w:UOp, *, rows:UOp, n_heads
   r = (rg * row_blk + rr).minimum(rows - 1)
   b, ph, col = r // seq_len, lane // 16, lane % 16
   d_tiles = head_dim // 16
-  def frag(buf:UOp, base:UOp) -> UOp:
-    return UOp.stack(*[buf[base + rdna4.where(ph * 8 + i, i * 2 + ph)].load().cast(dtypes.half) for i in range(8)])
+  ks_idx = ([4 * ph + i for i in range(4)] + [8 + 4 * ph + i for i in range(4)]) if rdna4 else list(range(16))
+  def frag(buf:UOp, base:UOp) -> UOp: return UOp.stack(*[buf[base + k].load().cast(dtypes.half) for k in ks_idx])
   tot_reg = _reg((1,), 0.0, rr)
   tile = UOp.range(n_heads // 16, 4, AxisType.LOOP)
-  acc = _reg((8,), 0.0, tile)
+  acc = _reg((8,), 0.0, rr, tile)
   ks = UOp.range(d_tiles, 5, AxisType.LOOP)
   qf = frag(q, (r * n_heads + tile * 16 + col) * head_dim + ks * 16)
   kf = frag(keys, (b * cache_len + key.minimum(cache_len - 1)) * head_dim + ks * 16)
   acc_u = acc.store(UOp.wmma(qf, kf, acc.after(ks), WMMA_ARG[0], WARP_SIZE)).end(ks)
   acc_v = acc.after(acc_u)
-  part_sum = functools.reduce(UOp.__add__, [w[r * n_heads + tile * 16 + rdna4.where(ph * 8 + i, 2 * i + ph)].load() * acc_v[i].load().maximum(0.0)
-                                            for i in range(8)])
+  heads = [tile * 16 + (ph * 8 + i if rdna4 else 2 * i + ph) for i in range(8)]
+  part_sum = functools.reduce(UOp.__add__, [w[r * n_heads + h].load() * acc_v[i].load().maximum(0.0) for i, h in enumerate(heads)])
   tot_u = tot_reg[0].store(tot_reg.after(tile)[0].load() + part_sum).end(tile)
   total = tot_reg.after(tot_u)[0].load()
   total = total + _lane_xor(total, 16)
   score = (key > start + r % seq_len).where(UOp.const(-math.inf, dtypes.float32), total)
-  return out[r.valid(rg * row_blk + rr < rows) * out.shape[1] + key.valid((lane < 16) & (key < cache_len))].store(score) \
+  return out[(r * out_n + key).valid((rg * row_blk + rr < rows) & (lane < 16) & (key < cache_len))].store(score) \
     .end(rr, lane, wave, rg, kb).sink(arg=KernelInfo(name="indexer_scores", opts_to_apply=()))
 
 def _mla_wmma_kernel(out:UOp, stats:UOp, q:UOp, cache:UOp, idx:UOp, *, batch:UOp, heads:UOp, seq_len:UOp, dim:UOp, cache_len:UOp,

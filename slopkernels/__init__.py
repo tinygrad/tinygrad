@@ -340,9 +340,10 @@ def _b_pool_index() -> UOp:
 def _b_indexer_scores() -> UOp:
   rows, nh, hd, cl = _t("rows"), _t("n_heads", 16, 256), _t("head_dim", 16, 256), _t("cache_len", 1, 1 << 22)
   sl, arch, valid, start, out_n = _t("seq_len"), _t("arch", 11, 12), _v(4, "valid"), _v(5, "start"), _t("out_n", 1, 1 << 22)
-  return _amd._indexer_scores_kernel(_p(0, (rows, out_n), "f32"), _p(1, (rows * nh * hd,), "f16"), _p(2, (rows // sl * cl * hd,), "f16"),
-                                     _p(3, (rows * nh,), "f32"), rows=rows, n_heads=nh, head_dim=hd, cache_len=cl, seq_len=sl,
-                                     rdna4=arch.eq(12), valid=valid, start=start)
+  args = (_p(0, (rows * out_n,), "f32"), _p(1, (rows * nh * hd,), "f16"), _p(2, (rows // sl * cl * hd,), "f16"), _p(3, (rows * nh,), "f32"))
+  kw = dict(rows=rows, n_heads=nh, head_dim=hd, cache_len=cl, seq_len=sl, out_n=out_n, valid=valid, start=start)
+  return UOp(Ops.WHERE, src=(arch.eq(12), _amd._indexer_scores_kernel(*args, rdna4=True, **kw),
+                             _amd._indexer_scores_kernel(*args, rdna4=False, **kw)))
 
 def _b_mla_wmma() -> UOp:
   B, H, T, D, N, V, K, sp = (_t("batch", 1, 64), _t("heads", 1, 32), _t("seq_len"), _t("dim", 64, 2048), _t("cache_len", 1, 1 << 22),

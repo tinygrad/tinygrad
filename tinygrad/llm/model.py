@@ -339,7 +339,7 @@ def _allgather_kernel(out:UOp, counter:UOp, *src:UOp, n:int, widths:tuple[int, .
   def load(e:UOp) -> UOp:
     if len(xs) == 1: return xs[0].reshape(-1)[e].load()
     row, col = e // width, e % width
-    vals = [x.reshape(-1)[(row*w + col - o).valid((col >= o) & (col < o + w))].load() for x, w, o in zip(xs, widths, offs)]
+    vals = [x.reshape(-1)[(row*w + col - o).valid((col >= o) & (col < o + w))] for x, w, o in zip(xs, widths, offs)]
     return functools.reduce(lambda acc, i: (col < offs[i + 1]).where(vals[i], acc), reversed(range(len(vals) - 1)), vals[-1])
   vals = [load(e).cast(dt).float() for e in els]
   sent = [mb[k][reg(me, l)].store(w) for k in range(1, N) for l, w in zip(li, _words(epoch, vals, per_word))]
