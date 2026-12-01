@@ -397,7 +397,7 @@ def _expert_wmma_kernel(out:UOp, raw:UOp, x:UOp, tiles:UOp, *extra:UOp, out_feat
   xrow, live = rows_src[0] if gather else None, rows_src[-1] if skip else None
   waves, type_words, fp8 = 8, QUANT_SIZES[ggml_type]//raw.dtype.itemsize, x.dtype in dtypes.fp8s
   output_words = in_features * type_words // GGML_BLOCK_SIZE
-  token_block, output_block = UOp.range(out.shape[0]//tile, 0), UOp.range(out_features//(32*waves), 1)
+  token_block, output_block = UOp.range(out.shape[0]//tile, 0, AxisType.GLOBAL), UOp.range(out_features//(32*waves), 1, AxisType.GLOBAL)
   lane, wave = UOp.range(32, -1, axis_type=AxisType.WARP), UOp.range(waves, 3, axis_type=AxisType.LOCAL)
   ph, col, tid = lane//16, lane%16, wave*32 + lane
   def output(o:int|UOp, w:UOp, c:UOp|int) -> UOp:
