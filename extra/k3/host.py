@@ -53,7 +53,7 @@ IO = [*((n, "int64_t") for n in "layers E ngpu k kmin k1 rows tokens nd entries 
       *((n, "const uint64_t *") for n in "prp sq db cq cq_db".split()),
       *((n, "int64_t *") for n in "tails db_tails heads phases inflight cids".split()),
       *((n, "int64_t") for n in "refs hits late misses guesses used wasted fills bytes".split()),
-      *((n, "double") for n in "t_gpu t_route t_reads t_after slowest".split()), ("pf_tail", "int64_t"), ("tail", "int64_t")]
+      *((n, "double") for n in "t_gpu t_route t_reads t_after slowest".split()), ("pf_tail", "int64_t"), ("tail", "int64_t"), ("eids", "int64_t")]
 BUFS = ["tag", "scores", "part1", "part2"]
 CTYPES:dict[str, type[ctypes._SimpleCData]] = {"int64_t": ctypes.c_int64, "float": ctypes.c_float, "double": ctypes.c_double}
 class IoT(ctypes.Structure): _fields_ = [(n, ctypes.c_void_p if "*" in t else CTYPES[t]) for n, t in IO]
@@ -155,7 +155,7 @@ static int64_t route(const io_t *s, const float *logits, const float *bias, cons
   }
   int64_t c = 0;
   for (int64_t j = 0; j < m; j++) {
-    float wj = sv[j] / sum;
+    float wj = sv[j] / (sum + 1e-20f);
     if (j < s->kmin || (wj >= s->tauc && (wj >= s->tau || (resident && slot[idx[j]] >= 0)))) sel[c] = idx[j], w[c++] = wj;
     else if (skip && slot[idx[j]] < 0) skip[(*ns)++] = idx[j];
   }
@@ -425,13 +425,14 @@ static int64_t step_layer(io_t *s, int64_t li) {
   for (int64_t g = 0; g < ng; g++) for (int64_t second = 0; second < 2; second++) {
     int64_t cap = (second ? K2 : K1) * T;
     uint32_t *part = BUF(second ? B_PART2 : B_PART1, g, uint32_t);
-    for (int64_t i = 0; i < 2 * cap * s->copies; i++) part[1 + i] = 0;
+    for (int64_t i = 0; i < (2 * s->copies + (s->eids != 0)) * cap; i++) part[1 + i] = 0;
     for (int64_t t = 0; t < T; t++) {
       int64_t begin = second ? p1[t] : 0, end = second ? tc[t] : p1[t];
       for (int64_t j = begin; j < end; j++) {
-        int64_t code = ucode[tj[t * 64 + j]], c = copy_of(s, code), at = 1 + 2 * cap * c + (j - begin) * T + t;
+        int64_t u = tj[t * 64 + j], code = ucode[u], c = copy_of(s, code), at = 1 + 2 * cap * c + (j - begin) * T + t;
         ((int32_t *)part)[at] = s->slot_of[code] / (int32_t)s->span[group_of(s, code)];
         ((float *)part)[at + cap] = tw[t * 64 + j];
+        if (s->eids) ((int32_t *)part)[1 + 2 * cap * s->copies + (j - begin) * T + t] = (int32_t)usel[u];
       }
     }
   }

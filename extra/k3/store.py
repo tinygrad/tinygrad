@@ -36,6 +36,11 @@ def read(reads:list[tuple[str, int, int]], dev:str) -> list[np.ndarray]:
 def read_disk(drives:list[str], off:int, size:int, dev:str) -> np.ndarray: # the disk's [off, off + size)
   return np.concatenate(read([(drives[d], o, n) for d, o, n in pieces(off, size, len(drives))], dev))
 
+def read_disk_tensor(drives:list[str], off:int, size:int, dev:str) -> Tensor:
+  ps = [Tensor.empty(cast(NVMEDevice, Device[drives[d]]).nvme.size, dtype=dtypes.uint8, device=drives[d])[o:o + n].to(dev)
+        for d, o, n in pieces(off, size, len(drives))]
+  return (ps[0] if len(ps) == 1 else Tensor.cat(*ps)).contiguous().realize()
+
 def sane(m:dict, g:int, part:np.ndarray) -> bool:
   """a part's gate and up rows as blocks whose scale is under 1 (an fp16, mxfp4's an e8m0). a stripe out of place is off the block grid
   (1 MiB % 98 != 0, % 17 != 0): its "scales" are quant bytes"""
