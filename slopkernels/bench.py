@@ -12,8 +12,8 @@ import numpy as np
 if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: sys.path.insert(0, str(root))
 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key
-from tinygrad.codegen.compile import compile_cache, compile_linear, hcq_compile
+from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
+from tinygrad.codegen.compile import compile_linear, hcq_compile
 from tinygrad.device import DEV, HCQ_RUNTIME_DEV, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
@@ -442,9 +442,9 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
       for key, prg in _run(_worker_compile, tasks): to_program_cache[key] = prg
     pri = priorities if priorities is not None else list(range(len(linears)))
     hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for i, lin in enumerate(linears)
-                        if _compile_cache_key(lin) not in compile_cache), key=lambda x: (pri[x[0]], x[0]))
+                        if _compile_cache_key(lin) not in schedule_cache), key=lambda x: (pri[x[0]], x[0]))
     for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (max(1, n_w) * 4))):
-      compile_cache[_compile_cache_key(linears[i])] = hcq_lin
+      schedule_cache[_compile_cache_key(linears[i])] = hcq_lin
   return len(unique_asts), time.perf_counter() - t0
 
 def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, float]:
@@ -463,7 +463,7 @@ def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, f
     for idx, k, lin, ext_slots in _run(_worker_specialize, spec_tasks, max(1, len(spec_tasks) // (n_w * 4))):
       _SPECIALIZED_CACHE[(uniq_specs[idx].kname, uniq_specs[idx].kw)], linears[idx], exts[idx] = k, lin, ext_slots
     n_comp, _ = _compile_linears(linears, dev, jobs, pool=pool, priorities=[_KNAME_WEIGHT.get(sp.kname, 9) for sp in uniq_specs])
-    for idx, lin in enumerate(linears): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (compile_cache[_compile_cache_key(lin)], exts[idx])
+    for idx, lin in enumerate(linears): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (schedule_cache[_compile_cache_key(lin)], exts[idx])
   return n_comp, time.perf_counter() - t0
 
 # ******** numpy reference verifiers ********
@@ -1103,7 +1103,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
   n_comp, _ = _compile_linears([b[4] for b in built], dev, jobs)
   t_compile, out_rows = time.perf_counter() - t0, []
   for name, io_b, flops, out, linear, externs, req, max_k in built:
-    linked = link_linear(compile_cache[_compile_cache_key(linear)], list(externs))
+    linked = link_linear(schedule_cache[_compile_cache_key(linear)], list(externs))
     ectx = ExecContext({f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}, externs, update_stats=False, wait=True, cache=True)
     knames = [kn for raw in linked.src if raw.without_after.arg.hcq is not None for _, kn, *_ in raw.without_after.arg.hcq.kernels]
     for pat, min_cnt in req.items():
