@@ -10,7 +10,7 @@ from tinygrad.helpers import cache_dir
 from tinygrad.device import Buffer, BufferSpec, MultiBuffer
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp
-from tinygrad.runtime.ops_nvme import NVMEDevice, NVMEAllocator
+from tinygrad.runtime.ops_nvme import NVMEDevice, NVMEAllocator, ENTRIES
 from extra.k3.store import STRIPE, pieces, part_off
 
 def free_bytes(dev:str, chunk:int=256 << 20) -> int:
@@ -582,4 +582,4 @@ def reads(copies:list[tuple[dict, list[list[str]], list[tuple[int, int]|None]]],
     "db": np.array([q.dev.regs.addr + q.sq_db for q in qs], np.uint64), "cq_db": np.array([q.dev.regs.addr + q.cq_db for q in qs], np.uint64),
     **{k: np.zeros(2 * nd, np.int64) for k in ("tails", "db_tails", "heads", "inflight", "cids")}, "phases": np.ones(2 * nd, np.int64),
     "owner": np.full(2 * nd * 65536, -2, np.int64)}
-  return tables, {"nd": nd, "entries": qs[0].entries, "shift": shift}
+  return tables, {"nd": nd, "entries": ENTRIES, "shift": shift}
