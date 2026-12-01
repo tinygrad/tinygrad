@@ -80,8 +80,9 @@ def source_stamp() -> str: return repr(sorted((str(p), (st:=p.stat()).st_mtime_n
 
 def compile_disk_key(linear:UOp, config:tuple) -> bytes:
   devs = {d for u in linear.toposort(enter_calls=True) for d in to_tuple(u.device) if d is not None}
-  targets = sorted({str(Device.target_for(d, cv)) for d in {*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device} for cv in (DEV, HCQ_RUNTIME_DEV)})
-  return hashlib.sha256(linear.key + repr((config, targets, source_stamp())).encode()).digest()
+  targets = sorted(str(Device.target_for(d)) for d in {*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device})
+  runtime_target = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
+  return hashlib.sha256(linear.key + repr((config, targets, runtime_target, source_stamp())).encode()).digest()
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
