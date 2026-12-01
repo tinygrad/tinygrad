@@ -21,6 +21,8 @@ regGRBM_GFX_INDEX = 0x2200 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_BASE = 0x39e8 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna4": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_WPTR = 0x39ef + amd_gpu.GC_BASE__INST0_SEG1
+regCOMPUTE_THREAD_TRACE_ENABLE = 0x1bbe + amd_gpu.GC_BASE__INST0_SEG0
+regSQ_THREAD_TRACE_MASK = 0x39ed + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
 regCPG_PERFCOUNTER1_LO = 0x3000 + amd_gpu.GC_BASE__INST0_SEG1
@@ -208,10 +210,26 @@ class PM4Executor(AMDQueue):
     scratch_size = wavesize * (16 if self.gpu.arch == "cdna" else 4)  # per-thread scratch size in bytes
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
-    from test.mockgpu.amd.emu import run_asm
+    from test.mockgpu.amd.emu import run_asm, TraceEvent
+    trace:list[list[TraceEvent]]|None = [] if self.gpu.regs.regs.get((regCOMPUTE_THREAD_TRACE_ENABLE, 0), 0) & 1 else None
+    if trace is not None and (self.gpu.arch != "rdna3" or gl != [1,1,1] or not 0 < lc[0]*lc[1]*lc[2] <= 32):
+      raise NotImplementedError(f"SQTT timing requires one wave on RDNA3: {self.kernel_name} {gl=} {lc=}")
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, trace=trace)
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
+
+    if trace is not None:
+      from tinygrad.viz.serve import amd_decode
+      from tinygrad.renderer.amd.sqtt import encode, WAVESTART, WAVEEND
+      from test.mockgpu.amd.timing import Instruction, sqtt_packets
+      insts = amd_decode(bytes(to_mv(prg_addr, self.kernel_text_size)), "rdna3")
+      if insts[trace[0][-1].pc].op_name != "S_ENDPGM": raise AssertionError("trace does not terminate")
+      program = [Instruction.decode(insts[e.pc], e.lds_addr, e.exec_mask, e.branch_taken) for e in trace[0][:-1]]
+      simd = self.gpu.regs.regs[(regSQ_THREAD_TRACE_MASK, 0)] & 3
+      packets = sqtt_packets(program, simd)
+      packets = [WAVESTART(simd=simd, wave=0)]+packets+[WAVEEND(time=max((p._time for p in packets), default=0)+1, simd=simd, wave=0)]
+      if self.gpu.sqtt_blob: raise NotImplementedError("multiple dispatches in one SQTT capture")
+      self.gpu.sqtt_blob = encode(packets, simd)
 
   def _exec_indirect_buffer(self, n):
     addr_lo = self._next_dword()
@@ -237,9 +255,17 @@ class PM4Executor(AMDQueue):
             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
           else:
             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
+          size = 0
+          if se == 0 and self.gpu.sqtt_blob:
+            blob = self.gpu.sqtt_blob
+            size = (len(blob)+31)//32*32
+            capacity = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE] >> 8) & 0x3fffff)*4096
+            if size >= capacity: raise RuntimeError("emulated SQTT buffer overflow")
+            to_mv(self.gpu.translate_addr(buf_addr), size)[:] = blob+bytes(size-len(blob))
+          wptr_val = (((buf_addr if MOCKGPU_ARCH == "rdna3" else 0)+size) // 32) & 0x1FFFFFFF
           self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
         self.gpu.regs.grbm_index = old_idx
+        self.gpu.sqtt_blob = b""
       case _: pass # NOTE: for now most events aren't emulated
 
 class SDMAExecutor(AMDQueue):
@@ -338,6 +364,7 @@ class AMDGPU(VirtGPU):
   def __init__(self, gpuid):
     super().__init__(gpuid)
     self.regs = AMDGPURegisters()
+    self.sqtt_blob = b""
     self.mapped_ranges = set()
     self.queues = []
     self.arch = "cdna" if MOCKGPU_ARCH == "cdna4" else MOCKGPU_ARCH

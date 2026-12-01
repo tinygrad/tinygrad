@@ -110,10 +110,54 @@ class TestSQTTProfiler(unittest.TestCase):
     self.assertEqual(len(sqtt), 1)
     self.assertEqual(sqtt[0]["name"], f"SQTT {fn_name}")
 
+  @unittest.skipUnless(DEV.interface.startswith("MOCK"), "tests emulator SQTT integration")
+  def test_sram_instruction_capture(self):
+    if not self.arch.startswith("gfx11"): self.skipTest("requires RDNA3 instruction encoding")
+    from tinygrad.runtime.autogen.amd.rdna3 import ins
+    from tinygrad.renderer.amd.sqtt import ALUEXEC, AluSrc
+    body = [ins.s_mov_b32(s[0],1), ins.s_add_u32(s[1],s[0],2)]
+    for simd in (0,2):
+      with Context(SQTT_LIMIT_SE=1, SQTT_SIMD_SEL=simd), save_sqtt() as data:
+        Tensor.empty(1).custom_kernel(fxn=lambda A: custom_asm(A, body+[ins.s_endpgm()], 32))[0].realize()
+      programs = {e.tag:e for e in data if isinstance(e,ProfileProgramEvent)}
+      captures = [e for e in data if isinstance(e,ProfileSQTTEvent) and e.itrace and e.blob]
+      mapped = [(p,i) for e in captures for p,i in map_insts(e.blob,programs[e.kern].lib,self.arch) if i is not None]
+      self.assertEqual([i.inst for _,i in mapped], body)
+      self.assertEqual([p._time-mapped[0][0]._time for e in captures for p in decode(e.blob)
+                        if isinstance(p,ALUEXEC) and p.src.value & AluSrc.SALU.value], [2,4])
+
+  @unittest.skipUnless(DEV.interface.startswith("MOCK"), "tests emulator SQTT integration")
+  def test_sram_lds_capture(self):
+    if not self.arch.startswith("gfx11"): self.skipTest("requires RDNA3 instruction encoding")
+    from tinygrad.runtime.autogen.amd.rdna3 import ins
+    from tinygrad.renderer.amd.sqtt import VMEMEXEC, MemSrc
+    body = [ins.ds_store_b32(addr=v[0],data0=v[1]), ins.ds_load_b32(vdst=v[2],addr=v[0]), ins.s_waitcnt(0)]
+    with Context(SQTT_LIMIT_SE=1, SQTT_SIMD_SEL=2), save_sqtt() as data:
+      Tensor.empty(1).custom_kernel(fxn=lambda A: custom_asm(A, [ins.v_mov_b32_e32(v[0],0),
+        ins.v_mov_b32_e32(v[1],3),ins.s_nop(15),ins.s_nop(15)]+body+[ins.s_endpgm()],32,512))[0].realize()
+    programs = {e.tag:e for e in data if isinstance(e,ProfileProgramEvent)}
+    captures = [e for e in data if isinstance(e,ProfileSQTTEvent) and e.itrace and e.blob]
+    mapped = [(p,i) for e in captures for p,i in map_insts(e.blob,programs[e.kern].lib,self.arch) if i is not None][-3:]
+    self.assertEqual([i.inst for _,i in mapped],body)
+    self.assertEqual([(p._time-mapped[0][0]._time,p.src) for e in captures for p in decode(e.blob) if isinstance(p,VMEMEXEC)],
+                     [(3,MemSrc.LDS_ALT),(5,MemSrc.LDS_ALT)])
+
   def test_asm(self):
+    if any(x.interface.startswith("MOCK") and x.device == "AMD" for x in DEV.value): self.skipTest("mock SQTT timing supports one wave")
     t = Tensor.empty(1)
     with save_sqtt():
       t.custom_kernel(fxn=custom_asm_cdna if self.arch == "gfx950" else custom_asm_rdna)[0].realize()
+
+  def test_mock_rejects_multiwave_sqtt(self):
+    if not any(x.interface.startswith("MOCK") and x.device == "AMD" for x in DEV.value) or not self.arch.startswith("gfx11"):
+      self.skipTest("requires mock RDNA3")
+    with self.assertRaisesRegex(NotImplementedError, "one wave"):
+      Tensor.empty(1).custom_kernel(fxn=custom_asm_rdna)[0].realize()
+
+  def test_mock_rejects_non_sram_sqtt(self):
+    if not DEV.interface.startswith("MOCK") or not self.arch.startswith("gfx11"): self.skipTest("requires mock RDNA3")
+    with self.assertRaisesRegex(NotImplementedError, "S_LOAD_B128"):
+      (Tensor.empty(1)+1).realize()
 
   def test_setprio(self):
     if self.arch == "gfx950":

@@ -188,6 +188,12 @@ class PacketType:
   _fields: ClassVar[dict[str, BitField]]
   _size_nibbles: ClassVar[int]
 
+  def __init__(self, time:int=0, **fields):
+    self._raw, self._time = type(self).encoding.set(0), time
+    for name, value in fields.items():
+      if name == "encoding" or name not in self._fields: raise ValueError(f"unknown packet field {name}")
+      setattr(self, name, value)
+
   def __init_subclass__(cls, **kwargs):
     super().__init_subclass__(**kwargs)
     cls._fields = {k: v for k, v in cls.__dict__.items() if isinstance(v, BitField)}
@@ -587,6 +593,33 @@ def _build_decode_tables(packet_types: dict[int, type[PacketType]]) -> tuple[dic
 _DECODE_INFO_RDNA3, _STATE_TABLE_RDNA3 = _build_decode_tables(PACKET_TYPES_RDNA3)
 _DECODE_INFO_RDNA4, _STATE_TABLE_RDNA4 = _build_decode_tables(PACKET_TYPES_RDNA4)
 _DECODE_INFO_CDNA, _STATE_TABLE_CDNA = _build_decode_tables(PACKET_TYPES_CDNA)
+
+def encode(packets:list[PacketType], simd:int=0) -> bytes:
+  if simd not in range(4): raise ValueError("RDNA3 WGP has four SIMD32s")
+  data, raw, nbits, time = bytearray(), 0, 0, 0
+  def append(packet:PacketType):
+    nonlocal raw, nbits
+    raw |= packet._raw << nbits
+    nbits += type(packet)._size_nibbles * 4
+    nbytes, remaining = divmod(nbits, 8)
+    data.extend((raw & ((1 << (nbytes*8))-1)).to_bytes(nbytes, "little"))
+    raw, nbits = raw >> (nbytes*8), remaining
+  append(LAYOUT_HEADER(layout=3, simd=simd))
+  allowed = {WAVESTART, WAVEEND, INST, VALUINST, ALUEXEC, VMEMEXEC, IMMEDIATE, IMMEDIATE_MASK, WAVERDY}
+  for packet in packets:
+    if type(packet) not in allowed: raise ValueError("expected RDNA3 event packets")
+    if packet._time < time: raise ValueError("SQTT events must be ordered by time")
+    delta = packet._time - time
+    field = getattr(type(packet), "delta", None)
+    if delta > (field.mask if field is not None else 0):
+      append(TS_DELTA_OR_MARK(delta=delta))
+      delta = 0
+    encoded = type(packet).from_raw(packet._raw)
+    if field is not None: encoded.delta = delta
+    append(encoded)
+    time = packet._time
+  if nbits: data.append(raw)
+  return bytes(data) + bytes(8)
 
 def decode(data: bytes) -> Iterator[PacketType]:
   """Decode raw SQTT blob, yielding packet instances. Auto-detects RDNA (layout 3/4) vs CDNA."""

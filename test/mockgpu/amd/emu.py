@@ -6,6 +6,7 @@
 #   arg=3: lds - local data share
 #   arg=4: scratch - per-lane scratch memory
 import ctypes, functools, itertools, re, platform, subprocess, tempfile, traceback
+from dataclasses import dataclass
 from typing import Callable
 
 # Set/restore DAZ+FTZ (denormals-are-zero + flush-to-zero) to match RDNA3 default float mode
@@ -1833,8 +1834,17 @@ pm_remove_native = PatternMatcher([
 # instructions that directly read/write PC
 PC_INSTS = ("S_GETPC", "S_SETPC")
 
+@dataclass(frozen=True)
+class TraceEvent:
+  pc: int
+  exec_mask: int
+  lds_addr: tuple[int, ...] = ()
+  branch_taken: bool|None = None
+
+TRACE_WORDS = 34
+
 @rewrite_group(replay="emu_process_replay")
-def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+def lift(code:bytes, arch:str, dispatch:tuple, name:str="", trace_limit:int=0) -> UOp:
   insts = amd_decode(code, arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
@@ -1864,12 +1874,33 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   route = UOp.param(6, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
   taken, fallthrough = [UOp.param(i, dtypes.int, name=name, addrspace=AddrSpace.ALU) for i,name in enumerate(("taken", "fallthrough"), 7)]
   buffers[route] = (routes, 1)
+  if trace_limit:
+    trace_stride = 1 + TRACE_WORDS*trace_limit
+    trace = UOp.param(10, dtypes.uint32, gx*gy*gz*n_waves*trace_stride, name="trace")
+    start = wg.cast(dtypes.int)*n_waves*trace_stride
+    buffers[trace] = (trace.shrink(((start, start+n_waves*trace_stride),)), trace_stride)
   # construct basic blocks
   block_calls:dict[int, UOp] = {}
   for block_pc, offs in cfg["blocks"].items():
     cond, instructions = UOp.const(True), []
     for off in offs:
-      call, branch_cond = instruction_call(insts[off], arch)
+      inst = insts[off]
+      call, branch_cond = instruction_call(inst, arch)
+      if trace_limit:
+        count = trace[0].load()
+        mask = ctx.sgpr[EXEC_LO.offset].load()
+        writes = UOp.group(trace.index((1+TRACE_WORDS*count).valid(count<trace_limit)).store(_c(off)),
+                           trace.index((2+TRACE_WORDS*count).valid(count<trace_limit)).store(mask))
+        if isinstance(inst, ir3.DS):
+          trace_lane = UOp.range(32, 0, dtype=dtypes.int)
+          addr = ctx.vgpr[(inst.addr.offset-256)*32+trace_lane].load()
+          writes = UOp.group(writes, trace.index((3+TRACE_WORDS*count+trace_lane).valid((count<trace_limit) & _lane_active(mask, trace_lane)))
+                             .store(addr).end(trace_lane))
+        elif "BRANCH" in inst.op_name:
+          if branch_cond is None and inst.op_name != "S_BRANCH": raise NotImplementedError(f"tracing {inst.op_name}")
+          decision = branch_cond if branch_cond is not None else UOp.const(True)
+          writes = UOp.group(writes, trace.index((3+TRACE_WORDS*count).valid(count<trace_limit)).store(decision.cast(dtypes.uint32)))
+        instructions.append(lower_body(trace.after(writes)[0].store(count+1).sink(arg=KernelInfo(f"trace_{off}"))))
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
     if routed:
@@ -1954,15 +1985,18 @@ RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
 REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
 
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
-  """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
-  with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="",
+            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", trace:list[list[TraceEvent]]|None=None,
+            trace_limit:int=65536) -> int:
+  if trace is not None and (arch != "rdna3" or trace_limit < 1): raise ValueError("tracing requires RDNA3 and a positive trace limit")
+  limit = trace_limit if trace is not None else 0
+  cpu_renderer = 'CLANG' if platform.system() == 'Darwin' else 'LLVM'
+  with Context(DEV=DEV.target('CPU', renderer=cpu_renderer), NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
     renderer = Device['CPU'].renderer
-    if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
-      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
+    if (key:=(code, arch, dispatch, name, limit, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
+      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}", limit), renderer)
       relift_lib = code
       for relift_count in range(1, RELIFT.value+1):
         try:
@@ -1974,9 +2008,29 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
     prg = dispatch_cache[key]
   vmem_buf = UOp.from_buffer(Buffer('CPU', 1 << 48, options=BufferSpec(external_ptr=0), opaque=0), dtypes.u32)
   args = [vmem_buf.as_extern(0)] * (max(p.arg.slot for p in prg.kernel_params) + 1)
+  if trace is not None:
+    stride, waves = 1+TRACE_WORDS*limit, gx*gy*gz*((lx*ly*lz+31)//32)
+    trace_data = (ctypes.c_uint32 * (stride*waves))()
+    storage = Buffer('CPU', ctypes.sizeof(trace_data), options=BufferSpec(external_ptr=ctypes.addressof(trace_data)))
+    trace_buf = UOp.from_buffer(storage, dtypes.uint32)
   for p in prg.kernel_params:
     if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(args_ptr)
+    elif p.arg.name == "trace": args[p.arg.slot] = trace_buf.as_extern(1)
   with _MXCSRContext():
     linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
-    run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
+    inputs = [vmem_buf] + ([trace_buf] if trace is not None else [])
+    run_linear(link_linear(linear, inputs), input_uops=inputs, update_stats=False)
+  if trace is not None:
+    if any(trace_data[w*stride] > limit for w in range(waves)): raise RuntimeError(f"instruction trace exceeds {limit} records per wave")
+    decoded = amd_decode(code, arch)
+    lds_pcs = {pc for pc, inst in decoded.items() if isinstance(inst, ir3.DS)}
+    branch_pcs = {pc for pc, inst in decoded.items() if isinstance(inst, ir3.SOPP) and "BRANCH" in inst.op_name}
+    for w in range(waves):
+      records = []
+      for i in range(trace_data[w*stride]):
+        start = w*stride+1+TRACE_WORDS*i
+        pc, mask = trace_data[start:start+2]
+        records.append(TraceEvent(pc, mask, tuple(trace_data[start+2:start+TRACE_WORDS]) if pc in lds_pcs else (),
+                                  bool(trace_data[start+2]) if pc in branch_pcs else None))
+      trace.append(records)
   return 0

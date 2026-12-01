@@ -1,6 +1,6 @@
-import ctypes, time, os, builtins, fcntl, typing, traceback, sys
+import ctypes, time, os, builtins, fcntl, typing, traceback, sys, decimal
 from tinygrad.helpers import DEV, dedup, to_tuple, round_up
-from tinygrad.device import Compiled, host_of
+from tinygrad.device import Compiled, Device, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher
 from tinygrad.runtime.support.system import FileIOInterface, System
@@ -9,6 +9,15 @@ from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
 from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver
+_real_profile_finalize = Compiled._at_profile_finalize
+def mock_profile_finalize(self):
+  if self.device.split(":")[0] == "AMD" and any(t.device == "AMD" and t.interface.startswith("MOCK") for t in DEV.value):
+    from tinygrad.device import ProfileDeviceEvent
+    self.synchronize()
+    Compiled.profile_events.append(ProfileDeviceEvent(self.device, decimal.Decimal(0), Device.target_for(self.device)))
+  else: _real_profile_finalize(self)
+setattr(Compiled, "_at_profile_finalize", mock_profile_finalize)
+
 start = time.perf_counter()
 
 drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver, "MOCKUSB+AMD": AMUSBDriver,
