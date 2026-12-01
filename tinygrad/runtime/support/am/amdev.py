@@ -127,6 +127,18 @@ class AMPageTableEntry:
     assert paddr & self.adev.gmc.address_space_mask == paddr, f"Invalid physical address {paddr:#x}"
     self.entries[entry_id] = self.adev.gmc.get_pte_flags(self.lv, table, frag, uncached, is_sys, snooped, valid) | (paddr & 0x0000FFFFFFFFF000)
 
+  def set_entries(self, entry_id:int, cnt:int, paddr:int, covers:int, uncached=False, aspace=AddrSpace.PHYS, snooped=False, frag=0):
+    if aspace is AddrSpace.PHYS: paddr = self.adev.paddr2xgmi(paddr)
+    last, mask = paddr + (cnt - 1) * covers, self.adev.gmc.address_space_mask
+    assert paddr & mask == paddr and last & mask == last, f"Invalid physical address {paddr:#x}-{last:#x}"
+    flags = self.adev.gmc.get_pte_flags(self.lv, False, frag, uncached, aspace is AddrSpace.SYS, snooped, True)
+    self.entries[entry_id:entry_id+cnt] = array.array('Q', [flags | ((paddr + i * covers) & 0x0000FFFFFFFFF000) for i in range(cnt)])
+  def clear_entries(self, entry_id:int, cnt:int):
+    val = self.adev.gmc.get_pte_flags(self.lv, False, 0, False, False, False, False) | (self.adev.paddr2xgmi(0) & 0x0000FFFFFFFFF000)
+    self.entries[entry_id:entry_id+cnt] = array.array('Q', [val] * cnt)
+  def all_valid(self, entry_id:int, cnt:int) -> bool: return all(e & am.AMDGPU_PTE_VALID for e in self.entries[entry_id:entry_id+cnt])
+  def any_valid(self, entry_id:int, cnt:int) -> bool: return any(e & am.AMDGPU_PTE_VALID for e in self.entries[entry_id:entry_id+cnt])
+
   def entry(self, entry_id:int) -> int: return self.entries[entry_id]
   def valid(self, entry_id:int) -> bool: return (self.entries[entry_id] & am.AMDGPU_PTE_VALID) != 0
   def address(self, entry_id:int) -> int:
@@ -260,7 +272,12 @@ class AMDev:
     # a VF may only touch the engines inside an access window, take one so the host does not have to FLR the VF later
     if self.is_vf and not self.vf_access:
       with contextlib.suppress(TimeoutError): self.vf_access = self._vf_mailbox_request(am.IDH_REQ_GPU_FINI_ACCESS)
-    for ip in [self.sdma, self.gfx]: ip.fini_hw()
+    if self.is_err_state and not self.is_vf:
+      self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
+    for ip in [self.sdma, self.gfx]:
+      try: ip.fini_hw()
+      except Exception:
+        if not self.is_err_state: raise
     if not self.is_vf: self.smu.set_clocks(level=0)
     self.ih.interrupt_handler()
     if not self.is_vf: self.reg("regSCRATCH_REG6").write(self.is_err_state) # set finalized state.

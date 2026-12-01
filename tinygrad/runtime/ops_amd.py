@@ -50,19 +50,23 @@ def _queue_args(hq:HWQueue) -> list[UOp]: # the ring and its pointers, named {de
   doorbells = Device.target_for(hq.devs[0]).get("doorbells", 1) if hq.queue.startswith("COMPUTE") else 1 # one per xcc on kfd
   shapes = [("ring", (RING_SIZE // 4,), dtypes.uint32, hq.devs[0]), ("write_ptr", (1,), dtypes.uint64, hq.devs[0])]
   shapes += [("doorbell", (doorbells,), dtypes.uint64, hq.devs[0]), ("put_value", (1,), dtypes.uint64, host_of(hq.devs[0]))]
-  return [UOp.extern(s, dt, d, to_name(hq.devs[0], n, hq.queue)) for n, s, dt, d in shapes]
+  ret = [UOp.extern(s, dt, d, to_name(hq.devs[0], n, hq.queue)) for n, s, dt, d in shapes]
+  if Device.target_for(hq.devs[0]).get("hdp_flush", 0):
+    ret.append(UOp.extern((1,), dtypes.uint32, host_of(hq.devs[0]), to_name(hq.devs[0], "hdp_flush")))
+  return ret
 
 @uopfunc
-def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
+def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp, hdp:UOp|None=None) -> UOp:
   rs, n, p = ring.max_numel(), words.max_numel() // 4, put.index(0).load()
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
   for dst, src, count in ((tail, 0, first), (0, first, n - first)):
     cmdbuf = ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
   w = put.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
+  if hdp is not None: w = hdp.after(w).index(0).store(UOp.const(0, dtypes.uint32)).barrier()
   return UOp.sink(*[doorbell.after(w).index(i).store(nxt) for i in range(doorbell.max_numel())])
 
 @uopfunc
-def amd_sdma_submit(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
+def amd_sdma_submit(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp, hdp:UOp|None=None) -> UOp:
   # sdma needs the cmdbuf contiguous in the ring: if it won't fit before the ring end, restart at 0 and zero the tail
   rs, size_dw = ring.max_numel(), cmdbuf.max_numel() // 4
   if size_dw > rs: raise RuntimeError(f"SDMA command buffer ({size_dw*4} bytes) exceeds ring size ({rs*4} bytes)")
@@ -74,6 +78,7 @@ def amd_sdma_submit(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UO
   copy = ccall(libc.memcpy, ring.after(zero_tail).index(start_dw), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size_dw * 4, dtypes.uint64))
   next_put = put_b + ((zero_amt + size_dw) * 4).cast(put_b.dtype)
   w = wptr.after(copy).index(0).store(next_put).barrier()
+  if hdp is not None: w = hdp.after(w).index(0).store(UOp.const(0, dtypes.uint32)).barrier()
   return doorbell.after(put.after(w).index(0).store(next_put)).index(0).store(next_put).sink()
 
 @functools.cache
@@ -786,6 +791,7 @@ class PCIIface(PCIIfaceBase):
 
   def on_device_hang(self):
     self._collect_interrupts(reset=self.dev.can_recover)
+    self.dev_impl.is_err_state = True
     raise RuntimeError("Device hang detected")
 
   def device_fini(self): self.dev_impl.fini()
@@ -853,10 +859,11 @@ class AMDDevice(Compiled):
     self.sdma_queues:dict = {}
 
     allocator = USBAllocator(self) if self.is_usb else AMDAllocator(self)
+    hdp_flush = int(self.is_am() and not self.iface.dev_impl.is_vf and getenv("AMD_HDP_FLUSH", 1))
     super().__init__(device, allocator, None, arch=self.arch, props={"gc": gc, "nbio": nbio, "xccs": self.xccs,
                      "se": self.se_cnt, "cu": self.cu_cnt, "cu_per_sa": self.iface.props['cu_per_simd_array'],
                      "lds": self.iface.props['lds_size_in_kb'], "wgp_mask": wgp_mask,
-                     "doorbells": 1 if self.is_am() else self.xccs, "copy": 0})
+                     "doorbells": 1 if self.is_am() else self.xccs, "copy": 0, "hdp_flush": hdp_flush})
     self.props["copy"] = int(self.sdma_queue(0) is not None) # queue setup allocates buffers that check it
 
     # Scratch setup
@@ -868,6 +875,12 @@ class AMDDevice(Compiled):
     Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, f=f: getattr(f(), n) for q, f in queues.items() for n in names}
     Compiled.link_bufs |= {to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
+    self.hdp_flush_buf:Buffer|None = None
+    if hdp_flush:
+      impl = self.iface.dev_impl
+      addr = impl.mmio.addr + impl.reg("regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL").read()
+      self.hdp_flush_buf = hdp = Buffer(self.host, 4, options=BufferSpec(external_ptr=addr), preallocate=True)
+      Compiled.link_bufs |= {to_name(self.device, "hdp_flush"): lambda b: hdp}
     Compiled.pm_link += PatternMatcher([(UPat(Ops.EXTERN, arg=waves_for(device).arg), lambda d=self: UOp.const(d.scratch_waves, dtypes.u32))])
     if self.is_usb: setup_usb_rules(self)
 
