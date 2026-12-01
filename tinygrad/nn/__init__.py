@@ -300,7 +300,7 @@ class RMSNorm:
 
   def __call__(self, x:Tensor) -> Tensor:
     x = x.float().rmsnorm(eps=self.eps).cast(x.dtype)
-    return x if self.weight is None else x * self.weight
+    return x if self.weight is None else (x * self.weight).cast(x.dtype)
 
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, AxisType
 def _embedding_bwd(grad_emb:UOp, call:UOp) -> tuple:
