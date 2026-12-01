@@ -2,7 +2,7 @@ from __future__ import annotations
 # flake8: noqa: E702
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
-from tinygrad.helpers import Target
+from tinygrad.helpers import Target, unwrap
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
@@ -316,6 +316,16 @@ pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
 ])
 
+def expand_range(x:UOp):
+  msk = UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void)
+  jmp = UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)
+  return x, [x, msk, jmp]
+
+def expand_end(x:UOp):
+  msk = UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[1].src[0], x.src[2]), dtypes.void)
+  jmp = UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void)
+  return x, [x, msk, jmp]
+
 post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
   (UPat(Ops.CALL, src=(UPat(), UPat.var("base"), UPat.var("idx")), name="x"), lambda x,base,idx:
@@ -324,47 +334,31 @@ post_regalloc_matcher = PatternMatcher([
   (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, VGPR[basereg(x)+i]) for i,s in enumerate(x.src_without_body)])),
   # ***** control flow *****
-  (UPat(Ops.RANGE, name="x"), lambda x: (x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void),
-                                                  UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)])),
-  (UPat(Ops.END, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[1].src[0], x.src[2]), dtypes.void),
-                                                UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void), x])),
+  (UPat(Ops.RANGE, name="x"), expand_range),
+  (UPat(Ops.END, name="x"), expand_end),
   # ***** other *****
   (UPat(Ops.SINK, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.s_endpgm, (), dtypes.void)])),
   (UPat((Ops.CONST, Ops.CAST, Ops.BITCAST, Ops.AFTER, Ops.BUFFER, Ops.PARAM, Ops.SPECIAL, Ops.STACK), name="x"), lambda x: (x, [])),
 ])
 
+# (dst, *srcs) field names per encoding, dst is only set when the instruction has a result
+ENC_FIELDS: dict[type, tuple[str, ...]] = {RDNA3Ops.SOP1:("sdst", "ssrc0"), RDNA3Ops.SOP2:("sdst", "ssrc0", "ssrc1"), RDNA3Ops.SOPP:("",),
+  RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP1:("vdst", "src0"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"),
+  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"),
+  **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD)}}
+ENC_FIXED = {RDNA3Ops.SOPP:{"simm16":0}, RDNA3Ops.SMEM:{"sbase":dsl.s[0:1]}, RDNA3Ops.VOP3SD:{"sdst":dsl.VCC_LO}}
+
+def encfield(x:UOp):
+  if is_const(x:=x.without_after): return imm(x)
+  return dsl.Reg(unwrap(rdef(x)).arg.slot, max(1, x.max_numel() * x.dtype.itemsize // 4))
+
 def encode(x:UOp):
-  def encfield(x:UOp):
-    x = x.without_after
-    if is_const(x): return imm(x)
-    r = rdef(x)
-    assert r is not None, x
-    off = r.arg.slot
-    if off >= 256:
-      base, width = off-256, max(1, (x.max_numel() * x.dtype.itemsize)//4)
-      return dsl.v[base] if width == 1 else dsl.v[base:base+width-1]
-    else: return dsl.s[off:off+1] if x.dtype.itemsize == 8 else dsl.s[off]
-
   op, src = x.body.arg.code, x.src_without_body
-  if op.func is RDNA3Ops.SMEM: return op(sdata=encfield(x), sbase=dsl.s[0:1], offset=encfield(src[1]))
-  if op.func is RDNA3Ops.GLOBAL:
-    fields = dict(addr=encfield(src[0]), saddr=encfield(src[1]))
-    if x.dtype is dtypes.void: fields['data'] = encfield(src[2])
-    else: fields['vdst'] = encfield(x)
-    return op(**fields)
-  if op.func is RDNA3Ops.SOP2: return op(sdst=encfield(x), ssrc0=encfield(src[0]), ssrc1=encfield(src[1]))
-  if op.func is RDNA3Ops.VOP2: return op(vdst=encfield(x), src0=encfield(src[0]), vsrc1=encfield(src[1]))
-  if op.func is RDNA3Ops.VOP1: return op(vdst=encfield(x), src0=encfield(src[0]))
-  if op.func is RDNA3Ops.SOP1: return op(sdst=encfield(x), ssrc0=encfield(src[0]))
-  if op.func is RDNA3Ops.VOP3SD:
-    fields = dict(vdst=encfield(x), sdst=dsl.VCC_LO, src0=encfield(src[0]), src1=encfield(src[1]))
-    if op in HI_INS.values() or len(src) > 2: fields['src2'] = dsl.VCC_LO if op in HI_INS.values() else encfield(src[2])
-    return op(**fields)
-  if op.func in {RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST}: return op(vdst=encfield(x), **{f"src{i}":encfield(s) for i,s in enumerate(src)})
-  if op.func is RDNA3Ops.VOPC: return op(src0=encfield(src[0]), vsrc1=encfield(src[1]))
-  if op.func is RDNA3Ops.SOPP: return op(simm16=0)
-  raise NotImplementedError(op)
-
+  dst, *names = ENC_FIELDS[op.func]
+  fields = {n:encfield(s) for n,s in zip(names, src)} | ENC_FIXED.get(op.func, {})
+  if op in HI_INS.values(): fields["src2"] = dsl.VCC_LO
+  if x.dtype is not dtypes.void: fields[dst] = encfield(x)
+  return op(**fields)
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
