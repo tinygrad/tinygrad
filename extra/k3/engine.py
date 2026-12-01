@@ -345,6 +345,7 @@ class Engine:
                                                 .permute(0, 2, 1, 3).reshape(-1, 2, self.m["n_experts"]))
     x = Tensor(x.contiguous().uop.after((tag:=self.routing_tag(li, scores)).uop))
     h, shared = b._expert_input(x), b._shared(x)
+    if shared is not None: shared = shared.contiguous()
     return b._expert_output(self.routed(li, b, h, self.host(li, 0, scores, tag, h, *([] if shared is None else [shared]))), shared)
 
   def routed(self, li:int, b:FFNBlock, h:Tensor, first:Tensor) -> Tensor:
@@ -359,7 +360,7 @@ class Engine:
     if hasattr(b, "ffn_exp_norm"):
       c = 2 * len(self.ms)
       e1, e2 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32), second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-      y = partial_sum(y1.cat(y2, dim=1))
+      y = partial_sum(y1.cat(y2, dim=1).contiguous())
       y = y.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
       return ((y.reshape(-1, T, y.shape[-1]) * w1.cat(w2, dim=0).reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
     if self.m["layers"][li] < len(self.model.blk) and ordered_expert_sum_supported(y1.device):
@@ -702,8 +703,8 @@ class Engine:
       setattr(o, k, [self.chained(t, steps[0]) for t in v] if isinstance(v, list) else self.chained(v, steps[0]))
     dep = yield steps[:1]
     summed = self.summed(steps, dep)
-    if hasattr(b, "post_attn_norm"): summed = b.post_attn_norm(summed.float())
-    self.add(s, c0, summed.cast(a.dtype).reshape(1, len(self.devs), -1, summed.shape[-1]), gate=getattr(b, "attn_res_gate", None))
+    out = b.post_attn_norm(summed.float()) if hasattr(b, "post_attn_norm") else summed
+    self.add(s, c0, out.cast(a.dtype).reshape(1, len(self.devs), -1, out.shape[-1]), gate=getattr(b, "attn_res_gate", None))
     xm = self.mix(getattr(b, "ffn_res_score", None), self.win["bank"].flatten(1, 2), b.ffn_norm, s + 1, rows).cast(self.bank)
     dep = yield [summed]
     x = self.whole(xm, dep)[:, :live]
@@ -712,8 +713,8 @@ class Engine:
       steps = self.scattered(y)
       dep = yield steps[:1]
       summed = self.summed(steps, dep)
-      if hasattr(b, "post_ffn_norm"): summed = b.post_ffn_norm(summed.float())
-      return [self.add(s, c0, summed.cast(y.dtype).reshape(1, len(self.devs), -1, summed.shape[-1]), gate=getattr(b, "ffn_res_gate", None))]
+      out = b.post_ffn_norm(summed.float()) if hasattr(b, "post_ffn_norm") else summed
+      return [self.add(s, c0, out.cast(y.dtype).reshape(1, len(self.devs), -1, out.shape[-1]), gate=getattr(b, "ffn_res_gate", None))]
     scores = (w(x[0]) if isinstance(w:=self.scorer(b), Linear) else x[0] @ w.T).float().reshape(live, len(self.devs), 2, -1)
     logits = scores[:, :, 0].reshape(live, -1).contiguous()
     predicted = scores[:, :, 1].reshape(live, -1).contiguous().half() if forecast else None
@@ -736,7 +737,7 @@ class Engine:
   def mix(self, res:AttentionResidual|None, xs:Tensor, norm:Callable[[Tensor], Tensor], n:UOp, rows:tuple[UOp|int, int]) -> Tensor:
     """the bank's streams xs (1, W, S, dim) of each gpu's rows at rows mixed by an attention residual (none: the one stream) and normed"""
     if res is not None: return res.mix(xs, norm, n, rows)
-    return norm(xs.reshape(1, len(self.devs), -1, *xs.shape[2:])[:, :, rows[0]:rows[0] + rows[1]].flatten(1, 2)[:, :, 0].float())
+    return norm(xs.reshape(1, len(self.devs), -1, *xs.shape[2:])[:, :, rows[0]:rows[0] + rows[1]].flatten(1, 2)[:, :, 0].float()).contiguous()
 
   def partials(self, f:Callable[[], Tensor]) -> Tensor:  # (f's output, its row parallel linears' partials (gpus, ...) as they are, if any)
     PARTIALS[0] = True
