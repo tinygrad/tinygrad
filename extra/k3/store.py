@@ -3,12 +3,15 @@
 # intermediate units, gpu g's part of the expert code (layer * E + expert) is part_bytes[g] at experts_off + code * part_bytes[g] of its
 # disk. the order of a disk's drives is found by reading the store back (bus numbers change between boots). reads here are master's
 # static copies (a drive's tensor to a gpu), the expert reads of a step are the host's (host.py)
-import itertools, json
+import functools, itertools, json, struct
 from typing import cast
 import numpy as np
 from tinygrad import Tensor, Device, dtypes
-from tinygrad.runtime.ops_nvme import NVME_IDS, NVMEDevice
-from tinygrad.runtime.support.system import System
+from tinygrad.helpers import ceildiv, round_up, wait_cond
+from tinygrad.runtime.autogen import nvme
+from tinygrad.runtime.ops_nvme import NVME_IDS, NVMEDevice, SQE, CQE, ENTRIES
+from tinygrad.runtime.support.memory import AddrSpace
+from tinygrad.runtime.support.system import PCIIfaceBase, System
 
 STRIPE, EXPERTS = 1 << 20, 16 << 20
 
@@ -36,10 +39,58 @@ def read(reads:list[tuple[str, int, int]], dev:str) -> list[np.ndarray]:
 def read_disk(drives:list[str], off:int, size:int, dev:str) -> np.ndarray: # the disk's [off, off + size)
   return np.concatenate(read([(drives[d], o, n) for d, o, n in pieces(off, size, len(drives))], dev))
 
+@functools.cache
+def _nvme_io(drive:str):
+  nd = cast(NVMEDevice, Device[drive]).nvme
+  return nd, nd.new_queue(), nd.pci_dev.alloc_sysmem(ENTRIES * 0x1000)
+
 def read_disk_tensor(drives:list[str], off:int, size:int, dev:str) -> Tensor:
-  ps = [Tensor.empty(cast(NVMEDevice, Device[drives[d]]).nvme.size, dtype=dtypes.uint8, device=drives[d])[o:o + n].to(dev)
-        for d, o, n in pieces(off, size, len(drives))]
-  return (ps[0] if len(ps) == 1 else Tensor.cat(*ps)).contiguous().realize()
+  lead = off % 4096
+  off, rsize = off - lead, round_up(lead + size, 4096)
+  out = Tensor.empty(rsize, dtype=dtypes.uint8, device=dev).realize()
+  mapping = out.uop.buffer.meta.mapping
+  paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(Device[dev].iface, mapping.paddrs)[0]
+  pages = [p + o for p, sz in paddrs for o in range(0, sz, 0x1000)]
+  ios = [_nvme_io(d) for d in drives]
+  cmds:list[list[tuple[int, int, int]]] = [[] for _ in drives]
+  at = 0
+  for d, o, n in pieces(off, rsize, len(drives)):
+    mx = ios[d][0].max_xfer
+    for k in range(0, n, mx): cmds[d].append((o + k, (at + k) // 4096, min(mx, n - k)))
+    at += n
+  idx, W = [0] * len(drives), ENTRIES - 1
+  while any(idx[d] < len(cmds[d]) for d in range(len(drives))):
+    inflight = []
+    for d, (nd, q, (prp_buf, prp_addrs)) in enumerate(ios):
+      batch = cmds[d][idx[d]:idx[d] + W]
+      if not batch: continue
+      idx[d] += len(batch)
+      lsh, slots = nd.lba_shift, []
+      for o, p0, nb in batch:
+        slot, q.tail = q.tail, (q.tail + 1) % ENTRIES
+        npages = ceildiv(nb, 4096)
+        prp1 = pages[p0]
+        if npages == 1: prp2 = 0
+        elif npages == 2: prp2 = pages[p0 + 1]
+        else:
+          prp_buf[slot * 0x1000:slot * 0x1000 + 8 * (npages - 1)] = struct.pack(f"<{npages - 1}Q", *pages[p0 + 1:p0 + npages])
+          prp2 = prp_addrs[slot]
+        lba = o >> lsh
+        q.sq[slot * SQE:(slot + 1) * SQE] = struct.pack("<IIQQQQIIII8x", nvme.nvme_cmd_read | slot << 16, 1, 0, 0, prp1, prp2,
+                                                        lba & 0xffffffff, lba >> 32, (nb >> lsh) - 1, 0)
+        slots.append((slot, q.phase))
+        if q.tail == 0: q.phase ^= 1
+      System.memory_barrier()
+      nd.regs[q.sq_db // 4] = q.tail
+      inflight.append((d, nd, q, slots))
+    for d, nd, q, slots in inflight:
+      last_slot, last_phase = slots[-1]
+      wait_cond(lambda: q.cq.view(last_slot * CQE + 12, 4, fmt="I")[0] >> 16 & 1, value=last_phase, msg=f"nvme read {d}")
+      for slot, _ in slots:
+        if (dw3:=q.cq.view(slot * CQE + 12, 4, fmt="I")[0]) >> 17: raise RuntimeError(f"nvme read err {dw3 >> 17:#x}")
+      nd.regs[q.cq_db // 4] = q.tail
+  System.memory_barrier()
+  return out[lead:lead + size].contiguous().realize() if lead else (out[:size] if rsize != size else out)
 
 def sane(m:dict, g:int, part:np.ndarray) -> bool:
   """a part's gate and up rows as blocks whose scale is under 1 (an fp16, mxfp4's an e8m0). a stripe out of place is off the block grid
