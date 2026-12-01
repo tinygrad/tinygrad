@@ -7,8 +7,8 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...], name:str="vreg") -> tuple[UOp, ...]:
-  return UOp.param(slot, dtype, name=name, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, ...]:
+  return UOp.param(slot, dtype, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
@@ -31,7 +31,10 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
 class LinearContext:
-  def __init__(self, ren:'ISARenderer'): self.ren, self.stack_size = ren, 0
+  def __init__(self, ren:'ISARenderer', uops:list[UOp]):
+    self.ren, self.stack_size = ren, 0
+    slots = [p.arg.slot+1 for u in uops for p in register_choices(u) if physical_reg(p) is None]
+    self.vregs = itertools.count(max([0]+slots))
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
@@ -211,7 +214,7 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 # a register buffer is its own virtual register, identified by its buffer slot
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   if physical_reg(x) is not None: return (x,)
-  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR, name="buffer")
+  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 # a value moved into a register constrained to cons
 def pin(ctx:itertools.count, x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, *vreg(next(ctx), x.dtype, cons))
@@ -476,7 +479,7 @@ class X86LinearContext(LinearContext):
 
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):
-  dst = vreg(ctx.stack_size, dtypes.uint64, WGPR, name="stack")
+  dst = vreg(next(ctx.vregs), dtypes.uint64, WGPR)
   nx = UOp.ins(X86Ops.LEA, fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), dtypes.uint64, *dst)
   ctx.stack_size += x.max_numel() * x.dtype.itemsize
   return nx, [RSP, nx]
@@ -485,12 +488,12 @@ def alloc_buffer(ctx:X86LinearContext, x:UOp):
 # a LABEL marks its src: the start of a loop its RANGE, the exit of a loop the start LABEL. a jump's first src is what its LABEL marks
 def label(x:UOp) -> UOp: return UOp.ins(X86Ops.LABEL, (x,), dtypes.void)
 
-# a loop's LABEL follows its RANGE. a bounded RANGE's index is a register named by the RANGE, 0 before the loop, compared to the bound
+# a loop's LABEL follows its RANGE. a bounded RANGE's index is 0 before the loop, compared to the bound
 # after the LABEL and incremented before the END, the body reads it as AFTER(index, RANGE)
-def lower_range(x:UOp) -> tuple[UOp, list[UOp]]:
+def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(0, x.dtype, WGPR, name=x.key.hex()))
+  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
   cmp = UOp.ins(X86Ops.CMP, (idx, bound), dtypes.void) if (i:=to_imm(bound)) is None else UOp.ins(X86Ops.CMPi, (idx, i), dtypes.void)
   return idx.after(x), [idx, x, start:=label(x), cmp, UOp.ins(X86Ops.JGE, (start, cmp), dtypes.void)]
 

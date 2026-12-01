@@ -448,7 +448,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   prg = prg.replace(src=(lst[-1],))
   # isa renderers need to allocate registers
   if isinstance(ctx, ISARenderer):
-    lin_ctx = ctx.linear_ctx_type(ctx)
+    lin_ctx = ctx.linear_ctx_type(ctx, lst)
     lst = line_rewrite(lst, ctx.pre_regalloc_matcher, lin_ctx)
     regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ctx)
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
@@ -507,7 +507,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
       full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
-      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, init_ctx=itertools.count, name="instruction selection", bottom_up=True)
+      vregs = itertools.count(max([0]+[u.arg.slot+1 for u in full_sink.toposort() if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG]))
+      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, ctx=vregs, name="instruction selection", bottom_up=True)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))
