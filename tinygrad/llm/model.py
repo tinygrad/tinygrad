@@ -1122,11 +1122,14 @@ class TransformerBlock(FFNBlock):
       q, k = q * s, k * s
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
-    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
+    if len(start_pos) == 1:
+      assigned_kv = _update_cache(self.cache_kv, Tensor.stack(k, v), start_pos, 3)
+    else:
+      assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
     # optional custom flash attention speedup on the KV cache
     if idx_mask is None and not self.config.sliding_window and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:
-      kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
+      kv, T_real, sp = assigned_kv, q.shape[2], start_pos[0]
       q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
       q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
       sh_b, sh_h, sh_m, D = q_shard
@@ -1145,7 +1148,8 @@ class TransformerBlock(FFNBlock):
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3).transpose(0, 1)
+    assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3)
+    if len(start_pos) > 1: assigned_kv = assigned_kv.transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
             _causal_mask(x, start_pos, self.config.sliding_window))
@@ -2015,6 +2019,7 @@ class Transformer:
     def finish_layer(sd:dict[str, Tensor], i:int):
       pfx = f'blk.{i}.'
       if (wqkv:=sd.pop(pfx + 'wqkv', None)) is not None:
+        if isinstance(wqkv.device, tuple): wqkv = wqkv.to(devices[0])
         qs = [t.shard(devices, 0).clone() if shard > 1 else t.clone() for t in wqkv.split((q_dim, kv_dim, kv_dim), dim=0)]
         Tensor.realize(*qs)
         sd[pfx+'attn_q.weight'], sd[pfx+'attn_k.weight'], sd[pfx+'attn_v.weight'] = qs
