@@ -20,15 +20,14 @@ def hf_load(path:pathlib.Path, devices:tuple[str, ...], names:dict[str, str|list
       dtype = nn.state.safe_dtypes[dt_str]
       axis = shard_map.get(name)
       assert axis is None or shape[axis] % len(devices) == 0, f"cannot split {source} on axis {axis}"
-      byte_shape = (*shape[:-1], shape[-1] * dtype.itemsize)
       if axis == 0 and len(devices) > 1 and nbytes >= (64 << 20):
         sn = nbytes // len(devices)
-        sh_shape = (byte_shape[0] // len(devices), *byte_shape[1:])
-        parts = [trunk_reader(trunk_off + off_rel + g * sn, sn).reshape(sh_shape).to(devices[g]).contiguous().realize()
+        sh_shape = (shape[0] // len(devices), *shape[1:])
+        parts = [trunk_reader(trunk_off + off_rel + g * sn, sn).bitcast(dtype).reshape(sh_shape).to(devices[g]).contiguous().realize()
                  for g in range(len(devices))]
-        w = Tensor(UOp.mstack(*(p.uop for p in parts)).unshard(0)).bitcast(dtype)
+        w = Tensor(UOp.mstack(*(p.uop for p in parts)).unshard(0))
       else:
-        w = trunk_reader(trunk_off + off_rel, nbytes).reshape(byte_shape).shard(devices, axis).clone().realize().bitcast(dtype)
+        w = trunk_reader(trunk_off + off_rel, nbytes).bitcast(dtype).reshape(shape).shard(devices, axis).clone().realize()
       trunk_sd[name] = w
     return trunk_sd
   index = path / "model.safetensors.index.json"

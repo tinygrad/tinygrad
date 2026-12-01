@@ -304,10 +304,10 @@ def all_to_all(x:Tensor) -> Tensor:
     return (p if i == j else p.copy_to_device(devs[i])).pad(tuple((0, 0) for _ in S[:-1]) + ((j * w, (n - 1 - j) * w),))
   return Tensor(UOp.mstack(*[functools.reduce(lambda a, b: a + b, [part(j, i) for j in range(n)]).contiguous() for i in range(n)]).unshard(0))
 
-def partial_sum(x:Tensor) -> Tensor:
-  if not all(isinstance(d, int) for d in x.shape): return partial_sum(x.pad_to(x.max_shape)).shrink(tuple((0, d) for d in x.shape[1:]))
-  if x.uop.axis != 0 or not (shape:=_mailbox_words(x, n:=int(prod(x.shape[1:])), False)):
-    return x.half().sum(0).cast(x.dtype) if x.dtype == dtypes.float32 and amd_custom_kernels_supported(x.device) else x.sum(0)
+def partial_sum(x:Tensor, exact:bool=False) -> Tensor:
+  if not all(isinstance(d, int) for d in x.shape): return partial_sum(x.pad_to(x.max_shape), exact=exact).shrink(tuple((0, d) for d in x.shape[1:]))
+  if x.uop.axis != 0 or not (shape:=_mailbox_words(x, n:=int(prod(x.shape[1:])), exact)):
+    return x.half().sum(0).cast(x.dtype) if not exact and x.dtype == dtypes.float32 and amd_custom_kernels_supported(x.device) else x.sum(0)
   fxn = functools.partial(_allreduce_kernel, n=n, T=shape[0], EP=shape[1], per_word=shape[2])
   out = Tensor.empty(n, dtype=dtypes.float32, device=x.device)
   return Tensor.custom_kernel(out, x.float().reshape(x.shape[0], n).contiguous(), *_mailboxes(x.device), fxn=fxn)[0].reshape(x.shape[1:])
