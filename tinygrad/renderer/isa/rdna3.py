@@ -1,5 +1,6 @@
 from __future__ import annotations
 # flake8: noqa: E702
+import itertools
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
 from tinygrad.helpers import Target, unwrap
@@ -103,24 +104,32 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
 def byte_offset(idx:UOp, size:int=4) -> UOp:
   return const(const_val(idx)*size, dtypes.int32) if is_const(idx) else idx << const(size.bit_length()-1, dtypes.int32)
 
+# global: (vaddr, saddr), lds: (vaddr, offset, buffer)
+def mem_src(idx:UOp, sz:int) -> tuple[UOp, ...]:
+  buf, i = idx.src[:2]
+  if idx.addrspace is not AddrSpace.LOCAL: return (byte_offset(i, sz), buf)
+  off = 0
+  if i.op is Ops.ADD and is_const(i.src[1]) and const_val(i.src[1]) >= 0:
+    i, off = i.src[0], const_val(i.src[1])
+  return (byte_offset(i, sz), const(off*sz), buf)
+def mem_op(idx:UOp) -> str: return "ds" if idx.addrspace is AddrSpace.LOCAL else "global"
+
 def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   if idx.addrspace is AddrSpace.REG:
     buf, reg = regbuf(idx)
     return vcopy(reg[0].after(buf), x.dtype)
-  else:
-    width = max(1, x.max_numel() * x.dtype.itemsize // 4)
-    if (sz:=x.max_numel() * x.dtype.itemsize) < 4: op = getattr(RDNA3Ops, f"global_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
-    else: op = getattr(RDNA3Ops, f"global_load_b{width*32}")
-    dst = ctx.vreg(x.dtype, wide_choices(width, VGPR[1:]), x.shape) if width > 1 else ()
-    return UOp.ins(op, (byte_offset(idx.src[1], x.dtype.itemsize), idx.src[0]), x.dtype, *dst)
+  width = max(1, x.max_numel() * x.dtype.itemsize // 4)
+  if (sz:=x.max_numel() * x.dtype.itemsize) < 4: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
+  else: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_b{width*32}")
+  dst = ctx.vreg(x.dtype, wide_choices(width, VGPR[1:]), x.shape) if width > 1 else ()
+  return UOp.ins(op, mem_src(idx, x.dtype.itemsize), x.dtype, *dst)
 
 def store(x:UOp, idx:UOp, val:UOp) -> UOp:
   if idx.addrspace is AddrSpace.REG:
     buf, reg = regbuf(idx)
     return UOp(Ops.STACK).after(vcopy(val.after(buf), buf.dtype, *reg))
-  else:
-    op = getattr(RDNA3Ops, f"global_store_b{8 * val.dtype.itemsize * val.max_numel()}")
-    return UOp.ins(op, (byte_offset(idx.src[1], x.src[0].dtype.itemsize), idx.src[0], val), dtypes.void)
+  op = getattr(RDNA3Ops, f"{mem_op(idx)}_store_b{8 * val.dtype.itemsize * val.max_numel()}")
+  return UOp.ins(op, (*mem_src(idx, x.src[0].dtype.itemsize), val), dtypes.void)
 
 # **** 64 bit helpers ****
 def gep(u:UOp, idx:int) -> UOp: return UOp.ins(PseudoOps.EXTRACT_REG, (u, const(idx)), dtypes.uint32)
@@ -238,8 +247,8 @@ pre_isel_matcher = PatternMatcher([
   # **** bool mask boundaries ****
   (UPat(Ops.WHERE, dtypes.bool, src=(UPat.var("m"), UPat.var("a"), UPat.var("b"))), lambda m,a,b: (m & a) | (~m & b)),
   (UPat(Ops.LOAD, dtypes.bool, (UPat.var("idx"),)), lambda idx: idx.bitcast(dtypes.uint8).load().eq(const(1, dtypes.uint8))),
-  (UPat(Ops.STORE, src=(UPat.var("idx"), UPat.var("val", dtype=dtypes.bool))),
-    lambda idx,val: idx.bitcast(dtypes.uint8).store(val.where(const(1, dtypes.uint8), const(0, dtypes.uint8)))),
+  (UPat(Ops.STORE, src=(UPat.var("idx"), UPat.var("val", dtype=dtypes.bool)), allow_any_len=True, name="x"), lambda x,idx,val:
+    x.replace(src=(idx.bitcast(dtypes.uint8), val.where(const(1, dtypes.uint8), const(0, dtypes.uint8)), *x.src[2:]))),
   # **** i8/i16/i32 *****
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
   (UPat(Ops.MAX, dtypes.int16s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
@@ -285,7 +294,7 @@ isel_matcher = PatternMatcher([
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().store(UPat.var("val"), allow_any_len=True).named("x"), store),
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().load(name="x", allow_any_len=True), load),
   # **** general/ABI ****
-  (UPat(Ops.BARRIER), lambda: UOp.ins(RDNA3Ops.s_barrier, (), dtypes.void)),
+  (UPat(Ops.BARRIER, name="x"), lambda x: UOp.ins(RDNA3Ops.s_barrier, x.src, dtypes.void)),
   (UPat(Ops.SPECIAL, name="x"), special),
   (UPat(Ops.REFPARAM, name="x"), lambda x: x.src[1]),
   (UPat(Ops.CALL, name="x"), alloc_vregs),
@@ -318,7 +327,7 @@ def imm(x:UOp):
 commutative = {i for op in (Ops.ADD, Ops.MUL, Ops.MAX) for i in OP_INS[op].values()} | {
   RDNA3Ops.v_and_b32_e32, RDNA3Ops.v_or_b32_e32, RDNA3Ops.v_xor_b32_e32}
 
-vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.GLOBAL:(0, 2)}
+vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.GLOBAL:(0, 2), RDNA3Ops.DS:(0, 3)}
 def literal(s:UOp) -> int|None: return v & 0xffffffff if is_const(s) and dsl._needs_literal(v:=imm(s)) else None
 
 # consts in vgpr only operands, 64 bit literals and all but one distinct 32 bit literal get moved to a vgpr
@@ -374,7 +383,7 @@ post_regalloc_matcher = PatternMatcher([
 # (dst, *srcs) field names per encoding, dst is only set when the instruction has a result
 ENC_FIELDS: dict[type, tuple[str, ...]] = {RDNA3Ops.SOP1:("sdst", "ssrc0"), RDNA3Ops.SOP2:("sdst", "ssrc0", "ssrc1"), RDNA3Ops.SOPP:("",),
   RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP1:("vdst", "src0"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"),
-  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"),
+  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"), RDNA3Ops.DS:("vdst", "addr", "offset0", "", "data0"),
   **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD, RDNA3Ops.VOP3P)}}
 ENC_FIXED = {RDNA3Ops.SOPP:{"simm16":0}, RDNA3Ops.SMEM:{"sbase":dsl.s[0:1]}, RDNA3Ops.VOP3SD:{"sdst":dsl.VCC_LO}}
 
@@ -385,14 +394,15 @@ def encfield(x:UOp):
 def encode(x:UOp):
   op, src = x.body.arg.code, x.src_without_body
   dst, *names = ENC_FIELDS[op.func]
-  fields = {n:encfield(s) for n,s in zip(names, src)} | ENC_FIXED.get(op.func, {})
+  fields = {n:encfield(s) for n,s in zip(names, src) if n} | ENC_FIXED.get(op.func, {})
   if op in HI_INS.values(): fields["src2"] = dsl.VCC_LO
+  if op.func is RDNA3Ops.DS: fields["offset0"], fields["offset1"] = fields["offset0"] & 0xff, fields["offset0"] >> 8
   if x.dtype is not dtypes.void: fields[dst] = encfield(x)
   return op(**fields)
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
-  has_shared, shared_max, packed_args = False, 0, True
+  has_shared, shared_max, packed_args = True, 65536, True
   pre_isel_matcher = pre_isel_matcher
   isel_matcher = isel_matcher
   extra_matcher = extra_matcher
@@ -414,23 +424,24 @@ class RDNA3Renderer(ISARenderer):
     raise RuntimeError(f"Unlowered UOps remain in RDNA3 graph, cannot assemble: {[u.op for u in uops if u.op is not Ops.CALL]}")
 
   def asm(self, prg:UOp, lin:UOp) -> bytes:
-    insts:list[tuple[UOp|None, dsl.Inst, int]] = []
-    starts, ends = {}, {}
-    pc = 0
+    insts:list[tuple[UOp|None, dsl.Inst]] = []
+    starts, ends, out, lds = {}, {}, list[UOp](), dict[UOp, int]()
+    for b in sorted([u for u in prg.src[0].toposort() if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL], key=lambda b: b.arg.slot):
+      lds[b] = sum(b.max_numel() * b.dtype.itemsize for b in lds)
     for u in lin.src:
-      if u.op is Ops.RANGE: starts[u] = pc; continue
-      if u.op is Ops.END: ends[u.src[1]] = pc; continue
+      if u.op is Ops.RANGE: starts[u] = len(insts); continue
+      if u.op is Ops.END: ends[u.src[1]] = len(insts); continue
       if u.op is not Ops.CALL: raise RuntimeError(f"cannot assemble {u.op}")
-      insts.append((u, encode(u), pc))
-      pc += insts[-1][1].size()
-      if u.body.arg.code.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL) and u.dtype is not dtypes.void:
-        insts.append((None, RDNA3Ops.s_waitcnt(simm16=0), pc))
-        pc += insts[-1][1].size()
-    out = []
-    for call,inst,pc in insts:
+      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, RDNA3Ops.s_waitcnt(simm16=0)))
+      if op.func is RDNA3Ops.DS:
+        addr, off, buf, *data = u.src_without_body
+        u = u.replace(src=(u.body, addr, const(const_val(off) + lds[buf.without_after]), buf, *data))
+      insts.append((u, encode(u)))
+      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS) and u.dtype is not dtypes.void: insts.append((None, RDNA3Ops.s_waitcnt(simm16=0)))
+    pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
+    for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):
-        rng = call.src[1]
-        target = ends[rng] if call.body.arg.code is RDNA3Ops.s_cbranch_vccz else starts[rng]
-        inst = call.body.arg.code(simm16=((target-pc-inst.size())//4)&0xffff)
+        target = pcs[ends[call.src[1]] if call.body.arg.code is RDNA3Ops.s_cbranch_vccz else starts[call.src[1]]]
+        inst = call.body.arg.code(simm16=((target-pcs[len(out)+1])//4)&0xffff)
       out.append(UOp.native(inst).call())
     return assemble_linear(prg, lin.replace(src=tuple(out)), self.target.arch, (0, 1, 2))
