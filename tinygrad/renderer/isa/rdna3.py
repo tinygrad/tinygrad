@@ -118,7 +118,7 @@ def store(x:UOp, idx:UOp, val:UOp) -> UOp:
     return UOp(Ops.STACK).after(vcopy(val.after(buf), buf.dtype, *reg))
   else:
     op = getattr(RDNA3Ops, f"global_store_b{8 * val.dtype.itemsize * val.max_numel()}")
-    return UOp.ins(op, (byte_offset(idx.src[1], val.dtype.itemsize), idx.src[0], val), dtypes.void)
+    return UOp.ins(op, (byte_offset(idx.src[1], x.src[0].dtype.itemsize), idx.src[0], val), dtypes.void)
 
 # **** 64 bit helpers ****
 def gep(u:UOp, idx:int) -> UOp: return UOp.ins(PseudoOps.EXTRACT_REG, (u, const(idx)), dtypes.uint32)
@@ -150,6 +150,19 @@ def i64_to_f64(x:UOp) -> UOp:
   hi_dt = smux(x.dtype, dtypes.int32, dtypes.uint32)
   return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(hi_dt).double() * const(2**32, dtypes.double)
 
+# v_rcp is approximate, newton steps r += r*(1-b*r) refine it to a correctly rounded reciprocal
+def recip(b:UOp) -> UOp:
+  r = UOp.ins(OP_INS[Ops.RECIP][b.dtype], (b,), b.dtype)
+  for _ in range(b.dtype.itemsize // 4):
+    r = r.alu(Ops.MULACC, (b * const(-1, b.dtype)).alu(Ops.MULACC, r, const(1, b.dtype)), r)
+  return r
+
+def sqrt64(x:UOp) -> UOp:
+  y = UOp.ins(RDNA3Ops.v_sqrt_f64_e32, (x,), x.dtype)
+  d = (y * const(-1, x.dtype)).alu(Ops.MULACC, y, x)
+  mid = ((x > 0) & (x < const(float("inf"), x.dtype)))
+  return mid.where(d.alu(Ops.MULACC, recip(y) * const(0.5, x.dtype), y), y)
+
 # **** integer division ****
 def mulhi(a:UOp, b:UOp) -> UOp: return UOp.ins(RDNA3Ops.v_mul_hi_u32, (a, b), dtypes.uint32)
 def flip(v:UOp, s:UOp) -> UOp: return (v ^ s).alu(Ops.SUB, s)
@@ -173,6 +186,11 @@ def gated_load(idx:UOp, alt:UOp, gate:UOp) -> UOp:
   if (n:=ld.max_numel()) <= 1: return gate.where(ld, alt)
   return UOp(Ops.STACK, src=tuple(gate.where(lane(ld, i), lane(alt, i)) for i in range(n)))
 
+PERM_LO16_HI16 = 0x05040100 # v_perm_b32 byte select: lo half of src1 into [15:0], lo half of src0 into [31:16]
+def pack16(v:UOp) -> UOp:
+  return UOp(Ops.STACK, src=tuple(UOp.ins(RDNA3Ops.v_perm_b32, (hi, lo, const(PERM_LO16_HI16)), dtypes.uint32)
+                                  for lo,hi in zip(v.src[::2], v.src[1::2]+v.src[-1:])))
+
 # **** lowering passes ****
 dwints = dtypes.int8s + dtypes.int16s + dtypes.int32s
 extra_matcher = PatternMatcher([
@@ -182,6 +200,8 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.LOG2, dtypes.double, src=(UPat.var("d"),)), xlog2),
   (UPat(Ops.SUB, dtypes.double, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: a + b * const(-1, dtypes.double)),
   (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x)),
+  (UPat(Ops.RECIP, (dtypes.float32, dtypes.double), (UPat.var("b"),)), recip),
+  (UPat(Ops.SQRT, dtypes.double, (UPat.var("x"),)), sqrt64),
   (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD), dtypes.ints, (UPat.var("x"), UPat.cvar("d")), name="u"),
     lambda ctx,u,x,d: None if (q:=fast_idiv(ctx, x, d.val)) is None else q if u.op is Ops.TRUNCDIV else x - d*q),
   (UPat(Ops.TRUNCMOD, dwints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.alu(Ops.SUB, b * a.alu(Ops.TRUNCDIV, b))),
@@ -229,6 +249,9 @@ pre_isel_matcher = PatternMatcher([
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
   (UPat(Ops.MAX, dtypes.int16s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
   (UPat(GroupOp.ALU-{Ops.WHERE}, dtypes.int8s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
+  # **** 16 bit vectors are packed in pairs ****
+  (UPat(Ops.STORE, src=(UPat.var("idx"), UPat(Ops.STACK, (dtypes.half, dtypes.bfloat16)+dtypes.int16s, name="v")), name="x"),
+    lambda x,idx,v: x.replace(src=(idx, pack16(v)))),
   # **** 64 bit decomp ****
   (UPat((Ops.SHR, Ops.SHL), src=(UPat.var("val"), UPat.var("n", dtypes.int64s+(dtypes.double,))), name="x"),
     lambda val,n,x: x.replace(src=(val, n.cast(dtypes.uint32)))),
@@ -287,7 +310,7 @@ def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
 def imm(x:UOp):
   val = const_val(x)
   if x.dtype not in dtypes.floats: return val
-  if x.dtype is not dtypes.half and float(val) in dsl.SrcField._FLOAT_ENC: return float(val)
+  if x.dtype.itemsize >= 4 and float(val) in dsl.SrcField._FLOAT_ENC: return float(val)
   uint_by_size = {1:dtypes.uint8, 2:dtypes.uint16, 4:dtypes.uint32, 8:dtypes.uint64}
   return bitcast(val, x.dtype, uint_by_size[x.dtype.itemsize])
 
@@ -307,10 +330,16 @@ def realize_operands(x:UOp):
            if is_const(s) and (i in reg_only or (l:=literal(s)) is not None and (s.dtype.itemsize > 4 or l != lit))}
   return (ret:=x.replace(src=(x.body, *[moves.get(i, s) for i,s in enumerate(src)]))), [*moves.values(), ret]
 
+# lane at byte offset b of a vector register: move its dword, then shift sub dword lanes down
+def extract(x:UOp, vec:UOp, b:int) -> tuple[UOp, list[UOp]]:
+  mov = UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4)), x.dtype, *vreg(0, x.dtype, VGPR[1:], name=x.key.hex()))
+  if b % 4 == 0: return mov, [mov]
+  sh = UOp.ins(RDNA3Ops.v_lshrrev_b32_e32, (const(b%4*8), mov), x.dtype, *vreg(1, x.dtype, VGPR[1:], name=x.key.hex()))
+  return sh, [mov, sh]
+
 pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.INDEX, src=(UPat(Ops.CALL, name="vec"), UPat.var("i")), name="x"), lambda x,vec,i:
-    ((mov:=UOp.ins(PseudoOps.EXTRACT_REG, (vec,i), x.dtype, *vreg(0, x.dtype, VGPR[1:], name=x.key.hex()))), [mov])
-    if vec.max_numel() > 0 and is_const(i) else None),
+    extract(x, vec, const_val(i) * x.dtype.itemsize) if vec.max_numel() > 0 and is_const(i) else None),
   (UPat(Ops.CALL, name="x"), realize_operands),
   (UPat(Ops.RANGE, name="x"), lower_range),
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
