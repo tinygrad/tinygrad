@@ -146,6 +146,15 @@ class TestEffectRetention(unittest.TestCase):
       Tensor.realize(a, b)
       self.assertEqual(b.tolist(), [0])
 
+  def test_after_gated_read_nested_gate(self):
+    def kernel(O:UOp, F:UOp, S:UOp, C:UOp):
+      return O[0].store(C[UOp.const(1).valid(F[0]).after(S[0].store(77)).valid(F[1])]).sink(arg=KernelInfo())
+    for f in ([False, True], [True, False]):
+      o, _, s, _ = Tensor.custom_kernel(Tensor([-9]).contiguous(), Tensor(f).contiguous(), Tensor([0]).contiguous(), Tensor([7, 29]).contiguous(),
+                                        fxn=kernel)
+      Tensor.realize(o, s)
+      self.assertEqual((o.tolist(), s.tolist()), ([0], [77]))
+
 class TestEffectOrder(unittest.TestCase):
   def test_snapshot_before_overwrite(self):
     def kernel(A:UOp) -> UOp:
