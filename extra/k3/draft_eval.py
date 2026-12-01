@@ -10,7 +10,7 @@ import numpy as np
 from tinygrad import Tensor, Device, TinyJit, nn
 from tinygrad.helpers import getenv
 from tinygrad.llm.gguf import gguf_parse, ggml_data_to_tensor
-from tinygrad.llm.kernels.amd import Linear
+from tinygrad.llm.model import Linear
 from extra.k3.draft import DSpark, Eagle3, weight
 
 CLOSE, THINK = 163588, 39964  # (K3.1's "<|close|>think": the end of the thinking)

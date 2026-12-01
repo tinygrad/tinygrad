@@ -9,7 +9,7 @@ from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.engine.jit import _TinyJit
 from tinygrad.helpers import ContextVar, cache_dir
 from tinygrad.uop.ops import Ops, UOp
-from tinygrad.llm.kernels.amd import Linear, amd_custom_kernels_supported, _mailboxes
+from tinygrad.llm.model import Linear, amd_custom_kernels_supported, _mailboxes
 
 Named = Buffer|MultiBuffer|UOp
 
@@ -46,7 +46,7 @@ def files(*paths:str) -> bytes:  # (files' identities: path, size, mtime)
 
 def code() -> bytes:  # (tinygrad's and k3's code)
   root = pathlib.Path(__file__).parents[2]
-  srcs = sorted([*(root/"tinygrad").rglob("*.py"), *(root/"extra"/"k3").glob("*.py")])
+  srcs = sorted([*(root/"tinygrad").rglob("*.py"), *(root/"slopkernels").rglob("*.py"), *(root/"extra"/"k3").glob("*.py")])
   return b"".join(str(f.relative_to(root)).encode() + f.read_bytes() for f in srcs)
 
 def key(eng) -> str:
@@ -113,8 +113,9 @@ def lanes(t:Tensor) -> list[Buffer]: return b.bufs if isinstance(b:=t.uop.base.b
 
 def save_scorers(eng, guess:str, scorers:list[Any]):
   if not eng.source: return
-  out = [((s.in_features, s.out_features, s.ggml_type, s.shard_axis) if isinstance(s, Linear) else None, (t:=s.weight if isinstance(s, Linear) else s)
-          .shape, t.dtype, t.uop.axis, [bytes(b.as_memoryview()) for b in lanes(t)]) for s in scorers]
+  out = [((s.in_features, s.out_features, s.ggml_type, s.shard_axis) if isinstance(s, Linear) else None,
+          (t:=(s.packed if s.packed is not None else s.weight) if isinstance(s, Linear) else s).shape, t.dtype, t.uop.axis,
+          [bytes(b.as_memoryview()) for b in lanes(t)]) for s in scorers]
   (p:=scorers_path(eng, guess)).parent.mkdir(parents=True, exist_ok=True)
   (tmp:=p.with_suffix(".tmp")).write_bytes(pickle.dumps(out, protocol=5))
   tmp.replace(p)
@@ -127,7 +128,8 @@ def load_scorers(eng, guess:str) -> list[Any]|None:
     t = Tensor(np.frombuffer(datas[0] if axis is None else b"".join(datas), np.dtype(dtype.fmt)).reshape(shape)).shard(eng.devs, axis)
     if linear is None: out.append(t)
     else:
-      (lin:=Linear(linear[0], linear[1], bias=False)).ggml_type, lin.shard_axis, lin.weight = linear[2], linear[3], t
+      (lin:=Linear(linear[0], linear[1], bias=False)).ggml_type, lin.shard_axis = linear[2], linear[3]
+      lin.packed = lin.weight = t
       out.append(lin)
   return out
 

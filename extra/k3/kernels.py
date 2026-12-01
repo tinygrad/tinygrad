@@ -1,0 +1,620 @@
+from __future__ import annotations
+import functools, itertools, math, operator, struct
+from typing import Callable, Sequence, cast
+from tinygrad import Tensor, UOp
+from tinygrad.llm.model import Linear, _amd_target, _is_rdna4, amd_custom_kernels_supported, _sys, _carry, _unbind
+from tinygrad.dtype import AddrSpace, DType, dtypes, float_to_fp8
+from tinygrad.helpers import prod, round_up
+from tinygrad.uop.ops import AxisType, KernelInfo
+from tinygrad.renderer import Estimates
+
+GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
+Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 6, 8, 10, 11, 12, 13, 14
+IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS = 17, 18, 20, 21, 22, 23
+GRID_QUANTS = (IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S)
+QUANT_SIZES = {Q5_0: 176, Q8_0: 272, Q2_K: 84, Q3_K: 110, Q4_K: 144, Q5_K: 176, Q6_K: 210, IQ2_XS: 74,
+               IQ3_XXS: 98, IQ4_NL: 144, IQ3_S: 110, IQ2_S: 82, IQ4_XS: 136}
+HALFWORD_QUANTS = (Q5_0, Q8_0, Q6_K, Q2_K, Q3_K, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S)
+SMALL_BLOCK_QUANTS = {Q5_0: 11, Q8_0: 17, IQ4_NL: 9}
+QUANT_NAMES = {Q5_0: "q5_0", Q8_0: "q8_0", Q2_K: "q2_k", Q3_K: "q3_k", Q4_K: "q4_k", Q5_K: "q5_k", Q6_K: "q6_k", IQ4_XS: "iq4_xs",
+               IQ2_XS: "iq2_xs", IQ3_XXS: "iq3_xxs", IQ4_NL: "iq4_nl", IQ3_S: "iq3_s", IQ2_S: "iq2_s"}
+WMMA_ARG = ((16, 16, 16), 32)
+
+def _is_cdna(device:str|tuple[str, ...]|None) -> bool: return (t := _amd_target(device)) is not None and t[0] == 9
+
+def _reg(shape:tuple[int, ...], value:float, dep:UOp|None=None) -> UOp:
+  ret = UOp.alloc(shape, dtypes.float, addrspace=AddrSpace.REG)
+  return ret.after((ret if dep is None else ret.after(dep)).store(ret.const_like(value)))
+
+def _amd_load(ptr:UOp, lanes:int|None=None, stream:bool=False) -> UOp:
+  if lanes is None: return ptr.load(arg="nontemporal")
+  buf, coords = ptr.src[0], ptr.src[1:]
+  idx = sum((coord*math.prod(buf.shape[i+1:]) for i,coord in enumerate(coords)), UOp.const(0))
+  return UOp(ptr.op.SHRINK, src=(buf.flatten(), idx, UOp.const(lanes))).load(arg="nontemporal" if stream else None)
+
+def warp_reduce(val:UOp, maximum:bool=False, full_wave:bool=False) -> UOp:
+  for offset in ((16, 8, 4, 2, 1) if full_wave else (8, 4, 2, 1)):
+    if val.op is val.op.INDEX and val.addrspace == AddrSpace.REG: val = val.load()
+    other = UOp.native(f"__builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, {{0}}), {0x1f | offset<<10}))",
+                       shape=val.shape, dtype=dtypes.float, fmt=True).call(val)
+    val = val.maximum(other) if maximum else val + other
+  return val
+
+def q8_0_linear(w:Tensor, devices:tuple[str, ...]|str, axis:int|None=None) -> Linear:
+  out_features, in_features = cast(tuple[int, int], w.shape)
+  blocks = w.float().reshape(out_features, in_features // 32, 32)
+  d = blocks.abs().max(-1, keepdim=True) / 127
+  q = (blocks / (d == 0).where(1, d)).round().cast(dtypes.int8)
+  raw = d.half().bitcast(dtypes.uint8).cat(q.bitcast(dtypes.uint8), dim=-1)
+  lin = Linear(in_features, out_features, bias=False)
+  lin.ggml_type, lin.shard_axis = Q8_0, axis
+  words = raw.flatten()
+  if not isinstance(devices, tuple): packed = words.to(devices)
+  elif axis is None: packed = words.shard(devices)
+  else:
+    n = len(devices)
+    local = raw.reshape(*raw.shape[:axis], n, -1, *raw.shape[axis+1:]).permute(axis, *range(axis), *range(axis+1, raw.ndim+1))
+    packed = local.reshape(n, -1).shard(devices, 0).flatten()
+  lin.packed = lin.weight = packed
+  return lin
+
+def _amd_dp4a(a:UOp, b:UOp, c:UOp, cdna:bool) -> UOp:
+  return UOp.native("__builtin_amdgcn_sdot4({}, {}, {}, false)" if cdna else "__builtin_amdgcn_sudot4(true, {}, true, {}, {}, false)",
+                    shape=a.shape, dtype=dtypes.int32, fmt=True).call(a, b, c, inline=True)
+
+def _amd_byte_perm(a:UOp, b:UOp, selectors:UOp) -> UOp:
+  return UOp.native("__builtin_amdgcn_perm({}, {}, {})", shape=a.shape, dtype=dtypes.uint32,
+                    fmt=True).call(*[x.cast(dtypes.uint32) for x in (a, b, selectors)], inline=True)
+
+def _load_byte(raw:UOp, base:UOp, offset:int|UOp) -> UOp:
+  size = raw.dtype.itemsize
+  return (raw[base + offset//size].cast(dtypes.uint32) >> ((offset%size)*8)) & 255
+
+def _load_u32(raw:UOp, base:UOp, offset:int|UOp, stream:bool=False) -> UOp:
+  lo, hi = (raw[base+offset//2+i] for i in range(2))
+  if stream: lo, hi = _amd_load(lo), _amd_load(hi)
+  return lo.cast(dtypes.uint32) | (hi.cast(dtypes.uint32) << 16)
+
+def _half(value:UOp) -> UOp: return value.cast(dtypes.uint16).bitcast(dtypes.float16).float()
+
+def _iq4_bytes(packed:UOp, shift:int|UOp) -> UOp:
+  selectors = (packed >> shift) & 0x0f0f0f0f
+  low = _amd_byte_perm(UOp.const(0xf6eaddcf, dtypes.uint32), UOp.const(0xbfad9881, dtypes.uint32), selectors)
+  high = _amd_byte_perm(UOp.const(0x71594535, dtypes.uint32), UOp.const(0x26190d01, dtypes.uint32), selectors & 0x07070707)
+  return _amd_byte_perm(high, low, 0x03020100 | ((selectors & 0x08080808) >> 1))
+
+def _q5_scales(raw:UOp, base:UOp, subgroup:UOp) -> tuple[UOp, UOp, UOp, UOp]:
+  w1, w2, w3 = raw[base+1].load(), raw[base+2].load(), raw[base+3].load()
+  sb = (subgroup & 3) * 8
+  byte1, byte2, byte3 = (w1 >> sb) & 255, (w2 >> sb) & 255, (w3 >> sb) & 255
+  scale = (subgroup < 4).where(byte1 & 63, (byte3 & 15) | ((byte1 >> 6) << 4))
+  minimum = (subgroup < 4).where(byte2 & 63, (byte3 >> 4) | ((byte2 >> 6) << 4))
+  d, dmin = (raw[base] & 0xffff).cast(dtypes.uint16), (raw[base] >> 16).cast(dtypes.uint16)
+  return _half(d), _half(dmin), scale.float(), minimum.float()
+
+def _iq4_scale(raw:UOp, base:UOp, subgroup:UOp) -> UOp:
+  header, low = raw[base].load(), raw[base+1].load()
+  scale = ((low >> (4*subgroup)) & 15) | (((header >> (16+2*subgroup)) & 3) << 4)
+  return _half(header) * (scale.cast(dtypes.int32)-32).float()
+
+@functools.cache
+def _q8_quantize_kernel(q:UOp, scale:UOp, xsum:UOp, x:UOp, tokens:int, in_features:int, act:Callable|None=None) -> UOp:
+  groups = in_features//Q8_GROUP_SIZE
+  token_group, lane = UOp.range(tokens*groups, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
+  token, group = token_group//groups, token_group%groups
+  if act is None: value = x.reshape(tokens, groups, 32)[token, group, lane].load().float()
+  else:
+    x = x.reshape(tokens, 2*in_features, x.shape[-1])
+    gate, up = (sum((x[token, h*in_features + group*32 + lane, s].load() for s in range(1, x.shape[-1])),
+                    x[token, h*in_features + group*32 + lane, 0].load()) for h in range(2))
+    value = act(gate, up).float()
+  warp_max = warp_reduce(value.abs(), maximum=True, full_wave=True)
+  d = UOp.native("({0}/127.0f)", shape=warp_max.shape, dtype=dtypes.float, fmt=True).call(warp_max).maximum(1e-8)
+  rounded = UOp.native("__builtin_nearbyintf({0}/{1})", shape=value.shape, dtype=dtypes.float, fmt=True).call(value, d)
+  quant = rounded.clip(-127, 127).cast(dtypes.int8)
+  word = quant.cast(dtypes.uint8).cast(dtypes.uint32) << ((lane%4)*8).cast(dtypes.uint32)
+  for offset in (1, 2):
+    word |= UOp.native(f"__builtin_amdgcn_ds_swizzle({{0}}, {0x1f|offset<<10})", shape=word.shape, dtype=dtypes.uint32, fmt=True).call(word)
+  stores = (q[token, group, (lane//4).valid((lane%4).eq(0))].store(word),
+            scale[token, group.valid(lane.eq(0))].store(d),
+            xsum[token, group, (lane//16).valid((lane%16).eq(0))].store(warp_reduce(quant.float())))
+  return UOp.group(*stores).end(token_group, lane).sink(arg=KernelInfo(name="q8_quantize", opts_to_apply=()))
+
+def q8_quantize(x:Tensor, tokens:int, in_features:int, act:Callable|None=None) -> tuple[Tensor, Tensor, Tensor]:
+  if act is None: x = x.reshape(-1, x.shape[-1])
+  groups, slot = in_features//Q8_GROUP_SIZE, hash((x.uop.key, tokens, in_features, act)) % (1 << 62)
+  q, scale, xsum = (Tensor(UOp.alloc(shape, dt, slot+i, device=x.device, bind_on_realize=True))
+                    for i, (shape, dt) in enumerate((((tokens, groups, 8), dtypes.uint32), ((tokens, groups), dtypes.float32),
+                                                     ((tokens, groups, 2), dtypes.float32))))
+  fxn = functools.partial(_q8_quantize_kernel, tokens=tokens, in_features=in_features, act=act)
+  q, scale, xsum = Tensor.custom_kernel(q, scale, xsum, x, fxn=fxn)[:3]
+  return q, scale, xsum
+
+def _decode_linear(out:UOp, out_features:int, group_count:int, sets:Sequence[tuple[Callable, tuple[UOp, ...], Callable|None]], name:str,
+                   share=False) -> UOp:
+  chunks = out.shape[2]
+  span = 2 if group_count <= 16 and out_features % 2 == 0 else 1
+  outs = math.gcd(out_features//span, 4)
+  rows = math.gcd(out_features//(span*outs), 4)
+  tokens = share if type(share) is int else n if share and (n:=cast(int, out.shape[0])) <= 8 else 1
+  rowblock, row = UOp.range(out.shape[0]//tokens, 0, AxisType.GLOBAL), UOp.range(out_features//(rows*span*outs), 1, AxisType.GLOBAL)
+  chunk, lane, half = UOp.range(chunks, 2, AxisType.GLOBAL), UOp.range(32//span, 3, AxisType.LOCAL), UOp.range(span, 4, AxisType.LOCAL)
+  wave = UOp.range(rows, 5, AxisType.LOCAL)
+  token, outputs = rowblock*tokens, [((row*rows+wave)*outs+o)*span+half for o in range(outs)]
+  group = lane+chunk*32
+  pairs = list(itertools.product(range(tokens), outputs))
+  def set_values(s:int, group_dot:Callable, tables:tuple[UOp, ...], live:Callable|None) -> list[UOp]:
+    if tables:
+      lts = [UOp.alloc((int(t.numel()),), t.dtype, addrspace=AddrSpace.LOCAL) for t in tables]
+      fill = UOp.group(*[lt[(i:=lane+half*(32//span)+wave*32+k*rows*32).valid(i < n)].store(t[i.minimum(n-1)].load())
+                         for lt, t in zip(lts, tables) for n in [int(t.numel())] for k in range(-(-n//(rows*32)))]).barrier()
+      tables = tuple(lt.after(fill) for lt in lts)
+    def dot(t:int, output:UOp, g:UOp) -> UOp:
+      return (g < group_count).where(group_dot(token+t, output, g.minimum(group_count-1), *tables), UOp.const(0, dtypes.float32))
+    if live is None: return [dot(t, output, group) for t, output in pairs]
+    i = UOp.range(((group < group_count) & live(token, group.minimum(group_count-1))).where(1, 0), 6+s, AxisType.LOOP)
+    acc = _reg((len(pairs),), 0)
+    acc = acc.after(UOp.group(*[acc[k].store(acc.after(i)[k].load() + dot(t, output, group + i)) for k, (t, output) in enumerate(pairs)]).end(i))
+    return [acc[k].load() for k in range(len(pairs))]
+  values = [[warp_reduce(v, full_wave=span == 1) for v in set_values(s, *ws)] for s, ws in enumerate(sets)]
+  stores = [out[token+t, output, chunk.valid(lane.eq(0))].store(functools.reduce(operator.add, vs).cast(out.dtype))
+            for (t, output), *vs in zip(pairs, *values)]
+  return UOp.group(*stores).end(rowblock, row, wave, chunk, lane, half).sink(arg=KernelInfo(name=name, opts_to_apply=()))
+
+def _iq_grid(device:str|tuple[str, ...]|None, ggml_type:int) -> Tensor:
+  from tinygrad.runtime.autogen import ggml_common as ggml
+  grid, words = {IQ2_XS: (ggml.iq2xs_grid, 2), IQ2_S: (ggml.iq2s_grid, 2),
+                 IQ3_XXS: (ggml.iq3xxs_grid, 1), IQ3_S: (ggml.iq3s_grid, 1)}[ggml_type]
+  return Tensor.const(tuple((v >> (32*i)) & 0xffffffff for v in grid for i in range(words)), dtypes.uint32).to(device, force=True)
+
+def _iq_even_signs(signs:UOp) -> UOp:
+  popcount = UOp.native("__builtin_popcount({})", shape=signs.shape, dtype=dtypes.uint32, fmt=True)
+  return signs | ((popcount.call(signs.cast(dtypes.uint32), inline=True) & 1) << 7)
+
+def _iq_signed_word(word:UOp, signs:UOp) -> UOp:
+  low = ((signs & 15) * 0x00204081) & 0x01010101
+  return (word ^ _amd_byte_perm(UOp.const(0, dtypes.uint32), UOp.const(0, dtypes.uint32), low | 0x0c0c0c0c)) + low
+
+def _quant_word(raw:UOp, base:UOp, subgroup:UOp, i:int|UOp, ggml_type:int, grid:UOp|None) -> UOp:
+  def byte(offset): return _load_byte(raw, base, offset)
+  def word(offset): return _load_u32(raw, base, offset, stream=ggml_type == Q6_K)
+  if ggml_type == Q8_0: return _load_u32(raw, base, 2+i*4, stream=True)
+  if ggml_type == Q5_0:
+    high = (word(2) >> (4*i)) & 15
+    return ((word(6+(i%4)*4) >> (4*(i//4))) & 0x0f0f0f0f) | (((high & 1) | ((high & 2) << 7) | ((high & 4) << 14) | ((high & 8) << 21)) << 4)
+  if ggml_type in (Q4_K, Q5_K):
+    offset = (4 if ggml_type == Q4_K else 12) + (subgroup//2)*8
+    weights = (_amd_load(raw[base+offset], 8)[i] >> ((subgroup&1)*4).cast(dtypes.uint32)) & 0x0f0f0f0f
+    if ggml_type == Q5_K: weights |= ((_amd_load(raw[base+4], 8)[i] >> subgroup.cast(dtypes.uint32)) & 0x01010101) << 4
+    return weights
+  if ggml_type == Q6_K:
+    low = word((subgroup//4)*64 + (subgroup%2)*32 + i*4) >> ((subgroup%4//2)*4).cast(dtypes.uint32)
+    high = word(128 + (subgroup//4)*32 + i*4) >> ((subgroup%4)*2).cast(dtypes.uint32)
+    return (low & 0x0f0f0f0f) | ((high & 0x03030303) << 4)
+  if ggml_type in (Q2_K, Q3_K):
+    offset = (16 if ggml_type == Q2_K else 32) + (subgroup//4)*32 + i*4
+    weights = (word(offset) >> ((subgroup%4)*2)) & 0x03030303
+    if ggml_type == Q3_K: weights |= ((word(i*4) >> subgroup) & 0x01010101) << 2
+    return weights
+  if ggml_type in (IQ4_NL, IQ4_XS):
+    packed = word(2+(i%4)*4) if ggml_type == IQ4_NL else _amd_load(raw[base+2+subgroup*4+i%4])
+    return _iq4_bytes(packed, 4*(i//4))
+  assert grid is not None
+  grid_words = 2 if ggml_type in (IQ2_XS, IQ2_S) else 1
+  if ggml_type in (IQ3_S, IQ3_XXS):
+    index = byte(2+subgroup*8+i)
+    if ggml_type == IQ3_S:
+      index |= ((byte(66+subgroup) >> i) & 1) << 8
+      signs = byte(74+subgroup*4+i//2)
+    else: signs = _iq_even_signs((word(66+subgroup*4) >> (7*(i//2))) & 127)
+  elif ggml_type == IQ2_XS:
+    packed = raw[base+1+subgroup*4+i//2].cast(dtypes.uint32)
+    index, signs = packed & 511, _iq_even_signs(packed >> 9)
+  else:
+    index = byte(2+subgroup*4+i//2) | (((byte(66+subgroup) >> (2*(i//2))) & 3) << 8)
+    signs = byte(34+subgroup*4+i//2)
+  return _iq_signed_word(grid[index*grid_words+i%grid_words], signs >> (4*(i%2)))
+
+def _quant_decode_body(out:UOp, xq:UOp, xd:UOp, xs:UOp, sets:tuple[tuple[UOp, tuple[UOp, ...], int, Callable|None, UOp|None], ...],
+                       out_features:int, in_features:int, cdna:bool, xtoken:Callable|None=None, name:str="linear_", w:UOp|None=None,
+                       tokens:int|None=None) -> UOp:
+  gpk = in_features//32
+  def group_dot(raw:UOp, ggml_type:int, gate:Callable|None, token:UOp, output:UOp, group:UOp, *grid:UOp) -> UOp:
+    if w is None: return dot(raw, ggml_type, gate, token, output, group, *grid)
+    return dot(raw, ggml_type, gate, k:=group//gpk*out.shape[0] + token, output, group%gpk, *grid) * w[k].load()
+  def dot(raw:UOp, ggml_type:int, gate:Callable|None, token:UOp, output:UOp, group:UOp, grid:UOp|None=None) -> UOp:
+    block, subgroup = group//8, group%8
+    base = (output*in_features//256 + block) * (QUANT_SIZES[ggml_type]//raw.dtype.itemsize)
+    if ggml_type in SMALL_BLOCK_QUANTS: base = (output*in_features//32 + group)*SMALL_BLOCK_QUANTS[ggml_type]
+    if gate is not None: base = gate(token, base)
+    if xtoken is not None: token = xtoken(token)
+    def byte(offset): return _load_byte(raw, base, offset)
+    def word(offset): return _load_u32(raw, base, offset)
+    xwords = _amd_load(xq[token, group, 0], 8)
+    dots = [UOp.const(0, dtypes.int32)] * (1 if ggml_type in (Q4_K, Q5_K, IQ4_XS) else 2)
+    for i in range(8):
+      weights = _quant_word(raw, base, subgroup, i, ggml_type, grid)
+      acc = i//(8//len(dots))
+      dots[acc] = _amd_dp4a(weights, xwords[i], dots[acc], cdna)
+    if ggml_type in (Q4_K, Q5_K):
+      d, dmin, scale, minimum = _q5_scales(raw, base, subgroup)
+      total = dots[0].float()*d*scale - (xs[token, group, 0].load()+xs[token, group, 1].load())*dmin*minimum
+    elif ggml_type == IQ4_XS:
+      total = dots[0].float() * _iq4_scale(raw, base, subgroup)
+    elif ggml_type == Q6_K:
+      scales = [(raw[base+96+subgroup] >> (h*8)).cast(dtypes.uint8).bitcast(dtypes.int8).float() for h in range(2)]
+      total = sum((dots[h].float()-32*xs[token, group, h].load())*scales[h] for h in range(2))
+      return total * xd[token, group] * _half(raw[base+104])
+    elif ggml_type in (Q2_K, Q3_K):
+      total = UOp.const(0, dtypes.float32)
+      for half in range(2):
+        j = subgroup*2+half
+        if ggml_type == Q2_K:
+          scale = byte(j)
+          total += dots[half].float() * (scale & 15).float() * _half(raw[base+40]) - \
+                   xs[token, group, half] * (scale >> 4).float() * _half(raw[base+41])
+        else:
+          scale = ((byte(96+j%8) >> ((j//8)*4)) & 15) | (((byte(104+j%4) >> ((j//4)*2)) & 3) << 4)
+          total += (dots[half].float() - 4*xs[token, group, half]) * (scale.cast(dtypes.int32)-32).float() * _half(raw[base+54])
+    elif ggml_type == Q5_0:
+      total = ((dots[0]+dots[1]).float() - 16*(xs[token, group, 0].load()+xs[token, group, 1].load())) * _half(raw[base])
+    elif ggml_type in (IQ2_XS, IQ2_S):
+      scales = byte((66 if ggml_type == IQ2_XS else 74)+subgroup)
+      total = sum(dots[h].float() * (((scales >> (h*4)) & 15).float()+0.5) for h in range(2)) * 0.25 * _half(raw[base])
+    else:
+      total = (dots[0]+dots[1]).float() * _half(raw[base])
+      if ggml_type == IQ3_S: total *= (1+2*((byte(106+subgroup//2) >> ((subgroup%2)*4)) & 15)).float()
+      if ggml_type == IQ3_XXS: total *= ((word(66+subgroup*4) >> 28).float()+0.5)*0.5
+    return total * xd[token, group]
+  share = sets[0][3] is None if tokens is None else tokens
+  groups = gpk * (1 if w is None else cast(int, w.shape[0])//cast(int, out.shape[0]))
+  def is_live(live:UOp, token:UOp, group:UOp) -> UOp:
+    base = group//gpk*out.shape[0] + token if w is not None else token
+    return functools.reduce(lambda a, b: a | b, [live[base + t].load().ne(0) for t in range(cast(int, tokens))])
+  name += "_".join(QUANT_NAMES[ggml_type] for _, _, ggml_type, _, _ in sets)
+  dots = [(functools.partial(group_dot, raw, ggml_type, gate), grids, None if live is None else functools.partial(is_live, live))
+          for raw, grids, ggml_type, gate, live in sets]
+  return _decode_linear(out, out_features, groups, dots, name, share)
+
+@functools.cache
+def _expert_decode_kernel(out:UOp, xq:UOp, xd:UOp, xs:UOp, *srcs:UOp, out_features:int, in_features:int, sets:tuple[tuple[int, int, int], ...],
+                          cdna:bool=False, weighted:bool=False, per:int=1, live:bool=False) -> UOp:
+  def xtoken(row:UOp) -> UOp: return row % xq.shape[0]
+  parts, at, w = [], 0, None
+  for ggml_type, stride, offset in sets:
+    count = 2 + (weighted or live) + (ggml_type in GRID_QUANTS)
+    raw, slots, *rest = srcs[at:at+count]
+    at += count
+    def gate(row:UOp, base:UOp, slots=slots, stride=stride, offset=offset) -> UOp:
+      return base + slots[row // per].cast(dtypes.weakint)*stride + offset
+    w, grids = (rest[0], tuple(rest[1:])) if weighted or live else (None, tuple(rest))
+    parts.append((raw, grids, ggml_type, gate, w))
+  return _quant_decode_body(out, xq, xd, xs, tuple(parts), out_features, in_features, cdna, xtoken, "expert_sum_" if weighted else "expert_",
+                            w if weighted else None, per)
+
+def expert_linear(pool:Tensor, slots:Tensor, x:Tensor, out_features:int, in_features:int, ggml_type:int, stride:int, offset:int=0,
+                  act:Callable|None=None, split:bool=False, w:Tensor|None=None, rows:int=1, per:int=1, live:Tensor|None=None) -> Tensor:
+  return copies_linear([(pool, slots, ggml_type, stride, offset, w if w is not None else live)], x, out_features, in_features, act, split,
+                       w is not None, rows, per)
+
+def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], x:Tensor, out_features:int, in_features:int,
+                  act:Callable|None=None, split:bool=False, weighted:bool=False, rows:int=1, per:int=1) -> Tensor:
+  sets = sorted(sets, key=lambda s: s[2] not in GRID_QUANTS)
+  pool, slots = sets[0][:2]
+  words = [dtypes.uint16 if ggml_type in HALFWORD_QUANTS else dtypes.uint32 for _, _, ggml_type, _, _, _ in sets]
+  for (_, _, ggml_type, stride, offset, _), word in zip(sets, words):
+    assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
+  ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0])
+  xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
+  n, groups = slots.shape[0]*per if not weighted else rows, in_features//32 * (1 if not weighted else slots.shape[0]*per//rows)
+  out = Tensor.empty(ndev*n, out_features, (groups+31)//32, dtype=dtypes.float32, device=pool.device, axis=0 if ndev > 1 else None)
+  fxn = functools.partial(_expert_decode_kernel, out_features=out_features, in_features=in_features, cdna=_is_cdna(x.device), weighted=weighted,
+                          sets=tuple((ggml_type, stride//word.itemsize, offset//word.itemsize) for (_, _, ggml_type, stride, offset, _), word
+                                     in zip(sets, words)), per=per, live=not weighted and sets[0][5] is not None)
+  srcs = [src for (pool, slots, ggml_type, _, _, live), word in zip(sets, words)
+          for src in (pool.bitcast(word), slots.cast(dtypes.int32), *([] if live is None else [live]),
+                      *([_iq_grid(x.device, ggml_type)] if ggml_type in GRID_QUANTS else []))]
+  ret = Tensor.custom_kernel(out, *q8_quantize(x, xrows, in_features, act), *srcs, fxn=fxn)[0]
+  ret = ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
+  return ret.reshape(ndev, n, *ret.shape[1:]) if ndev > 1 else ret
+
+def _wmma_scale(raw:UOp, base:UOp, subgroup:UOp, half:int, ggml_type:int) -> tuple[UOp, int, UOp]:
+  def byte(offset): return _load_byte(raw, base, offset)
+  zero, minimum = 0, UOp.const(0, dtypes.float)
+  if ggml_type in (Q4_K, Q5_K):
+    d, dmin, sc, mn = _q5_scales(raw, base, subgroup)
+    scale, minimum = d*sc, dmin*mn
+  elif ggml_type == Q2_K:
+    sc = byte(subgroup*2+half)
+    scale, minimum = _half(raw[base+40])*(sc & 15).float(), _half(raw[base+41])*(sc >> 4).float()
+  elif ggml_type == Q3_K:
+    j = subgroup*2+half
+    sc = ((byte(96+j%8) >> ((j//8)*4)) & 15) | (((byte(104+j%4) >> ((j//4)*2)) & 3) << 4)
+    scale, zero = _half(raw[base+54])*(sc.cast(dtypes.int32)-32).float(), 4
+  elif ggml_type == Q6_K:
+    scale, zero = _half(raw[base+104])*byte(192+subgroup*2+half).cast(dtypes.uint8).bitcast(dtypes.int8).float(), 32
+  elif ggml_type == Q5_0: scale, zero = _half(raw[base]), 16
+  else:
+    scale = _half(raw[base])
+    if ggml_type in (IQ2_XS, IQ2_S):
+      sc = byte((66 if ggml_type == IQ2_XS else 74)+subgroup)
+      scale *= (((sc >> (half*4)) & 15).float()+0.5)*0.25
+    elif ggml_type == IQ3_S: scale *= (1+2*((byte(106+subgroup//2) >> ((subgroup%2)*4)) & 15)).float()
+    elif ggml_type == IQ3_XXS: scale *= ((_load_u32(raw, base, 66+subgroup*4) >> 28).float()+0.5)*0.5
+  return scale, zero, minimum
+
+def _iq3_signs(device:str|tuple[str, ...]|None, dtype:DType=dtypes.half) -> Tensor:
+  n, bits = 4 // dtype.itemsize, dtype.itemsize*8
+  def mask(signs:int, half:int, part:int) -> int:
+    signs |= (bin(signs).count("1") & 1) << 7
+    return sum(1 << (bits*(b + 1) - 1) for b in range(n) if signs >> (4*half + n*part + b) & 1)
+  return Tensor.const(tuple(mask(i, h, p) for i in range(128) for h in range(2) for p in range(dtype.itemsize)), dtypes.uint32).to(device, force=True)
+
+def _iq3_grid(device:str|tuple[str, ...]|None, dtype:DType=dtypes.half) -> Tensor:
+  from tinygrad.runtime.autogen import ggml_common as ggml
+  n, fp8 = 4 // dtype.itemsize, dtype in dtypes.fp8s
+  def value(b:float) -> int: return float_to_fp8(b, dtype) if fp8 else struct.unpack("<H", struct.pack("<e", b))[0]
+  return Tensor.const(tuple(sum(value(((v >> 8*(n*p + b)) & 255)*(2*sc + 1)/8 if fp8 else (v >> 8*(n*p + b)) & 255) << (dtype.itemsize*8*b)
+                                for b in range(n)) for sc in range(16 if fp8 else 1) for v in ggml.iq3xxs_grid for p in range(dtype.itemsize)),
+                      dtypes.uint32).to(device, force=True)
+
+_F16_PAIR = UOp.native("({{ typedef _Float16 h2 __attribute__((ext_vector_type(2))); __builtin_bit_cast(unsigned, "
+  "(__builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, {0}, {4})) - __builtin_bit_cast(h2, {1})) * __builtin_bit_cast(h2, {2}) + "
+  "__builtin_bit_cast(h2, {3})); }})", dtype=dtypes.uint32, fmt=True)
+_F16_SIGNED = UOp.native("({{ typedef _Float16 h2 __attribute__((ext_vector_type(2))); __builtin_bit_cast(unsigned, "
+  "__builtin_bit_cast(h2, (unsigned)({0})) * __builtin_bit_cast(h2, (unsigned)({1}))) ^ {2}; }})", dtype=dtypes.uint32, fmt=True)
+TILE_QUANTS = (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS)
+
+@functools.cache
+def _expert_wmma_kernel(out:UOp, raw:UOp, x:UOp, tiles:UOp, *extra:UOp, out_features:int, in_features:int, ggml_type:int, stride:int,
+                        offset:int, act:Callable|None, tile:int, gather:bool, skip:bool) -> UOp:
+  rows_src, tables = extra[:gather + skip], extra[gather + skip:]
+  xrow, live = rows_src[0] if gather else None, rows_src[-1] if skip else None
+  waves, type_words, fp8 = 8, QUANT_SIZES[ggml_type]//raw.dtype.itemsize, x.dtype in dtypes.fp8s
+  output_words = in_features * type_words // GGML_BLOCK_SIZE
+  token_block, output_block = UOp.range(out.shape[0]//tile, 0), UOp.range(out_features//(32*waves), 1)
+  lane, wave = UOp.range(32, -1, axis_type=AxisType.WARP), UOp.range(waves, 3, axis_type=AxisType.LOCAL)
+  ph, col, tid = lane//16, lane%16, wave*32 + lane
+  def output(o:int|UOp, w:UOp, c:UOp|int) -> UOp:
+    return (output_block*waves + w)*16 + c + o*(out_features//2) if act is not None else (output_block*waves + w)*32 + o*16 + c
+  outputs = tuple(output(o, wave, col) for o in range(2))
+  def local(table:UOp) -> UOp:
+    lds, n = UOp.alloc((int(table.numel()),), dtypes.uint32, addrspace=AddrSpace.LOCAL), int(table.numel())//256
+    return lds.after(*(lds[tid*n + i].store(table[tid*n + i]) for i in range(n)))
+  if tables: grid, signs = (local(t) for t in tables)
+  slot = tiles[token_block].cast(dtypes.int32)
+  steps = next(n for n in (2, 1) if (in_features // Q8_GROUP_SIZE) % n == 0)
+  blk, sib = UOp.range((slot >= 0).where(in_features//GGML_BLOCK_SIZE, 0), 4, AxisType.LOOP), UOp.range(8//steps, 20, AxisType.LOOP)
+  step = blk*(8//steps) + sib
+  def row(o:int, c:UOp|int) -> UOp: return slot.maximum(0).cast(dtypes.int64)*stride + offset + output(o, wave, c)*output_words + blk*type_words
+  if (small:=tile == 16 and waves*32*QUANT_SIZES[ggml_type] <= 32768):
+    src = UOp.alloc((waves*32*type_words,), raw.dtype, addrspace=AddrSpace.LOCAL)
+    src = src.after(UOp.group(*(src[((o*waves + wave)*16 + c)*type_words + w].store(raw[row(o, c) + w]) for o in range(2) for c in range(16)
+                                for w in ((lane + i*32).minimum(type_words - 1) for i in range(-(-type_words//32))))).barrier())
+    bases = [((o*waves + wave)*16 + col)*type_words for o in range(2)]
+  else: src, bases = raw, [row(o, col) for o in range(2)]
+  def xr(r:UOp) -> UOp: return r if xrow is None else xrow[r].cast(dtypes.int32).maximum(0).cast(dtypes.weakint)
+  lds = UOp.alloc((2*steps*tile*20,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  staged = [lds[(((step % 2)*steps + k)*tile + r//16)*20 + r%16].store(_amd_load(x[xr(token_block*tile + r//16), ((step*steps + k)*16 + r%16)*2], 2)
+                                                                     .bitcast(dtypes.uint32))
+            for k in range(steps) for r in (tid + i*waves*32 for i in range(tile*16 // (waves*32)))]
+  lds = src if (direct:=small or bool(tables)) else lds.after(UOp.group(*staged).barrier())
+  def halves(w:UOp) -> list[UOp]: return [(w >> (16*i)).cast(dtypes.uint16).bitcast(dtypes.half) for i in range(2)]
+  def pair(v:UOp) -> UOp: return v.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32) * 0x10001
+  def afrags(buf:UOp, k:int, t:int) -> list[UOp]:
+    if direct:
+      r, i0 = xr(token_block*tile + t*16 + col), (step*steps + k)*32
+      return [UOp.stack(*(x.after(buf)[r, i0 + h*16 + 8*ph + j] for j in range(8))) for h in range(2)]
+    return [UOp.stack(*(v for w in range(4) for v in halves(buf[(((step % 2)*steps + k)*tile + t*16 + col)*20 + h*8 + 4*ph + w].load())))
+            for h in range(2)]
+  accs = [[UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG) for _ in range(tile//16)] for _ in outputs]
+  accs = [[acc.after(acc.store(acc.const_like(0))) for acc in row] for row in accs]
+  sums = [[acc.after(acc.store(acc.const_like(0))) for acc in row] for row in
+          [[UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG) for _ in range(tile//16)] for _ in outputs]] if fp8 else accs
+  bfrags:list[list[list[UOp]]] = []
+  for k in range(steps):
+    sub = sib*steps + k
+    bfrags.append([])
+    for o, base in enumerate(bases):
+      bfrags[k].append([])
+      for h in range(2):
+        scale, zero, minimum = _wmma_scale(src, base, sub, h, ggml_type)
+        scale = scale.cast(dtypes.half)
+        zero2, bias2 = UOp.const((0x6400 + zero) * 0x10001, dtypes.uint32), pair(-minimum)
+        def word(i:UOp, half:int) -> list[UOp]:
+          if tables and fp8:
+            sw = _load_u32(src, base, 66+sub*4)
+            return [grid[(sw >> 28)*256 + _load_byte(src, base, 2+sub*8+i)].load() ^ signs[((sw >> (7*(i//2))) & 127)*2 + half].load()]
+          if tables:
+            q, bits = _load_byte(src, base, 2+sub*8+i)*2, ((_load_u32(src, base, 66+sub*4) >> (7*(i//2))) & 127)*4 + half*2
+            return [v for p in range(2) for v in halves(_F16_SIGNED.call(grid[q + p].load(), pair(scale), signs[bits + p].load()))]
+          q = _quant_word(src, base, sub, i, ggml_type, None)
+          return [v for sel in (0x04010400, 0x04030402) for v in halves(_F16_PAIR.call(q, zero2, pair(scale), bias2, UOp.const(sel, dtypes.uint32)))]
+        bfrag = UOp.stack(*(v for j in range(2) for v in word(h*4 + 2*ph + j, j)))
+        bfrags[k][o].append(bfrag.bitcast(x.dtype) if fp8 else bfrag)
+  updates = []
+  for t in range(tile//16):
+    on = sib if live is None else UOp.range((live[token_block*tile + t*16] >= 0).where(1, 0).after(lds), 5 + t, AxisType.LOOP)
+    vals = [sums[o][t].after(on) for o in range(len(outputs))]
+    for k in range(steps):
+      for o in range(len(outputs)):
+        for afrag, bfrag in zip(afrags(lds if live is None else lds.after(on), k, t), bfrags[k][o]):
+          vals[o] = UOp.wmma(afrag, bfrag, vals[o], WMMA_ARG[0], 32)
+    stored = UOp.group(*(sums[o][t].store(v) for o, v in enumerate(vals)))
+    updates.append(stored if live is None else stored.end(on))
+  update = UOp.group(*updates).end(sib)
+  if fp8:
+    added = [accs[o][t].store(accs[o][t].after(update) + sums[o][t].after(update)*_half(src[base])*2) for o, base in enumerate(bases)
+             for t in range(tile//16)]
+    update = UOp.group(*(sums[o][t].after(*added).store(sums[o][t].const_like(0)) for o in range(len(outputs)) for t in range(tile//16)))
+  update = update.end(blk)
+  def value(o:int, t:int, j:int) -> UOp: return accs[o][t].after(update)[j].load()
+  rows = [[(token_block*tile + t*16 + ph*8 + j).valid(slot >= 0) for j in range(8)] for t in range(tile//16)]
+  if act is not None: stores = [out[r, outputs[0]].store(act(value(0, t, j), value(1, t, j)).cast(out.dtype)) for t, rs in enumerate(rows)
+                                for j, r in enumerate(rs)]
+  else: stores = [out[r, output].store(value(o, t, j).cast(out.dtype)) for o, output in enumerate(outputs) for t, rs in enumerate(rows)
+                  for j, r in enumerate(rs)]
+  weights = cast(int, out.shape[0]) * out_features * in_features
+  estimates = Estimates(2*weights, weights*QUANT_SIZES[ggml_type]//GGML_BLOCK_SIZE, weights*QUANT_SIZES[ggml_type]//GGML_BLOCK_SIZE)
+  return UOp.group(*stores).end(token_block, output_block, lane, wave).sink(
+    arg=KernelInfo(name=f"expert_{QUANT_NAMES[ggml_type]}_{'fp8' if fp8 else 'f16'}_wmma", opts_to_apply=(), estimates=estimates))
+
+def tiles_dtype(device:str|tuple[str, ...]|None, ggml_types:Sequence[int]) -> DType:
+  return dtypes.fp8e4m3 if amd_custom_kernels_supported(device) and _is_rdna4(device) and set(ggml_types) <= {IQ3_XXS} else dtypes.half
+
+def expert_tiles(pool:Tensor, tiles:Tensor, x:Tensor, out_features:int, in_features:int, ggml_type:int, stride:int, offset:int=0,
+                 xrow:Tensor|None=None, act:Callable|None=None, out:Tensor|None=None, tile:int=64, live:Tensor|None=None,
+                 dtype:DType=dtypes.half) -> Tensor:
+  ndev, n = int(pool.shape[0]) // int(pool.uop.shard_shape[0]), tile * tiles.shape[0]
+  if out is None:
+    out = Tensor.empty(ndev*n, out_features // (1 if act is None else 2), dtype=dtypes.half, device=pool.device, axis=0 if ndev > 1 else None)
+  word = dtypes.uint16 if ggml_type in HALFWORD_QUANTS else dtypes.uint32
+  assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
+  assert dtype == dtypes.half or ggml_type == IQ3_XXS, f"{dtype} tiles of {QUANT_NAMES[ggml_type]}"
+  fxn = functools.partial(_expert_wmma_kernel, out_features=out_features, in_features=in_features, ggml_type=ggml_type,
+                          stride=stride//word.itemsize, offset=offset//word.itemsize, act=act, tile=tile, gather=xrow is not None,
+                          skip=live is not None)
+  tables = (_iq3_grid(x.device, dtype), _iq3_signs(x.device, dtype)) if ggml_type == IQ3_XXS else ()
+  srcs = (pool.bitcast(word), x.reshape(-1, in_features).cast(dtype).contiguous(), tiles.cast(dtypes.int32),
+          *(t.cast(dtypes.int32) for t in (xrow, live) if t is not None), *tables)
+  ret = Tensor.custom_kernel(out, *srcs, fxn=fxn)[0]
+  return ret.reshape(ndev, n, -1) if ndev > 1 else ret
+
+@functools.cache
+def _route_topk_kernel(sel:UOp, w:UOp, logits:UOp, bias:UOp, k:int, live:UOp|int) -> UOp:
+  T, E = cast(tuple[int, int], logits.shape)
+  token, lane = UOp.range(T, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
+  def sigmoid(e:UOp) -> UOp: return _sys("(1.0f / (1.0f + __builtin_expf(-{0})))", dtypes.float, logits[token, e].load())
+  experts = [lane + 32*i for i in range(E // 32)]
+  keys, picks, total = [sigmoid(e) + bias[e].load() for e in experts], [], UOp.const(0.0, dtypes.float)
+  bad = functools.reduce(UOp.__or__, [_sys("__builtin_isnan({0})", dtypes.bool, key) for key in keys])
+  valid = warp_reduce(bad.cast(dtypes.float), maximum=True, full_wave=True).eq(0)
+  for _ in range(k):
+    top = warp_reduce(functools.reduce(UOp.maximum, keys), maximum=True, full_wave=True)
+    lowest = functools.reduce(UOp.minimum, [key.eq(top).where(e, E) for key, e in zip(keys, experts)]).cast(dtypes.float)
+    e = (-warp_reduce(-lowest, maximum=True, full_wave=True)).cast(dtypes.int32).cast(dtypes.weakint)
+    keys = [x.eq(e).where(-math.inf, key) for key, x in zip(keys, experts)]
+    valid = valid & (e < E)
+    picks.append((e, sigmoid(e.minimum(E - 1))))
+    total = total + picks[-1][1]
+  ok, stores = (token < live) & valid & (total > 0), []
+  for r, (e, sg) in enumerate(picks):
+    at = UOp.const(r, dtypes.weakint).valid(lane.eq(0))
+    stores += [sel[token, at].store(ok.where(e.cast(dtypes.int32), -1)), w[token, at].store(ok.where(sg / total, 0.0))]
+  return UOp.group(*stores).end(token, lane).sink(arg=KernelInfo(name="route_topk", opts_to_apply=()))
+
+ROUTE_G, ROUTE_T = 64, 256
+def _route_grid(N:int) -> tuple[int, int]:
+  G = min(ROUTE_G, (N + ROUTE_T - 1) // ROUTE_T)
+  return G, (N + G*ROUTE_T - 1) // (G*ROUTE_T)
+
+@functools.cache
+def _route_init_kernel(counts:UOp, entries:UOp, tiles:UOp) -> UOp:
+  i = UOp.range(max(int(prod(b.shape)) for b in (counts, entries, tiles)), 0, AxisType.GLOBAL)
+  return UOp.group(*(b[i.valid(i < int(prod(b.shape)))].store(UOp.const(v, dtypes.int32)) for b, v in ((counts, 0), (entries, -1), (tiles, -1)))) \
+    .end(i).sink(arg=KernelInfo(name="route_init", opts_to_apply=()))
+
+def _wave_scan(x:UOp, lane:UOp) -> UOp:
+  for d in (1, 2, 4, 8, 16):
+    other = _sys("__builtin_amdgcn_ds_bpermute({1}, {0})", dtypes.int32, x, ((lane - d).maximum(0)*4).cast(dtypes.int32))
+    x = x + (lane >= d).where(other, UOp.const(0, dtypes.int32))
+  return x
+
+@functools.cache
+def _route_count_kernel(rank:UOp, counts:UOp, sel:UOp, experts:int) -> UOp:
+  N, per = int(prod(rank.shape)), (experts + ROUTE_T - 1) // ROUTE_T
+  G, Q = _route_grid(N)
+  wg, t = UOp.range(G, 0, AxisType.GLOBAL), UOp.range(ROUTE_T, 1, AxisType.LOCAL)
+  hist = UOp.alloc((per*ROUTE_T,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  hist = hist.after(UOp.group(*(hist[t*per + m].store(UOp.const(0, dtypes.int32)) for m in range(per))).barrier())
+  items = [(i, (e:=sel.reshape(-1)[i.minimum(N-1)].load()).maximum(0).cast(dtypes.weakint), (i < N) & (e >= 0))
+           for i in ((wg*Q + q)*ROUTE_T + t for q in range(Q))]
+  locs = [_sys("__hip_atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)", dtypes.int32, hist[e], ok.cast(dtypes.int32))
+          for i, e, ok in items]
+  hist = hist.after(UOp.group(*locs).barrier())
+  base = UOp.alloc((per*ROUTE_T,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  base = base.after(UOp.group(*(base[t*per + m].store(_sys("__hip_atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)",
+    dtypes.int32, counts[(t*per + m).minimum(experts-1)], (t*per + m < experts).where(hist[t*per + m].load(), 0))) for m in range(per))).barrier())
+  stores = [rank.reshape(-1)[i.valid(i < N)].store(base[e].load() + loc) for (i, e, _), loc in zip(items, locs)]
+  return UOp.group(*stores).end(wg, t).sink(arg=KernelInfo(name="route_count", opts_to_apply=()))
+
+@functools.cache
+def _route_place_kernel(pos:UOp, entries:UOp, tiles:UOp, rank:UOp, counts:UOp, sel:UOp, experts:int, tile:int) -> UOp:
+  N, per = int(prod(pos.shape)), (experts + ROUTE_T - 1) // ROUTE_T
+  G, Q = _route_grid(N)
+  wg, wave, lane = UOp.range(G, 0, AxisType.GLOBAL), UOp.range(ROUTE_T // 32, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  t, zero = wave*32 + lane, UOp.const(0, dtypes.int32)
+  pads = [(t*per + m < experts).where((counts[(t*per + m).minimum(experts-1)].load() + (tile-1)) // tile * tile, zero) for m in range(per)]
+  total = functools.reduce(UOp.__add__, pads, zero)
+  incl = _wave_scan(total, lane)
+  sums = UOp.alloc((ROUTE_T // 32,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  sums = sums.after(sums[wave.valid(lane.eq(31))].store(incl).barrier())
+  before = functools.reduce(UOp.__add__, [(v < wave).where(sums[v].load(), zero) for v in range(ROUTE_T // 32)], zero) + incl - total
+  firsts = [before + functools.reduce(UOp.__add__, pads[:m], zero) for m in range(per)]
+  first = UOp.alloc((per*ROUTE_T,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  first = first.after(UOp.group(*(first[t*per + m].store(f) for m, f in enumerate(firsts))).barrier())
+  stores = []
+  for i in ((wg*Q + q)*ROUTE_T + t for q in range(Q)):
+    e = sel.reshape(-1)[i.minimum(N-1)].load()
+    p = first[e.maximum(0).cast(dtypes.weakint)].load() + rank.reshape(-1)[i.minimum(N-1)].load()
+    stores += [pos.reshape(-1)[i.valid(i < N)].store((e >= 0).where(p, -1)),
+               entries[p.cast(dtypes.weakint).valid((i < N) & (e >= 0))].store(i.cast(dtypes.int32))]
+  for m, f in enumerate(firsts):
+    nt = UOp.range(((t*per + m < experts) & wg.eq(0)).where(pads[m] // tile, 0), 2 + m, AxisType.LOOP)
+    stores.append(tiles[(f // tile + nt).cast(dtypes.weakint)].store((t*per + m).cast(dtypes.int32)).end(nt))
+  return UOp.group(*stores).end(wg, wave, lane).sink(arg=KernelInfo(name="route_place", opts_to_apply=()))
+
+def _moe_route_tensors(logits:Tensor, bias:Tensor, k:int, tile:int, live:UOp|None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+  T, E = cast(tuple[int, int], logits.shape)
+  N, R = T*k, round_up(T*k + (tile-1)*E, tile)
+  sig = logits.float().sigmoid()
+  keys = sig + bias.float()
+  sel = keys.topk(k)[1]
+  weights = sig.gather(-1, sel)
+  total = weights.sum(-1, keepdim=True)
+  w = weights / total
+  valid = (total > 0) & ~keys.isnan().any(-1, keepdim=True)
+  ok = ((Tensor.arange(T).reshape(T, 1) < (T if live is None else Tensor(live))) & valid).expand(T, k).reshape(N)
+  onehot = ok.unsqueeze(-1) & (sel.reshape(N, 1) == Tensor.arange(E).reshape(1, E))
+  counts = onehot.sum(0, dtype=dtypes.int32)
+  padded = (counts + tile - 1) // tile * tile
+  first = padded.cumsum() - padded
+  pos = ok.where((onehot.where(first.reshape(1, E) + onehot.cast(dtypes.int32).cumsum(0) - 1, 0)).sum(-1), -1).cast(dtypes.int32)
+  entries = Tensor.full((R + 1,), -1, dtype=dtypes.int32, device=logits.device).contiguous()
+  entries = entries.scatter(0, ok.where(pos, R), Tensor.arange(N, dtype=dtypes.int32).to(logits.device))[:R]
+  start = Tensor.arange(R // tile).reshape(-1, 1) * tile
+  tiles = ((first.reshape(1, E) <= start) & (start < (first + padded).reshape(1, E))).where(Tensor.arange(E).reshape(1, E) + 1, 0).sum(-1) - 1
+  return ok.reshape(T, k).where(w, 0.0), pos, entries, tiles.cast(dtypes.int32), counts
+
+def moe_counts(logits:Tensor, bias:Tensor, k:int, live:UOp) -> Tensor:
+  T, E = cast(tuple[int, int], logits.shape)
+  if amd_custom_kernels_supported(logits.device) and E % 32 == 0:
+    sel, _ = _moe_topk(logits, bias, k, live)
+  else:
+    sig = logits.float().sigmoid()
+    keys = sig + bias.float()
+    sel = keys.topk(k)[1]
+    valid = (Tensor.arange(T) < Tensor(live)) & (sig.gather(-1, sel).sum(-1) > 0) & ~keys.isnan().any(-1)
+    sel = valid.unsqueeze(-1).where(sel, -1)
+  return (sel.reshape(-1, 1) == Tensor.arange(E)).sum(0, dtype=dtypes.int32)
+
+def _moe_topk(logits:Tensor, bias:Tensor, k:int, live:UOp|None) -> tuple[Tensor, Tensor]:
+  T = logits.shape[0]
+  sel, w = Tensor.empty(T, k, dtype=dtypes.int32, device=logits.device), Tensor.empty(T, k, dtype=dtypes.float32, device=logits.device)
+  sel, w = Tensor.custom_kernel(sel, w, _carry(logits.float().contiguous(), *([] if live is None else [live])), bias.float().contiguous(),
+                                fxn=functools.partial(_route_topk_kernel, k=k, live=T if live is None else _unbind(live)))[:2]
+  return sel, w
+
+def moe_route(logits:Tensor, bias:Tensor, k:int, tile:int=64, live:UOp|None=None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+  T, E = cast(tuple[int, int], logits.shape)
+  N, R = T*k, round_up(T*k + (tile-1)*E, tile)
+  if not amd_custom_kernels_supported(logits.device) or E % 32: return _moe_route_tensors(logits, bias, k, tile, live)
+  sel, w = _moe_topk(logits, bias, k, live)
+  counts, entries, tiles = Tensor.custom_kernel(*(Tensor.empty(n, dtype=dtypes.int32, device=logits.device) for n in (E, R, R // tile)),
+                                                fxn=_route_init_kernel)
+  rank = Tensor.empty(N, dtype=dtypes.int32, device=logits.device)
+  rank, counts = Tensor.custom_kernel(rank, counts, sel, fxn=functools.partial(_route_count_kernel, experts=E))[:2]
+  pos = Tensor.empty(N, dtype=dtypes.int32, device=logits.device)
+  pos, entries, tiles = Tensor.custom_kernel(pos, entries, tiles, rank, counts, sel,
+                                             fxn=functools.partial(_route_place_kernel, experts=E, tile=tile))[:3]
+  return w, pos, entries, tiles, counts

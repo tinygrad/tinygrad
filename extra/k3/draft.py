@@ -6,9 +6,11 @@ from typing import Callable, cast
 from tinygrad import Tensor, UOp, dtypes, nn
 from tinygrad.uop.ops import smax
 from tinygrad.helpers import prod, round_up
-from tinygrad.llm.model import Transformer, FFNBlock, precompute_freqs_cis, apply_rope, YaRNConfig
-from tinygrad.llm.kernels.amd import Linear, amd_custom_kernels_supported, mla_topk_attention, mla_topk_supported, allgather_last
-from tinygrad.llm.kernels.amd_gguf import q8_0_linear
+from tinygrad.llm.model import (
+  Transformer, FFNBlock, precompute_freqs_cis, apply_rope, YaRNConfig,
+  Linear, amd_custom_kernels_supported, mla_topk_attention, mla_topk_supported, allgather_last,
+)
+from extra.k3.kernels import q8_0_linear
 
 def weight(t:Tensor, devs:tuple[str, ...], axis:int|None=None, q8:bool=True) -> Tensor|Linear:
   """a checkpoint's weight (read once) split over devs on axis (None: a copy on each): a matrix in q8_0 where there's a kernel, else f16"""
@@ -224,7 +226,7 @@ class MTP:
 
   def __call__(self, tokens:Tensor, hidden:Tensor|None, pos:int|UOp, hid:Tensor|None=None, cache:None=None) -> tuple[Tensor, Tensor, None]:
     b = self.blk[0]
-    x, _ = b(b.project(self.embed(tokens), self.output_norm(cast(Tensor, hidden)[:, :, 0]) if hid is None else hid), (pos,))
+    x, _, _ = b(b.project(self.embed(tokens), self.output_norm(cast(Tensor, hidden)[:, :, 0]) if hid is None else hid), (pos,))
     h = b.shared_head_norm(x)
     return self.head(h).float(), h, None
 

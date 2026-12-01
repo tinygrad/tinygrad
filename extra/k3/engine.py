@@ -13,12 +13,13 @@ from tinygrad.helpers import DEBUG, getenv, prod, round_up, unwrap
 from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.engine.jit import _TinyJit
 from tinygrad.uop.ops import Ops, AxisType
-from tinygrad.llm.model import Transformer, FFNBlock, GatedDeltaNetBlock, MLATransformerBlock, AttentionResidual, gated_activation
-from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT
-from tinygrad.llm.kernels.amd import Linear, amd_custom_kernels_supported, partial_sum, allgather_last, all_to_all, PARTIALS, \
-  ordered_expert_sum, ordered_expert_sum_supported, scatter, ring_sum
-from tinygrad.llm.kernels.amd_gguf import find_packed, copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, QUANT_NAMES, \
-  HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype
+from tinygrad.llm.model import (
+  Transformer, FFNBlock, GatedDeltaNetBlock, MLATransformerBlock, AttentionResidual, gated_activation,
+  Linear, amd_custom_kernels_supported, partial_sum, allgather_last, all_to_all, PARTIALS,
+  ordered_expert_sum, ordered_expert_sum_supported, scatter, ring_sum,
+)
+from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed
+from extra.k3.kernels import copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, QUANT_NAMES, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype
 from extra.k3.host import IoT, host_c, wait, reads, free_bytes, host_tensor, VICTIMS
 from extra.k3.draft import Eagle3, DSpark, MTP, load
 from extra.k3 import persist
@@ -283,7 +284,7 @@ class Engine:
     if streams: x = x.unsqueeze(2)  # (the attention residuals' streams: (1, T, 1, dim))
     mask = None
     for i, b in enumerate(m.blk):
-      x, mask = b(x, (pos,), mask)
+      x, mask, _ = b(x, (pos,), mask)
       for t in taps:
         if t[0] == i: hidden[t] = (self.mixer(i).mix(x) if t[1] else x[:, :, -1]) if streams else x
     x = m.output_res_score.mix(x) if streams else x
@@ -327,7 +328,7 @@ class Engine:
     if self.draft.blk: outs.append(Tensor(self.dx.uop)[row:row + 1].assign(hid.reshape(1, -1).float()).uop)
     return Tensor(self.cres.uop.after(*outs))[:1].assign(Tensor.ones(1, dtype=dtypes.int32, device=self.devs[0])).realize()
 
-  def feed_forward(self, li:int, b:FFNBlock, x:Tensor) -> Tensor:
+  def feed_forward(self, li:int, b:FFNBlock, x:Tensor, *_) -> Tensor:
     """moe block b's (layer li's) feed forward on the tokens x (1, T, dim): the gpus' scores to the host, then the experts' inputs and the shared
     experts on the gpus while it routes"""
     T, s = x.shape[1], w(x) if isinstance(w:=self.scorers[li], Linear) else x[0] @ w.T
@@ -453,8 +454,10 @@ class Engine:
       raise MemoryError(f"the window's graphs' scratch {need / 1e6:.1f} MB past the pool's {room.max_numel() / 1e6:.1f} MB for it")
     jits = [j for _, j, _ in self.kinds.values()] + [j for r, e in self.routes.values() for j in (r, *e.values())] + \
            [self.start_jit, self.tap_jit, self.mix_jit, self.fill_jit, self.forecast_jit]
-    used = max((sum(u.marg[0]) for j in jits if j is not None and j.captured is not None for u in j.captured._linear.toposort()
-                if u.op is Ops.SHRINK and u.src[0] is room), default=0)  # (a planned buffer: the arena's (start, bytes))
+    used = max((sum(u.marg[0]) for j in jits if j is not None and j.captured is not None
+                for off in [len(j.captured.expected_names)] for u in j.captured._linear.toposort()
+                if u.op is Ops.SHRINK and (j.captured._externs[u.src[0].arg.slot - off] if u.src[0].op is Ops.EXTERN else u.src[0]) is room),
+               default=0)
     self.arena = (first, first + self.slots_of(used))
 
   def capture_short_window(self):

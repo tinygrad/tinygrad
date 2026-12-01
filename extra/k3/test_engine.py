@@ -13,8 +13,9 @@ from tinygrad import Tensor, Device, UOp, nn, dtypes
 from tinygrad.uop.ops import Ops
 from tinygrad.engine.realize import get_call_arg_uops, get_call_outs_ins
 from tinygrad.helpers import round_up
-from tinygrad.llm.kernels.amd import amd_custom_kernels_supported
-from tinygrad.llm.model import Transformer, TransformerConfig, SSMConfig, ExpertGating, MLATransformerBlock, Indexer, IndexerConfig
+from tinygrad.llm.model import (
+  amd_custom_kernels_supported, Transformer, TransformerConfig, SSMConfig, ExpertGating, MLATransformerBlock, Indexer, IndexerConfig,
+)
 from extra.k3.engine import Engine, Copies, COPY
 from extra.k3.host import IoT, host_c
 from extra.k3.draft import Eagle3, DSpark, MTP
@@ -85,18 +86,19 @@ class TestEngine(unittest.TestCase):
 
   def test_window_tag(self):  # the tag the host waits on written by a kernel that reads the counts it gives the host (and the forecast's): a
     # gpu orders a graph's kernels by the buffers they touch, not by the graph's order
-    def base(u:UOp) -> UOp: return u if u.op in (Ops.PARAM, Ops.BUFFER) else base(u.src[0])
+    def base(u:UOp) -> UOp: return u if u.op in (Ops.PARAM, Ops.BUFFER, Ops.EXTERN) else base(u.src[0])
     eng = self.engine(2 * E)
     for forecast in (False, True):
       jit, tag = (eng.forecast_jit, 2) if forecast else (eng.routes[min(eng.routes)][0], 1)  # (its args: the biases, the tag, the counts)
-      writers = 0
+      writers, off = 0, len(jit.captured.expected_names)
       for c in [c for c in jit.captured._linear.src if c.op is Ops.CALL]:
         args, (outs, ins) = get_call_arg_uops(c), get_call_outs_ins(c)
         if not any(base(args[i]).op is Ops.PARAM and base(args[i]).arg.slot == tag for i in outs): continue
-        writers, read = writers + 1, [base(args[i]) for i in ins]
+        writers = writers + 1
+        read = [jit.captured._externs[u.arg.slot - off] if u.op is Ops.EXTERN else u for u in (base(args[i]) for i in ins)]
         self.assertIn(tag + 1, [u.arg.slot for u in read if u.op is Ops.PARAM])
         if forecast: self.assertIn(eng.forecast_counts[0].uop.base, read)
-      self.assertEqual(writers, 1)
+      self.assertEqual(writers, len(eng.devs))
 
   def setUp(self):
     Engine.bank = dtypes.float  # (a window's streams in float: as steps' to their rounding; the half bank: test_window_pieces)

@@ -2,7 +2,7 @@ import json, tempfile, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Device, Tensor, TinyJit, UOp, dtypes, nn
-from tinygrad.llm.kernels.amd import amd_custom_kernels_supported
+from tinygrad.llm.model import amd_custom_kernels_supported
 from extra.k3.draft import Eagle3, DSpark, rows16
 from extra.k3.test_engine import eagle, DIM, VOCAB
 
