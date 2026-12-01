@@ -773,7 +773,7 @@ def _run_fragment_kernel(testcase, kernel, out_shape, inputs=()):
     raise
 
 class TestUnshardAlu(unittest.TestCase):
-  """Tests for ALU on (fragment) UNSHARD values in codegen/multi.py's alu_multi.
+  """Tests for ALU on (fragment) UNSHARD values in codegen/multi.py's elementwise_multi.
 
   An ALU with UNSHARD srcs lowers to per-shard ops when every src is one of:
     same sharding:  peel the UNSHARD, keep the layout
