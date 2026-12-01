@@ -18,7 +18,7 @@ from tinygrad.device import DEV, HCQ_RUNTIME_DEV, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
-from tinygrad.helpers import ALL2ALL, PARALLEL, ceildiv, colored, prod, unwrap
+from tinygrad.helpers import ALL2ALL, NO_MEMORY_PLANNER, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
@@ -366,7 +366,8 @@ def _worker_hcq_compile(task:tuple[int, UOp, str, str, dict[str, Any]]) -> tuple
     return idx, hcq_compile(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
-  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), *[x.value for x in to_program_config])
+  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+          *[x.value for x in to_program_config])
 
 def _sub_programs(linear:UOp, ren:Renderer) -> UOp:
   subs = {c: c.replace(src=(to_program_cache[to_program_key(c.body, ren)], *c.src[1:])) for c in linear.toposort()
