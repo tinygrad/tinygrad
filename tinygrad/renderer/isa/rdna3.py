@@ -6,6 +6,7 @@ from tinygrad.helpers import Target
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
+from tinygrad.codegen.decomp.op import fast_idiv
 import tinygrad.renderer.amd.dsl as dsl
 import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
 from tinygrad.renderer.isa import IselContext, ISARenderer, vreg, regs, vdef, rdef, register_choices
@@ -164,6 +165,8 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.LOG2, dtypes.double, src=(UPat.var("d"),)), xlog2),
   (UPat(Ops.SUB, dtypes.double, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: a + b * const(-1, dtypes.double)),
   (UPat(Ops.NEG, src=(UPat.var("x"),)), lambda x: const(0, x.dtype).alu(Ops.SUB, x)),
+  (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD), dtypes.ints, (UPat.var("x"), UPat.cvar("d")), name="u"),
+    lambda ctx,u,x,d: None if (q:=fast_idiv(ctx, x, d.val)) is None else q if u.op is Ops.TRUNCDIV else x - d*q),
   # expand unsupported instruction forms
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
@@ -262,11 +265,11 @@ def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
   end = x.replace(src=(x.src[0], c.src[1], inc))
   return end, [inc, end]
 
-uint_by_size = {1:dtypes.uint8, 2:dtypes.uint16, 4:dtypes.uint32, 8:dtypes.uint64}
 def imm(x:UOp):
   val = const_val(x)
   if x.dtype not in dtypes.floats: return val
   if x.dtype is not dtypes.half and float(val) in dsl.SrcField._FLOAT_ENC: return float(val)
+  uint_by_size = {1:dtypes.uint8, 2:dtypes.uint16, 4:dtypes.uint32, 8:dtypes.uint64}
   return bitcast(val, x.dtype, uint_by_size[x.dtype.itemsize])
 
 commutative = {i for op in (Ops.ADD, Ops.MUL, Ops.MAX) for i in OP_INS[op].values()} | {
@@ -353,7 +356,7 @@ class RDNA3Renderer(ISARenderer):
   post_regalloc_matcher = post_regalloc_matcher
   pre_regalloc_matcher = pre_regalloc_matcher
   code_for_op = {x: lambda: None for x in ( Ops.SQRT, Ops.LOG2, Ops.EXP2, Ops.SUB, Ops.NEG, Ops.RECIP, Ops.TRUNC, Ops.CMPLT,
-                                              Ops.CMPEQ, Ops.CMPNE, Ops.XOR, Ops.SHR, Ops.SHL, Ops.MAX)}
+                                              Ops.CMPEQ, Ops.CMPNE, Ops.XOR, Ops.SHR, Ops.SHL, Ops.MAX, Ops.AND, Ops.OR)}
 
   def __init__(self, target: Target):
     if target.arch.split(",")[0] != "gfx1100": raise RuntimeError(f"RDNA3Renderer only supports gfx1100, got {target.arch}")
