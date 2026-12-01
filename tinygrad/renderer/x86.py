@@ -214,8 +214,7 @@ def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR, name="buffer")
 
 # a value moved into a register constrained to cons
-def pin(ctx:itertools.count, x:UOp, cons:tuple[UOp, ...]) -> UOp:
-  return UOp.ins(X86Ops.MOV, (x,), x.dtype, *vreg(next(ctx), x.dtype, cons))
+def pin(ctx:itertools.count, x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, *vreg(next(ctx), x.dtype, cons))
 def base(x:UOp, i:int) -> UOp: return s.src[0] if (s:=x.src[i]).op is Ops.INDEX else s
 def lane(x:UOp, i:int) -> int: return s.src[1].src[0].val if (s:=x.src[i]).op is Ops.INDEX else 0
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
