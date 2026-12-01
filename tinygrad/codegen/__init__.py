@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored, NO_MEMORY_PLANNER
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored
 from tinygrad.helpers import strides_for_shape
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
@@ -620,7 +620,7 @@ pm_resolve_linear_call = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.LINEAR),), name="linear_call", allow_any_len=True), resolve_linear_call),
 ])+pm_flatten_linear
 
-# Body hashes cache schedules; (exported function, NO_MEMORY_PLANNER) keys cache final LINEARs; (what compiles, config) keys cache compiled LINEARs.
+# Body hashes cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:
   function = call.body
@@ -722,8 +722,6 @@ def canonical_alloc_slots(linear:UOp) -> UOp:
 @rewrite_group(lambda fn,ret,**_: f"Schedule {len(fn.src)} -> {len(ret.src)}")
 def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
-  key = (fn, NO_MEMORY_PLANNER.value)
-  if SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   # a contiguous view of storage is a different buffer: it's an input of the scheduled function, the call arg is the view
   views: dict[UOp, int] = {}
   fn = graph_rewrite(fn, pm_contiguous_views, ctx=views, name="contiguous views")
@@ -739,6 +737,4 @@ def create_linear(fn:UOp) -> UOp:
   # plan the storage the function allocates
   linear = memory_plan_rewrite(linear)
 
-  ret = canonical_alloc_slots(linear)
-  if SCACHE: schedule_cache[key] = ret
-  return ret
+  return canonical_alloc_slots(linear)
