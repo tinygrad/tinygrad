@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, AddrSpace, Invalid
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, KernelInfo, graph_rewrite, sint, AxisType, BottomUpGate, rewrite_group
 from tinygrad.uop.ops import StageOpts
 from tinygrad.uop.symbolic import symbolic
-from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_single_element
+from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_single_element, all_same
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
@@ -230,6 +230,10 @@ def remove_noop_afters(x:UOp) -> UOp|None:
   if len(src) != len(x.src): return src[0] if len(src) == 1 else x.replace(src=src)
   return None
 
+def reshape_through_mselect(m:UOp) -> UOp|None:
+  srcs = tuple(x.src[0].base if x.op is Ops.RESHAPE else x for x in m.src)
+  return m.replace(src=srcs).reshape(m.shape) if srcs != m.src and all_same([x.shape for x in srcs]) else None
+
 pm_add_buffers = pm_mops+pm_flatten_stage+PatternMatcher([
   (UPat(Ops.STAGE, src=(UPat(), UPat(name="idx")), name="x"), stage_to_store),
 
@@ -239,8 +243,7 @@ pm_add_buffers = pm_mops+pm_flatten_stage+PatternMatcher([
    lambda u,buf: u.replace(src=(buf,)+u.src[1:]).cast(u.dtype)),
 
   # move RESHAPEs through MSELECT/MSTACK
-  (UPat((Ops.MSELECT, Ops.MSTACK), src=UPat(Ops.RESHAPE), name="m"),
-   lambda m: m.replace(src=tuple([x.src[0].base for x in m.src])).reshape(m.shape)),
+  (UPat((Ops.MSELECT, Ops.MSTACK), name="m"), reshape_through_mselect),
 
   # remove invalid writes
   (UPat(Ops.STORE, src=(UPat(), UPat(Ops.CONST, arg=Invalid))), lambda: UOp(Ops.NOOP)),
