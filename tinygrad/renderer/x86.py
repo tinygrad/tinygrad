@@ -306,9 +306,8 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]|None:
   # no register definition
   if x.dtype is dtypes.void or x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return None
   if (constraints:=regs(x))[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
-  else:
-    if vdef(x) is not None: return None
-    defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
+  elif vdef(x) is not None: return None
+  else: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
