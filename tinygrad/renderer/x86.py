@@ -262,7 +262,7 @@ def idiv(ctx:IselContext, x:UOp) -> UOp:
   ext = [] if x.dtype in dtypes.int8s else [pin(ctx, val, (RDX,))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
   dividend = pin(ctx, x.src[0].cast(dividend_dtype), (RAX,))
-  defs = (RAX, RDX) if ext else (RAX,)
+  defs = ctx.vreg(x.dtype, (RAX,)) + (ctx.vreg(x.dtype, (RDX,)) if ext else ())
   divisor = pin(ctx, x.src[1], tuple(r for r in WGPR if r not in (RAX, RDX)))
   idiv = UOp.ins(op, (dividend, divisor) + tuple(ext), x.dtype, *defs)
   # this move "cleanses" the register constraints (rax/rdx) of idiv
@@ -306,12 +306,8 @@ def _xmm_sz(x: UOp) -> X86Ops:
 
 def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   # no register definition
-  if x.dtype is dtypes.void: return None
-  if (dst:=vdef(x)) is not None:
-    # already allocated vregs
-    if physical_reg(dst) is None: return None
-    defs = tuple(p for choices in register_choices(x).values() for p in ctx.vreg(x.dtype, choices))
-  else: defs = ctx.vreg(x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)
+  if x.dtype is dtypes.void or vdef(x) is not None: return None
+  defs = ctx.vreg(x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
 def copy_op(dt:DType) -> X86Ops:
