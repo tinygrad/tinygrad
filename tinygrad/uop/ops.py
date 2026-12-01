@@ -916,7 +916,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     """Check if this UOp has a storage identity in the graph, whether or not its buffer is bound."""
     if self.op in {Ops.RESHAPE, Ops.UNSHARD, Ops.MSELECT}: return self.src[0].has_buffer_identity(after_ok)
     if after_ok and self.op == Ops.AFTER: return self.src[0].has_buffer_identity(after_ok)
-    return self.op in GroupOp.Defines
+    return self.op in GroupOp.Defines and self.addrspace is not AddrSpace.ALU
 
   @functools.cached_property
   def _buffer_view(self) -> tuple[UOp, int]:

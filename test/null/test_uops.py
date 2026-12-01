@@ -496,6 +496,13 @@ class TestUOpMethod(unittest.TestCase):
     _, externs = (uop_var+st_var).linear_with_externs()
     self.assertEqual([x.expr for x in externs if x.is_bound_var], [a.expr])
 
+  def test_variable_no_buffer_identity(self):
+    v = UOp.variable("v", 0, 8)
+    self.assertFalse(v.has_buffer_identity())
+    self.assertFalse(v.bind(4).has_buffer_identity())
+    p = UOp.param(slot=1, dtype=dtypes.int, shape=(1,))
+    self.assertNotEqual(v.has_buffer_identity(), p.has_buffer_identity()) # an ordinary param binds storage, a variable doesn't
+
   def test_const_factor(self):
     gidx0 = UOp(Ops.SPECIAL, src=(UOp.const(8),), arg='gidx0')
     self.assertEqual(UOp.const(17).const_factor(), 17)
