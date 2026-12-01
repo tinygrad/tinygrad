@@ -10,8 +10,8 @@ from test.helpers import needs_devices
 
 class TestNN(unittest.TestCase):
   def test_rmsnorm_mixed_precision_dtype(self):
-    x = Tensor([1., 2.], dtype=dtypes.float16)
-    self.assertEqual(RMSNorm(2)(x).dtype, x.dtype)
+    x = Tensor.empty(1, dtype=dtypes.float16)
+    self.assertEqual(RMSNorm(1)(x).dtype, x.dtype)
 
   def test_batchnorm_mixed_precision_running_stats(self):
     with Context(DEFAULT_FLOAT=dtypes.float16, TRAINING=1):
