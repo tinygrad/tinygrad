@@ -118,7 +118,9 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((fn, externs))
+  # schedule the captured export on its storage. the prune needs unplanned storage
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
+    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -154,14 +156,12 @@ class _TinyJit(Generic[ReturnType]):
       _check_no_non_tensor_return(ret)
       if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
-      # schedule the captured exports on their storage. the prune needs unplanned storage, jit_lower plans the memory of all of them together
-      with Context(NO_MEMORY_PLANNER=1): linears = [bind_export(create_linear(fn), externs) for fn,externs in self._exports]
       # combine all the linears into one, memory plan, and compile
-      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l in linears])))
+      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l,_ in self._exports])))
       # the values of the Variables at capture, inputs are replaced every call
       capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs if x.is_bound_var} for _,externs in self._exports])
       input_vars = {x.unbound() for _,externs in self._exports for x in externs if x.is_variable and x.expr in var_vals}
-      del linears, self._exports
+      del self._exports
 
       if self.prune:
         big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
