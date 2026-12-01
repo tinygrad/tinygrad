@@ -360,7 +360,7 @@ class Engine:
     if hasattr(b, "ffn_exp_norm"):
       c = 2 * len(self.ms)
       e1, e2 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32), second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-      y = partial_sum(y1.cat(y2, dim=1).contiguous())
+      y = partial_sum(y1.cat(y2, dim=1).contiguous(), exact=True)
       y = y.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
       return ((y.reshape(-1, T, y.shape[-1]) * w1.cat(w2, dim=0).reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
     if self.m["layers"][li] < len(self.model.blk) and ordered_expert_sum_supported(y1.device):

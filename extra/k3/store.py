@@ -6,7 +6,8 @@
 import functools, itertools, json, struct
 from typing import cast
 import numpy as np
-from tinygrad import Tensor, Device, dtypes
+from tinygrad import Tensor, Device, dtypes, UOp
+from tinygrad.device import Buffer, BufferSpec
 from tinygrad.helpers import ceildiv, round_up, wait_cond
 from tinygrad.runtime.autogen import nvme
 from tinygrad.runtime.ops_nvme import NVME_IDS, NVMEDevice, SQE, CQE, ENTRIES
@@ -47,8 +48,10 @@ def _nvme_io(drive:str):
 def read_disk_tensor(drives:list[str], off:int, size:int, dev:str) -> Tensor:
   lead = off % 4096
   off, rsize = off - lead, round_up(lead + size, 4096)
-  out = Tensor.empty(rsize, dtype=dtypes.uint8, device=dev).realize()
-  mapping = out.uop.buffer.meta.mapping
+  Device[dev].synchronize()
+  buf = Buffer(dev, rsize, options=BufferSpec(uncached=True, nolru=True)).allocate()
+  out = Tensor(UOp.from_buffer(buf, dtypes.uint8, dev))
+  mapping = buf.meta.mapping
   paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(Device[dev].iface, mapping.paddrs)[0]
   pages = [p + o for p, sz in paddrs for o in range(0, sz, 0x1000)]
   ios = [_nvme_io(d) for d in drives]
