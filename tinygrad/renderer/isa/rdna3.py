@@ -48,13 +48,14 @@ PHYSICAL = {r.arg.name:r for r in SGPR+VGPR}
 def physical_reg(x:UOp) -> UOp|None: return PHYSICAL.get(x.arg.name)
 def regbuf_reg(x:UOp, i:int=0) -> tuple[UOp, ...]:
   if physical_reg(x) is not None: return (x,)
-  return vreg(x.arg.slot, x.dtype, VGPR[1:] if x.dtype.itemsize <= 4 else wide_choices(2, VGPR[1:]), name=f"buffer{i}")
+  return vreg(x.arg.slot, x.dtype, vgprs(x.dtype), name=f"buffer{i}")
 def regbuf(idx:UOp) -> tuple[UOp, tuple[UOp, ...]]:
   buf = idx.src[0] if idx.op is Ops.INDEX else idx
   return buf, regbuf_reg(buf.without_after, const_val(idx.src[1]) if idx.op is Ops.INDEX else 0)
 def basereg(x:UOp): return rdef(x).arg.slot-256
 def wide_choices(width:int, choices:tuple[UOp,...], align:int=1) -> tuple[UOp, ...]:
   return tuple(UOp(Ops.STACK, src=choices[i:i+width]) for i in range(0, len(choices)-width+1) if choices[i].arg.slot%align == 0)
+def vgprs(dt:DType) -> tuple[UOp, ...]: return VGPR[1:] if dt.itemsize <= 4 else wide_choices(2, VGPR[1:])
 def smux(dt:DType, sdt:DType, udt:DType) -> DType: return udt if dtypes.is_unsigned(dt) else sdt
 def const(v, dtype=dtypes.uint32): return UOp.cconst(v, dtype)
 def is_const(x:UOp) -> bool: return x.op is Ops.CONST or x.op in (Ops.CAST, Ops.BITCAST) and is_const(x.src[0])
@@ -66,7 +67,7 @@ def copy_op(dt:DType):
   if dt.itemsize == 4: return getattr(RDNA3Ops, "v_mov_b32_e32")
   raise NotImplementedError(dt)
 def vcopy(x:UOp, dt:DType|None=None, *defs:UOp) -> UOp:
-  if (dt:=dt or x.dtype).itemsize == 8: return UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
+  if (dt:=dt or x.dtype).itemsize == 8: return const64(x, *defs) if is_const(x) else UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
   return UOp.ins(RDNA3Ops.v_mov_b32_e32, (x,), dt, *defs)
 def recast(u:UOp, dt:DType) -> UOp: return UOp(u.op, src=tuple(s.cast(dt) for s in u.src)).cast(u.dtype)
 
@@ -134,9 +135,9 @@ def mul64(x:UOp, a:UOp, b:UOp) -> UOp:
   p2 = _mad(gep(a,0), gep(b,1)) << 32
   return _mad(gep(a,0), gep(b,0), p1 + p2).bitcast(x.dtype)
 
-def const64(x:UOp) -> UOp:
+def const64(x:UOp, *defs:UOp) -> UOp:
   bits = bitcast(const_val(x), x.dtype, dtypes.uint64)
-  return pack(const(bits & 0xffffffff), const(bits >> 32), dt=x.dtype)
+  return UOp.ins(PseudoOps.PACK_REGS, (const(bits & 0xffffffff), const(bits >> 32)), x.dtype, *defs)
 
 def f64_to_i64(y:UOp, dt:DType) -> UOp:
   hi_dt = smux(dt, dtypes.int32, dtypes.uint32)
@@ -272,36 +273,17 @@ commutative = {i for op in (Ops.ADD, Ops.MUL, Ops.MAX) for i in OP_INS[op].value
   RDNA3Ops.v_and_b32_e32, RDNA3Ops.v_or_b32_e32, RDNA3Ops.v_xor_b32_e32}
 
 vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.GLOBAL:(0, 2)}
-# TODO: simplify this and realize_operands, can be split into multiple inline patterns
-def constants_to_move(src:list[UOp], reg_only:tuple[int, ...]):
-  literal = None
-  for i,s in enumerate(src):
-    if not is_const(s): continue
-    if i in reg_only: yield i,s
-    elif dsl._needs_literal(val:=imm(s)):
-      bits = (val if isinstance(val, int) else bitcast(val, s.dtype, uint_by_size[s.dtype.itemsize])) & 0xffffffff
-      if s.dtype.itemsize > 4 or literal not in (None, bits): yield i,s
-      else: literal = bits
+def literal(s:UOp) -> int|None: return v & 0xffffffff if is_const(s) and dsl._needs_literal(v:=imm(s)) else None
 
+# consts in vgpr only operands, 64 bit literals and all but one distinct 32 bit literal get moved to a vgpr
 def realize_operands(x:UOp):
-  op, src = x.body.arg.code, list(x.src_without_body)
-  if isinstance(op, PseudoOps): return None
-  if (reg_only:=vgpr_operands.get(op.func)) is None: return None
-  src = [s.cast(x.dtype) if s.dtype in dtypes.weaks else s for s in src]
-  if op.func is RDNA3Ops.VOP2 and op in commutative and is_const(src[1]) and not is_const(src[0]): src.reverse()
-  moves = []
-  for i,s in constants_to_move(src, reg_only):
-    if s.dtype.itemsize == 8:
-      _regs = vreg(i, s.dtype, wide_choices(2, VGPR[1:]), name=x.key.hex())
-      bits = bitcast(const_val(s), s.dtype, dtypes.uint64)
-      pack = UOp.ins(PseudoOps.PACK_REGS, (const(bits & 0xFFFFFFFF), const((bits >> 32) & 0xFFFFFFFF)), s.dtype, *_regs)
-      src[i] = pack.bitcast(s.dtype)
-      moves.append(pack)
-    else:
-      value = s if s.dtype.itemsize == 4 else const(bitcast(const_val(s), s.dtype, uint_by_size[s.dtype.itemsize]))
-      src[i] = UOp.ins(RDNA3Ops.v_mov_b32_e32, (value,), s.dtype, *vreg(i, s.dtype, VGPR[1:], name=x.key.hex()))
-      moves.append(src[i])
-  return (ret:=x.replace(src=(x.body, *src))), [*moves, ret]
+  if isinstance(op:=x.body.arg.code, PseudoOps) or (reg_only:=vgpr_operands.get(op.func)) is None: return None
+  src = [s.cast(x.dtype) if s.dtype in dtypes.weaks else s for s in x.src_without_body]
+  if op in commutative and is_const(src[1]) and not is_const(src[0]): src.reverse()
+  lit = next((l for i,s in enumerate(src) if i not in reg_only and s.dtype.itemsize <= 4 and (l:=literal(s)) is not None), None)
+  moves = {i:vcopy(s, s.dtype, *vreg(i, s.dtype, vgprs(s.dtype), name=x.key.hex())) for i,s in enumerate(src)
+           if is_const(s) and (i in reg_only or (l:=literal(s)) is not None and (s.dtype.itemsize > 4 or l != lit))}
+  return (ret:=x.replace(src=(x.body, *[moves.get(i, s) for i,s in enumerate(src)]))), [*moves.values(), ret]
 
 pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.INDEX, src=(UPat(Ops.CALL, name="vec"), UPat.var("i")), name="x"), lambda x,vec,i:
