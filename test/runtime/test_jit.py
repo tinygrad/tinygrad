@@ -143,6 +143,26 @@ class TestJit(unittest.TestCase):
     add.reset()
     _simple_test(add, N=20)
 
+  def test_jit_capture_first(self):
+    add = TinyJit(lambda a, b: (a+b).realize(), capture_first=True)
+    a, b = Tensor.randn(10, 10).realize(), Tensor.randn(10, 10).realize()
+    np.testing.assert_allclose(add(a, b).numpy(), a.numpy()+b.numpy(), atol=1e-4, rtol=1e-5)
+    self.assertIsNotNone(add.captured)
+    add.reset()
+    _simple_test(add, N=20)
+
+  def test_arenas_of_jits_never_run_at_once(self):
+    def f(x): return ((x + 1).contiguous() * 2).contiguous().sum(0).realize()
+    def g(y): return ((y * 3).contiguous() - 1).contiguous().sum().realize()
+    arenas:dict = {}
+    fs, gs, fu, gu = TinyJit(f, arenas=arenas), TinyJit(g, arenas=arenas), TinyJit(f), TinyJit(g)
+    for i in range(5):
+      x = Tensor([[i, i + 1], [i + 2, i + 3]]).float().realize()
+      shared, unshared = gs(fs(x)), gu(fu(x))
+      self.assertEqual(shared.item(), unshared.item())
+      self.assertEqual(shared.item(), ((2*i + 4) * 2 + (2*i + 6) * 2) * 3 - 2)
+    self.assertEqual(len(arenas), 1)
+
   def test_simple_jit_norealize_list(self):
     @TinyJit
     def add(a, b): return [a+b]

@@ -16,7 +16,7 @@ def _can_plan(b:UOp) -> bool:
 
 LaneKey = tuple[str, int]
 
-def memory_plan_rewrite(linear:UOp) -> UOp:
+def memory_plan_rewrite(linear:UOp, arenas:dict[LaneKey, UOp]|None=None) -> UOp:
   if NO_MEMORY_PLANNER: return linear
 
   # compute lifetimes for all plannable internal buffers
@@ -51,10 +51,14 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
   arena_sizes = {key: round_up(peak, block_size) for key, (peak, _) in peaks.items()}
 
   # build replace_map: each buffer becomes a SHRINK/BITCAST into a shared per-device-lane arena
-  arenas = {key: UOp.alloc((sz,), dtypes.int8, device=key[0]) for key, sz in arena_sizes.items()}
-  replace_map = {buf_uop:arenas[_key(buf_uop)][offset:offset+buf_uop.nbytes()].bitcast(buf_uop.dtype) for buf_uop, offset in offsets.items()}
+  def _arena(key:LaneKey, sz:int) -> UOp:
+    if arenas is None: return UOp.alloc((sz,), dtypes.int8, device=key[0])
+    if key not in arenas or arenas[key].max_numel() < sz: arenas[key] = UOp.new_buffer(key[0], sz, dtypes.int8)
+    return arenas[key]
+  planned = {key: _arena(key, sz) for key, sz in arena_sizes.items()}
+  replace_map = {buf_uop:planned[_key(buf_uop)][offset:offset+buf_uop.nbytes()].bitcast(buf_uop.dtype) for buf_uop, offset in offsets.items()}
 
   if DEBUG >= 1 and (omem:=sum(nbytes.values()) / 1e6) != (nmem:=sum(arena_sizes.values()) / 1e6):
-    print(f"memory reduced from {omem:.2f} MB -> {nmem:.2f} MB, {len(first_appearance)} -> {len(arenas)} bufs")
+    print(f"memory reduced from {omem:.2f} MB -> {nmem:.2f} MB, {len(first_appearance)} -> {len(planned)} bufs")
 
   return linear.substitute(replace_map, name="memory plan", walk=True)
