@@ -1,12 +1,36 @@
 import json, pathlib
+from typing import Callable
 from tinygrad import Tensor, dtypes, nn, Device
 from tinygrad.helpers import prod
+from tinygrad.uop.ops import UOp
 
 def e4m3fn_to_fnuz(weight:Tensor, scale:Tensor) -> tuple[Tensor, Tensor]:
   bits = weight.bitcast(dtypes.uint8)
   return bits.eq(0x80).where(0, bits).contiguous().bitcast(dtypes.fp8e4m3fnuz), scale * 2
 
-def hf_load(path:pathlib.Path, devices:tuple[str, ...], names:dict[str, str|list[str]], shard_map:dict[str, int]) -> dict[str, Tensor]:
+def hf_load(path:pathlib.Path, devices:tuple[str, ...], names:dict[str, str|list[str]], shard_map:dict[str, int],
+            trunk_reader:Callable[[int, int], Tensor]|None=None) -> dict[str, Tensor]:
+  if trunk_reader is not None:
+    trunk = json.loads((path / "trunk.json").read_text())
+    trunk_off, tmeta = trunk["trunk_off"], trunk["tensors"]
+    trunk_sd:dict[str, Tensor] = {}
+    for name, source in names.items():
+      if isinstance(source, list) or source not in tmeta: continue
+      dt_str, shape, off_rel, nbytes = tmeta[source][:4]
+      dtype = nn.state.safe_dtypes[dt_str]
+      axis = shard_map.get(name)
+      assert axis is None or shape[axis] % len(devices) == 0, f"cannot split {source} on axis {axis}"
+      byte_shape = (*shape[:-1], shape[-1] * dtype.itemsize)
+      if axis == 0 and len(devices) > 1 and nbytes >= (64 << 20):
+        sn = nbytes // len(devices)
+        sh_shape = (byte_shape[0] // len(devices), *byte_shape[1:])
+        parts = [trunk_reader(trunk_off + off_rel + g * sn, sn).reshape(sh_shape).to(devices[g]).contiguous().realize()
+                 for g in range(len(devices))]
+        w = Tensor(UOp.mstack(*(p.uop for p in parts)).unshard(0)).bitcast(dtype)
+      else:
+        w = trunk_reader(trunk_off + off_rel, nbytes).reshape(byte_shape).shard(devices, axis).clone().realize().bitcast(dtype)
+      trunk_sd[name] = w
+    return trunk_sd
   index = path / "model.safetensors.index.json"
   if index.exists(): weight_map = json.loads(index.read_text())["weight_map"]
   else:

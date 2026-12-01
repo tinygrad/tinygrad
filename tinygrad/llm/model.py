@@ -472,18 +472,29 @@ class Linear(nn.Linear):
     return out if self.bias is None else out + (self.bias.reshape(self.groups, -1) if self.groups > 1 else self.bias)
 
   def _custom_dense(self, x:Tensor) -> Tensor|None:
-    if self.groups != 1 or not isinstance(x.numel(), int) or self.in_features % 32 != 0: return None
+    if self.groups != 1 or not isinstance(x.numel(), int): return None
     if (w := _unview_float(self.weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
     w, xi = w.contiguous(), _unview_float(x).contiguous()
     ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
-    if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
+    w_axis, x_axis = w.uop.axis, xi.uop.axis
+    ndev = len(w.device) if isinstance(w.device, tuple) else 1
+    local_in, local_out = int(xi.uop.max_shard_shape[-1]), int(w.uop.max_shard_shape[0])
+    splits = self.in_features // local_in
+    if (w_axis == 1) != (splits > 1) or (w_axis == 0 and x_axis is not None) or w_axis not in (None, 0, 1): return None
+    if local_in % 32 != 0 or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
     if self.bias is not None and (self.bias.uop.axis is not None or self.bias.dtype not in ok): return None
-    out_dt = least_upper_dtype(w.dtype, x.dtype)
-    vc = 4 if self.in_features % 128 == 0 else 1
-    out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, self.out_features),
-                      w.device, w, xi.float().contiguous().reshape(tokens, self.in_features),
-                      tokens=tokens, out_features=self.out_features, in_blks=self.in_features // (32 * vc), val_chunk=vc)
+    out_dt, out_axis = least_upper_dtype(w.dtype, x.dtype), None if w_axis is None else 1 - w_axis
+    vc = 4 if local_in % 128 == 0 else 1
+    x_in = xi.float().reshape(tokens, self.in_features).contiguous()
+    out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", _shard_shape((splits * tokens, self.out_features), out_axis, ndev),
+                      w.device, w, x_in, axis=out_axis, tokens=tokens, out_features=local_out, in_blks=local_in // (32 * vc), val_chunk=vc)
     if out is None: return None
+    if splits > 1:
+      out = out.reshape(splits, tokens, self.out_features)
+      if PARTIALS[0]:
+        out = out if self.bias is None else out + _unview_float(self.bias).float()
+        return out.cast(out_dt).reshape(splits, *x.shape[:-1], self.out_features)
+      out = partial_sum(out)
     return (out if self.bias is None else out + _unview_float(self.bias).float()).cast(out_dt).reshape(*x.shape[:-1], self.out_features)
 
   def __call__(self, x:Tensor) -> Tensor:
@@ -501,6 +512,9 @@ class Linear(nn.Linear):
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
+    if x.dtype == dtypes.float32 and self.weight.dtype == dtypes.bfloat16:
+      out = x.cast(dtypes.bfloat16).matmul(self.weight.T, dtype=dtypes.float32)
+      return out if self.bias is None else out + self.bias
     return super().__call__(x)
 
 class ExpertWeights:
@@ -814,6 +828,20 @@ class TransformerConfig:
   loop: LoopConfig|None = None
   streamed_experts: bool = False
   mtp: bool = False
+  non_gated_ffn: bool = False
+  post_norm: bool = False
+  residual_gate: bool = False
+  expert_output_norm: bool = False
+  shared_expert_output_norm: bool = False
+  rope_layers: tuple[bool, ...] = ()
+  global_attention_scale: float|None = None
+
+class ResidualGate:
+  def __init__(self, dim:int): self.weight = Tensor.zeros(dim)
+  def __call__(self, h:Tensor, res:Tensor) -> Tensor:
+    w = self.weight.float()
+    bg = w.sigmoid()
+    return bg * h.float() + (1.0 + bg).sqrt() * (-0.5 * w.softplus()).exp() * res.float()
 
 class AttentionResidual:
   def __init__(self, config:TransformerConfig, new_block:bool=False, queries:int|None=None):
@@ -920,6 +948,11 @@ class FFNBlock:
     # --- RMSNorms --------------------------------------------------------
     self.attn_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
     self.ffn_norm:  Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+    if config.post_norm:
+      self.post_attn_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+      self.post_ffn_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+    if config.residual_gate:
+      self.attn_res_gate, self.ffn_res_gate = ResidualGate(config.dim), ResidualGate(config.dim)
     if config.hc is not None:
       hc = GatedResidual if config.hc.low_rank else HyperConnection
       self.hc_attn, self.hc_ffn = hc(config), hc(config)
@@ -936,21 +969,24 @@ class FFNBlock:
       if config.expert_hash: self.ffn_gate_tid2eid = {"weight": Tensor.zeros(config.vocab_size, config.num_experts_per_tok, dtype=dtypes.int32)}
       expert_dim = config.expert_latent_dim or config.dim
       if not config.streamed_experts:
-        if config.expert_gate_up: self.ffn_gate_up_exps = ExpertWeights(config.num_experts, expert_dim, 2*config.hidden_dim)
+        if config.non_gated_ffn: self.ffn_up_exps = ExpertWeights(config.num_experts, expert_dim, config.hidden_dim, bias=config.expert_proj_bias)
+        elif config.expert_gate_up: self.ffn_gate_up_exps = ExpertWeights(config.num_experts, expert_dim, 2*config.hidden_dim)
         else:
           self.ffn_gate_exps = ExpertWeights(config.num_experts, expert_dim, config.hidden_dim, bias=config.expert_proj_bias)
           self.ffn_up_exps = ExpertWeights(config.num_experts, expert_dim, config.hidden_dim, bias=config.expert_proj_bias)
         self.ffn_down_exps = ExpertWeights(config.num_experts, config.hidden_dim, expert_dim, bias=config.expert_proj_bias)
+      if config.expert_output_norm: self.ffn_exp_norm = {"weight": Tensor.ones(config.num_experts, expert_dim)}
       if config.shared_expert_dim > 0:
-        self.ffn_gate_shexp = Linear(config.dim, config.shared_expert_dim, bias=False)
+        if not config.non_gated_ffn: self.ffn_gate_shexp = Linear(config.dim, config.shared_expert_dim, bias=False)
         self.ffn_up_shexp = Linear(config.dim, config.shared_expert_dim, bias=False)
         self.ffn_down_shexp = Linear(config.shared_expert_dim, config.dim, bias=False)
         if config.shared_expert_gate: self.ffn_gate_inp_shexp = {"weight": Tensor.zeros(config.dim)}
+        if config.shared_expert_output_norm: self.ffn_shexp_norm = nn.RMSNorm(config.dim, config.norm_eps)
       if config.expert_latent_dim:
         self.ffn_routed_down, self.ffn_routed_up = Linear(config.dim, expert_dim, bias=False), Linear(expert_dim, config.dim, bias=False)
         self.ffn_routed_norm = nn.RMSNorm(expert_dim, config.norm_eps)
     else:
-      self.ffn_gate    = Linear(config.dim, config.hidden_dim, bias=False)
+      if not config.non_gated_ffn: self.ffn_gate = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_up      = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_down    = Linear(config.hidden_dim, config.dim, bias=False)
 
@@ -977,21 +1013,29 @@ class FFNBlock:
     if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
     probs = scores.gather(-1, sel)
     if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
-    if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
+    if normalize_topk: probs = probs / (probs.sum(axis=-1, keepdim=True) + 1e-20)
     probs = probs * self.config.routed_scaling_factor
-    gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
-    x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())
+    if self.config.non_gated_ffn: act = self.ffn_up_exps(sel, h).relu().square().contiguous()
+    else:
+      gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
+      act = gated_activation(gate, up, self.config).contiguous()
+    x_down = self.ffn_down_exps(sel, act)
+    if hasattr(self, 'ffn_exp_norm'): x_down = x_down.float().rmsnorm(eps=self.config.norm_eps) * self.ffn_exp_norm["weight"][sel]
     out = (x_down * probs.unsqueeze(-1)).sum(axis=-2)
     return out.sum(0) if out.ndim == x.ndim + 1 else out
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
     if hasattr(self, 'ffn_gate_inp'): return self._expert_output(self._routed(x, self._expert_input(x), tokens), self._shared(x))
+    if self.config.non_gated_ffn: return self.ffn_down(self.ffn_up(x).relu().square())
     return self.ffn_down(gated_activation(self.ffn_gate(x), self.ffn_up(x), self.config))
 
   def _expert_input(self, x:Tensor) -> Tensor: return allgather_last(self.ffn_routed_down(x)) if self.config.expert_latent_dim else x
   def _shared(self, x:Tensor) -> Tensor|None:
-    if not hasattr(self, 'ffn_gate_shexp'): return None
-    shexp = self.ffn_down_shexp(gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x), self.config).contiguous())
+    if not hasattr(self, 'ffn_up_shexp'): return None
+    act = self.ffn_up_shexp(x).relu().square() if self.config.non_gated_ffn else gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x),
+                                                                                                  self.config)
+    shexp = self.ffn_down_shexp(act.contiguous())
+    if hasattr(self, 'ffn_shexp_norm') and not PARTIALS[0]: shexp = self.ffn_shexp_norm(shexp.float())
     return shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid() if hasattr(self, 'ffn_gate_inp_shexp') else shexp
   def _expert_output(self, out:Tensor, shexp:Tensor|None) -> Tensor:
     if self.config.expert_latent_dim: out = allgather_last(self.ffn_routed_up(self.ffn_routed_norm(out)))
@@ -1018,9 +1062,14 @@ class FFNBlock:
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
       def attn_in(h): return h if prev_pass is None else Tensor.stack(*(self.loop_ctrl(prev_pass, h, n) for n in "qkv"), dim=2)
       def ffn_in(h): return h if prev_pass is None else self.loop_ctrl(prev_pass, h, "ffn")
-      def default_res(xs, sublayer, pre): return (xs + (ret:=sublayer(xs))[0], ret[1], pre)
-      res_attn: Callable = default_res
-      res_ffn: Callable = default_res
+      def default_res(xs, sublayer, pre, post_norm=None, res_gate=None):
+        out, aux = sublayer(xs)
+        if post_norm is not None: out = post_norm(out.float())
+        return (res_gate(out, xs) if res_gate is not None else xs + out), aux, pre
+      res_attn: Callable = functools.partial(default_res, post_norm=getattr(self, 'post_attn_norm', None),
+                                             res_gate=getattr(self, 'attn_res_gate', None))
+      res_ffn: Callable = functools.partial(default_res, post_norm=getattr(self, 'post_ffn_norm', None),
+                                            res_gate=getattr(self, 'ffn_res_gate', None))
       attn_norm, ffn_norm = self.attn_norm, self.ffn_norm
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size:
@@ -1064,9 +1113,13 @@ class TransformerBlock(FFNBlock):
     v = v.reshape(B, T, self.config.n_kv_heads, self.config.head_dim).transpose(1, 2)  # (B,KvH,T,Hd)
     if self.config.qk_norm == self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
 
-    freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
-    k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
+    if self.config.rope_dim > 0:
+      freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
+      q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
+      k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
+    if self.config.global_attention_scale is not None and not self.config.sliding_window:
+      s = math.sqrt(self.config.global_attention_scale)
+      q, k = q * s, k * s
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
@@ -1110,9 +1163,9 @@ class TransformerBlock(FFNBlock):
       self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, self.config.max_context, self.config.head_dim,
                                    dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
       if isinstance(x.device, tuple): self.cache_kv = self.cache_kv.shard(x.device, 2).realize()
-      # start_pos and T have independent symbolic bounds, the slice can overrun the context by all but one of T
-      self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
-                                            device=x.device, yarn=self.config.yarn)
+      if self.config.rope_dim > 0:
+        self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
+                                              device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
 
 class RelAttentionBlock(TransformerBlock):
@@ -1638,7 +1691,8 @@ class GatedDeltaNetBlock(FFNBlock):
 
 class Transformer:
   def __init__(self, config:TransformerConfig):
-    dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
+    dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim,
+                           expert_output_norm=False, shared_expert_output_norm=False)
     if config.ssm: config = replace(config, qk_norm=config.head_dim)
     self.config = config
     block_cls = RelAttentionBlock if config.rel_attn else MLATransformerBlock if config.kv_lora_rank > 0 else TransformerBlock
@@ -1648,6 +1702,7 @@ class Transformer:
       c = dense_config if i < config.leading_dense_blocks else config
       if config.loop and not config.loop.start <= i < config.loop.end: c = replace(c, loop=None)
       if config.sliding_window_layers and not config.sliding_window_layers[i]: c = replace(c, sliding_window=0)
+      if config.rope_layers and not config.rope_layers[i]: c = replace(c, rope_dim=0)
       if config.indexer_shared and config.indexer_shared[i]: c = replace(c, indexer=None)
       if config.attn_res_block_size and i % config.attn_res_block_size == 0: c = replace(c, attn_res_new_block=True)
       if config.ple: c = replace(c, ple=config.ple.layer(i))
@@ -1936,11 +1991,89 @@ class Transformer:
     return model, kv
 
   @staticmethod
+  def _from_hf_ergo(path:pathlib.Path, cfg:dict, max_context:int|None, realize:bool, shard:int,
+                    trunk_reader:Callable[[int, int], Tensor]|None=None) -> tuple[Transformer, dict]:
+    n_heads, n_kv_heads = cfg['num_attention_heads'], cfg['num_key_value_heads']
+    dim, head_dim = cfg['hidden_size'], cfg.get('head_dim', cfg['hidden_size'] // n_heads)
+    assert shard >= 1 and n_heads % shard == 0 and n_kv_heads % shard == 0, "tensor parallel must divide the attention heads"
+    devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
+    num_blocks, n_dense, n_exp = cfg['num_hidden_layers'], cfg.get('num_dense_blocks', 0), cfg.get('num_experts', 0)
+    q_dim, kv_dim = n_heads * head_dim, n_kv_heads * head_dim
+    layer_names = {'attn_norm.weight': 'attention_norm.weight', 'post_attn_norm.weight': 'post_attention_norm.weight',
+                   'ffn_norm.weight': 'ffn_norm.weight', 'post_ffn_norm.weight': 'post_ffn_norm.weight',
+                   'attn_res_gate.weight': 'post_attention_residual.scale', 'ffn_res_gate.weight': 'post_ffn_residual.scale',
+                   'attn_q_norm.weight': 'attention.q_norm.weight', 'attn_k_norm.weight': 'attention.k_norm.weight',
+                   'attn_output.weight': 'attention.wo.weight'}
+    dense_names = {'ffn_up.weight': 'feed_forward.up.weight', 'ffn_down.weight': 'feed_forward.down.weight'}
+    moe_names = {'ffn_gate_inp.weight': 'feed_forward.gate_kernel', 'exp_probs_b.bias': 'feed_forward.router_bias',
+                 'ffn_exp_norm.weight': 'feed_forward.expert_output_norm.scale',
+                 'ffn_up_shexp.weight': 'feed_forward.shared_up_proj', 'ffn_down_shexp.weight': 'feed_forward.shared_down_proj',
+                 'ffn_shexp_norm.weight': 'feed_forward.shared_expert_output_norm.scale',
+                 'ffn_up_exps.weight': 'feed_forward.up_proj', 'ffn_down_exps.weight': 'feed_forward.down_proj'}
+    shard_axes = {'token_embd.weight': 0, 'output.weight': 0, 'attn_output.weight': 1, 'ffn_up.weight': 0, 'ffn_down.weight': 1,
+                  'ffn_up_shexp.weight': 1, 'ffn_down_shexp.weight': 0, 'ffn_up_exps.weight': 2, 'ffn_down_exps.weight': 1}
+    def finish_layer(sd:dict[str, Tensor], i:int):
+      pfx = f'blk.{i}.'
+      if (wqkv:=sd.pop(pfx + 'wqkv', None)) is not None:
+        qs = [t.shard(devices, 0).clone() if shard > 1 else t.clone() for t in wqkv.split((q_dim, kv_dim, kv_dim), dim=0)]
+        Tensor.realize(*qs)
+        sd[pfx+'attn_q.weight'], sd[pfx+'attn_k.weight'], sd[pfx+'attn_v.weight'] = qs
+      to_realize = []
+      for k in ('ffn_gate_inp.weight', 'ffn_up_shexp.weight', 'ffn_down_shexp.weight', 'ffn_up_exps.weight', 'ffn_down_exps.weight'):
+        if pfx + k in sd:
+          sd[pfx + k] = sd[pfx + k].transpose(-1, -2).contiguous()
+          to_realize.append(sd[pfx + k])
+      if to_realize: Tensor.realize(*to_realize)
+    if trunk_reader is not None:
+      state_dict = hf_load(path, devices, {'token_embd.weight': 'tok_embeddings.weight', 'output_norm.weight': 'norm.weight',
+                                           'output.weight': 'output.weight'}, shard_axes, trunk_reader)
+      for i in range(num_blocks):
+        wqkv_sd = hf_load(path, (devices[0],), {f'blk.{i}.wqkv': f'layers.{i}.attention.wqkv.weight'}, {}, trunk_reader)
+        names_i = {**layer_names, **(dense_names if i < n_dense else moe_names)}
+        srcs:dict[str, str|list[str]] = {f'blk.{i}.{k}': f'layers.{i}.{s}' for k, s in names_i.items()}
+        smap = {name: shard_axes[key] for name in srcs if (key:=re.sub(r'^blk\.\d+\.', '', name)) in shard_axes}
+        lsd = {**wqkv_sd, **hf_load(path, devices, srcs, smap, trunk_reader)}
+        finish_layer(lsd, i)
+        state_dict.update(lsd)
+    else:
+      sources:dict[str, str|list[str]] = {'token_embd.weight': 'tok_embeddings.weight', 'output_norm.weight': 'norm.weight',
+                                          'output.weight': 'output.weight'}
+      for i in range(num_blocks):
+        sources[f'blk.{i}.wqkv'] = f'layers.{i}.attention.wqkv.weight'
+        for k, s in {**layer_names, **(dense_names if i < n_dense else moe_names)}.items(): sources[f'blk.{i}.{k}'] = f'layers.{i}.{s}'
+      smap = {name: shard_axes[key] for name in sources if (key:=re.sub(r'^blk\.\d+\.', '', name)) in shard_axes}
+      state_dict = hf_load(path, devices, sources, smap)
+      for i in range(num_blocks): finish_layer(state_dict, i)
+    if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
+    g_every = cfg.get('global_attention_every_n_layers', 4)
+    local_layers = tuple((i + 1) % g_every != 0 for i in range(num_blocks)) if g_every else ()
+    shared_dim = cfg.get('shared_intermediate_size', 0)
+    streamed = bool(n_exp) and not any(k.endswith('.ffn_up_exps.weight') for k in state_dict)
+    config = TransformerConfig(
+      num_blocks=num_blocks, dim=dim, hidden_dim=cfg.get('moe_intermediate_size', cfg['intermediate_size']),
+      n_heads=n_heads, n_kv_heads=n_kv_heads, norm_eps=cfg['rms_norm_eps'], vocab_size=cfg['vocab_size'],
+      head_dim=head_dim, v_head_dim=head_dim, rope_theta=cfg['rope_theta'], rope_dim=head_dim, rope_interleave=True,
+      max_context=min(max_context, cfg['max_position_embeddings']) if max_context is not None else cfg['max_position_embeddings'],
+      qk_norm=head_dim, num_experts=n_exp, num_experts_per_tok=cfg.get('num_experts_per_tok', 0), norm_topk_prob=True,
+      expert_gating_func=ExpertGating.SIGMOID, expert_bias=True, leading_dense_blocks=n_dense,
+      dense_hidden_dim=cfg.get('first_dense_intermediate_size', cfg['intermediate_size']),
+      routed_scaling_factor=cfg.get('moe_routed_scaling_factor', 1.0), shared_expert_dim=shared_dim, shared_expert_gate=False,
+      sliding_window=cfg.get('local_attention_window', 0), sliding_window_layers=local_layers, rope_layers=local_layers,
+      global_attention_scale=cfg.get('global_attention_scale'), non_gated_ffn=True, post_norm=True, residual_gate=True,
+      expert_output_norm=cfg.get('moe_expert_output_rms_norm', False), shared_expert_output_norm=shared_dim > 0, streamed_experts=streamed)
+    model = Transformer(config)
+    for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
+    nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)
+    if realize: Tensor.realize(*nn.state.get_parameters(model))
+    return model, cfg
+
+  @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, trunk_reader:Callable[[int, int], Tensor]|None=None) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
-    assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
+    if cfg['architectures'][0] == 'ErgoForCausalLM': return Transformer._from_hf_ergo(path, cfg, max_context, realize, shard, trunk_reader)
+    assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa and ergo checkpoints"
     assert shard >= 1 and cfg['num_attention_heads'] % shard == 0, "tensor parallel must divide the attention heads"
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     hf_names = {'token_embd.weight': 'model.embed_tokens.weight', 'output_norm.weight': 'model.norm.weight', 'output.weight': 'lm_head.weight',
