@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.helpers import DEV
+from tinygrad.helpers import DEV, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
@@ -123,7 +123,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         args = (_rt(rng.normal(0, 0.2, (2, 24)).astype(np.float32)), _rt(rng.normal(0, 0.5, (2, 128)).astype(np.float32)),
                 _rt(rng.normal(0, 0.2, (24,)).astype(np.float32)), _rt(rng.uniform(0.5, 1.5, (3,)).astype(np.float32)))
         got_hc = llm_model._run_kernel("amd_hc_coeffs", (2, 24), Tensor.empty(1).device, *args,
-                                       tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6)
+                                       tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=unwrap(_amd_target())[0])
     if has_amd:
       assert got_hc is not None
       np.testing.assert_allclose(got_hc.numpy()[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
@@ -141,7 +141,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     rng, arch = np.random.default_rng(23), ("cdna" if tgt[0] == 9 else "rdna4" if tgt[0] == 12 else "rdna3")
     g0, sel0 = Tensor([0], dtype=dtypes.uint32).realize(), Tensor([0], dtype=dtypes.int32).realize()
     w_d, x_d = rng.standard_normal((64, 128)).astype(np.float16), rng.standard_normal((2, 128)).astype(np.float32)
-    np.testing.assert_allclose(_krun("amd_gemv_f16_f32", (2, 64), dev, _rt(w_d), _rt(x_d), tokens=2, out_features=64, in_blks=1, val_chunk=4).numpy(),
+    np.testing.assert_allclose(_krun("amd_gemv_f16_f32", (2, 64), dev, _rt(w_d), _rt(x_d), tokens=2, out_features=64, in_blks=1, val_chunk=4,
+                                     arch=tgt[0]).numpy(),
                                x_d @ w_d.astype(np.float32).T, rtol=2e-3, atol=2e-3)
     w_u8, w_ref = _make_q8_0(rng, 64, 1280)
     x1, x16 = rng.standard_normal((2, 1280)).astype(np.float32), rng.standard_normal((16, 1280)).astype(np.float16)
@@ -155,7 +156,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for j, eid in enumerate((2, 0)): _close(got_m[j], mw_ref.reshape(4, 16, 256)[eid] @ xm[0], 3e-2, 5e-2)
 
   def test_exact_flash_decode(self):
-    dev, _ = self._require_amd()
+    dev, tgt = self._require_amd()
     rng = np.random.default_rng(29)
     kv_np = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16)
     kv = _rt(kv_np)
@@ -163,7 +164,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       with self.subTest(group=g):
         q_np = rng.standard_normal((1, g, 1, 64)).astype(np.float16)
         got = _krun("amd_flash_decode", (1, g, 1, 64), dev, _rt(q_np), kv, UOp.const(53),
-                    B=1, H_KV=1, G=g, d_blks=1, n_blks=2, C=2, valid_kv_offset=0).numpy()
+                    B=1, H_KV=1, G=g, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=tgt[0]).numpy()
         np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 53), rtol=5e-3, atol=5e-3)
 
   def test_exact_flash_prefill(self):
@@ -190,11 +191,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-4, atol=2e-6)
     hc_args = (_rt(rng.normal(0, 0.2, (2, 24)).astype(np.float32)), _rt(rng.standard_normal((2, 128)).astype(np.float32)),
                _rt(rng.normal(0, 0.2, (24,)).astype(np.float32)), _rt(rng.uniform(0.5, 1.5, (3,)).astype(np.float32)))
-    got_hc = _krun("amd_hc_coeffs", (2, 24), dev, *hc_args, tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6).numpy()
+    got_hc = _krun("amd_hc_coeffs", (2, 24), dev, *hc_args, tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=tgt[0]).numpy()
     np.testing.assert_allclose(got_hc[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
 
   def test_flash_decode_rel(self):
-    dev, _ = self._require_amd()
+    dev, tgt = self._require_amd()
     rng = np.random.default_rng(29)
     for sp, window, E, D, G, C, Hkv, N in ((250, 100, 100, 64, 3, 4, 2, 256), (4000, 0, 24, 128, 4, 8, 8, 4096)):
       with self.subTest(sp=sp, window=window, E=E, D=D, G=G, C=C, H_KV=Hkv, N=N):
@@ -203,7 +204,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         rel = Tensor(rng.standard_normal((1, Hkv * G, 1, E)).astype(np.float32)).realize()
         sink = Tensor(rng.standard_normal((1, Hkv * G, 1)).astype(np.float32)).realize()
         got = _krun("amd_flash_decode_rel", (1, Hkv * G, 1, D), dev, q, kv, rel, sink, UOp.const(sp), B=1, H_KV=Hkv, G=G, d_blks=D // 64,
-                    n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E).numpy()
+                    n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E, arch=tgt[0]).numpy()
         ref = _rel_attn_ref(q.numpy(), kv.numpy(), rel.numpy(), sink.numpy(), sp, window)
         np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
 
@@ -235,7 +236,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # 4. Head-sharded flash decode
     q_np, kv_np = rng.standard_normal((1, 4, 1, 64)).astype(np.float16), rng.standard_normal((2, 1, 2, 128, 64)).astype(np.float16)
     got_fs = _krun("amd_flash_decode", (1, 2, 1, 64), devs, Tensor(q_np).shard(devs, axis=1).realize(), Tensor(kv_np).shard(devs, axis=2).realize(),
-                   UOp.const(41), axis=1, B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0).numpy()
+                   UOp.const(41), axis=1, B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=unwrap(_amd_target())[0]).numpy()
     np.testing.assert_allclose(got_fs, _sdpa_ref(q_np, kv_np, 41), rtol=5e-3, atol=5e-3)
 
   def test_bench_suite_invariants(self):
@@ -308,7 +309,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for g, d in ((1, 64), (2, 128)):
       kv_np, q_np = rng.standard_normal((2, 1, 1, 192, d)).astype(np.float16), rng.standard_normal((1, g, 1, d)).astype(np.float16)
       got = _krun("amd_flash_decode", (1, g, 1, d), dev, _rt(q_np), _rt(kv_np), UOp.const(175),
-                  B=1, H_KV=1, G=g, d_blks=d // 64, n_blks=3, C=1, valid_kv_offset=0).numpy()
+                  B=1, H_KV=1, G=g, d_blks=d // 64, n_blks=3, C=1, valid_kv_offset=0, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 175), rtol=5e-3, atol=5e-3)
     if tgt[0] in (11, 12):  # D=512 prefill must fit 64KB LDS on RDNA3 & RDNA4
       q512, kv512 = rng.normal(0, 0.2, (1, 2, 32, 512)).astype(np.float16), rng.normal(0, 0.2, (2, 1, 1, 64, 512)).astype(np.float16)
@@ -339,7 +340,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     kv_np, q_np = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16), rng.standard_normal((1, 2, 1, 64)).astype(np.float16)
     kv, q, v_dec = _rt(kv_np), _rt(q_np), UOp.variable("valid_kv_len", 1, 128)
     for vl in (1, 65, 127):
-      got = _krun("amd_flash_decode", (1, 2, 1, 64), dev, q, kv, v_dec.bind(vl), B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0).numpy()
+      got = _krun("amd_flash_decode", (1, 2, 1, 64), dev, q, kv, v_dec.bind(vl), B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0,
+                  arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, vl), rtol=5e-3, atol=5e-3)
     if tgt[0] != 9:
       qp_np, v_pre = rng.standard_normal((1, 2, 32, 64)).astype(np.float16), UOp.variable("valid_kv_len", 32, 128)
@@ -362,11 +364,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_where_f16_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 (base, fdot2_1t, lds_mt)."""
-    dev, _ = self._require_amd()
+    dev, tgt = self._require_amd()
     rng = np.random.default_rng(77)
     for tok, outf, inf in [(1, 64, 128), (1, 64, 256), (1, 63, 512), (1, 1024, 512), (1, 2048, 1024), (2, 1024, 1024)]:
       w, x, vc = rng.standard_normal((outf, inf)).astype(np.float16), rng.standard_normal((tok, inf)).astype(np.float32), (4 if inf % 128 == 0 else 1)
-      got = _krun("amd_gemv_f16_f32", (tok, outf), dev, _rt(w), _rt(x), tokens=tok, out_features=outf, in_blks=inf // (32 * vc), val_chunk=vc).numpy()
+      got = _krun("amd_gemv_f16_f32", (tok, outf), dev, _rt(w), _rt(x), tokens=tok, out_features=outf, in_blks=inf // (32 * vc), val_chunk=vc,
+                  arch=tgt[0]).numpy()
       _close(got, x @ w.astype(np.float32).T, 5e-3, 5e-3)
 
   def test_where_quant_branches(self):
