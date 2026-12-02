@@ -1,10 +1,10 @@
 # RDNA3 emulator v2 - compiles pcode to UOps executed via tinygrad CPU backend
 # Each instruction is compiled to a kernel that operates on buffers:
-#   arg=0: vmem - base address 0, INDEX offsets directly to host memory
-#   arg=1: sgpr - sgpr[0-127], inline constants[128-255], SCC=258
-#   arg=2: vgpr - vgpr[reg * 32 + lane]
-#   arg=3: lds - local data share
-#   arg=4: scratch - per-lane scratch memory
+#   vmem - base address 0, INDEX offsets directly to host memory
+#   sgpr - sgpr[0-127], inline constants[128-255], SCC=258
+#   vgpr - vgpr[reg * 32 + lane]
+#   lds - local data share
+#   scratch - per-lane scratch memory
 import ctypes, functools, itertools, re, platform, subprocess, tempfile, traceback
 from typing import Callable
 
