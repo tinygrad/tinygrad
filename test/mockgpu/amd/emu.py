@@ -1831,9 +1831,14 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
     return regions
   return build(set(order))
 
+def call_post_lift(call:UOp):
+  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
+  if body.op is Ops.NATIVE: body = body.src[0]
+  return call.replace(src=(body,)+call.src_without_body)
+
 pm_post_lift = PatternMatcher([
-  # remove NATIVE
-  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
+  # remove NATIVE and recursively call post lift
+  (UPat(Ops.CALL, name="call"), call_post_lift),
   # renumber ALLOC
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace))
 ])
@@ -1953,7 +1958,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     return end
 
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
-  ret = graph_rewrite(ret, pm_post_lift, name="post lift", enter_calls=True, walk=True, init_ctx=itertools.count)
+  ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   return ret
 
 dispatch_cache:dict[tuple, UOp] = {}
