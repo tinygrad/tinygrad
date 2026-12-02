@@ -326,4 +326,4 @@ class RandMixin(OpMixin):
     if attn_mask is not None:
       if attn_mask.dtype == dtypes.bool: attn_mask = attn_mask.where(0, -float("inf"))
       qk = qk + attn_mask
-    return qk.cast(self.dtype).softmax(-1).dropout(dropout_p) @ value
+    return qk.softmax(-1).cast(self.dtype).dropout(dropout_p) @ value
