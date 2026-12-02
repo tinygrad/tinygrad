@@ -267,28 +267,34 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
+@dataclass
+class RemoveRangeCtx:
+  slots: itertools.count
+  rw: dict[UOp, UOp] = field(default_factory=dict)
+
+def remove_from_end(ctx, end:UOp, rng: UOp, bnd:UOp, body: UOp):
+  acc = UOp.placeholder((1,), rng.commit_dtype(dtypes.int), next(ctx.slots), AddrSpace.REG).after(*end.ranges)[0].set(0)
+  if bnd.vmin <= 0: # TODO: simplify this
+    inputs = dedup(s for x in end.src[0].toposort(lambda x: rng in x.ranges) for s in x.src_without_body if rng not in s.ranges)
+    entry = UOp(Ops.IF, src=((bnd > 0).after(acc, *inputs), UOp(Ops.NOOP)))
+  else:
+    entry = UOp(Ops.NOOP).after(acc, bnd)
+  loop = rng.replace(src=(entry,))
+  ctx.rw[rng] = acc.after(loop)[0].load()
+  # NOTE: compilers like neq more
+  cond = ((inc := ctx.rw[rng] + 1) != bnd.without_after).after(acc.after(body)[0].store(inc))
+  edge = body.backedge(loop, cond)
+  ctx.rw[end] = UOp(Ops.ENDIF, src=(entry, edge)) if entry.op is Ops.IF else edge
+
+pm_remove_range = PatternMatcher([
+  (UPat(Ops.END, src=(UPat.var("body"), UPat(Ops.RANGE, src=(UPat.var("bnd"),), name="rng")), allow_any_len=True, name="end"), remove_from_end)
+])
+
 def remove_range(sink:UOp):
-  uops = sink.toposort()
-  acc_slots = itertools.count(max((u.arg.slot+1 for u in uops if isinstance(u.arg, ParamArg)), default=0))
-  replacements: dict[UOp, UOp] = {}
-  for end in uops:
-    if end.op is not Ops.END: continue
-    rng = end.src[1]
-    assert rng not in replacements
-    bound, = rng.src
-    acc = UOp.placeholder((1,), rng.commit_dtype(dtypes.int), slot=next(acc_slots), addrspace=AddrSpace.REG)
-    acc = acc.after(*end.ranges)[0].set(0)
-    entry = UOp(Ops.NOOP).after(acc, bound)
-    if bound.vmin <= 0:
-      inputs = dedup(s for x in end.src[0].toposort(lambda x: rng in x.ranges) for s in x.src_without_body if rng not in s.ranges)
-      entry = UOp(Ops.IF, src=((bound > 0).after(acc, *inputs), UOp(Ops.NOOP)))
-    loop = rng.replace(src=(entry,))
-    replacements[rng] = acc.after(loop)[0].load()
-    next_idx = replacements[rng] + 1
-    body = end.src[0]
-    edge = body.backedge(loop, next_idx.alu(Ops.CMPNE, bound.without_after).after(acc.after(body)[0].store(next_idx)))
-    replacements[end] = UOp(Ops.ENDIF, src=(entry, edge)) if entry.op is Ops.IF else edge
-  return sink.substitute(replacements, extra_pm=pm_cast_const, name="remove range")
+  acc_slots = itertools.count(max((u.arg.slot+1 for u in sink.toposort() if isinstance(u.arg, ParamArg)), default=0))
+  ctx = RemoveRangeCtx(acc_slots)
+  graph_rewrite(sink, pm_remove_range, ctx=ctx, name="remove range ctx")
+  return sink.substitute(ctx.rw, extra_pm=pm_cast_const, name="remove_range")
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
