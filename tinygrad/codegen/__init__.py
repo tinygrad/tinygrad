@@ -688,9 +688,11 @@ pm_copy_from_store = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"),), allow_any_len=True), assert_all_same_devices),
 ])
 
-def contiguous_mops_to_view(ctx:dict[UOp, int]|None, c:UOp, src:UOp):
-  """MOPS(BUFFER) → SHRINK when movement ops collapse to a contiguous range. a ctx collects the views, mapped to their slot"""
+def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src:UOp):
+  """MOPS(BUFFER) → SHRINK when movement ops collapse to a contiguous range. ctx is (views mapped to their slot, storage the function writes)"""
   if not all_int(c.shape): return None
+  # storage this function writes is never read through a view: a view is a separate arg, the writes are not ordered with it
+  if ctx is not None and c.op is not Ops.STORE and src.storage_base in ctx[1]: return None
   buf = src.base
   while buf.op is Ops.BITCAST: buf = buf.src[0].base
   if buf.op is Ops.UNSHARD:
@@ -701,7 +703,7 @@ def contiguous_mops_to_view(ctx:dict[UOp, int]|None, c:UOp, src:UOp):
   elif buf.op in {Ops.BUFFER, Ops.EXTERN} and (cv := src.contiguous_view()) is not None and cv[0].op in {Ops.BUFFER, Ops.EXTERN}:
     buf, offset = cv
     view = buf[offset:offset + src.max_numel() * src.element_size() // buf.element_size()].bitcast(src.dtype)
-    if ctx is not None: ctx.setdefault(view, len(ctx))
+    if ctx is not None: ctx[0].setdefault(view, len(ctx[0]))
     view = view.reshape(c.shape)
   else: return None
   return c.replace(src=(view,)+c.src[1:]) if c.op in {Ops.COPY, Ops.STORE} else view
@@ -718,7 +720,8 @@ def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
   # a contiguous view of storage is a different buffer: it's an input of the scheduled function, the call arg is the view
   views: dict[UOp, int] = {}
-  fn = graph_rewrite(fn, pm_contiguous_views, ctx=views, name="contiguous views")
+  written = {u.src[0].storage_base for u in fn.backward_slice if u.op is Ops.STORE}
+  fn = graph_rewrite(fn, pm_contiguous_views, ctx=(views, written), name="contiguous views")
   fn = fn.substitute({v:v.param_like(i) for v,i in views.items()}, walk=True, name="views to params")
   linear_call = graph_rewrite(fn.call(*views, precompile=True), pm_schedule, name="schedule to linear", enter_calls=True)
 
