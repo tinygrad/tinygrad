@@ -1,12 +1,13 @@
 from dataclasses import replace
-from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, ALL2ALL, PROFILE, pluralize, SCACHE
+from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
 from tinygrad.helpers import diskcache_get, diskcache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
-from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_cache, create_linear
+from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
+from tinygrad.codegen import create_linear
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
@@ -80,8 +81,8 @@ def get_targets(u:UOp) -> list[Target]:
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
-  key = (linear, beam, bool(validate), profile, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
-         *[x.value for x in to_program_config])
+  key = (linear, beam, bool(validate), profile, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+         *[x.value for x in to_program_config+schedule_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)

@@ -91,7 +91,14 @@ class TestExport(unittest.TestCase):
       self.assertIs(create_linear(fn), linear)  # disabled cache didn't overwrite the entry
       schedule_cache.clear()
       with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=1): self.assertEqual(len(create_linear(fn).src), 2)
-      self.assertEqual(len(create_linear(fn).src), 2)  # use the rebuilt schedule, not the old entry
+      with Context(NO_MEMORY_PLANNER=1): self.assertEqual(len(create_linear(fn).src), 1)
+
+  def test_compile_cache_schedule_config(self):
+    from tinygrad import Context
+    from test.helpers import jit_cache_count
+    fn, _ = Tensor.export(buf(65536).sum())
+    with Context(SCACHE=1, SPLIT_REDUCEOP=0): self.assertEqual(jit_cache_count(Tensor.compile(fn)), 1)
+    with Context(SCACHE=1, SPLIT_REDUCEOP=1): self.assertEqual(jit_cache_count(Tensor.compile(fn)), 2)
 
 if __name__ == "__main__":
   unittest.main()
