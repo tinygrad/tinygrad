@@ -534,6 +534,17 @@ class TestCustomKernel(unittest.TestCase):
       return B[0].store(value.index(UOp.const(0, dtypes.int).after(r)).reduce(r, arg=Ops.MAX)).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.zeros(1).contiguous().custom_kernel(fxn=kernel)[0].tolist(), [0.5])
 
+  def test_reg_load_before_store(self):
+    def kernel(C:UOp):
+      tmp = UOp.alloc_like(C, addrspace=AddrSpace.REG)
+      tmp = tmp.after(tmp.store(0))
+      prev = tmp[0].load()
+      s0 = tmp[0].store(1)
+      s1 = tmp[1].store(prev)
+      return C.store(tmp.after(s0, s1)).sink(arg=KernelInfo(name="reg_load_before_store"))
+
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(fxn=kernel)[0].tolist(), [1, 0])
+
   @unittest.skipUnless(isinstance(Device[Device.DEFAULT].renderer, CStyleLanguage), "custom renders in cstyle")
   def test_custom_uop(self):
     N = 4
