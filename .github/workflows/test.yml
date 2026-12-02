@@ -588,7 +588,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: [amd, amdllvm]
-        arch: [gfx1100, gfx1201, gfx950]
+        arch: [gfx1100, gfx1201, gfx942, gfx950]
 
     name: Linux (${{ matrix.backend }} ${{ matrix.arch }})
     runs-on: *linux
@@ -623,6 +623,7 @@ jobs:
             amdllvm-gfx1100) TESTS+=" test/null/test_hcq2.py test/runtime/test_hcq2.py test/external/external_test_am.py $DISK_TESTS" ;;
             amdllvm-gfx950) TESTS="test/runtime/test_randomness.py test/runtime/test_jit.py test/runtime/test_search.py $TESTS" ;;
             amdllvm-gfx1201) TESTS="test/runtime/test_multitensor.py $TESTS" ;;
+            amd-gfx942) TESTS+=" test/amd/hw/test_cdna_vop3.py" ;;
           esac
           python -m pytest -n=auto $TESTS --durations=20
       - name: Run process replay tests

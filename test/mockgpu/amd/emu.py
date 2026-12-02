@@ -69,7 +69,7 @@ from tinygrad.runtime.autogen.amd.cdna import ins as irc
 from tinygrad.renderer.amd.dsl import VCC_LO, EXEC_LO, SCC, M0, ttmp, Inst
 from tinygrad.runtime.autogen.amd.common import Fmt, OpType
 from test.amd.helpers import decode_dpp16
-from test.mockgpu.amd.pcode import parse_pcode, _FUNCS, _set_bits, _to_bool, _to_u32, _val_to_bits, _ftz_f32, _bitreverse, _countbits
+from test.mockgpu.amd.pcode import parse_pcode, _FUNCS, _FP8_FNUZ_FUNCS, _set_bits, _to_bool, _to_u32, _val_to_bits, _ftz_f32, _bitreverse, _countbits
 
 def _c(val, dtype=dtypes.uint32): return UOp.const(val, dtype)
 
@@ -109,6 +109,7 @@ _VOPD_TARGETS = {
 VOPD_TO_VOP2 = {getattr(ir3.VOPDOp, n): t for n, t in _VOPD_TARGETS.items()}
 VOPD_TO_VOP2.update({getattr(ir4.VOPDOp, n.replace('_MAX_', '_MAX_NUM_').replace('_MIN_', '_MIN_NUM_')): t for n, t in _VOPD_TARGETS.items()})
 def _wave_size(arch: str) -> int: return 64 if arch.startswith("cdna") else 32
+def _fp8_fnuz(arch: str) -> bool: return arch == "cdna3"
 def _iattr(inst, name: str, default: int = 0) -> int:
   """Optional integer attribute of a decoded instruction (None/missing -> default)."""
   v = getattr(inst, name, default)
@@ -289,15 +290,15 @@ def _int_clamp(op_name: str, srcs: dict) -> UOp | None:
 
 class _Ctx:
   """Context for instruction compilation - holds buffers and helpers."""
-  __slots__ = ('dyn_fields', '_axis_id', 'wave_size', 'vgpr', 'accvgpr', 'branch_cond')
+  __slots__ = ('dyn_fields', '_axis_id', 'wave_size', 'fp8_fnuz', 'vgpr', 'accvgpr', 'branch_cond')
   vmem = UOp.param(0, dtypes.uint32, 1 << 46, name="vmem", addrspace=AddrSpace.GLOBAL)
   sgpr = UOp.param(-1, dtypes.uint32, SGPR_COUNT, name="sgpr", addrspace=AddrSpace.REG)
   lds = UOp.param(-1, dtypes.uint32, 16384, name="lds", addrspace=AddrSpace.REG)
   scratch = UOp.param(-1, dtypes.uint8, 1 << 30, name="scratch", addrspace=AddrSpace.REG)
   scratch_stride = UOp.param(-1, dtypes.uint32, name="scratch_stride", addrspace=AddrSpace.ALU)
 
-  def __init__(self, wave_size: int = 32):
-    self._axis_id, self.wave_size = 0, wave_size
+  def __init__(self, wave_size: int = 32, fp8_fnuz: bool = False):
+    self._axis_id, self.wave_size, self.fp8_fnuz = 0, wave_size, fp8_fnuz
     self.dyn_fields: list[tuple[int, int]] = []  # (lo, hi) of fields read dynamically
     self.vgpr = UOp.param(-1, dtypes.uint32, 256 * wave_size, name="vgpr", addrspace=AddrSpace.REG)
     self.accvgpr = UOp.param(-1, dtypes.uint32, 256 * wave_size, name="accvgpr", addrspace=AddrSpace.REG) if wave_size == 64 else self.vgpr
@@ -516,7 +517,7 @@ class _Ctx:
     """Pcode environment entries shared by all instructions: EXEC/SCC, rounding mode (emulator always rounds-nearest-even),
     and CDNA SDWA byte/word select defaults (E32 encodings always use BYTE0/WORD0)."""
     srcs: dict[str, UOp | int] = {'EXEC': exec_mask, 'SCC': self.rsgpr_dyn(_c(SCC.offset)), '_vgpr': self.vgpr, '_wave_size': self.wave_size,
-                                  'ROUND_MODE': _c(0), 'ROUND_TOWARD_ZERO': _c(0), 'ROUND_NEAREST_EVEN': _c(0),
+                                  '_fp8_fnuz': self.fp8_fnuz, 'ROUND_MODE': _c(0), 'ROUND_TOWARD_ZERO': _c(0), 'ROUND_NEAREST_EVEN': _c(0),
                                   'SDWA_SRC0_SEL': _c(0), 'BYTE0': _c(0), 'BYTE1': _c(1), 'BYTE2': _c(2), 'BYTE3': _c(3),
                                   'WORD0': _c(0), 'WORD1': _c(1)}
     if lane is not None: srcs['laneId'] = lane
@@ -1153,7 +1154,9 @@ def _compile_mfma(inst: irc.VOP3P|irc.VOP3PX2, ctx: _Ctx) -> UOp:
       byte = (raw >> _c(sub_idx * 8)) & _c(0xFF, dtypes.uint32)
       return (byte.cast(dtypes.int32) ^ _c(0x80, dtypes.int32)) - _c(0x80, dtypes.int32)
     if is_f32_src: return raw  # already uint32 (f32 bit pattern)
-    if is_fp8: return _FUNCS[f"{fp8_fmt}_to_f32"](raw >> _c(sub_idx * 8, dtypes.uint32)).bitcast(dtypes.uint32)
+    if is_fp8:
+      fn = (_FP8_FNUZ_FUNCS if ctx.fp8_fnuz else _FUNCS)[f"{fp8_fmt}_to_f32"]
+      return fn(raw >> _c(sub_idx * 8, dtypes.uint32)).bitcast(dtypes.uint32)
     h = (raw >> _c(sub_idx * 16)) & _c(0xFFFF)
     if is_bf16: return h << _c(16)  # bf16 is the upper 16 bits of f32
     return _FUNCS['f16_to_f32'](h).bitcast(dtypes.uint32)
@@ -1796,7 +1799,7 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
   for base, mask, ret in entries:
     if bits & mask == base: break
   else:
-    ctx = _Ctx(_wave_size(arch))
+    ctx = _Ctx(_wave_size(arch), _fp8_fnuz(arch))
     sink = _get_handler(inst)(inst, ctx)
     base, mask = ctx.canonical_mask(inst_bytes)
     name = f"{_op_name(inst).lower()}_{base.to_bytes(len(inst_bytes), 'little').hex()}"
@@ -1863,7 +1866,7 @@ PC_INSTS = ("S_GETPC", "S_SETPC")
 
 @rewrite_group(replay="emu_process_replay")
 def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
-  insts = amd_decode(code, arch)
+  insts = amd_decode(code, "cdna" if arch.startswith("cdna") else arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
   regions = cfg_regions(cfg["paths"], 0)

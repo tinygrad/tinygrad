@@ -1,14 +1,19 @@
 """CDNA VOP3 instruction coverage.
 
 Exercises generated CDNA pcode end-to-end in the emulator and compares against
-gfx950 hardware when USE_HW=1.
+gfx942/gfx950 hardware when USE_HW=1.
 """
 import ctypes, struct, unittest
 import tinygrad.runtime.autogen.amd.cdna.ins as cdna
+from tinygrad.helpers import DEV
 from tinygrad.renderer.amd.dsl import NULL
 from test.amd.hw.helpers import USE_HW, assemble
 from test.mockgpu.amd.emu import run_asm
 from test.helpers import run_schedule
+
+def emu_arch() -> str:
+  if USE_HW: from tinygrad.device import Device
+  return "cdna3" if (Device["AMD"].arch if USE_HW else DEV.arch) == "gfx942" else "cdna"
 
 def _code(instructions: list, out_reg: int = 2) -> list:
   return [
@@ -29,7 +34,7 @@ def _run_emu(instructions: list, out_reg: int = 2, lanes: int = 1) -> list[int]:
   code = assemble(_code(instructions, out_reg))
   kernel_buf = (ctypes.c_char * len(code)).from_buffer_copy(code)
   result = run_asm(ctypes.addressof(kernel_buf), len(code), 1, 1, 1, lanes, 1, 1, ctypes.addressof(args),
-                   0x19c | (128 << 15), 0x10000, arch="cdna")
+                   0x19c | (128 << 15), 0x10000, arch=emu_arch())
   assert result == 0, f"run_asm failed with {result}"
   return list(out_buf)
 
@@ -39,7 +44,7 @@ def _run_hw(instructions: list, out_reg: int = 2, lanes: int = 1) -> list[int]:
   from tinygrad.uop.ops import UOp, Ops, KernelInfo
 
   dev = Device["AMD"]
-  if dev.arch != "gfx950": raise unittest.SkipTest("requires gfx950 hardware")
+  if dev.arch not in ("gfx942", "gfx950"): raise unittest.SkipTest("requires gfx942 or gfx950 hardware")
   out_gpu = Buffer(dev.device, lanes * 4, preallocate=True)
   lds = UOp.placeholder((65536,), dtypes.uint8, 0, AddrSpace.LOCAL)
   sink = UOp.sink(UOp.param(0, dtypes.uint32, (lanes,)), UOp.special(lanes, "lidx0"), lds, arg=KernelInfo("test"))
@@ -68,10 +73,10 @@ class TestCDNAVOP3(unittest.TestCase):
       cdna.v_mov_b32_e32(cdna.v[1], 2.0),
       cdna.v_cvt_pk_fp8_f32(cdna.v[2], cdna.v[0], cdna.v[1]),
     ])
-    self.assertEqual(out, 0xdead4038)
+    self.assertEqual(out, 0xdead4840 if emu_arch() == "cdna3" else 0xdead4038)  # FNUZ on gfx942
 
   def test_cvt_pk_bf8_f32_overflow_and_inf(self):
-    """V_CVT_PK_BF8_F32 converts finite overflow and infinities to E5M2 infinities."""
+    """V_CVT_PK_BF8_F32 converts finite overflow and infinities to E5M2 infinities (NaN for gfx942 FNUZ)."""
     for name, bits, expected in [
       ("finite_overflow", 0x47700000, 0x7c),
       ("pos_inf", 0x7f800000, 0x7c),
@@ -86,7 +91,14 @@ class TestCDNAVOP3(unittest.TestCase):
           cdna.v_mov_b32_e32(cdna.v[1], 1.0),
           cdna.v_cvt_pk_bf8_f32(cdna.v[2], cdna.v[0], cdna.v[1]),
         ])
-        self.assertEqual(out, 0xdead3c00 | expected)
+        self.assertEqual(out, 0xdead4080 if emu_arch() == "cdna3" else 0xdead3c00 | expected)
+
+  def test_cvt_f32_fp8_bf8_0x80(self):
+    """0x80 is -0 in OCP fp8/bf8 and NaN in gfx942 FNUZ, which converts to -NaN."""
+    for op in (cdna.v_cvt_f32_fp8_e32, cdna.v_cvt_f32_bf8_e32):
+      with self.subTest(op=op.args[0].name):
+        out = run_cdna([cdna.v_mov_b32_e32(cdna.v[0], 0x80), op(cdna.v[2], cdna.v[0])])
+        self.assertEqual(out, 0xffc00000 if emu_arch() == "cdna3" else 0x80000000)
 
 # CDNA has no RDNA true16: v128+ in a 16-bit e32 operand is that register, not the hi half of v[n-128]
 class TestCDNATrue16(unittest.TestCase):
