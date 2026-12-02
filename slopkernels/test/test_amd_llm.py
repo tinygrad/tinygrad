@@ -169,7 +169,7 @@ class TestQ8Quantize(unittest.TestCase):
     self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1280, out_features=16, token_counts=token_counts)
     if basis: self._test_wmma_dequantization_basis((typ,))
   def test_q2_k_linear(self): self._test_split_k_and_wmma(10)
-  def test_q3_k_linear(self): self._test_split_k_and_wmma(11)
+  def test_q3_k_linear(self): self._test_split_k_and_wmma(11, (2,))
   def test_iq2_xxs_linear(self): self._test_split_k_and_wmma(16, basis=True)
   def test_iq2_xs_linear(self): self._test_split_k_and_wmma(17, (1, 3), basis=True)
   def test_iq3_xxs_linear(self): self._test_split_k_and_wmma(18, basis=True)

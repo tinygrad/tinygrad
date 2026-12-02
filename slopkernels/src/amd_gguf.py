@@ -257,18 +257,17 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
     w_st = fill8(lambda j: ((qlr[j].load() >> ql_sh) & 0x0f0f0f0f) | (((qhr[j].load() >> qh_sh) & 0x03030303) << 4))
     return put_sc(w_st, s0, s1, UOp.const(-1056.0, dtypes.float32) * s0, UOp.const(-1056.0, dtypes.float32) * s1)
   if qt == Q3_K:
-    assert lane is not None
-    b0, b4 = (lane // 8) * 8, (lane // 4) * 4
     hm_m = ld(raw[base + sub * 2], 2).bitcast(dtypes.uint32)[0]
     qs_p = ld(raw[base + 16 + (sub // 4) * 16 + (sub % 4) * 4], 4).bitcast(dtypes.uint32)
+    hmr = st_v(UOp.stack(*(_nat(f"__builtin_amdgcn_ds_swizzle((int)({{0}}), {0x18 | j << 5})", dtypes.uint32, hm_m, inline=False) for j in range(8))))
+    qsr = st_v(UOp.stack(*(_dpp_quad(qs_p[j % 2], j // 2) for j in range(8))))
     sl16, sh16 = ld(raw[base + 48 + (sub % 4)], st=False).cast(dtypes.uint32), ld(raw[base + 52 + (sub % 2)], st=False).cast(dtypes.uint32)
     qs_sh, hm_sh, d_sc = ((sub % 4) * 2).cast(dtypes.uint32), sub.cast(dtypes.uint32), _half(ld(raw[base + 54], st=False))
     s = [((((sl16 >> (h * 8 + (sub // 4) * 4).cast(dtypes.uint32)) & 15) |
            (((sh16 >> (h * 8 + (sub // 2) * 2).cast(dtypes.uint32)) & 3) << 4)).cast(dtypes.int32) - 32).float() * d_sc for h in (0, 1)]
     c_lo, c_hi = UOp.const(0xbcc0c2c4, dtypes.uint32), UOp.const(0x42403c00, dtypes.uint32)
     def q3_p(j:UOp) -> tuple[UOp, UOp]:
-      hm_j = _lane_bpermute(b0 + j, hm_m)
-      qs_j = _lane_bpermute(b4 + j // 2, (j % 2).eq(0).where(qs_p[0], qs_p[1]))
+      hm_j, qs_j = hmr[j].load(), qsr[j].load()
       hi_b = _amd_byte_perm(c_hi, c_lo, ((qs_j >> qs_sh) & 0x03030303) | (((hm_j >> hm_sh) & 0x01010101) << 2))
       return _amd_byte_perm(hi_b, z32, sel01z), _amd_byte_perm(hi_b, z32, sel23z)
     return put_sc(fill16_pairs(q3_p), s[0], s[1], z, z)
