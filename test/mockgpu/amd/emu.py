@@ -1835,7 +1835,7 @@ pm_post_lift = PatternMatcher([
   # remove NATIVE
   (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
   # renumber ALLOC
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.placeholder(x.shape, x.dtype, next(ctx), x.addrspace))
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace))
 ])
 
 # instructions that directly read/write PC
@@ -1953,7 +1953,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     return end
 
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
-  ret = graph_rewrite(ret, pm_post_lift, name="post lift", enter_calls=True, init_ctx=itertools.count)
+  ret = graph_rewrite(ret, pm_post_lift, name="post lift", enter_calls=True, walk=True, init_ctx=itertools.count)
   return ret
 
 dispatch_cache:dict[tuple, UOp] = {}
