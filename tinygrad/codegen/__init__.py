@@ -14,6 +14,7 @@ from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
 from tinygrad.renderer import Renderer, Estimates, TinyELF
 from tinygrad.renderer.x86 import ISARenderer, IselContext
 from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.renderer.cstyle import CStyleLanguage
 
 # import all pattern matchers here
 from tinygrad.codegen.gpudims import pm_group_gpudims, pm_range_to_special
@@ -274,15 +275,14 @@ class RemoveRangeCtx:
 
 def remove_from_end(ctx, end:UOp, rng: UOp, bnd:UOp, body: UOp):
   acc = UOp.placeholder((1,), rng.commit_dtype(dtypes.int), next(ctx.slots), AddrSpace.REG).after(*end.ranges)[0].set(0)
-  if bnd.vmin <= 0: # TODO: simplify this
+  if bnd.vmin <= 0:
+    # IF must be strongly ordered immediately before the loop header, should be done in CFGContext?
     inputs = dedup(s for x in end.src[0].toposort(lambda x: rng in x.ranges) for s in x.src_without_body if rng not in s.ranges)
     entry = UOp(Ops.IF, src=((bnd > 0).after(acc, *inputs), UOp(Ops.NOOP)))
-  else:
-    entry = UOp(Ops.NOOP).after(acc, bnd)
+  else: entry = UOp(Ops.NOOP).after(acc, bnd)
   loop = rng.replace(src=(entry,))
   ctx.rw[rng] = acc.after(loop)[0].load()
-  # NOTE: compilers like neq more
-  cond = ((inc := ctx.rw[rng] + 1) != bnd.without_after).after(acc.after(body)[0].store(inc))
+  cond = (inc := ctx.rw[rng] + 1).alu(Ops.CMPNE, bnd.without_after).after(acc.after(body)[0].store(inc))
   edge = body.backedge(loop, cond)
   ctx.rw[end] = UOp(Ops.ENDIF, src=(entry, edge)) if entry.op is Ops.IF else edge
 
@@ -290,7 +290,8 @@ pm_remove_range = PatternMatcher([
   (UPat(Ops.END, src=(UPat.var("body"), UPat(Ops.RANGE, src=(UPat.var("bnd"),), name="rng")), allow_any_len=True, name="end"), remove_from_end)
 ])
 
-def remove_range(sink:UOp):
+def remove_range(sink:UOp, renderer:Renderer):
+  if isinstance(renderer, CStyleLanguage): return sink
   acc_slots = itertools.count(max((u.arg.slot+1 for u in sink.toposort() if isinstance(u.arg, ParamArg)), default=0))
   ctx = RemoveRangeCtx(acc_slots)
   graph_rewrite(sink, pm_remove_range, ctx=ctx, name="remove range ctx")
@@ -454,7 +455,8 @@ def lower_call(ctx:LowerCallsCtx, call:UOp, b:UOp) -> UOp|None:
   ki = KernelInfo(name + (f"_{i}" if (i:=bodies.setdefault(b, len(bodies))) else ""), optimized=True, kernel=False)
   if ctx.renderer.inline_prefix:
     b = graph_rewrite(b, pm_lower_calls, ctx=ctx, name="lower calls", walk=True)
-    lst = list(b.src[1].src) if b.op is Ops.PROGRAM else linearize(remove_range(full_rewrite_to_sink(b, ctx.renderer, optimize=False)))
+    if b.op is Ops.PROGRAM: lst = list(b.src[1].src)
+    else: lst = linearize(remove_range(full_rewrite_to_sink(b, ctx.renderer, optimize=False), ctx.renderer))
     b = UOp(Ops.LINEAR, src=tuple(linearize_cleanups(lst)), arg=ki.name)
   else: b = to_program(b.substitute({b.src[0]:b.src[0].replace(arg=ki)}) if b.op is Ops.PROGRAM else b.replace(arg=ki), ctx.renderer)
   return call.replace(src=(b,)+call.src[1:])
@@ -530,7 +532,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
     if full_sink.arg.estimates is None:
       full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
-    full_sink = remove_range(full_sink)
+    full_sink = remove_range(full_sink, renderer)
     if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params)
     # instruction selection
     if isinstance(renderer, ISARenderer):
