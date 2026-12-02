@@ -539,7 +539,8 @@ class _Ctx:
     # For integer ops with clamp, pre-compute the saturated result; floats clamp to [0,1] at write time
     int_saturate = _int_clamp(op.name, srcs) if clmp else None
 
-    lane_stores, scalar_stores, slice_stores = [], [], []
+    lane_stores: list[UOp] = []
+    scalar_stores, slice_stores = [], []
     swap_srcs = [x for _, val in assigns for x in (val if isinstance(val, tuple) else (val,))] if 'SWAP' in op.name else []
     vcc_val, exec_val = None, None
     for dest, val in assigns:
@@ -1412,7 +1413,7 @@ def _compile_vopd(inst: ir3.VOPD | ir4.VOPD, ctx: _Ctx) -> UOp:
 
   lane = ctx.range()
   srcy0, srcy1 = ctx.rsrc_dyn(srcy0_off, lane, literal=literal), ctx.rvgpr_dyn(vsrcy1_reg, lane)
-  all_stores = []
+  all_stores: list[UOp] = []
   srcs:dict[str, UOp | int] = {}
   for op, src0_off, vsrc1_reg, vdst_reg, label in [(inst.opx, srcx0_off, vsrcx1_reg, vdstx_reg, 'X'),
                                                     (inst.opy, srcy0_off, vsrcy1_reg, vdsty_reg, 'Y')]:
@@ -1659,10 +1660,10 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
   pcode_vars, assigns = parse_pcode(pcode, make_srcs(lane))
   if is_lds and 'D16' in op_name and writes_return_data: assigns = [('RETURN_DATA.b32', pcode_vars['RETURN_DATA'])]
   read_roots = [x for _, val in assigns for x in (val if isinstance(val, tuple) else (val,))]
-  reads = tuple(u for u in UOp.sink(*read_roots).toposort() if u.op is Ops.LOAD)
-  stores: list[UOp] = []
+  mem_reads = tuple(u for u in UOp.sink(*read_roots).toposort() if u.op is Ops.LOAD)
+  stores = []
   for dest, val in assigns:
-    after = UOp.group(*reads, *stores) if reads or stores else None
+    after = UOp.group(*mem_reads, *stores) if mem_reads or stores else None
     stores.extend(make_stores(dest, val, lane, active, writes_return_data, after=after))
 
   # FLAT/GLOBAL/SCRATCH: collect VDATA slices for loads
