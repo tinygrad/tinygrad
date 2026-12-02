@@ -512,8 +512,10 @@ class Linear(nn.Linear):
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
-    if x.dtype == dtypes.float32 and self.weight.dtype == dtypes.bfloat16:
-      out = x.cast(dtypes.bfloat16).matmul(self.weight.T, dtype=dtypes.float32)
+    if self.weight.dtype == dtypes.bfloat16:
+      xp = x.pad_to(x.max_shape) if not isinstance(x.numel(), int) else x
+      out = xp.cast(dtypes.bfloat16).matmul(self.weight.T, dtype=dtypes.float32)
+      if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) if i < x.ndim - 1 else None for i, s in enumerate(x.shape)))
       return out if self.bias is None else out + self.bias
     return super().__call__(x)
 
@@ -1136,9 +1138,15 @@ class TransformerBlock(FFNBlock):
         assigned_kv = Tensor(self.cache_kv.uop.after(self.cache_kv.uop.store(updated.uop)))
       k, v = assigned_kv[0], assigned_kv[1]
       end = Tensor(sp, device=x.device) + Tensor(T, device=x.device)
-      q_pos = Tensor(sp, device=x.device) + Tensor.arange(T).to(x.device).reshape(1, 1, T, 1)
+      pad_q = isinstance(T, UOp) and int(q.max_shape[2]) >= 16
+      q_len = int(q.max_shape[2]) if pad_q else T
+      t_idx = Tensor.arange(q_len).to(x.device)
+      if pad_q: t_idx = t_idx.minimum(Tensor(T, device=x.device) - 1)
+      q_pos = Tensor(sp, device=x.device) + t_idx.reshape(1, 1, q_len, 1)
       k_pos = (end - 1 - (end - 1 + cap - Tensor.arange(cap).to(x.device)) % cap).reshape(1, 1, 1, cap)
-      mask: Tensor|None = ((k_pos >= 0) & (k_pos <= q_pos) & (k_pos > q_pos - self.config.sliding_window)).where(0.0, -math.inf).cast(x.dtype)
+      mask: Tensor|None = ((k_pos >= 0) & (k_pos <= q_pos) & (k_pos > q_pos - self.config.sliding_window)).where(0.0, -math.inf).cast(
+        k.dtype if pad_q else x.dtype)
+      if pad_q: q = q.pad_to(q.max_shape).cast(k.dtype)
     else:
       if len(start_pos) == 1:
         assigned_kv = _update_cache(self.cache_kv, kv_in, start_pos, 3)
@@ -1173,6 +1181,7 @@ class TransformerBlock(FFNBlock):
       mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
               _causal_mask(x, start_pos, self.config.sliding_window))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
+    if isinstance(q.shape[2], int) and isinstance(T, UOp): attn = attn[:, :, :T]
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
 
