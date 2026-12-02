@@ -56,7 +56,7 @@ from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
-from tinygrad.helpers import Context, DEV, to_mv, ContextVar
+from tinygrad.helpers import Context, DEV, to_mv, ContextVar, dedup
 from tinygrad.runtime.autogen import hsa
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
@@ -1769,7 +1769,7 @@ def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
   return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
 
 def lower_body(sink:UOp) -> UOp:
-  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM)]
+  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
   body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
@@ -1880,7 +1880,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    bufs = {b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM}
+    bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM])
     params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
     linear = list(UOp.sink(*params.values()).toposort())[:-1]
     seen = set(linear)
