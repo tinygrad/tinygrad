@@ -41,7 +41,9 @@ SESSION = 4096  # (a kept session's rows a short request that diverges from it e
 COPY = 8  # (the context's copy: the tokens after an earlier place of its last COPY. K3.1's logged steps replayed: 8 and 12 within 0.2%, < 4 worse)
 TILES = (16, 64)  # (a window's tiles of an expert's rows: the first that holds its rows an expert on average)
 
+EXP_NORM_SCALE = 1.0 / 256.0  # exact power-of-2 scale keeping un-normalized relu^2 act/down/shared within fp16 range before rmsnorm
 def _relu2(x): return x.relu().square()
+def _relu2_scaled(x): return x.relu().square() * EXP_NORM_SCALE
 
 def _after(t:Tensor, dep:list[Tensor]) -> Tensor: return Tensor(t.uop.after(*(d.uop for d in dep)))
 
@@ -723,6 +725,7 @@ class Engine:
     routed = b._expert_input(x)[0]
     shared = self.own(self.shared(), c0)
     shexp = self.as_partials(self.partials(lambda: b._shared(x)))[:, 0]
+    if hasattr(b, "ffn_shexp_norm"): shexp = shexp * EXP_NORM_SCALE
     shared = shared.assign(shexp.pad_to((len(self.devs), self.chunk, shexp.shape[-1])).reshape(shared.shape).cast(shared.dtype))
     dep = yield dep
     # (a gpu's experts' logits, everyone's on every gpu)
@@ -818,10 +821,11 @@ class Engine:
     slots = Tensor(part1.uop)[1:1 + E].bitcast(dtypes.int32)
     at, xrow = (tiles >= 0).where(slots[tiles.maximum(0)], -1), (entries >= 0).where(entries // K, -1)
     h, up_f = Tensor(self.win["h"].uop), (2 if self.gated else 1) * u
+    wact = _relu2_scaled if not self.gated and self.model.config.expert_output_norm else self.act
     for c, ty in enumerate(types):
       if ty is None: continue
       tslot = ((at >= 0) & (at % C == c)).where(at // C, -1)
-      h1 = self.tiles(tile, pool, tslot, h, up_f, self.lat, ty[0], 0, h1, xrow=xrow, act=self.act, live=xrow)
+      h1 = self.tiles(tile, pool, tslot, h, up_f, self.lat, ty[0], 0, h1, xrow=xrow, act=wact, live=xrow)
       h2 = self.tiles(tile, pool, tslot, h1, self.lat, u, ty[1], self.nbytes(ty[0], up_f * self.lat), h2, live=xrow)
     if n:
       G, rows = len(self.devs), n * self.chunk // len(self.devs)
@@ -877,10 +881,11 @@ class Engine:
       down_rows = ring_sum(scatter(down.reshape(G, live, K * D).pad_to((G, C, K * D)))).reshape(1, G, C // G, K, D)
       own_sel = self.kept(sel.pad_to((C, K)).reshape(1, G, C // G, K))
       own_w = self.kept(w.pad_to((C, K)).reshape(1, G, C // G, K))
-      normed = down_rows.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][own_sel]
+      normed = (down_rows.float() * (1.0 / EXP_NORM_SCALE if not self.gated else 1.0)).rmsnorm(eps=self.model.config.norm_eps)
+      normed = normed * b.ffn_exp_norm["weight"][own_sel]
       routed = (normed * own_w.unsqueeze(-1)).sum(-2) * self.model.config.routed_scaling_factor
       shexp = self.split(shared)
-      if hasattr(b, "ffn_shexp_norm"): shexp = b.ffn_shexp_norm(shexp.float())
+      if hasattr(b, "ffn_shexp_norm"): shexp = b.ffn_shexp_norm(shexp.float() * (1.0 / EXP_NORM_SCALE))
       out = routed + shexp
     else:
       out = self.split(self.routed_out(Tensor(self.win["down"].uop), c0, live).unsqueeze(1) + shared)
