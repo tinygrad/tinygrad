@@ -7,7 +7,7 @@ from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
-from tinygrad.codegen import create_linear
+from tinygrad.codegen import create_linear, canonical_alloc_slots
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
@@ -91,8 +91,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
-  ret = hcq_compile(lower_and_compile(ret), profile)
-  allocs = [u for u in ret.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
-  ret = ret.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
+  ret = canonical_alloc_slots(hcq_compile(lower_and_compile(ret), profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else diskcache_put("schedule_cache", disk_key, ret)
   return ret
