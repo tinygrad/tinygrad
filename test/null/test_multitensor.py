@@ -139,7 +139,7 @@ class TestMultiRamUsage(unittest.TestCase):
         del a, r
 
       # get the data itself. cmdbuf memory might grow a bit
-      linked = next(iter(f.captured._linears.values()))[0]
+      linked = f.captured._linked
       bufs = [u.buffer for u in linked.toposort(enter_calls=True) if u.op is Ops.BUFFER and u.addrspace is AddrSpace.GLOBAL]
       return sum(b.nbytes for b in {b for mb in bufs for b in getattr(mb, "bufs", [mb])} if not b.options.cpu_access)
 
