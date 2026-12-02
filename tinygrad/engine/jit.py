@@ -8,7 +8,7 @@ from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, 
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
+from tinygrad.codegen.memory import _collect_bufs
 from tinygrad.nn.state import get_parameters
 from tinygrad.uop.movement import mop_cleanup
 from dataclasses import dataclass, field
@@ -37,7 +37,7 @@ def jit_lower(linear:UOp, held_bufs:dict[UOp, UOp], input_uops:list[UOp]) -> tup
   linear = linear.substitute({u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_uops)}, walk=True)
   # storage no one outside the jit holds is scratch: it's planned and bound at link
   scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.EXTERN and u not in held_bufs}
-  linear = memory_plan_rewrite(linear.substitute(scratch, walk=True))
+  linear = linear.substitute(scratch, walk=True)
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
   held = tuple(u for u in linear.toposort() if u.op is Ops.EXTERN)
   linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
@@ -120,9 +120,8 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  # schedule the captured export on its storage. the prune needs unplanned storage
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
-    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs, self._table), externs))
+  # schedule the captured export on its storage
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((bind_export(create_linear(fn), externs, self._table), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
