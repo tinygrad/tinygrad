@@ -8,7 +8,6 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.memory import memory_plan_rewrite
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
@@ -88,7 +87,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
   if linear.op is Ops.SINK: linear = create_linear(linear)
-  linear = memory_plan_rewrite(linear)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
