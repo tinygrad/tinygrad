@@ -23,27 +23,27 @@ def prune_linear(linear:UOp, needed:set[UOp]) -> tuple[UOp, UOp]:
     else: onetime.append(si)
   return linear.replace(src=tuple(kept)), linear.replace(src=tuple(onetime))
 
-# a captured export is scheduled on its storage: the EXTERNs are its externs, the ALLOCs get fresh storage
-def bind_export(linear:UOp, externs:tuple[UOp, ...]) -> UOp:
+# a captured export is scheduled on the table of the jit's storage: the EXTERNs are its externs, the ALLOCs get fresh storage
+def bind_export(linear:UOp, externs:tuple[UOp, ...], table:dict[UOp, UOp]) -> UOp:
   storage = {x.as_extern(i): x.unbound() if x.is_variable else x for i,x in enumerate(externs)}
   allocs = {b: UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in linear.toposort() if b.op is Ops.ALLOC and b.addrspace is AddrSpace.GLOBAL}
-  return linear.substitute(storage | allocs, walk=True)
+  return linear.substitute({k: v if v.is_variable else table.setdefault(v, v.as_extern(len(table))) for k,v in (storage | allocs).items()}, walk=True)
 
 @rewrite_group(lambda linear,held_bufs,input_uops,ret=(): f"JIT {pluralize('call', len(linear.src))}")
-def jit_lower(linear:UOp, held_bufs:set[UOp], input_uops:list[UOp]) -> tuple[UOp, tuple[UOp, ...]]:
+def jit_lower(linear:UOp, held_bufs:dict[UOp, UOp], input_uops:list[UOp]) -> tuple[UOp, tuple[UOp, ...]]:
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View captured linear")
 
   # parametrize input buffers: map each input buffer UOp to a PARAM with the correct slot index
   linear = linear.substitute({u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_uops)}, walk=True)
   # storage no one outside the jit holds is scratch: it's planned and bound at link
-  scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.BUFFER and u not in held_bufs}
+  scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.EXTERN and u not in held_bufs}
   linear = memory_plan_rewrite(linear.substitute(scratch, walk=True))
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
-  held = tuple(u for u in linear.toposort() if u.op is Ops.BUFFER)
+  held = tuple(u for u in linear.toposort() if u.op is Ops.EXTERN)
   linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
   linear = compile_linear(linear, beam=getenv("JITBEAM", BEAM.value))
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View compiled linear")
-  return linear, held
+  return linear, tuple(held_bufs[u] for u in held)
 
 class JitError(Exception): pass
 
@@ -122,7 +122,7 @@ class _TinyJit(Generic[ReturnType]):
 
   # schedule the captured export on its storage. the prune needs unplanned storage
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
-    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
+    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs, self._table), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -149,6 +149,7 @@ class _TinyJit(Generic[ReturnType]):
       assert self.fxn is not None
       if capturing: raise RuntimeError(f"having TinyJit inside another TinyJit is not supported {len(capturing)=} {capturing=}")
       self._exports: list[tuple[UOp, tuple[UOp, ...]]] = []
+      self._table: dict[UOp, UOp] = {}
       capturing.append(self)
       try:
         ret = self.fxn(*args, **kwargs)
@@ -158,6 +159,7 @@ class _TinyJit(Generic[ReturnType]):
       _check_no_non_tensor_return(ret)
       if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
+      inputs = [u.substitute(self._table, walk=True) for u in input_buf_uops]
       # combine all the linears into one, memory plan, and compile
       big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l,_ in self._exports])))
       # the values of the Variables at capture, inputs are replaced every call
@@ -166,20 +168,20 @@ class _TinyJit(Generic[ReturnType]):
       del self._exports
 
       if self.prune:
-        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
+        big_linear, onetime_linear = prune_linear(big_linear, {b for u in inputs for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
-        run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
+        run_linear(link_linear(compile_linear(onetime_linear), list(self._table)), capture_var_vals, tuple(self._table))
         del onetime_linear
 
       # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
       # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
       def _buf_or_none(u:UOp) -> Buffer|MultiBuffer|None: return u.arg.buffer if u.op is Ops.BUFFER else None
       held_bufs = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if _buf_or_none(u) is not None}
-      held_bufs |= {u for u in big_linear.toposort() if (b:=_buf_or_none(u)) is not None and b.is_allocated()}
-      linear, held = jit_lower(big_linear, held_bufs, input_buf_uops)
+      held_bufs |= {u for u in self._table if (b:=_buf_or_none(u)) is not None and b.is_allocated()}
+      linear, held = jit_lower(big_linear, {self._table[u]: u for u in held_bufs if u in self._table}, inputs)
       # drop the pre-planning graph: it keeps the whole capture-time working set allocated (big_linear) or referenced (held_bufs).
       # the planned linear only uses the arena/held buffers, so the intermediates must be freed before linking and first exec
-      del big_linear, held_bufs
+      del big_linear, held_bufs, self._table
       self.captured = CapturedJit(ret, linear, held, names, expected_input_info, capture_var_vals)
       ret = self.captured(input_buf_uops, var_vals)
     elif self.cnt >= 2:
