@@ -418,10 +418,11 @@ class _Ctx:
     idx = reg.cast(dtypes.int) * _c(self.wave_size, dtypes.int) + lane.cast(dtypes.int)
     return self.accvgpr.index(idx.valid(valid)).load() if valid is not None else self.accvgpr.index(idx).load()
 
-  def waccvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp) -> UOp:
+  def waccvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp, after: UOp | None = None) -> UOp:
     """Write ACCVGPR with dynamic register index (CDNA only)."""
+    buf = self.accvgpr.after(after) if after is not None else self.accvgpr
     offset = reg.cast(dtypes.int) * _c(self.wave_size, dtypes.int) + lane.cast(dtypes.int)
-    return self.accvgpr.index(offset.valid(_lane_active(exec_mask, lane))).store(val.cast(dtypes.uint32))
+    return buf.index(offset.valid(_lane_active(exec_mask, lane))).store(val.cast(dtypes.uint32))
 
   def rsrc_dyn(self, off: UOp, lane: UOp | None, bits: int = 32, literal: UOp | None = None, is_f64: bool = False, do_cast: bool = True) -> UOp:
     """Read source operand with dynamic offset. Handles SGPR/inline constants (<256), VGPR (>=256).
@@ -538,9 +539,12 @@ class _Ctx:
     # For integer ops with clamp, pre-compute the saturated result; floats clamp to [0,1] at write time
     int_saturate = _int_clamp(op.name, srcs) if clmp else None
 
-    lane_stores, scalar_stores, slice_stores = [], [], []
+    lane_stores: list[UOp] = []
+    scalar_stores, slice_stores = [], []
+    swap_srcs = [x for _, val in assigns for x in (val if isinstance(val, tuple) else (val,))] if 'SWAP' in op.name else []
     vcc_val, exec_val = None, None
     for dest, val in assigns:
+      after = UOp.group(*swap_srcs, *lane_stores) if swap_srcs else None
       # VGPR assignment: VGPR[lane][reg], or bit-slice VGPR[lane][reg][hi:lo] -> read-modify-write with optional condition
       if dest.startswith('VGPR['):
         if len(val) == 2: new_val = _val_to_u32(val[1])
@@ -548,7 +552,8 @@ class _Ctx:
           hi_bit, lo_bit = int(val[2]), int(val[3])
           new_val = _set_bits(self.vgpr.index(val[0]).load(), _val_to_bits(val[1]), hi_bit - lo_bit + 1, lo_bit).cast(dtypes.uint32)
         active = _lane_active(exec_mask, lane) & _to_bool(val[4]) if len(val) > 4 else _lane_active(exec_mask, lane)
-        lane_stores.append(self.vgpr.index(val[0].valid(active)).store(new_val))
+        buf = self.vgpr.after(after) if after is not None else self.vgpr
+        lane_stores.append(buf.index(val[0].valid(active)).store(new_val))
       elif 'D0' in dest and '[laneId]' in dest: continue  # per-lane mask bits are written via VCC/EXEC assigns instead
       elif dest.startswith('D0'):
         if (dest_suffix := re.match(r'D0\.(\w+)', dest)) is not None:
@@ -571,10 +576,10 @@ class _Ctx:
           lo_result = (result & _c(0xFFFF)) if self.wave_size == 64 else (old_val & _c(0xFFFF0000)) | (result & _c(0xFFFF))
           result = opsel_dst_hi.where(hi_result, lo_result) if isinstance(opsel_dst_hi, UOp) else hi_result if opsel_dst_hi else lo_result
           lane_stores.append(self.wvgpr_dyn(vdst_reg, lane, result, exec_mask))
-        else: lane_stores.append(self.wvgpr_dyn(vdst_reg, lane, _val_to_u32(val), exec_mask))
+        else: lane_stores.append(self.wvgpr_dyn(vdst_reg, lane, _val_to_u32(val), exec_mask, after=after))
       elif dest.startswith('S0') and src0_off is not None:
         # Write back to src0 VGPR (e.g. v_swap_b32). src0_off is raw encoding (256+ = VGPR)
-        lane_stores.append(self.wvgpr_dyn(src0_off - _c(256), lane, _val_to_u32(val), exec_mask))
+        lane_stores.append(self.wvgpr_dyn(src0_off - _c(256), lane, _val_to_u32(val), exec_mask, after=after))
       elif dest.startswith('VCC'): vcc_val = val
       elif dest.startswith('EXEC'): exec_val = val
       elif dest.startswith('SCC'): scalar_stores.append(self.wsgpr_dyn(_c(SCC.offset), _to_u32(val)))
@@ -1408,7 +1413,7 @@ def _compile_vopd(inst: ir3.VOPD | ir4.VOPD, ctx: _Ctx) -> UOp:
 
   lane = ctx.range()
   srcy0, srcy1 = ctx.rsrc_dyn(srcy0_off, lane, literal=literal), ctx.rvgpr_dyn(vsrcy1_reg, lane)
-  all_stores = []
+  all_stores: list[UOp] = []
   srcs:dict[str, UOp | int] = {}
   for op, src0_off, vsrc1_reg, vdst_reg, label in [(inst.opx, srcx0_off, vsrcx1_reg, vdstx_reg, 'X'),
                                                     (inst.opy, srcy0_off, vsrcy1_reg, vdsty_reg, 'Y')]:
@@ -1423,7 +1428,8 @@ def _compile_vopd(inst: ir3.VOPD | ir4.VOPD, ctx: _Ctx) -> UOp:
     pcode = get_pcode(vop)
     srcs.update(ctx.base_srcs(exec_mask, lane), VCC=ctx.rmask(_c(VCC_LO.offset)))
     for dest, val in parse_pcode(pcode, srcs)[1]:
-      if dest.startswith('D0'): all_stores.append(ctx.wvgpr_dyn(vdst_reg, lane, _val_to_u32(val), exec_mask, after=srcy1))
+      if dest.startswith('D0'): all_stores.append(ctx.wvgpr_dyn(vdst_reg, lane, _val_to_u32(val), exec_mask,
+                                                                after=UOp.group(srcy0, srcy1, *all_stores)))
   return UOp.sink(UOp.group(*all_stores).end(lane))
 
 def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLAT|ir4.VGLOBAL|ir4.VSCRATCH
@@ -1541,18 +1547,19 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
     base_addr = use_saddr.where(saddr_base + ctx.rvgpr_dyn(addr_reg, lane).cast(dtypes.uint64), vaddr_base)
     return base_addr + offset64
 
-  def wmem(addr: UOp, val: UOp, active: UOp, data_bits: int = 32) -> UOp:
+  def wmem(addr: UOp, val: UOp, active: UOp, data_bits: int = 32, after: UOp | None = None) -> UOp:
+    buf = mem.after(after) if after is not None else mem
     if data_bits < 32:
       # Sub-dword LDS write: read-modify-write within the uint32 slot
       word_addr = addr >> addr_shift
-      idx = mem.index(word_addr.valid(active))
+      idx = buf.index(word_addr.valid(active))
       byte_pos = addr.cast(dtypes.uint32) & _c(3)
       byte_shift = byte_pos * _c(8)
       size_mask = _c(0xFF if data_bits == 8 else 0xFFFF)
       mask = size_mask << byte_shift
       new_word = (idx & (mask ^ _c(0xFFFFFFFF))) | ((val.cast(dtypes.uint32) & size_mask) << byte_shift)
       return idx.store(active.where(new_word, idx))
-    idx = mem.index(addr >> addr_shift)
+    idx = buf.index(addr >> addr_shift)
     return idx.store(active.where(val, idx.load()))
 
   def make_srcs(lane: UOp) -> dict:
@@ -1597,18 +1604,20 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
       srcs[f'VDATA{i}'] = _rvdata(vdata_reg + _c(i), lane) if 'STORE' in op_name else _c(0, dtypes.uint32)
     return srcs
 
-  def make_stores(dest: str, val: UOp, lane: UOp, active: UOp, writes_return_data: bool) -> list[UOp]:
+  def make_stores(dest: str, val: UOp, lane: UOp, active: UOp, writes_return_data: bool, after: UOp | None = None) -> list[UOp]:
     # Parse bit width from dest format: MEM[...].b32 or RETURN_DATA[63:32].b64
     parts = dest.rsplit('.', 1)
     data_bits = int(parts[1][1:]) if len(parts) == 2 else 32
     if dest.startswith('MEM['):
       if is_lds or is_atomic:
-        if data_bits < 32 and is_lds: return [wmem(val[0], val[1], active, data_bits)]
-        return _write_val(data_bits, val[1], wmem, val[0], active, is_mem=True)
-      return _mem_store_bytes(mem if is_scratch else mem.bitcast(dtypes.uint8), val[0], val[1], active, data_bits)
+        if data_bits < 32 and is_lds: return [wmem(val[0], val[1], active, data_bits, after)]
+        _wmem = lambda a, v, e: wmem(a, v, e, after=after)  # noqa: E731
+        return _write_val(data_bits, val[1], _wmem, val[0], active, is_mem=True)
+      buf = mem.after(after) if after is not None else mem
+      return _mem_store_bytes(buf if is_scratch else buf.bitcast(dtypes.uint8), val[0], val[1], active, data_bits)
     if dest.startswith('RETURN_DATA') and writes_return_data:
       write_gpr = ctx.waccvgpr_dyn if use_acc else ctx.wvgpr_dyn
-      _wdata = lambda r, v, l, e: write_gpr(r, l, v, e)  # noqa: E731  (arg order: reg, val, lane, exec)
+      _wdata = lambda r, v, l, e: write_gpr(r, l, v, e, after=after)  # noqa: E731  (arg order: reg, val, lane, exec)
       if (m := re.match(r'RETURN_DATA\[(\d+)\s*:\s*(\d+)\]', dest)):
         bit_width, dword_idx = int(m.group(1)) - int(m.group(2)) + 1, int(m.group(2)) // 32
         return _write_val(bit_width, val, _wdata, vdst_reg + _c(dword_idx), lane, exec_mask)
@@ -1650,7 +1659,12 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
   active = _lane_active(exec_mask, lane)
   pcode_vars, assigns = parse_pcode(pcode, make_srcs(lane))
   if is_lds and 'D16' in op_name and writes_return_data: assigns = [('RETURN_DATA.b32', pcode_vars['RETURN_DATA'])]
-  stores = [s for dest, val in assigns for s in make_stores(dest, val, lane, active, writes_return_data)]
+  read_roots = [x for _, val in assigns for x in (val if isinstance(val, tuple) else (val,))]
+  mem_reads = tuple(u for u in UOp.sink(*read_roots).toposort() if u.op is Ops.LOAD)
+  stores = []
+  for dest, val in assigns:
+    after = UOp.group(*mem_reads, *stores) if mem_reads or stores else None
+    stores.extend(make_stores(dest, val, lane, active, writes_return_data, after=after))
 
   # FLAT/GLOBAL/SCRATCH: collect VDATA slices for loads
   if not is_lds and not is_atomic:
