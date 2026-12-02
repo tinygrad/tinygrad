@@ -74,16 +74,15 @@ def make_frame_prepare(nv12: NV12Frame, model_w, model_h):
     M_inv_uv = M_inv * Tensor([[1.0, 1.0, 0.5], [1.0, 1.0, 0.5], [2.0, 2.0, 1.0]], device=Device.DEFAULT)
     # deinterleave NV12 UV plane (UVUV... -> separate U, V)
     uv = input_frame[uv_offset:uv_offset + uv_height * stride].reshape(uv_height, stride)
-    with Context(SPLIT_REDUCEOP=0):
-      y = warp_perspective_tinygrad(input_frame[:cam_h*stride],
-                                    M_inv, (model_w, model_h),
-                                    (cam_h, cam_w), stride_pad).realize()
-      u = warp_perspective_tinygrad(uv[:cam_h//2, :cam_w:2].flatten(),
-                                    M_inv_uv, (model_w//2, model_h//2),
-                                    (cam_h//2, cam_w//2), 0).realize()
-      v = warp_perspective_tinygrad(uv[:cam_h//2, 1:cam_w:2].flatten(),
-                                    M_inv_uv, (model_w//2, model_h//2),
-                                    (cam_h//2, cam_w//2), 0).realize()
+    y = warp_perspective_tinygrad(input_frame[:cam_h*stride],
+                                  M_inv, (model_w, model_h),
+                                  (cam_h, cam_w), stride_pad).realize()
+    u = warp_perspective_tinygrad(uv[:cam_h//2, :cam_w:2].flatten(),
+                                  M_inv_uv, (model_w//2, model_h//2),
+                                  (cam_h//2, cam_w//2), 0).realize()
+    v = warp_perspective_tinygrad(uv[:cam_h//2, 1:cam_w:2].flatten(),
+                                  M_inv_uv, (model_w//2, model_h//2),
+                                  (cam_h//2, cam_w//2), 0).realize()
     yuv = y.cat(u).cat(v).reshape((model_h * 3 // 2, model_w))
     tensor = frames_to_tensor(yuv)
     return tensor
@@ -128,9 +127,10 @@ if __name__ == '__main__':
     if args.frames == 1: return warp(input_frame, M_inv)
     return Tensor.stack(*(warp(input_frame[i], M_inv[i]) for i in range(args.frames)))
 
-  expected = benchmark(run, **(inputs:=make_inputs(42)))
-  # capture jit
-  for _ in range(2): np.testing.assert_array_equal(benchmark(run, **inputs), expected)
+  with Context(**({'SPLIT_REDUCEOP': 0} if args.layout == 'yuv420' else {})):
+    expected = benchmark(run, **(inputs:=make_inputs(42)))
+    # capture jit
+    for _ in range(2): np.testing.assert_array_equal(benchmark(run, **inputs), expected)
   # test jit output actually changes with different inputs
   with np.testing.assert_raises(AssertionError): np.testing.assert_array_equal(benchmark(run, **make_inputs(43)), expected)
   # benchmarks

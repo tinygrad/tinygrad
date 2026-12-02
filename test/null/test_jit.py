@@ -45,11 +45,11 @@ class TestJit(unittest.TestCase):
     with self.assertRaisesRegex(JitError, "non-Tensor value"):
       f(a, b, 1)
 
-  def test_jit_schedules_in_realize_context(self):
+  def test_jit_schedules_in_call_context(self):
     @TinyJit
     def f(a):
-      with Context(SPLIT_REDUCEOP=0): return a.sum().realize()
-    with Context(SCACHE=0, SPLIT_REDUCEOP=1):
+      with Context(SPLIT_REDUCEOP=1): return a.sum().realize()
+    with Context(SCACHE=0, SPLIT_REDUCEOP=0):
       for _ in range(2): f(Tensor.empty(65536).realize())
     assert_jit_cache_len(f, 1)
 
