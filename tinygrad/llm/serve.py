@@ -70,7 +70,8 @@ class StreamRouter:
              ("<think>", "</think>", "", f"\n\n<{DSML}", rf"<{DSML} ?invoke (.*?)\s*(?:</{DSML} ?invoke>|$)", DSML),
              # Inkling: thinking and text blocks have no name after <|message_model|>, only tool call blocks do
              ("<|message_model|><|content_thinking|>", "<|end_message|>", "<|message_model|><|content_text|>", "<|end_message|>",
-              r"<\|content_invoke_tool_json\|>(.*?)(?:<\|end_message\|>|$)", "<|content_invoke_tool_json|>"))
+              r"<\|content_invoke_tool_json\|>(.*?)(?:<\|end_message\|>|$)", "<|content_invoke_tool_json|>"),
+             ("<ctrl1>", "<ctrl2>", "", "<ctrl3>", r"<ctrl3>\s*(.*?)\s*(?:<ctrl4>|$)", "<ctrl100>"))
   def __init__(self, special_tokens:dict[str, int], reasoning:bool=False):
     self.think, self.end_think, self.start_content, self.end_content, self.call = next((f for f in self.FORMATS if f[-1] in special_tokens),
                                                                                        self.FORMATS[0])[:-1]

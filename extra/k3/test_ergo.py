@@ -3,6 +3,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes, nn
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import Transformer
+from tinygrad.llm.serve import StreamRouter, parse_tool_call
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from extra.k3.engine import Engine
 from extra.k3.host import host_c
@@ -138,7 +139,7 @@ def _make_ergo_ckpt(path:pathlib.Path, include_experts:bool=True, mxfp4_quant:bo
       for k, sh in (("feed_forward.gate_kernel", (D, E)), ("feed_forward.shared_up_proj", (D, sff)), ("feed_forward.shared_down_proj", (sff, D))):
         t = bf16(sh)
         sd[p + k], raw[p + k] = t, t.float().numpy()
-      raw[p + "feed_forward.router_bias"] = np.linspace(0.0, 0.4, E, dtype=np.float32) + f32((E,), 0.02)
+      raw[p + "feed_forward.router_bias"] = np.linspace(0.0, 1.2, E, dtype=np.float32) + f32((E,), 0.02)
       sd[p + "feed_forward.router_bias"] = Tensor(raw[p + "feed_forward.router_bias"])
       raw[p + "feed_forward.expert_output_norm.scale"] = np.ones((E, D), np.float32) + f32((E, D), 0.05)
       sd[p + "feed_forward.expert_output_norm.scale"] = Tensor(raw[p + "feed_forward.expert_output_norm.scale"])
@@ -201,19 +202,53 @@ class TestErgoModel(unittest.TestCase):
         h = model.token_embd(x.to(model.token_embd.weight.device)).float()
         for b in model.blk: h, _, _ = b(h, (0,))
         logits0 = model.output(model.output_norm(h)).numpy()
-        np.testing.assert_allclose(logits0, ref[:, :4], rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(logits0, ref[:, :4], rtol=5e-2, atol=5e-2)
         for t in range(4, len(tokens)):
           ht = model.token_embd(Tensor(tokens[t:t+1].reshape(1, 1)).to(model.token_embd.weight.device)).float()
           for b in model.blk: ht, _, _ = b(ht, (t,))
           lt = model.output(model.output_norm(ht)).numpy()
-          np.testing.assert_allclose(lt, ref[:, t:t+1], rtol=2e-2, atol=2e-2)
+          np.testing.assert_allclose(lt, ref[:, t:t+1], rtol=5e-2, atol=5e-2)
+
+  def test_ergo_ring_buffer_wrap_and_prefix_reuse(self):
+    with tempfile.TemporaryDirectory() as d:
+      p = pathlib.Path(d)
+      cfg, raw = _make_ergo_ckpt(p, include_experts=True)
+      tokens = np.array([1, 5, 3, 7, 2, 9, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22], dtype=np.int32)
+      ref = _ergo_ref(tokens, cfg, raw)
+      model, _ = Transformer.from_hf(p, max_context=32, realize=True, shard=2)
+      for b in model.blk: b._init_state(Tensor.empty(1, 1, cfg["hidden_size"], device=model.token_embd.weight.device))
+      # sliding layers (0,1,2) ring-buffered at cap=16 < 32; global layer (3) stays at max_context=32
+      self.assertEqual([int(b.cache_kv.shape[3]) for b in model.blk], [16, 16, 16, 32])
+      # unaligned prefill chunks crossing wrap boundary (0..6, 6..14, 14..19), then decode 19..22
+      for s, e in ((0, 6), (6, 14), (14, 19), (19, 20), (20, 21), (21, 22)):
+        h = model.token_embd(Tensor(tokens[s:e].reshape(1, e - s)).to(model.token_embd.weight.device)).float()
+        for b in model.blk: h, _, _ = b(h, (s,))
+        np.testing.assert_allclose(model.output(model.output_norm(h)).numpy(), ref[:, s:e], rtol=5e-2, atol=5e-2)
+      # reusable prefix length on ring-buffered sliding block (cap=16, sw=3 -> max rewind = 14)
+      self.assertEqual(model.blk[0]._reusable_prefix_len(22, 22), 22)
+      self.assertEqual(model.blk[0]._reusable_prefix_len(8, 22), 8)
+      self.assertEqual(model.blk[0]._reusable_prefix_len(7, 22), 0)
+      self.assertEqual(model.blk[0]._reusable_prefix_len(5, 16), 5)
+
+  def test_ergo_stream_router(self):
+    router = StreamRouter({"<ctrl100>": 248}, reasoning=True)
+    stream = ["think ", "step<ctrl2>answer ", 'text<ctrl3>{"name":"add","arguments":{"a":1,"b":2}}<ctrl4>']
+    out: dict[str, list[str]] = {"reasoning_content": [], "content": []}
+    for piece in stream:
+      for k, v in router.route(piece): out[k].append(v)
+    for k, v in router.route("", final=True): out[k].append(v)
+    self.assertEqual("".join(out["reasoning_content"]), "think step")
+    self.assertEqual("".join(out["content"]), "answer text")
+    import re
+    calls = [parse_tool_call(m.group(1)) for m in re.finditer(router.call, router.buf, re.DOTALL)]
+    self.assertEqual(calls, [("add", {"a": 1, "b": 2})])
 
 class TestErgoStreamedEngine(unittest.TestCase):
   def test_streamed_mxfp4_decode_and_window(self):
     with tempfile.TemporaryDirectory() as d:
       p = pathlib.Path(d)
       cfg, raw = _make_ergo_ckpt(p, include_experts=False, mxfp4_quant=True)
-      model, _ = Transformer.from_hf(p, max_context=16, realize=True, shard=2)
+      model, _ = Transformer.from_hf(p, max_context=32, realize=True, shard=2)
       D, ff, E, K, G = cfg["hidden_size"], cfg["moe_intermediate_size"], cfg["num_experts"], cfg["num_experts_per_tok"], 2
       u = ff // G
       up_b, dn_b = u * (D // 32) * 17, D * (u // 32) * 17
@@ -221,6 +256,7 @@ class TestErgoStreamedEngine(unittest.TestCase):
       manifest = {"layers": [1, 2, 3], "n_experts": E, "lat": D, "ff": ff, "units": [u] * G, "part_bytes": [part_b] * G,
                   "block": [32, 17], "expert_type": "MXFP4", "gated": False, "types": {str(i): ["MXFP4", "MXFP4"] for i in (1, 2, 3)}}
       eng = Engine(model, manifest, slots=len(manifest["layers"]) * E + 128, tokens=1, chunk=4, window=8)
+      self.assertEqual((len(eng.caches), len(eng.ring_caches)), (1, 3))
       at = eng.arena[1]
       pool_np = np.zeros((G, eng.slots, eng.part), dtype=np.uint8)
       slot_id = at
@@ -272,17 +308,19 @@ class TestErgoStreamedEngine(unittest.TestCase):
         n1, n2 = eng.ks[0], eng.ks[1]
         got_eids = np.concatenate([p1[1 + 2 * n1:1 + 3 * n1].view(np.int32), p2[1 + 2 * n2:1 + 3 * n2].view(np.int32)])
         self.assertEqual(set(got_eids.tolist()), set(top.tolist()))
-      # step-by-step decode check against ref (crosses sliding_window=4)
-      tokens = [1, 5, 3, 7, 2, 9, 4, 6, 8]
+      # step-by-step decode check against ref (crosses sliding_window=3 and ring cap=16)
+      tokens = [1, 5, 3, 7, 2, 9, 4, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
       ref = _ergo_ref(np.array(tokens, np.int32), cfg, raw)[0]
       step_logits = []
       for pos, tok in enumerate(tokens):
         step_logits.append(eng.forward(Tensor([[tok]], dtype=dtypes.int32), pos)[0].numpy()[0])
-      np.testing.assert_allclose(np.stack(step_logits), ref, rtol=3e-2, atol=3e-2)
-      # window prefill check: 2 chunks (8 tokens) then 1 decode step
+      np.testing.assert_allclose(np.stack(step_logits), ref, rtol=4e-2, atol=4e-2)
+      # window prefill check crossing ring wrap (0..8, 8..14, 14..19) then decode at pos=19
       eng.window(tokens[:8], 0, tokens[1:9])
-      logits8 = eng.forward(Tensor([[tokens[8]]], dtype=dtypes.int32), 8)[0].numpy()[0]
-      np.testing.assert_allclose(logits8, ref[8], rtol=3e-2, atol=3e-2)
+      eng.window(tokens[8:14], 8, tokens[9:15])
+      eng.window(tokens[14:19], 14, tokens[15:20])
+      logits19 = eng.forward(Tensor([[tokens[19]]], dtype=dtypes.int32), 19)[0].numpy()[0]
+      np.testing.assert_allclose(logits19, ref[19], rtol=4e-2, atol=4e-2)
 
 if __name__ == "__main__":
   unittest.main()

@@ -1122,37 +1122,56 @@ class TransformerBlock(FFNBlock):
       q, k = q * s, k * s
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
-    if len(start_pos) == 1:
-      assigned_kv = _update_cache(self.cache_kv, Tensor.stack(k, v), start_pos, 3)
+    kv_in, cap = Tensor.stack(k, v), int(self.cache_kv.shape[3])
+    if cap < self.config.max_context:
+      assert len(start_pos) == 1 and cap >= self.config.sliding_window - 1 + int(kv_in.max_shape[3])
+      sp = start_pos[0]
+      if not resolve(T != 1): assigned_kv = _update_cache(self.cache_kv, kv_in, (sp % cap,), 3)
+      else:
+        j = Tensor.arange(cap).to(x.device)
+        off = (j + cap - Tensor(sp, device=x.device) % cap) % cap
+        kv_pad = kv_in.pad_to((*kv_in.shape[:3], kv_in.max_shape[3], kv_in.shape[4]))
+        idx = off.clip(0, kv_in.max_shape[3] - 1).reshape(1, 1, 1, cap, 1).expand(*kv_pad.shape[:3], cap, kv_pad.shape[4])
+        updated = (off < Tensor(T, device=x.device)).reshape(1, 1, 1, cap, 1).where(kv_pad.gather(3, idx).cast(self.cache_kv.dtype), self.cache_kv)
+        assigned_kv = Tensor(self.cache_kv.uop.after(self.cache_kv.uop.store(updated.uop)))
+      k, v = assigned_kv[0], assigned_kv[1]
+      end = Tensor(sp, device=x.device) + Tensor(T, device=x.device)
+      q_pos = Tensor(sp, device=x.device) + Tensor.arange(T).to(x.device).reshape(1, 1, T, 1)
+      k_pos = (end - 1 - (end - 1 + cap - Tensor.arange(cap).to(x.device)) % cap).reshape(1, 1, 1, cap)
+      mask: Tensor|None = ((k_pos >= 0) & (k_pos <= q_pos) & (k_pos > q_pos - self.config.sliding_window)).where(0.0, -math.inf).cast(x.dtype)
     else:
-      assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
-    # optional custom flash attention speedup on the KV cache
-    if idx_mask is None and not self.config.sliding_window and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
-        and (target := _amd_target(x.device)) is not None:
-      kv, T_real, sp = assigned_kv, q.shape[2], start_pos[0]
-      q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
-      q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
-      sh_b, sh_h, sh_m, D = q_shard
-      _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
-      q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
-      valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
-      if resolve(T_real == 1, False) and sh_m == 1 and D % 64 == 0 and 1 <= D <= 512 \
-          and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
-        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
-                           d_blks=D // 64, n_blks=N_phys // 64, C=min(max(8, 64 // (sh_b * sh_hkv)), 64, ceildiv(N_phys, 64)),
-                           valid_kv_offset=valid_kv_offset)
-      elif target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
-        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
-                           T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
-      if attn is not None:
-        attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
-        return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3)
-    if len(start_pos) > 1: assigned_kv = assigned_kv.transpose(0, 1)
-    k, v = assigned_kv[0], assigned_kv[1]
-    mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, self.config.sliding_window))
+      if len(start_pos) == 1:
+        assigned_kv = _update_cache(self.cache_kv, kv_in, start_pos, 3)
+      else:
+        assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), kv_in.transpose(0, 1), start_pos, 3)
+      # optional custom flash attention speedup on the KV cache
+      if idx_mask is None and not self.config.sliding_window and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
+          and (target := _amd_target(x.device)) is not None:
+        kv, T_real, sp = assigned_kv, q.shape[2], start_pos[0]
+        q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
+        q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
+        sh_b, sh_h, sh_m, D = q_shard
+        _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
+        q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
+        valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
+        if resolve(T_real == 1, False) and sh_m == 1 and D % 64 == 0 and 1 <= D <= 512 \
+            and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+          attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
+                             d_blks=D // 64, n_blks=N_phys // 64, C=min(max(8, 64 // (sh_b * sh_hkv)), 64, ceildiv(N_phys, 64)),
+                             valid_kv_offset=valid_kv_offset)
+        elif target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
+          attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
+                             T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
+                             d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset,
+                             q_start_from_end=0 if isinstance(T_real, UOp) else 1)
+        if attn is not None:
+          attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
+          return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+      assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3)
+      if len(start_pos) > 1: assigned_kv = assigned_kv.transpose(0, 1)
+      k, v = assigned_kv[0], assigned_kv[1]
+      mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
+              _causal_mask(x, start_pos, self.config.sliding_window))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
@@ -1161,10 +1180,20 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
+  def _kv_cache_len(self, x:Tensor) -> int:
+    if not self.config.sliding_window or self.indexer is not None or x.shape[0] != 1: return self.config.max_context
+    sw = self.config.sliding_window
+    return min(self.config.max_context, 1 << (sw + max(int(x.max_shape[1]), min(1024, sw * 2)) - 1).bit_length())
+
+  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
+    if hasattr(self, "cache_kv") and (cap:=int(self.cache_kv.shape[3])) < self.config.max_context:
+      return prefix_len if cached_len <= cap or cached_len - prefix_len <= cap - self.config.sliding_window + 1 else 0
+    return prefix_len
+
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_kv"):
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
-      self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, self.config.max_context, self.config.head_dim,
+      self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, self._kv_cache_len(x), self.config.head_dim,
                                    dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
       if isinstance(x.device, tuple): self.cache_kv = self.cache_kv.shard(x.device, 2).realize()
       if self.config.rope_dim > 0:
@@ -1186,6 +1215,7 @@ class RelAttentionBlock(TransformerBlock):
       self.attn_k_conv_proj, self.attn_v_conv_proj = (Linear(D, Hkv*ra.conv_kernel, bias=False) for _ in range(2))
       if config.attn_res_block_size: self.attn_res_score = AttentionResidual(config, config.attn_res_new_block, 3)
 
+  def _kv_cache_len(self, x:Tensor) -> int: return self.config.max_context
   def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int: return prefix_len if prefix_len == cached_len else 0
 
   def _conv(self, conv:dict[str, Tensor], x:Tensor, taps:Tensor|None=None) -> Tensor:

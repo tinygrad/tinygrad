@@ -173,9 +173,11 @@ class Engine:
     assert not {id(t) for t in nn.state.get_parameters(draft)} - weights & {id(t) for t in nn.state.get_parameters(model)}, \
       "a draft with the trunk's weights"
     for b in stack: b._init_state(Tensor.empty(1, 1, model.config.dim, device=self.devs))
-    # the context's caches (the mla blocks' latents, gqa kv caches, their indexers' keys, the draft's): lent from the pool (never allocated here)
+    # the context's caches (the mla blocks' latents, full-context gqa kv caches, their indexers' keys, the draft's): lent from the pool
     owners = [(o, k) for b in stack for o, k in ((b, "cache_k"), (b, "cache_kv"), (getattr(b, "indexer", None), "cache_kg")) if hasattr(o, k)]
-    self.caches = owners + ([(draft, "cache")] if hasattr(draft, "cache") else [])
+    self.caches = [(o, k) for o, k in owners if max(getattr(o, k).shape) >= model.max_context]
+    if hasattr(draft, "cache"): self.caches.append((draft, "cache"))
+    self.ring_caches = [(o, k) for o, k in owners if max(getattr(o, k).shape) < model.max_context]
     weights |= {id(getattr(o, k)) for o, k in self.caches}
     Tensor.realize(*(states:=[t for t in nn.state.get_parameters([model.blk, draft]) if id(t) not in weights and t.numel()]))
     # (the empty ones allocated too, else at their first use: the ones with a buffer, not the folded constants)
@@ -1331,7 +1333,8 @@ class Engine:
     o, k = self.caches[i]
     return getattr(o, k).shrink(tuple((at, at + self.B) if j == self.stripes[i][0] else None for j in range(getattr(o, k).ndim)))
 
-  def session_states(self) -> list[Tensor]: return [*self.model._states(), *itertools.chain(*self.model._sets)]
+  def session_states(self) -> list[Tensor]:
+    return [*self.model._states(), *itertools.chain(*self.model._sets), *(getattr(o, k) for o, k in self.ring_caches)]
   def keep(self, at:UOp):  # (a session's rows at.. and recurrent states into the copies)
     states = zip(self.stash_states, self.session_states())
     Tensor.realize(*[c.assign(self.session_rows(i, at)) for i, c in enumerate(self.stash)], *[c.assign(s) for c, s in states])
@@ -1503,7 +1506,8 @@ if __name__ == "__main__":
     else: (evaluate if getenv("EVAL", "") else window_evaluate)(eng, spec, late)
     sys.exit(0)
   # SERVE=port: master's openai server (and the model's chat template), else N tokens after the prompt
-  if (port:=getenv("SERVE", 0)): LLMServer(('', port), eng, kv.get('general.name', 'k3'), tok, chat_template(tok)).serve_forever()
+  if (port:=getenv("SERVE", 0)):
+    LLMServer(('', port), eng, kv.get('general.name', kv.get('model_type', 'k3')), tok, chat_template(tok)).serve_forever()
   ids = tok.encode(sys.argv[2] if len(sys.argv) > 2 else "The capital of France is")
   if tok.add_bos and tok.bos_id is not None and ids[:1] != [tok.bos_id]: ids = [tok.bos_id] + ids
   t0, out = time.perf_counter(), []
