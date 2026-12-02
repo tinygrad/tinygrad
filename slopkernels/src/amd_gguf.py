@@ -1962,10 +1962,16 @@ def _rdna4_quant_x_uniq_kernel(xt_u:UOp, xsc_u:UOp, x:UOp, total_tiles:UOp|None=
     guard = _nat("({{ if ((int)({0}) <= 0) return; 0; }})", dtypes.int32, total_tiles[0].load(), inline=False)
     x, xt_u, xsc_u = x.after(guard), xt_u.after(guard), xsc_u.after(guard)
   xf, z32 = x.flatten(), UOp.const(0, dtypes.uint32)
-  u_buf, c_i = UOp.alloc((16,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.range(8, 20)
-  fv = _amd_load(xf[row_s * in_features + kt * bk + kg * 32 + c_i * 4], 4)
-  u_r = u_buf.after(UOp.group(u_buf[2 * c_i].store(_cvt_pk_f16(fv[0], fv[1])),
-                              u_buf[2 * c_i + 1].store(_cvt_pk_f16(fv[2], fv[3]))).end(c_i))
+  u_buf = UOp.alloc((16,), dtypes.uint32, addrspace=AddrSpace.REG)
+  if x.dtype == dtypes.half:
+    xu, c_i = xf.bitcast(dtypes.uint32), UOp.range(4, 20)
+    uv = _amd_load(xu[(row_s * in_features + kt * bk + kg * 32) // 2 + c_i * 4], 4)
+    u_r = u_buf.after(UOp.group(*(u_buf[c_i * 4 + j].store(uv[j]) for j in range(4))).end(c_i))
+  else:
+    c_i = UOp.range(8, 20)
+    fv = _amd_load(xf[row_s * in_features + kt * bk + kg * 32 + c_i * 4], 4)
+    u_r = u_buf.after(UOp.group(u_buf[2 * c_i].store(_cvt_pk_f16(fv[0], fv[1])),
+                                u_buf[2 * c_i + 1].store(_cvt_pk_f16(fv[2], fv[3]))).end(c_i))
   rm_buf, m_i = UOp.alloc((1,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.range(16, 21)
   rm_0 = rm_buf.after(rm_buf.after(u_r)[0].store(z32))
   rm = rm_buf.after(rm_buf[0].store(_pk_max_u16(rm_0.after(m_i)[0].load(), u_r[m_i].load() & 0x7fff7fff)).end(m_i))[0].load()
@@ -2763,23 +2769,33 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
 
 @functools.cache
 def _mxfp4_dedup_kernel(u_info:UOp, slots:UOp, live:UOp, *, n:UOp, max_per_u:UOp) -> UOp:
+  # 1-wave ballot deduplication for 1 <= n <= 64 (each lane handles lane and lane + 32).
   lane = UOp.range(32, -1, AxisType.WARP)
-  ok_l, li = lane < n, lane.minimum(n - 1)
-  lds = UOp.alloc((32,), dtypes.int32, addrspace=AddrSpace.LOCAL)
-  s_i = (ok_l & live[li].load().ne(0.0)).where(slots[li].load(), UOp.const(-1, dtypes.int32))
-  lds_r = lds.after(lds[lane].store(s_i).barrier())
+  i0, i1 = lane, lane + 32
+  ok0, ok1 = i0 < n, i1 < n
+  l0, l1 = i0.minimum(n - 1), i1.minimum(n - 1)
+  lds = UOp.alloc((64,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  s0 = (ok0 & live[l0].load().ne(0.0)).where(slots[l0].load(), UOp.const(-1, dtypes.int32))
+  s1 = (ok1 & live[l1].load().ne(0.0)).where(slots[l1].load(), UOp.const(-1, dtypes.int32))
+  lds_r = lds.after(UOp.group(lds[i0].store(s0), lds[i1].store(s1)).barrier())
   j = UOp.range(n, 10)
   target = lds_r[j].load()
-  m = _nat("__builtin_amdgcn_ballot_w32({0})", dtypes.uint32, (s_i >= 0) & s_i.eq(target))
-  prev = m & ((UOp.const(1, dtypes.uint32) << j.cast(dtypes.uint32)) - UOp.const(1, dtypes.uint32))
-  is_first = (target >= 0) & prev.eq(0)
-  cnt = _nat("__builtin_popcount({})", dtypes.int32, m)
-  rank = _nat("__builtin_popcount({})", dtypes.int32,
-              m & ((UOp.const(1, dtypes.uint32) << lane.cast(dtypes.uint32)) - UOp.const(1, dtypes.uint32)))
-  st_row = u_info[j.valid(ok_l & is_first & s_i.eq(target)), (1 + rank).minimum(max_per_u).cast(dtypes.weakint)].store(lane.cast(dtypes.int32))
-  final_cnt = (target < 0).where(UOp.const(-1, dtypes.int32), prev.ne(0).where(UOp.const(0, dtypes.int32), cnt))
+  m0 = _nat("__builtin_amdgcn_ballot_w32({0})", dtypes.uint32, (s0 >= 0) & s0.eq(target))
+  m1 = _nat("__builtin_amdgcn_ballot_w32({0})", dtypes.uint32, (s1 >= 0) & s1.eq(target))
+  c1 = UOp.const(1, dtypes.uint32)
+  prev0 = (j < 32).where(m0 & ((c1 << j.cast(dtypes.uint32)) - c1), m0)
+  prev1 = (j < 32).where(UOp.const(0, dtypes.uint32), m1 & ((c1 << (j - 32).maximum(0).cast(dtypes.uint32)) - c1))
+  is_first = (target >= 0) & prev0.eq(0) & prev1.eq(0)
+  cnt0 = _nat("__builtin_popcount({})", dtypes.int32, m0)
+  cnt = cnt0 + _nat("__builtin_popcount({})", dtypes.int32, m1)
+  lmask = (c1 << lane.cast(dtypes.uint32)) - c1
+  rank0 = _nat("__builtin_popcount({})", dtypes.int32, m0 & lmask)
+  rank1 = cnt0 + _nat("__builtin_popcount({})", dtypes.int32, m1 & lmask)
+  st_r0 = u_info[j.valid(ok0 & is_first & s0.eq(target)), (1 + rank0).minimum(max_per_u).cast(dtypes.weakint)].store(i0.cast(dtypes.int32))
+  st_r1 = u_info[j.valid(ok1 & is_first & s1.eq(target)), (1 + rank1).minimum(max_per_u).cast(dtypes.weakint)].store(i1.cast(dtypes.int32))
+  final_cnt = (target < 0).where(UOp.const(-1, dtypes.int32), (prev0 | prev1).ne(0).where(UOp.const(0, dtypes.int32), cnt))
   st_cnt = u_info[j.valid(lane.eq(0)), UOp.const(0, dtypes.weakint)].store(final_cnt)
-  return UOp.group(st_row, st_cnt).end(j, lane).sink(arg=KernelInfo(name="mxfp4_dedup", opts_to_apply=()))
+  return UOp.group(st_r0, st_r1, st_cnt).end(j, lane).sink(arg=KernelInfo(name="mxfp4_dedup", opts_to_apply=()))
 
 @functools.cache
 def _mxfp4_unique_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, slots:UOp, u_info:UOp, *,
@@ -2787,16 +2803,18 @@ def _mxfp4_unique_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, slots:UOp, u_inf
                               chunks:UOp, max_per_u:UOp) -> UOp:
   u, rb, chunk = UOp.range(n, 0, AxisType.GLOBAL), UOp.range(out_features // 16, 1, AxisType.GLOBAL), UOp.range(chunks, 2, AxisType.GLOBAL)
   wave, lane = UOp.range(4, 3, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  cnt = u_info[u, UOp.const(0, dtypes.weakint)].load()
+  guard = _nat("({{ if ((int)({0}) == 0) return; 0; }})", dtypes.int32, cnt, inline=False)
+  out_g, raw_g, xq_g, xd_g, slots_g, u_g = (x.after(guard) for x in (out, raw, xq, xd, slots, u_info))
   gpk = in_features // 32
   group = chunk * 32 + lane
   ok_g, gs = group < gpk, group.minimum(gpk - 1)
-  cnt = u_info[u, UOp.const(0, dtypes.weakint)].load()
   r_z = UOp.range(cnt.eq(-1).cast(dtypes.weakint), 5)
-  st_z = UOp.group(*[out.after(r_z)[u, (rb * 4 + wave) * 4 + o, chunk.valid(lane.eq(0))].store(UOp.const(0.0, dtypes.float32))
+  st_z = UOp.group(*[out_g.after(r_z)[u, (rb * 4 + wave) * 4 + o, chunk.valid(lane.eq(0))].store(UOp.const(0.0, dtypes.float32))
                      for o in range(4)]).end(r_z)
   r_w = UOp.range((cnt > 0).cast(dtypes.weakint), 6)
-  raw_w, u_w = raw.after(r_w), u_info.after(r_w)
-  sl = slots.after(r_w)[u].load().cast(dtypes.weakint)
+  raw_w, u_w = raw_g.after(r_w), u_g.after(r_w)
+  sl = slots_g.after(r_w)[u].load().cast(dtypes.weakint)
   st_ws = []
   for o in range(4):
     out_row = (rb * 4 + wave) * 4 + o
@@ -2805,13 +2823,677 @@ def _mxfp4_unique_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, slots:UOp, u_inf
     sc = _e8m0_halved(raw_w[base].load())
     ws = [_nibble_lut(pv[i % 4], (i // 4) * 4, MXFP4_LUT) for i in range(8)]
     b = UOp.range(cnt.maximum(0).cast(dtypes.weakint), 10 + o)
-    row = u_w.after(b)[u, (1 + b).minimum(max_per_u)].load().cast(dtypes.weakint)
-    xt = (x_rows < n).where(row % x_rows, row)
-    xw = _amd_load(xq.after(r_w, b)[xt, gs, 0], 8)
+    row = u_w.after(b)[u, (1 + b).minimum(max_per_u)].load().cast(dtypes.weakint).maximum(0).minimum(n - 1)
+    xt = (x_rows < n).where(row % x_rows, row).minimum(x_rows - 1)
+    xw = _amd_load(xq_g.after(r_w, b)[xt, gs, 0], 8)
     dot = UOp.const(0, dtypes.int32)
     for i in range(8): dot = _sudot4(ws[i], xw[i], dot)
-    val = ok_g.where(dot.float() * sc * xd.after(r_w, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
+    val = ok_g.where(dot.float() * sc * xd_g.after(r_w, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
     tot = warp_reduce(val, full_wave=True, dpp=True)
-    st_ws.append(out.after(r_w, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
+    st_ws.append(out_g.after(r_w, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
   st_w = UOp.group(*st_ws).end(r_w)
   return UOp.group(st_z, st_w).end(lane, wave, chunk, rb, u).sink(arg=KernelInfo(name="mxfp4_unique_gemv", opts_to_apply=()))
+
+@functools.cache
+def _iq2_xs_unique_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, slots:UOp, u_info:UOp, grid:UOp, *,
+                               n:UOp, x_rows:UOp, out_features:UOp, in_features:UOp, stride:UOp, offset:UOp,
+                               chunks:UOp, max_per_u:UOp) -> UOp:
+  # Unique-expert IQ2_XS multi-token decode GEMV: early-returns on duplicate/dead workgroups before LDS load.
+  u, rb, chunk = UOp.range(n, 0, AxisType.GLOBAL), UOp.range(out_features // 16, 1, AxisType.GLOBAL), UOp.range(chunks, 2, AxisType.GLOBAL)
+  wave, lane = UOp.range(4, 3, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid = wave * 32 + lane
+  cnt = u_info[u, UOp.const(0, dtypes.weakint)].load()
+  guard = _nat("({{ if ((int)({0}) == 0) return; 0; }})", dtypes.int32, cnt, inline=False)
+  out_g, raw_g, xq_g, xd_g, slots_g, u_g, grid_g = (x.after(guard) for x in (out, raw, xq, xd, slots, u_info, grid))
+  gpk = in_features // 32
+  group = chunk * 32 + lane
+  ok_g, gs = group < gpk, group.minimum(gpk - 1)
+  block, sub = gs // 8, gs % 8
+  r_z = UOp.range(cnt.eq(-1).cast(dtypes.weakint), 5)
+  st_z = UOp.group(*[out_g.after(r_z)[u, (rb * 4 + wave) * 4 + o, chunk.valid(lane.eq(0))].store(UOp.const(0.0, dtypes.float32))
+                     for o in range(4)]).end(r_z)
+  r_w = UOp.range((cnt > 0).cast(dtypes.weakint), 6)
+  lds_g = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  lds_gr = lds_g.after(UOp.group(*[lds_g.after(r_w)[tid + k * 128].store(grid_g.after(r_w)[tid + k * 128].load()) for k in range(8)]).barrier())
+  ru16, u_w = raw_g.after(r_w), u_g.after(r_w)
+  sl = slots_g.after(r_w)[u].load().cast(dtypes.weakint)
+  st_ws = []
+  for o in range(4):
+    out_row = (rb * 4 + wave) * 4 + o
+    base = sl * (stride // 2) + (offset // 2) + (out_row * (gpk // 8) + block) * 37
+    d = _half(ru16[base].load())
+    sc_w = ru16[base + 33 + sub // 2].load().cast(dtypes.uint32)
+    sc_b = (sc_w >> ((sub & 1) * 8).cast(dtypes.uint32)) & 255
+    sc0 = ((sc_b & 15).float() + UOp.const(0.5, dtypes.float32)) * UOp.const(0.25, dtypes.float32) * d
+    sc1 = (((sc_b >> 4) & 15).float() + UOp.const(0.5, dtypes.float32)) * UOp.const(0.25, dtypes.float32) * d
+    pv = _ld_ua(ru16[base + 1 + sub * 4], 2)
+    ps = [pv[0] & 0xffff, pv[0] >> 16, pv[1] & 0xffff, pv[1] >> 16]
+    ws = []
+    for p in ps:
+      idx, sgn = (p & 511).cast(dtypes.weakint), _iq_even_signs(p >> 9)
+      ws.append(_iq_signed_word(lds_gr[idx * 2].load(), sgn))
+      ws.append(_iq_signed_word(lds_gr[idx * 2 + 1].load(), sgn >> 4))
+    b = UOp.range(cnt.maximum(0).cast(dtypes.weakint), 10 + o)
+    row = u_w.after(b)[u, (1 + b).minimum(max_per_u)].load().cast(dtypes.weakint).maximum(0).minimum(n - 1)
+    xt = (x_rows < n).where(row % x_rows, row).minimum(x_rows - 1)
+    xw = _amd_load(xq_g.after(r_w, b)[xt, gs, 0], 8)
+    d0 = UOp.const(0, dtypes.int32)
+    for i in range(4): d0 = _sudot4(ws[i], xw[i], d0)
+    d1 = UOp.const(0, dtypes.int32)
+    for i in range(4, 8): d1 = _sudot4(ws[i], xw[i], d1)
+    val = ok_g.where((d0.float() * sc0 + d1.float() * sc1) * xd_g.after(r_w, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
+    tot = warp_reduce(val, full_wave=True, dpp=True)
+    st_ws.append(out_g.after(r_w, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
+  st_w = UOp.group(*st_ws).end(r_w)
+  return UOp.group(st_z, st_w).end(lane, wave, chunk, rb, u).sink(arg=KernelInfo(name="iq2_xs_unique_gemv", opts_to_apply=()))
+
+@functools.cache
+def _dual_dedup_kernel(u_info:UOp, slots0:UOp, live0:UOp, slots1:UOp, live1:UOp, *, n:UOp, max_per_u:UOp) -> UOp:
+  # 1-wave ballot deduplication across disjoint MXFP4 (copy 0) and IQ2_XS (copy 1) tables for 1 <= n <= 128.
+  # u_info[u, 0] = cnt (-1 dead, 0 dup, >0 unique); u_info[u, 1] = (slot << 1) | copy_id; u_info[u, 2..cnt+1] = row indices.
+  lane = UOp.range(32, -1, AxisType.WARP)
+  is_ = [lane + 32 * c for c in range(4)]
+  oks, ls = [i < n for i in is_], [i.minimum(n - 1) for i in is_]
+  lds = UOp.alloc((128,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  def _key(ok:UOp, l:UOp) -> UOp:
+    k0, k1 = slots0[l].load() * 2, slots1[l].load() * 2 + 1
+    return ok.where(live0[l].load().ne(0.0).where(k0, live1[l].load().ne(0.0).where(k1, UOp.const(-1, dtypes.int32))),
+                    UOp.const(-1, dtypes.int32))
+  ss = [_key(ok, l) for ok, l in zip(oks, ls)]
+  lds_r = lds.after(UOp.group(*(lds[i].store(s) for i, s in zip(is_, ss))).barrier())
+  j = UOp.range(n, 10)
+  target = lds_r[j].load()
+  ms = [_nat("__builtin_amdgcn_ballot_w32({0})", dtypes.uint32, (s >= 0) & s.eq(target)) for s in ss]
+  c0, c1 = UOp.const(0, dtypes.uint32), UOp.const(1, dtypes.uint32)
+  prevs = [(j < 32 * c).where(c0, (j >= 32 * (c + 1)).where(ms[c], ms[c] & ((c1 << (j - 32 * c).maximum(0).cast(dtypes.uint32)) - c1)))
+           for c in range(4)]
+  any_prev = prevs[0] | prevs[1] | prevs[2] | prevs[3]
+  is_first = (target >= 0) & any_prev.eq(0)
+  cnts = [_nat("__builtin_popcount({})", dtypes.int32, m) for m in ms]
+  cnt = cnts[0] + cnts[1] + cnts[2] + cnts[3]
+  lmask = (c1 << lane.cast(dtypes.uint32)) - c1
+  st_rs, pfx = [], UOp.const(0, dtypes.int32)
+  for c in range(4):
+    rk = pfx + _nat("__builtin_popcount({})", dtypes.int32, ms[c] & lmask)
+    st_rs.append(u_info[j.valid(oks[c] & is_first & ss[c].eq(target)), (2 + rk).minimum(max_per_u + 1).cast(dtypes.weakint)].store(
+      is_[c].cast(dtypes.int32)))
+    pfx = pfx + cnts[c]
+  final_cnt = (target < 0).where(UOp.const(-1, dtypes.int32), any_prev.ne(0).where(UOp.const(0, dtypes.int32), cnt))
+  st_cnt = u_info[j.valid(lane.eq(0)), UOp.const(0, dtypes.weakint)].store(final_cnt)
+  st_key = u_info[j.valid(lane.eq(0)), UOp.const(1, dtypes.weakint)].store(target)
+  return UOp.group(*st_rs, st_cnt, st_key).end(j, lane).sink(arg=KernelInfo(name="dual_dedup", opts_to_apply=()))
+
+@functools.cache
+def _dual_mxfp4_iq2_xs_unique_gemv_kernel(out:UOp, raw0:UOp, raw1:UOp, xq:UOp, xd:UOp, u_info:UOp, grid:UOp, *,
+                                          n:UOp, x_rows:UOp, out_features:UOp, in_features:UOp,
+                                          stride0:UOp, offset0:UOp, stride1:UOp, offset1:UOp,
+                                          chunks:UOp, max_per_u:UOp) -> UOp:
+  # Fused dual-copy MXFP4 + IQ2_XS unique-expert GEMV: single kernel, early-return on dups, LDS grid only for IQ2_XS WGs, zero output add.
+  u, rb, chunk = UOp.range(n, 0, AxisType.GLOBAL), UOp.range(out_features // 16, 1, AxisType.GLOBAL), UOp.range(chunks, 2, AxisType.GLOBAL)
+  wave, lane = UOp.range(4, 3, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid = wave * 32 + lane
+  cnt = u_info[u, UOp.const(0, dtypes.weakint)].load()
+  guard = _nat("({{ if ((int)({0}) == 0) return; 0; }})", dtypes.int32, cnt, inline=False)
+  out_g, r0_g, r1_g, xq_g, xd_g, u_g, grid_g = (x.after(guard) for x in (out, raw0, raw1, xq, xd, u_info, grid))
+  key = u_g[u, UOp.const(1, dtypes.weakint)].load()
+  sl, cid = (key >> 1).cast(dtypes.weakint), key & 1
+  gpk = in_features // 32
+  group = chunk * 32 + lane
+  ok_g, gs = group < gpk, group.minimum(gpk - 1)
+  block, sub = gs // 8, gs % 8
+  r_z = UOp.range(cnt.eq(-1).cast(dtypes.weakint), 5)
+  st_z = UOp.group(*[out_g.after(r_z)[u, (rb * 4 + wave) * 4 + o, chunk.valid(lane.eq(0))].store(UOp.const(0.0, dtypes.float32))
+                     for o in range(4)]).end(r_z)
+  # Copy 0: MXFP4 (no LDS load!)
+  r_mx = UOp.range(((cnt > 0) & cid.eq(0)).cast(dtypes.weakint), 6)
+  raw_mx, u_mx = r0_g.after(r_mx), u_g.after(r_mx)
+  st_mxs = []
+  for o in range(4):
+    out_row = (rb * 4 + wave) * 4 + o
+    base = sl * stride0 + offset0 + (out_row * gpk + gs) * 17
+    pv = _ld_ua(raw_mx[base + 1], 4)
+    sc = _e8m0_halved(raw_mx[base].load())
+    ws = [_nibble_lut(pv[i % 4], (i // 4) * 4, MXFP4_LUT) for i in range(8)]
+    b = UOp.range(cnt.maximum(0).cast(dtypes.weakint), 10 + o)
+    row = u_mx.after(b)[u, (2 + b).minimum(max_per_u + 1)].load().cast(dtypes.weakint).maximum(0).minimum(n - 1)
+    xt = (x_rows < n).where(row % x_rows, row).minimum(x_rows - 1)
+    xw = _amd_load(xq_g.after(r_mx, b)[xt, gs, 0], 8)
+    dot = UOp.const(0, dtypes.int32)
+    for i in range(8): dot = _sudot4(ws[i], xw[i], dot)
+    val = ok_g.where(dot.float() * sc * xd_g.after(r_mx, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
+    tot = warp_reduce(val, full_wave=True, dpp=True)
+    st_mxs.append(out_g.after(r_mx, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
+  st_mx = UOp.group(*st_mxs).end(r_mx)
+  # Copy 1: IQ2_XS (loads iq2xs_grid into LDS only for IQ2_XS workgroups)
+  r_iq = UOp.range(((cnt > 0) & cid.eq(1)).cast(dtypes.weakint), 7)
+  lds_g = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  lds_gr = lds_g.after(UOp.group(*[lds_g.after(r_iq)[tid + k * 128].store(grid_g.after(r_iq)[tid + k * 128].load()) for k in range(8)]).barrier())
+  ru16, u_iq = r1_g.after(r_iq), u_g.after(r_iq)
+  st_iqs = []
+  for o in range(4):
+    out_row = (rb * 4 + wave) * 4 + o
+    base = sl * (stride1 // 2) + (offset1 // 2) + (out_row * (gpk // 8) + block) * 37
+    d = _half(ru16[base].load())
+    sc_w = ru16[base + 33 + sub // 2].load().cast(dtypes.uint32)
+    sc_b = (sc_w >> ((sub & 1) * 8).cast(dtypes.uint32)) & 255
+    sc0 = ((sc_b & 15).float() + UOp.const(0.5, dtypes.float32)) * UOp.const(0.25, dtypes.float32) * d
+    sc1 = (((sc_b >> 4) & 15).float() + UOp.const(0.5, dtypes.float32)) * UOp.const(0.25, dtypes.float32) * d
+    pv = _ld_ua(ru16[base + 1 + sub * 4], 2)
+    ps = [pv[0] & 0xffff, pv[0] >> 16, pv[1] & 0xffff, pv[1] >> 16]
+    ws = []
+    for p in ps:
+      idx, sgn = (p & 511).cast(dtypes.weakint), _iq_even_signs(p >> 9)
+      ws.append(_iq_signed_word(lds_gr[idx * 2].load(), sgn))
+      ws.append(_iq_signed_word(lds_gr[idx * 2 + 1].load(), sgn >> 4))
+    b = UOp.range(cnt.maximum(0).cast(dtypes.weakint), 20 + o)
+    row = u_iq.after(b)[u, (2 + b).minimum(max_per_u + 1)].load().cast(dtypes.weakint).maximum(0).minimum(n - 1)
+    xt = (x_rows < n).where(row % x_rows, row).minimum(x_rows - 1)
+    xw = _amd_load(xq_g.after(r_iq, b)[xt, gs, 0], 8)
+    d0 = UOp.const(0, dtypes.int32)
+    for i in range(4): d0 = _sudot4(ws[i], xw[i], d0)
+    d1 = UOp.const(0, dtypes.int32)
+    for i in range(4, 8): d1 = _sudot4(ws[i], xw[i], d1)
+    val = ok_g.where((d0.float() * sc0 + d1.float() * sc1) * xd_g.after(r_iq, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
+    tot = warp_reduce(val, full_wave=True, dpp=True)
+    st_iqs.append(out_g.after(r_iq, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
+  st_iq = UOp.group(*st_iqs).end(r_iq)
+  return UOp.group(st_z, st_mx, st_iq).end(lane, wave, chunk, rb, u).sink(arg=KernelInfo(name="dual_unique_gemv", opts_to_apply=()))
+
+@functools.cache
+def _rdna4_quant_x_row_kernel(xt_u:UOp, xsc_u:UOp, x:UOp) -> UOp:
+  # Per-row FP8 quantizer (1 warp/row, 2-pass L1-cached, lg-grouped xt_u[row, kt, lg, ks*2+p] for b128 register loads!).
+  x_rows, in_features = x.shape[0], x.shape[1]
+  assert isinstance(x_rows, UOp) and isinstance(in_features, UOp)
+  k_tiles = in_features // 128
+  row, lane = UOp.range(x_rows, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
+  x_u32 = x.flatten().bitcast(dtypes.uint32)
+  rm_buf = UOp.alloc((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  rm_0 = rm_buf.after(rm_buf[0].store(UOp.const(0, dtypes.uint32)))
+  k1 = UOp.range(k_tiles, 20)
+  uv1 = _amd_load(x_u32[(row * k_tiles + k1) * 64 + lane * 2], 2)
+  m2 = _pk_max_u16(uv1[0] & 0x7fff7fff, uv1[1] & 0x7fff7fff)
+  u_rm = rm_buf[0].store(_pk_max_u16(rm_0.after(k1)[0].load(), m2)).end(k1)
+  rm_v = rm_buf.after(u_rm)[0].load()
+  l_max = _fast_fmax(_half(rm_v & 0xffff), _half(rm_v >> 16))
+  w_max = warp_reduce(l_max, op=Ops.MAX, full_wave=True, dpp=True)
+  asc = _fast_fmax(w_max * UOp.const(1.0 / 448.0, dtypes.float32), UOp.const(1.0 / 32768.0, dtypes.float32))
+  inv_h2 = _f32_to_h2(_fast_rcp(asc).cast(dtypes.half).float())
+  st_sc = xsc_u[row.valid(lane.eq(0))].store(asc)
+  k2 = UOp.range(k_tiles, 21)
+  uv2 = _amd_load(x_u32.after(u_rm)[(row * k_tiles + k2) * 64 + lane * 2], 2)
+  pk = _h2x2_to_fp8_pk(uv2[0], uv2[1], inv_h2)
+  st_xt = xt_u[row, k2, (lane // 2) % 2, (lane // 4) * 2 + (lane % 2)].store(pk).end(k2)
+  return UOp.group(st_sc, st_xt).end(lane, row).sink(arg=KernelInfo(name="rdna4_quant_x_row", opts_to_apply=()))
+
+@functools.cache
+def _rdna4_expert_mxfp4_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, tslot:UOp, xrow:UOp, *,
+                                   n_tiles:UOp, x_rows:UOp, out_features:UOp, in_features:UOp,
+                                   stride:UOp, offset:UOp, use_xrow:UOp, act_scale:UOp,
+                                   out_qh:UOp|None=None, out_sc:UOp|None=None, K:UOp|None=None, C:UOp|None=None, W_q:UOp|None=None) -> UOp:
+  # RDNA4 pipelined OTF FP8 WMMA for pool-tiled MXFP4 experts (tile=64, BM=64, BN=128, BK=128, tm=2, tn=2, ZERO A_lds, b128 reg A, online wRef).
+  # When out_sc is given, fuses per-32-col Q5_32 (-15..+15: q4 + qh + f16 sc, cos_sim=0.999) + owner-GPU-major scatter!
+  wm, wn, tm, tn, bn, bk = 2, 4, 2, 2, 128, 128
+  waves, threads, k_per, kg_n = wm * wn, wm * wn * 32, bk // 16, bk // 32
+  b_iters = (bn * kg_n) // threads
+  n_blks, k_tiles, k_sb = out_features // bn, in_features // bk, in_features // 256
+  gid = UOp.range(n_tiles * n_blks, 0, AxisType.GLOBAL)
+  swz = (n_tiles % 4).eq(0).where(4, 1)
+  grp, in_grp = gid // (swz * n_blks), gid % (swz * n_blks)
+  block_m, block_n = grp * swz + in_grp % swz, in_grp // swz
+  lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
+  wave_m, wave_n, tid, col, lg = wave // wn, wave % wn, wave * 32 + lane, lane % 16, lane // 16
+  slot = tslot[block_m].load()
+  guard = _nat("({{ if ((int)({0}) < 0) return; 0; }})", dtypes.int32, slot, inline=False)
+  slot_w = slot.after(guard).cast(dtypes.weakint).maximum(0)
+  raw_g, xt_g, xsc_g, xrow_g, out_g, gdep = raw.after(guard), xt.after(guard), xsc.after(guard), xrow.after(guard), out.after(guard), (guard,)
+  out_qh_g = out_qh.after(guard) if out_qh is not None else None
+  out_sc_g = out_sc.after(guard) if out_sc is not None else None
+  raw_u32, xt_u32 = _qraw_u32(raw_g), xt_g.flatten()
+  src_rows = UOp.alloc((tm,), dtypes.weakint, addrspace=AddrSpace.REG)
+  mi_s = UOp.range(tm, 90)
+  rp_s = block_m * 64 + (wave_m * tm + mi_s) * 16 + col
+  lr_s = xrow_g[rp_s].load().cast(dtypes.weakint)
+  sr_s = use_xrow.eq(1).where(lr_s.maximum(0), rp_s).minimum(x_rows - 1)
+  src_r = src_rows.after(src_rows.after(guard)[mi_s].store(sr_s).end(mi_s))
+  w_str_u32 = bk // 4 + 2
+  B_u32 = UOp.alloc((bn, w_str_u32), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  sRatio = UOp.alloc((bn,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  sRatioTag = UOp.alloc((bn,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  sFlag = UOp.alloc((wn,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  wRef_lds = UOp.alloc((bn,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  acc = UOp.alloc((tm, tn, 8), dtypes.float32, addrspace=AddrSpace.REG)
+  acc = acc.after(acc.after(guard).store(acc.const_like(0.0)))
+  wRef_r = UOp.alloc((b_iters,), dtypes.uint32, addrspace=AddrSpace.REG)
+  wRef_r = wRef_r.after(wRef_r.after(guard).store(wRef_r.const_like(0)))
+  sink_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  z_u, z_f, one_f = UOp.const(0, dtypes.uint32), UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+  r_i0 = UOp.range((tid < bn).cast(dtypes.weakint), 88)
+  r_f0 = UOp.range((tid < wn).cast(dtypes.weakint), 89)
+  s0_m = UOp.group(
+    sink_r.after(guard)[0].store(UOp.const(0, dtypes.int32)),
+    _lds_st1(sRatioTag.after(guard, r_i0)[tid.minimum(bn - 1)], z_u, sink_r, guard, r_i0).end(r_i0),
+    _lds_st1(wRef_lds.after(guard, r_i0)[tid.minimum(bn - 1)], z_u, sink_r, guard, r_i0).end(r_i0),
+    _lds_st1(sFlag.after(guard, r_f0)[tid.minimum(wn - 1)], z_u, sink_r, guard, r_f0).end(r_f0))
+  s0_b = _lds_barrier(sink_r, s0_m, bid=1)
+  w_reg = UOp.alloc((b_iters, 5), dtypes.uint32, addrspace=AddrSpace.REG)
+  af_all = UOp.alloc((tm, 4, 4), dtypes.uint32, addrspace=AddrSpace.REG)
+  e_u32 = (slot_w * stride + offset) // 4
+
+  def load_b_reg(kt:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
+    ru, rd = raw_u32.after(*dep), raw_g.after(*dep)
+    bi = UOp.range(b_iters, rid)
+    bp = tid + bi * threads
+    gn, bg_full = (block_n * bn + bp // kg_n).minimum(out_features - 1), bp % kg_n
+    uv = _fp8_load_b128(MXFP4, ru, rd, gn, bg_full, kt, k_sb, in_features, e_u32, e_u32)
+    return UOp.group(*(w_reg.after(*dep)[bi, j].store(v) for j, v in enumerate(uv))).end(bi)
+
+  def store_b_lds(breg:UOp, kt:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
+    dst = B_u32.after(*dep)
+    rat_d, rtag_d, flg_d, wr_d = sRatio.after(*dep), sRatioTag.after(*dep), sFlag.after(*dep), wRef_lds.after(*dep)
+    tag = (kt + 1).cast(dtypes.uint32)
+    bi = UOp.range(b_iters, rid)
+    bp = tid + bi * threads
+    bn_i, bg, base_l = bp // kg_n, bp % kg_n, (lane // 4) * 4
+    gbg, sub = kt * kg_n + bg, (kt * kg_n + bg) % 8
+    t8 = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG)
+    nr_r = UOp.alloc((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+    rat_r = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+    upd_r = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
+    dep_b = (*dep, bi)
+    def put_r4(fn_pair:Callable[[UOp], tuple[UOp, UOp]], meta:tuple[UOp, UOp, UOp], stride2:bool=False) -> UOp:
+      jr = UOp.range(4, rid + 1)
+      w0, w1 = fn_pair(jr)
+      i0, i1 = (2 * jr, 2 * jr + 1) if stride2 else (jr, jr + 4)
+      return UOp.group(UOp.group(t8.after(*dep_b)[i0].store(w0), t8.after(*dep_b)[i1].store(w1)).end(jr),
+                       nr_r.after(*dep_b)[0].store(meta[0]), rat_r.after(*dep_b)[0].store(meta[1]), upd_r.after(*dep_b)[0].store(meta[2]))
+    def mx_fn(em:UOp) -> tuple[UOp, tuple[UOp, UOp, UOp]]:
+      old_r = wRef_r.after(*dep_b)[bi].load()
+      upd = em > old_r
+      new_r = upd.where((em + UOp.const(5, dtypes.uint32)).minimum(UOp.const(254, dtypes.uint32)), old_r)
+      sh_e = new_r - old_r
+      mx_rat = (sh_e >= UOp.const(127, dtypes.uint32)).where(z_f, ((UOp.const(127, dtypes.uint32) - sh_e) << 23).bitcast(dtypes.float32))
+      return new_r, (new_r, mx_rat, upd)
+    f_done = _fp8_dequant_b128(MXFP4, lambda j: breg[bi, j].load(), raw_g, bg, gbg, sub, lane, base_l,
+                               put_r4, put_r4, lambda n, fn, r: raw_g, lambda x: (x, x), mx_fn, rid)
+    t8_r = t8.after(f_done)
+    new_r_u, rat_v, upd_v = nr_r.after(f_done)[0].load(), rat_r.after(f_done)[0].load(), upd_r.after(f_done)[0].load()
+    k_st = UOp.range(4, rid + 4)
+    st_b = _lds_st2(dst[bn_i, bg * 8 + k_st * 2], t8_r[k_st * 2].load(), t8_r[k_st * 2 + 1].load(), sink_r, f_done, k_st).end(k_st)
+    r_u = UOp.range((upd_v & bg.eq(0)).cast(dtypes.weakint), rid + 5)
+    st_u = UOp.group(_lds_st1(rat_d.after(f_done, r_u)[bn_i], rat_v, sink_r, f_done, r_u),
+                     _lds_st1(rtag_d.after(f_done, r_u)[bn_i], tag, sink_r, f_done, r_u),
+                     _lds_st1(wr_d.after(f_done, r_u)[bn_i], new_r_u, sink_r, f_done, r_u),
+                     _lds_st1(flg_d.after(f_done, r_u)[bn_i // (tn * 16)], tag, sink_r, f_done, r_u)).end(r_u)
+    return UOp.group(st_b, wRef_r.after(f_done)[bi].store(new_r_u), st_u).end(bi)
+
+  init_b = load_b_reg(UOp.const(0, dtypes.weakint), gdep + (s0_b,), 33)
+  kt1 = UOp.range(k_tiles, 10)
+  st_w = store_b_lds(w_reg.after(init_b, kt1), kt1, gdep + (s0_b, init_b, kt1), 48)
+  ia_r, st4 = UOp.range(tm, 55), UOp.range(4, 56)
+  sr_m = src_r[ia_r].load()
+  av4 = _amd_load(xt_u32.after(init_b, kt1, ia_r, st4)[((sr_m * k_tiles + kt1) * 2 + lg) * 16 + st4 * 4], 4)
+  af_done = UOp.group(*(af_all.after(init_b, kt1)[ia_r, st4, j].store(av4[j]) for j in range(4))).end(st4, ia_r)
+  b1 = _lds_barrier(sink_r, st_w, bid=2)
+  r_ld = UOp.range((kt1 + 1 < k_tiles).cast(dtypes.weakint), 11)
+  ld_nxt = load_b_reg((kt1 + 1).minimum(k_tiles - 1), gdep + (b1, kt1, r_ld), 34).end(r_ld)
+  # Rare (<2%) online wRef rescale — ZERO sub_acc!
+  tag_c = (kt1 + 1).cast(dtypes.uint32)
+  flg_v = _rfl(sFlag.after(b1, kt1)[wave_n].load())
+  r_res = UOp.range(((kt1 > 0) & flg_v.eq((kt1 + 1).cast(dtypes.int32))).cast(dtypes.weakint), 65)
+  rat_r, rtag_r = sRatio.after(b1, kt1, r_res), sRatioTag.after(b1, kt1, r_res)
+  ri_r, rn_r, re_r = UOp.range(tm, 66), UOp.range(tn, 68), UOp.range(8, 67, AxisType.UPCAST)
+  n_loc = (wave_n * tn + rn_r) * 16 + lg * 8 + re_r
+  rc_v = rtag_r[n_loc].load().eq(tag_c).where(rat_r[n_loc].load(), one_f)
+  res_done = acc[ri_r, rn_r, re_r].store(acc.after(b1, kt1, r_res)[ri_r, rn_r, re_r].load() * rc_v).end(re_r, rn_r, ri_r, r_res)
+  W_r, af_r = B_u32.after(b1), af_all.after(b1, af_done, res_done)
+  kg_r = UOp.range(k_per, 101)
+  a_f8 = [UOp.stack(af_r[mi, kg_r // 2, (kg_r % 2) * 2].load(),
+                    af_r[mi, kg_r // 2, (kg_r % 2) * 2 + 1].load()).bitcast(dtypes.fp8e4m3) for mi in range(tm)]
+  w_f8 = [UOp.stack(W_r[(wave_n * tn + ni) * 16 + col, kg_r * 4 + lg * 2].load(),
+                    W_r[(wave_n * tn + ni) * 16 + col, kg_r * 4 + lg * 2 + 1].load()).bitcast(dtypes.fp8e4m3) for ni in range(tn)]
+  w_op = UOp.group(*(acc[mi, ni].store(UOp.wmma(w_f8[ni], a_f8[mi], acc.after(b1, kt1, res_done, kg_r)[mi, ni], *WMMA_ARG))
+                     for mi in range(tm) for ni in range(tn))).end(kg_r)
+  w_op_p = _sched_barrier(sink_r, w_op, ld_nxt, bid=16)
+  lp = _lds_barrier(sink_r, ld_nxt, w_op_p, bid=3).end(kt1)
+  acc_f, wr_lds = acc.after(lp), wRef_lds.after(lp)
+  if out_sc_g is not None:
+    assert out_qh_g is not None and K is not None and C is not None and W_q is not None
+    # Fused per-32-col Q5_32 (-15..+15: q4 u8 + qh u32 + f16 scale, 33% less PCIe, cos_sim=0.999) + owner-GPU-major scatter!
+    mi_o = UOp.range(tm, 191)
+    rp_o = block_m * 64 + (wave_m * tm + mi_o) * 16 + col
+    ent = xrow_g[rp_o].load()
+    ok_o = ent >= 0
+    ew = ent.cast(dtypes.weakint).maximum(0)
+    tok, ki, cq = ew // K, ew % K, C // 4
+    ch_id, in_c = tok // C, tok % C
+    dst_r = ((in_c // cq) * W_q + ch_id * cq + (in_c % cq)) * K + ki
+    dst_r = dst_r.maximum(0).minimum(W_q * 4 * K - 1)
+    xsc_o = xsc_g[rp_o.minimum(x_rows - 1)].load()
+    vals = [[acc_f[mi_o, ni, e].load() * (_e8m0_halved(wr_lds[(wave_n * tn + ni) * 16 + lg * 8 + e].load()) *
+                                          UOp.const(1.0 / 16.0, dtypes.float32) * xsc_o) for e in range(8)] for ni in range(tn)]
+    m_loc = functools.reduce(_fast_fmax, [vals[ni][e].abs() for ni in range(tn) for e in range(8)])
+    m_other = _nat("__builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, (float)({0})), "
+                   "__builtin_bit_cast(int, (float)({0})), 0x76543210u, 0xfedcba98u, false, false))", dtypes.float32, m_loc)
+    sc_h = _fast_fmax(_fast_fmax(m_loc, m_other) * UOp.const(1.0 / 15.0, dtypes.float32), UOp.const(1.0 / 16384.0, dtypes.float32)).cast(dtypes.half)
+    inv_sc = _fast_rcp(sc_h.float())
+    c15, cm15 = UOp.const(15.0, dtypes.float32), UOp.const(-15.0, dtypes.float32)
+    qs = [[(_nat("__builtin_rintf({0})", dtypes.float32, vals[ni][e] * inv_sc).maximum(cm15).minimum(c15) + c15).cast(dtypes.uint32)
+           for e in range(8)] for ni in range(tn)]
+    hb_loc = UOp.const(0, dtypes.uint32)
+    for ni in range(tn):
+      for e in range(8):
+        hb_loc = hb_loc | (((qs[ni][e] >> 4) & 1) << (ni * 16 + lg.cast(dtypes.uint32) * 8 + e))
+    hb_other = _nat("__builtin_amdgcn_permlanex16((int)({0}), (int)({0}), 0x76543210u, 0xfedcba98u, false, false)",
+                    dtypes.uint32, hb_loc)
+    sts = []
+    for ni in range(tn):
+      for p in range(4):
+        b_q4 = ((qs[ni][2 * p] & 15) | ((qs[ni][2 * p + 1] & 15) << 4)).cast(dtypes.uint8)
+        sts.append(out_g[dst_r.valid(ok_o), block_n * (bn // 2) + (wave_n * tn + ni) * 8 + lg * 4 + p].store(b_q4))
+    st_qh = out_qh_g[dst_r.valid(ok_o), block_n * wn + wave_n].store(hb_loc | hb_other)
+    st_sc = out_sc_g[dst_r.valid(ok_o & lg.eq(0)), block_n * wn + wave_n].store(sc_h)
+    return UOp.group(*sts, st_qh, st_sc).end(mi_o, wave, lane, gid).sink(arg=KernelInfo(name="rdna4_expert_mxfp4_fp8_down", opts_to_apply=()))
+  mi_o, ni_o, e_o = UOp.range(tm, 191), UOp.range(tn, 193), UOp.range(8, 192, AxisType.UPCAST)
+  rp_o = block_m * 64 + (wave_m * tm + mi_o) * 16 + col
+  n_loc_o = (wave_n * tn + ni_o) * 16 + lg * 8 + e_o
+  on = block_n * bn + n_loc_o
+  lr_o = xrow_g[rp_o].load()
+  ok_o = lr_o >= 0
+  sr_o = use_xrow.eq(1).where(lr_o.cast(dtypes.weakint).maximum(0), rp_o).minimum(x_rows - 1)
+  wsc_o = _e8m0_halved(wr_lds[n_loc_o].load()) * UOp.const(1.0 / 16.0, dtypes.float32)
+  v_o = acc_f[mi_o, ni_o, e_o].load() * (wsc_o * xsc_g[sr_o].load())
+  v_r = v_o.maximum(z_f)
+  v_out = (act_scale > z_f).where(v_r * v_r * act_scale, v_o)
+  return out_g[rp_o.valid(ok_o), on].store(v_out.cast(out.dtype)).end(e_o, ni_o, mi_o, wave, lane, gid).sink(
+    arg=KernelInfo(name="rdna4_expert_mxfp4_fp8", opts_to_apply=()))
+
+@functools.cache
+def _ergo_gather_mxfp8_kernel(out_q4:UOp, out_qh:UOp, out_sc:UOp, down:UOp, pos:UOp, *, R:UOp, W:UOp, K:UOp, C:UOp, D:UOp) -> UOp:
+  # 1-pass ZERO-LDS gather down[pos] (f16) + per-32-col Q5_32 quant + owner-GPU-major scatter (for tile=16 fallback).
+  wk, n_grp = W * K, D // 32
+  rk = UOp.range(wk, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  p = pos[rk].load()
+  ok, ps = p >= 0, p.cast(dtypes.weakint).maximum(0).minimum(R - 1)
+  tok, ki, cq, wq = rk // K, rk % K, C // 4, W // 4
+  ch_id, in_c = tok // C, tok % C
+  dst_r = ((in_c // cq) * wq + ch_id * cq + (in_c % cq)) * K + ki
+  g_it = UOp.range(n_grp // 8, 5)
+  g = g_it * 8 + wave
+  v = ok.where(down[ps, g * 32 + lane].load().float(), UOp.const(0.0, dtypes.float32))
+  w_max = warp_reduce(v.abs(), op=Ops.MAX, full_wave=True, dpp=True)
+  sc_h = _fast_fmax(w_max * UOp.const(1.0 / 15.0, dtypes.float32), UOp.const(1.0 / 16384.0, dtypes.float32)).cast(dtypes.half)
+  inv_sc = _fast_rcp(sc_h.float())
+  c15, cm15 = UOp.const(15.0, dtypes.float32), UOp.const(-15.0, dtypes.float32)
+  q = (_nat("__builtin_rintf({0})", dtypes.float32, v * inv_sc).maximum(cm15).minimum(c15) + c15).cast(dtypes.uint32)
+  q_lo = q & 15
+  # Materialize cross-lane DPP/ballot in unconditional REG stores so codegen never sinks them under .valid(...)!
+  reg_b = UOp.alloc((2,), dtypes.uint32, addrspace=AddrSpace.REG)
+  q_odd = _lane_xor(q_lo, 1, dpp=True)
+  qh_32 = _nat("__builtin_amdgcn_ballot_w32((int)(({0}) != 0u))", dtypes.uint32, (q >> 4) & 1)
+  st_reg = UOp.group(reg_b.after(g_it)[0].store(q_lo | (q_odd << 4)), reg_b.after(g_it)[1].store(qh_32))
+  rb = reg_b.after(st_reg)
+  st_f = out_q4.after(st_reg)[dst_r, (g * 16 + (lane // 2)).valid((lane & 1).eq(0))].store(rb[0].load().cast(dtypes.uint8))
+  st_h = out_qh.after(st_reg)[dst_r, g.valid(lane.eq(0))].store(rb[1].load())
+  st_s = out_sc.after(st_reg)[dst_r, g.valid(lane.eq(0))].store(sc_h)
+  return UOp.group(st_f, st_h, st_s).end(g_it, lane, wave, rk).sink(arg=KernelInfo(name="ergo_gather_mxfp8", opts_to_apply=()))
+
+@functools.cache
+def _ergo_post_fused_kernel(bank:UOp, s0:UOp, s1:UOp, s2:UOp, s3:UOp, qh0:UOp, qh1:UOp, qh2:UOp, qh3:UOp,
+                            sc0:UOp, sc1:UOp, sc2:UOp, sc3:UOp, own_sel:UOp, own_w:UOp, exp_norm:UOp,
+                            sh0:UOp, sh1:UOp, sh2:UOp, sh3:UOp, shexp_nw:UOp, post_nw:UOp, rg_w:UOp,
+                            gpu_id:UOp, s_idx:UOp, *,
+                            rows:UOp, W_q:UOp, S:UOp, K:UOp, D:UOp, E:UOp, eps:UOp, routed_scale:UOp, inv_s:UOp) -> UOp:
+  # Fused 4-GPU Q5_32 routed + 4-GPU half shared sum + RMSNorms + ResidualGate + bank update!
+  row = UOp.range(rows, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_iters = wave * 32 + lane, D // 1024
+  own_base = gpu_id[0].load().cast(dtypes.weakint).maximum(0).minimum(3) * W_q
+  s0_r = own_base + row
+  c0_sh = ((tid & 7) * 4).cast(dtypes.uint32)
+  acc = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.REG)
+  acc = acc.after(acc.store(acc.const_like(0.0)))
+  vbuf = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.REG)
+  ss_r = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+  lds_ss = UOp.alloc((2, 8), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  z_f, one_f, c15 = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32), UOp.const(15.0, dtypes.float32)
+
+  def _q5_deq(b2:UOp, qh_v:UOp, sc_f:UOp) -> list[UOp]:
+    hb4 = (qh_v >> c0_sh) & 15
+    b0, b1 = b2[0].cast(dtypes.uint32), b2[1].cast(dtypes.uint32)
+    los = [b0 & 15, b0 >> 4, b1 & 15, b1 >> 4]
+    return [((los[m] | (((hb4 >> m) & 1) << 4)).float() - c15) * sc_f for m in range(4)]
+
+  # 1. Routed experts: 4-GPU Q5_32 dequant + sum + RMSNorm + exp_norm[eid] * w * routed_scale
+  k = UOp.range(K, 10)
+  kp = (k & 1).cast(dtypes.weakint)
+  ss0 = ss_r.after(ss_r.after(k)[0].store(z_f))
+  j1 = UOp.range(n_iters, 11)
+  b1_h, sc_i1 = j1 * 512 + tid * 2, j1 * 32 + (tid // 8)
+  f0, f1 = sc0[s0_r, k, sc_i1].load().float() * inv_s, sc1[row, k, sc_i1].load().float() * inv_s
+  f2, f3 = sc2[row, k, sc_i1].load().float() * inv_s, sc3[row, k, sc_i1].load().float() * inv_s
+  q0 = _q5_deq(_amd_load(s0[s0_r, k, b1_h], 2), qh0[s0_r, k, sc_i1].load(), f0)
+  q1 = _q5_deq(_amd_load(s1[row, k, b1_h], 2), qh1[row, k, sc_i1].load(), f1)
+  q2 = _q5_deq(_amd_load(s2[row, k, b1_h], 2), qh2[row, k, sc_i1].load(), f2)
+  q3 = _q5_deq(_amd_load(s3[row, k, b1_h], 2), qh3[row, k, sc_i1].load(), f3)
+  vals = [q0[m] + q1[m] + q2[m] + q3[m] for m in range(4)]
+  ss_add = vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2] + vals[3] * vals[3]
+  st_v = UOp.group(*(vbuf.after(k, j1)[(j1 * 4 + m).minimum(31)].store(vals[m]) for m in range(4)),
+                   ss0[0].store(ss0.after(j1)[0].load() + ss_add)).end(j1)
+  w_ss = warp_reduce(ss0.after(st_v)[0].load(), full_wave=True, dpp=True)
+  lds_r = lds_ss.after(lds_ss.after(st_v)[kp, wave.valid(lane.eq(0))].store(w_ss).barrier())
+  tot_ss = sum((lds_r[kp, i].load() for i in range(1, 8)), lds_r[kp, 0].load())
+  inv_rms = (tot_ss / D.float() + eps).rsqrt()
+  eid = own_sel[row, k].load().cast(dtypes.weakint).maximum(0).minimum(E - 1)
+  w_k = own_w[row, k].load()
+  mult = (w_k != z_f).where(inv_rms * w_k * routed_scale, z_f)
+  vb_r = vbuf.after(lds_r)
+  j2 = UOp.range(n_iters, 12)
+  b2 = j2 * 1024 + tid * 4
+  gn = _amd_load(exp_norm[eid, b2], 4)
+  st_a = UOp.group(*(acc[(j2 * 4 + m).minimum(31)].store(
+    acc.after(k, j2)[(j2 * 4 + m).minimum(31)].load() + vb_r[(j2 * 4 + m).minimum(31)].load() * gn[m].float() * mult) for m in range(4))).end(j2)
+  k_done = acc.after(st_a.end(k))
+
+  # 2. Shared expert 4-GPU sum + RMSNorm + add to routed + compute post_ffn RMS sum-of-squares
+  ss_sh0 = ss_r.after(ss_r.after(k_done)[0].store(z_f))
+  j_sh = UOp.range(n_iters, 13)
+  b_sh = j_sh * 1024 + tid * 4
+  shv0, shv1 = _amd_load(sh0[s0_r, b_sh], 4), _amd_load(sh1[row, b_sh], 4)
+  shv2, shv3 = _amd_load(sh2[row, b_sh], 4), _amd_load(sh3[row, b_sh], 4)
+  shf = [(shv0[m].float() + shv1[m].float() + shv2[m].float() + shv3[m].float()) * inv_s for m in range(4)]
+  ss_sh_add = shf[0] * shf[0] + shf[1] * shf[1] + shf[2] * shf[2] + shf[3] * shf[3]
+  st_sh = UOp.group(*(vbuf.after(k_done, j_sh)[(j_sh * 4 + m).minimum(31)].store(shf[m]) for m in range(4)),
+                    ss_sh0[0].store(ss_sh0.after(j_sh)[0].load() + ss_sh_add)).end(j_sh)
+  w_sh = warp_reduce(ss_sh0.after(st_sh)[0].load(), full_wave=True, dpp=True)
+  lds_sh = lds_ss.after(lds_ss.after(st_sh)[0, wave.valid(lane.eq(0))].store(w_sh).barrier())
+  tot_sh = sum((lds_sh[0, i].load() for i in range(1, 8)), lds_sh[0, 0].load())
+  inv_rms_sh = (tot_sh / D.float() + eps).rsqrt()
+  vb_sh = vbuf.after(lds_sh)
+
+  ss_p0 = ss_r.after(ss_r.after(lds_sh)[0].store(z_f))
+  j_p = UOp.range(n_iters, 14)
+  b_p = j_p * 1024 + tid * 4
+  snw = _amd_load(shexp_nw[b_p], 4)
+  pv = [k_done[(j_p * 4 + m).minimum(31)].load() + vb_sh[(j_p * 4 + m).minimum(31)].load() * inv_rms_sh * snw[m] for m in range(4)]
+  ss_p_add = pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2] + pv[3] * pv[3]
+  st_p = UOp.group(*(acc.after(lds_sh, j_p)[(j_p * 4 + m).minimum(31)].store(pv[m]) for m in range(4)),
+                   ss_p0[0].store(ss_p0.after(j_p)[0].load() + ss_p_add)).end(j_p)
+  w_p = warp_reduce(ss_p0.after(st_p)[0].load(), full_wave=True, dpp=True)
+  lds_p = lds_ss.after(lds_ss.after(st_p)[1, wave.valid(lane.eq(0))].store(w_p).barrier())
+  tot_p = sum((lds_p[1, i].load() for i in range(1, 8)), lds_p[1, 0].load())
+  inv_rms_p = (tot_p / D.float() + eps).rsqrt()
+  acc_p = acc.after(lds_p)
+
+  # 3. post_ffn_norm + ResidualGate + in-place bf16 bank update at stream s_idx
+  s_cl = s_idx.cast(dtypes.weakint).maximum(0).minimum(S - 1)
+  j3 = UOp.range(n_iters, 15)
+  b3 = j3 * 1024 + tid * 4
+  pnw, rgv, bkv = _amd_load(post_nw[b3], 4), _amd_load(rg_w[b3], 4), _amd_load(bank.after(lds_p)[row, s_cl, b3], 4)
+  sts_out = []
+  for m in range(4):
+    h_v = acc_p[(j3 * 4 + m).minimum(31)].load() * inv_rms_p * pnw[m]
+    gw = rgv[m]
+    bg = one_f / (one_f + (-gw).exp())
+    om_bg = one_f / (one_f + gw.exp())
+    rg = ((one_f + bg) * om_bg).sqrt()
+    out_v = bg * h_v + rg * bkv[m].float()
+    sts_out.append(bank.after(lds_p)[row, s_cl, b3 + m].store(out_v.cast(bank.dtype)))
+  return UOp.group(*sts_out).end(j3, lane, wave, row).sink(arg=KernelInfo(name="ergo_post_fused", opts_to_apply=()))
+
+@functools.cache
+def _ergo_rmsnorm_fp8_kernel(out_fp8:UOp, out_sc:UOp, bank:UOp, norm_w:UOp, s_idx:UOp, *,
+                             rows:UOp, c0_q:UOp, W_q:UOp, S:UOp, D:UOp, eps:UOp) -> UOp:
+  # Fused bank[c0_q + row, s_idx] RMSNorm + per-row fp8e4m3 quantization (256 threads/WG, register-resident, 0 intermediate HBM).
+  row = UOp.range(rows, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_iters = wave * 32 + lane, D // 1024
+  s_cl = s_idx.cast(dtypes.weakint).maximum(0).minimum(S - 1)
+  b_row = (c0_q + row).minimum(W_q - 1)
+  vbuf = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.REG)
+  ss_r = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+  lds = UOp.alloc((2, 8), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  z_f = UOp.const(0.0, dtypes.float32)
+  ss0 = ss_r.after(ss_r[0].store(z_f))
+  j1 = UOp.range(n_iters, 10)
+  b1 = j1 * 1024 + tid * 4
+  bv = _amd_load(bank[b_row, s_cl, b1], 4)
+  fv = [bv[m].float() for m in range(4)]
+  ss_add = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3]
+  st1 = UOp.group(*(vbuf.after(j1)[(j1 * 4 + m).minimum(31)].store(fv[m]) for m in range(4)),
+                  ss0[0].store(ss0.after(j1)[0].load() + ss_add)).end(j1)
+  w_ss = warp_reduce(ss0.after(st1)[0].load(), full_wave=True, dpp=True)
+  lds_r = lds.after(lds.after(st1)[0, wave.valid(lane.eq(0))].store(w_ss).barrier())
+  tot_ss = sum((lds_r[0, i].load() for i in range(1, 8)), lds_r[0, 0].load())
+  inv_rms = (tot_ss / D.float() + eps).rsqrt()
+  vb1 = vbuf.after(lds_r)
+  am0 = ss_r.after(ss_r.after(lds_r)[0].store(z_f))
+  j2 = UOp.range(n_iters, 11)
+  b2 = j2 * 1024 + tid * 4
+  nw = _amd_load(norm_w[b2], 4)
+  nv = [vb1[(j2 * 4 + m).minimum(31)].load() * inv_rms * nw[m] for m in range(4)]
+  m4 = _fast_fmax(_fast_fmax(nv[0].abs(), nv[1].abs()), _fast_fmax(nv[2].abs(), nv[3].abs()))
+  st2 = UOp.group(*(vbuf.after(lds_r, j2)[(j2 * 4 + m).minimum(31)].store(nv[m]) for m in range(4)),
+                  am0[0].store(_fast_fmax(am0.after(j2)[0].load(), m4))).end(j2)
+  w_am = warp_reduce(am0.after(st2)[0].load(), op=Ops.MAX, full_wave=True, dpp=True)
+  lds_m = lds.after(lds.after(st2)[1, wave.valid(lane.eq(0))].store(w_am).barrier())
+  row_max = functools.reduce(_fast_fmax, [lds_m[1, i].load() for i in range(8)])
+  sc_h = _fast_fmax(row_max * UOp.const(1.0 / 448.0, dtypes.float32), UOp.const(1.0 / 32768.0, dtypes.float32)).cast(dtypes.half)
+  inv_sc = _fast_rcp(sc_h.float())
+  st_sc = out_sc[row.valid(tid.eq(0))].store(sc_h)
+  vb2 = vbuf.after(lds_m)
+  j3 = UOp.range(n_iters, 12)
+  b3 = j3 * 1024 + tid * 4
+  st_q = UOp.group(*(out_fp8[row, b3 + m].store((vb2[(j3 * 4 + m).minimum(31)].load() * inv_sc).cast(dtypes.fp8e4m3))
+                     for m in range(4))).end(j3)
+  return UOp.group(st_sc, st_q).end(lane, wave, row).sink(arg=KernelInfo(name="ergo_rmsnorm_fp8", opts_to_apply=()))
+
+@functools.cache
+def _ergo_quant_fp8_row_kernel(out_fp8:UOp, out_sc:UOp, x:UOp, live:UOp, *, C:UOp, D:UOp) -> UOp:
+  # Per-row fp8e4m3 quantizer + zero-pad past live (256 threads/WG, 1-pass L1-cached, replaces pad_to + cast before scatter(a)).
+  row = UOp.range(C, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_iters = wave * 32 + lane, D // 1024
+  ok, rs = row < live, row.minimum(live - 1).maximum(0)
+  vbuf = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.REG)
+  am_r = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+  lds = UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  z_f = UOp.const(0.0, dtypes.float32)
+  am0 = am_r.after(am_r[0].store(z_f))
+  j1 = UOp.range(n_iters, 10)
+  b1 = j1 * 1024 + tid * 4
+  xv = _amd_load(x[rs, b1], 4)
+  fv = [ok.where(xv[m].float(), z_f) for m in range(4)]
+  m4 = _fast_fmax(_fast_fmax(fv[0].abs(), fv[1].abs()), _fast_fmax(fv[2].abs(), fv[3].abs()))
+  st1 = UOp.group(*(vbuf.after(j1)[(j1 * 4 + m).minimum(31)].store(fv[m]) for m in range(4)),
+                  am0[0].store(_fast_fmax(am0.after(j1)[0].load(), m4))).end(j1)
+  w_am = warp_reduce(am0.after(st1)[0].load(), op=Ops.MAX, full_wave=True, dpp=True)
+  lds_m = lds.after(lds.after(st1)[wave.valid(lane.eq(0))].store(w_am).barrier())
+  row_max = functools.reduce(_fast_fmax, [lds_m[i].load() for i in range(8)])
+  sc_h = ok.where(_fast_fmax(row_max * UOp.const(1.0 / 448.0, dtypes.float32), UOp.const(1.0 / 32768.0, dtypes.float32)), z_f).cast(dtypes.half)
+  inv_sc = ok.where(_fast_rcp(sc_h.float()), z_f)
+  st_sc = out_sc[row.valid(tid.eq(0))].store(sc_h)
+  vb = vbuf.after(lds_m)
+  j2 = UOp.range(n_iters, 11)
+  b2 = j2 * 1024 + tid * 4
+  st_q = UOp.group(*(out_fp8[row, b2 + m].store((vb[(j2 * 4 + m).minimum(31)].load() * inv_sc).cast(dtypes.fp8e4m3))
+                     for m in range(4))).end(j2)
+  return UOp.group(st_sc, st_q).end(lane, wave, row).sink(arg=KernelInfo(name="ergo_quant_fp8_row", opts_to_apply=()))
+
+@functools.cache
+def _ergo_attn_post_fused_kernel(bank:UOp, out_fp8:UOp, out_sc:UOp, a0:UOp, a1:UOp, a2:UOp, a3:UOp,
+                                 sc0:UOp, sc1:UOp, sc2:UOp, sc3:UOp, post_nw:UOp, rg_w:UOp, ffn_nw:UOp,
+                                 s_idx:UOp, *, rows:UOp, c0_q:UOp, W_q:UOp, S:UOp, D:UOp, eps:UOp) -> UOp:
+  # Fused 4-GPU FP8 attn ring_sum + post_attn_norm + attn_res_gate + in-place bank update + ffn_norm + per-row fp8 quant!
+  row = UOp.range(rows, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_iters = wave * 32 + lane, D // 1024
+  s_cl = s_idx.cast(dtypes.weakint).maximum(0).minimum(S - 1)
+  b_row = (c0_q + row).minimum(W_q - 1)
+  vbuf = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.REG)
+  ss_r = UOp.alloc((1,), dtypes.float32, addrspace=AddrSpace.REG)
+  lds = UOp.alloc((2, 8), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  z_f, one_f = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+
+  # 1. Dequant + sum 4-GPU FP8 attention partials + RMS sum-of-squares
+  f0, f1, f2, f3 = sc0[row].load().float(), sc1[row].load().float(), sc2[row].load().float(), sc3[row].load().float()
+  ss0 = ss_r.after(ss_r[0].store(z_f))
+  j1 = UOp.range(n_iters, 10)
+  b1 = j1 * 1024 + tid * 4
+  v0, v1, v2, v3 = _amd_load(a0[row, b1], 4), _amd_load(a1[row, b1], 4), _amd_load(a2[row, b1], 4), _amd_load(a3[row, b1], 4)
+  av = [v0[m].float() * f0 + v1[m].float() * f1 + v2[m].float() * f2 + v3[m].float() * f3 for m in range(4)]
+  ss_add = av[0] * av[0] + av[1] * av[1] + av[2] * av[2] + av[3] * av[3]
+  st1 = UOp.group(*(vbuf.after(j1)[(j1 * 4 + m).minimum(31)].store(av[m]) for m in range(4)),
+                  ss0[0].store(ss0.after(j1)[0].load() + ss_add)).end(j1)
+  w_ss1 = warp_reduce(ss0.after(st1)[0].load(), full_wave=True, dpp=True)
+  lds1 = lds.after(lds.after(st1)[0, wave.valid(lane.eq(0))].store(w_ss1).barrier())
+  tot1 = sum((lds1[0, i].load() for i in range(1, 8)), lds1[0, 0].load())
+  inv_rms1 = (tot1 / D.float() + eps).rsqrt()
+  vb1 = vbuf.after(lds1)
+
+  # 2. post_attn_norm + attn_res_gate + in-place bank update + ffn_norm sum-of-squares (all in registers!)
+  ss2 = ss_r.after(ss_r.after(lds1)[0].store(z_f))
+  j2 = UOp.range(n_iters, 11)
+  b2 = j2 * 1024 + tid * 4
+  pnw, rgv, bkv = _amd_load(post_nw[b2], 4), _amd_load(rg_w[b2], 4), _amd_load(bank.after(lds1)[b_row, s_cl, b2], 4)
+  nb = []
+  st_bk = []
+  for m in range(4):
+    h_v = vb1[(j2 * 4 + m).minimum(31)].load() * inv_rms1 * pnw[m]
+    gw = rgv[m]
+    bg = one_f / (one_f + (-gw).exp())
+    om_bg = one_f / (one_f + gw.exp())
+    rg = ((one_f + bg) * om_bg).sqrt()
+    bv_new = bg * h_v + rg * bkv[m].float()
+    nb.append(bv_new)
+    st_bk.append(bank.after(lds1)[b_row, s_cl, b2 + m].store(bv_new.cast(bank.dtype)))
+  ss2_add = nb[0] * nb[0] + nb[1] * nb[1] + nb[2] * nb[2] + nb[3] * nb[3]
+  st2 = UOp.group(*st_bk, *(vbuf.after(lds1, j2)[(j2 * 4 + m).minimum(31)].store(nb[m]) for m in range(4)),
+                  ss2[0].store(ss2.after(j2)[0].load() + ss2_add)).end(j2)
+  w_ss2 = warp_reduce(ss2.after(st2)[0].load(), full_wave=True, dpp=True)
+  lds2 = lds.after(lds.after(st2)[1, wave.valid(lane.eq(0))].store(w_ss2).barrier())
+  tot2 = sum((lds2[1, i].load() for i in range(1, 8)), lds2[1, 0].load())
+  inv_rms2 = (tot2 / D.float() + eps).rsqrt()
+  vb2 = vbuf.after(lds2)
+
+  # 3. ffn_norm + per-row fp8e4m3 quant -> (out_fp8, out_sc)
+  am0 = ss_r.after(ss_r.after(lds2)[0].store(z_f))
+  j3 = UOp.range(n_iters, 12)
+  b3 = j3 * 1024 + tid * 4
+  fnw = _amd_load(ffn_nw[b3], 4)
+  xm = [vb2[(j3 * 4 + m).minimum(31)].load() * inv_rms2 * fnw[m] for m in range(4)]
+  m4 = _fast_fmax(_fast_fmax(xm[0].abs(), xm[1].abs()), _fast_fmax(xm[2].abs(), xm[3].abs()))
+  st3 = UOp.group(*(vbuf.after(lds2, j3)[(j3 * 4 + m).minimum(31)].store(xm[m]) for m in range(4)),
+                  am0[0].store(_fast_fmax(am0.after(j3)[0].load(), m4))).end(j3)
+  w_am = warp_reduce(am0.after(st3)[0].load(), op=Ops.MAX, full_wave=True, dpp=True)
+  lds3 = lds.after(lds.after(st3)[0, wave.valid(lane.eq(0))].store(w_am).barrier())
+  row_max = functools.reduce(_fast_fmax, [lds3[0, i].load() for i in range(8)])
+  sc_h = _fast_fmax(row_max * UOp.const(1.0 / 448.0, dtypes.float32), UOp.const(1.0 / 32768.0, dtypes.float32)).cast(dtypes.half)
+  inv_sc = _fast_rcp(sc_h.float())
+  st_sc = out_sc[row.valid(tid.eq(0))].store(sc_h)
+  vb3 = vbuf.after(lds3)
+  j4 = UOp.range(n_iters, 13)
+  b4 = j4 * 1024 + tid * 4
+  st_q = UOp.group(*(out_fp8[row, b4 + m].store((vb3[(j4 * 4 + m).minimum(31)].load() * inv_sc).cast(dtypes.fp8e4m3))
+                     for m in range(4))).end(j4)
+  return UOp.group(st_sc, st_q).end(lane, wave, row).sink(arg=KernelInfo(name="ergo_attn_post_fused", opts_to_apply=()))

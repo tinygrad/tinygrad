@@ -456,9 +456,9 @@ def _b_kda_decode() -> UOp:
     heads=H, hv=hv, conv_r=R, tokens=T, in_place=inp, start_pos=sp, lb=lb, eps=eps, token=tok, slot=sl, src_slot=ssl)
 
 def _b_mxfp4_unique_gemv() -> UOp:
-  n, xr, outf, inf = _t("n", 1, 32), _t("x_rows", 1, 32), _t("out_features", 16), _t("in_features", 32)
+  n, xr, outf, inf = _t("n", 1, 64), _t("x_rows", 1, 64), _t("out_features", 16), _t("in_features", 32)
   stride, off, ch = _t("stride", 1, 1 << 30), _t("offset", 0, 1 << 30), _t("chunks", 1, 32)
-  rb, mpu = _t("raw_bytes", 1, 1 << 40), _t("max_per_u", 1, 32)
+  rb, mpu = _t("raw_bytes", 1, 1 << 40), _t("max_per_u", 1, 64)
   u_info = UOp.alloc((n, mpu + 1), dtypes.int32, slot=0)
   k_dd = _gguf._mxfp4_dedup_kernel(_p(0, (n, mpu + 1), "i32"), _p(1, (n,), "i32"), _p(2, (n,), "f32"), n=n, max_per_u=mpu)
   k_gv = _gguf._mxfp4_unique_gemv_kernel(_p(0, (n, outf, ch), "f32"), _p(1, (rb,), "u8"), _p(2, (xr, inf // 32, 8), "u32"),
@@ -467,6 +467,113 @@ def _b_mxfp4_unique_gemv() -> UOp:
   cd = k_dd.call(u_info, _p(4, (n,), "i32"), _p(5, (n,), "f32"))
   return UOp.sink(k_gv.call(_p(0, (n, outf, ch), "f32"), _p(1, (rb,), "u8"), _p(2, (xr, inf // 32, 8), "u32"),
                             _p(3, (xr, inf // 32), "f32"), _p(4, (n,), "i32"), u_info.after(cd)))
+
+def _b_iq2_xs_unique_gemv() -> UOp:
+  n, xr, outf, inf = _t("n", 1, 64), _t("x_rows", 1, 64), _t("out_features", 16), _t("in_features", 256)
+  stride, off, ch = _t("stride", 2, 1 << 30), _t("offset", 0, 1 << 30), _t("chunks", 1, 32)
+  rw, mpu = _t("raw_words", 1, 1 << 40), _t("max_per_u", 1, 64)
+  u_info = UOp.alloc((n, mpu + 1), dtypes.int32, slot=0)
+  k_dd = _gguf._mxfp4_dedup_kernel(_p(0, (n, mpu + 1), "i32"), _p(1, (n,), "i32"), _p(2, (n,), "f32"), n=n, max_per_u=mpu)
+  k_gv = _gguf._iq2_xs_unique_gemv_kernel(_p(0, (n, outf, ch), "f32"), _p(1, (rw,), "u16"), _p(2, (xr, inf // 32, 8), "u32"),
+                                          _p(3, (xr, inf // 32), "f32"), _p(4, (n,), "i32"), _p(5, (n, mpu + 1), "i32"), _p(6, (1024,), "u32"),
+                                          n=n, x_rows=xr, out_features=outf, in_features=inf, stride=stride, offset=off, chunks=ch, max_per_u=mpu)
+  cd = k_dd.call(u_info, _p(4, (n,), "i32"), _p(5, (n,), "f32"))
+  return UOp.sink(k_gv.call(_p(0, (n, outf, ch), "f32"), _p(1, (rw,), "u16"), _p(2, (xr, inf // 32, 8), "u32"),
+                            _p(3, (xr, inf // 32), "f32"), _p(4, (n,), "i32"), u_info.after(cd), _p(6, (1024,), "u32")))
+
+def _b_dual_mxfp4_iq2_xs_unique_gemv() -> UOp:
+  n, xr, outf, inf = _t("n", 1, 128), _t("x_rows", 1, 128), _t("out_features", 16), _t("in_features", 256)
+  st0, off0, st1, off1 = _t("stride0", 1, 1 << 30), _t("offset0", 0, 1 << 30), _t("stride1", 2, 1 << 30), _t("offset1", 0, 1 << 30)
+  ch, rb, rw, mpu = _t("chunks", 1, 32), _t("raw_bytes", 1, 1 << 40), _t("raw_words", 1, 1 << 40), _t("max_per_u", 1, 64)
+  u_info = UOp.alloc((n, mpu + 2), dtypes.int32, slot=0)
+  k_dd = _gguf._dual_dedup_kernel(_p(0, (n, mpu + 2), "i32"), _p(1, (n,), "i32"), _p(2, (n,), "f32"),
+                                  _p(3, (n,), "i32"), _p(4, (n,), "f32"), n=n, max_per_u=mpu)
+  k_gv = _gguf._dual_mxfp4_iq2_xs_unique_gemv_kernel(
+    _p(0, (n, outf, ch), "f32"), _p(1, (rb,), "u8"), _p(2, (rw,), "u16"), _p(3, (xr, inf // 32, 8), "u32"),
+    _p(4, (xr, inf // 32), "f32"), _p(5, (n, mpu + 2), "i32"), _p(6, (1024,), "u32"),
+    n=n, x_rows=xr, out_features=outf, in_features=inf, stride0=st0, offset0=off0, stride1=st1, offset1=off1, chunks=ch, max_per_u=mpu)
+  cd = k_dd.call(u_info, _p(5, (n,), "i32"), _p(6, (n,), "f32"), _p(7, (n,), "i32"), _p(8, (n,), "f32"))
+  return UOp.sink(k_gv.call(_p(0, (n, outf, ch), "f32"), _p(1, (rb,), "u8"), _p(2, (rw,), "u16"), _p(3, (xr, inf // 32, 8), "u32"),
+                            _p(4, (xr, inf // 32), "f32"), u_info.after(cd), _p(9, (1024,), "u32")))
+
+def _b_rdna4_expert_mxfp4_fp8() -> UOp:
+  nt, xr, outf, inf = _t("n_tiles", 1, 65536), _t("x_rows", 1, 1 << 20), _t("out_features", 64), _t("in_features", 128)
+  stride, off, rb = _t("stride", 4, 1 << 30), _t("offset", 0, 1 << 30), _t("raw_bytes", 1, 1 << 40)
+  uxr, asc = _t("use_xrow", 0, 1), _t("act_scale", 0.0, 1.0, dtypes.float32)
+  kt = inf // 128
+  xt, xsc = UOp.alloc((xr, kt, 2, 16), dtypes.uint32, slot=0), UOp.alloc((xr,), dtypes.float32, slot=1)
+  k_qx = _gguf._rdna4_quant_x_row_kernel(_p(0, (xr, kt, 2, 16), "u32"), _p(1, (xr,), "f32"), _p(2, (xr, inf), "f16"))
+  k_mm = _gguf._rdna4_expert_mxfp4_fp8_kernel(_p(0, (nt * 64, outf), "f16"), _p(1, (rb,), "u8"), _p(2, (xr, kt, 2, 16), "u32"),
+                                              _p(3, (xr,), "f32"), _p(4, (nt,), "i32"), _p(5, (nt * 64,), "i32"),
+                                              n_tiles=nt, x_rows=xr, out_features=outf, in_features=inf,
+                                              stride=stride, offset=off, use_xrow=uxr, act_scale=asc)
+  cq = k_qx.call(xt, xsc, _p(2, (xr, inf), "f16"))
+  return UOp.sink(k_mm.call(_p(0, (nt * 64, outf), "f16"), _p(1, (rb,), "u8"), xt.after(cq), xsc.after(cq),
+                            _p(3, (nt,), "i32"), _p(4, (nt * 64,), "i32")))
+
+def _b_rdna4_expert_mxfp4_fp8_down() -> UOp:
+  nt, xr, outf, inf = _t("n_tiles", 1, 65536), _t("x_rows", 1, 1 << 20), _t("out_features", 128), _t("in_features", 128)
+  stride, off, rb = _t("stride", 4, 1 << 30), _t("offset", 0, 1 << 30), _t("raw_bytes", 1, 1 << 40)
+  K, C, W_q = _t("K", 1, 64), _t("C", 4, 65536), _t("W_q", 1, 65536)
+  kt, wk = inf // 128, W_q * 4 * K
+  xt, xsc = UOp.alloc((xr, kt, 2, 16), dtypes.uint32, slot=0), UOp.alloc((xr,), dtypes.float32, slot=1)
+  k_qx = _gguf._rdna4_quant_x_row_kernel(_p(0, (xr, kt, 2, 16), "u32"), _p(1, (xr,), "f32"), _p(2, (xr, inf), "f16"))
+  k_mm = _gguf._rdna4_expert_mxfp4_fp8_kernel(_p(0, (wk, outf // 2), "u8"), _p(1, (rb,), "u8"), _p(2, (xr, kt, 2, 16), "u32"),
+                                              _p(3, (xr,), "f32"), _p(4, (nt,), "i32"), _p(5, (nt * 64,), "i32"),
+                                              n_tiles=nt, x_rows=xr, out_features=outf, in_features=inf,
+                                              stride=stride, offset=off, use_xrow=UOp.const(0, dtypes.weakint),
+                                              act_scale=UOp.const(0.0, dtypes.float32),
+                                              out_qh=_p(6, (wk, outf // 32), "u32"), out_sc=_p(7, (wk, outf // 32), "f16"),
+                                              K=K, C=C, W_q=W_q)
+  cq = k_qx.call(xt, xsc, _p(4, (xr, inf), "f16"))
+  return UOp.sink(k_mm.call(_p(0, (wk, outf // 2), "u8"), _p(3, (rb,), "u8"), xt.after(cq), xsc.after(cq),
+                            _p(5, (nt,), "i32"), _p(6, (nt * 64,), "i32"),
+                            _p(1, (wk, outf // 32), "u32"), _p(2, (wk, outf // 32), "f16")))
+
+def _b_ergo_gather_mxfp8() -> UOp:
+  R, W, K, C, D = _t("R", 1, 1 << 20), _t("W", 4, 65536), _t("K", 1, 64), _t("C", 4, 65536), _t("D", 256, 16384)
+  wk = W * K
+  return _gguf._ergo_gather_mxfp8_kernel(
+    _p(0, (wk, D // 2), "u8"), _p(1, (wk, D // 32), "u32"), _p(2, (wk, D // 32), "f16"),
+    _p(3, (R, D), "f16"), _p(4, (wk,), "i32"), R=R, W=W, K=K, C=C, D=D)
+
+def _b_ergo_post_fused() -> UOp:
+  rows, W_q, S, K, D, E = (_t("rows", 1, 65536), _t("W_q", 1, 65536), _t("S", 1, 64),
+                           _t("K", 1, 64), _t("D", 1024, 8192), _t("E", 1, 4096))
+  eps, rsc, invs = _t("eps", 0.0, 1.0, dtypes.float32), _t("routed_scale", 0.0, 100.0, dtypes.float32), _t("inv_s", 0.0, 10000.0, dtypes.float32)
+  W, dh, sd = W_q * 4, D // 2, D // 32
+  return _gguf._ergo_post_fused_kernel(
+    _p(0, (W_q, S, D), "bf16"),
+    _p(1, (W, K, dh), "u8"), _p(2, (rows, K, dh), "u8"), _p(3, (rows, K, dh), "u8"), _p(4, (rows, K, dh), "u8"),
+    _p(5, (W, K, sd), "u32"), _p(6, (rows, K, sd), "u32"), _p(7, (rows, K, sd), "u32"), _p(8, (rows, K, sd), "u32"),
+    _p(9, (W, K, sd), "f16"), _p(10, (rows, K, sd), "f16"), _p(11, (rows, K, sd), "f16"), _p(12, (rows, K, sd), "f16"),
+    _p(13, (rows, K), "i32"), _p(14, (rows, K), "f32"), _p(15, (E, D), "bf16"),
+    _p(16, (W, D), "f16"), _p(17, (W_q, D), "f16"), _p(18, (W_q, D), "f16"), _p(19, (W_q, D), "f16"),
+    _p(20, (D,), "f32"), _p(21, (D,), "f32"), _p(22, (D,), "f32"),
+    _p(23, (1,), "i32"), _v(24, "s_idx"),
+    rows=rows, W_q=W_q, S=S, K=K, D=D, E=E, eps=eps, routed_scale=rsc, inv_s=invs)
+
+def _b_ergo_rmsnorm_fp8() -> UOp:
+  rows, c0_q, W_q, S, D = (_t("rows", 1, 65536), _t("c0_q", 0, 65536), _t("W_q", 1, 65536), _t("S", 1, 64), _t("D", 1024, 8192))
+  eps = _t("eps", 0.0, 1.0, dtypes.float32)
+  return _gguf._ergo_rmsnorm_fp8_kernel(
+    _p(0, (rows, D), "fp8e4m3"), _p(1, (rows,), "f16"), _p(2, (W_q, S, D), "bf16"), _p(3, (D,), "f32"), _v(4, "s_idx"),
+    rows=rows, c0_q=c0_q, W_q=W_q, S=S, D=D, eps=eps)
+
+def _b_ergo_quant_fp8_row() -> UOp:
+  C, D = _t("C", 1, 65536), _t("D", 1024, 8192)
+  return _gguf._ergo_quant_fp8_row_kernel(
+    _p(0, (C, D), "fp8e4m3"), _p(1, (C,), "f16"), _p(2, (C, D), "f16"), _v(3, "live"), C=C, D=D)
+
+def _b_ergo_attn_post_fused() -> UOp:
+  rows, c0_q, W_q, S, D = (_t("rows", 1, 65536), _t("c0_q", 0, 65536), _t("W_q", 1, 65536), _t("S", 1, 64), _t("D", 1024, 8192))
+  eps = _t("eps", 0.0, 1.0, dtypes.float32)
+  return _gguf._ergo_attn_post_fused_kernel(
+    _p(0, (W_q, S, D), "bf16"), _p(1, (rows, D), "fp8e4m3"), _p(2, (rows,), "f16"),
+    _p(3, (rows, D), "fp8e4m3"), _p(4, (rows, D), "fp8e4m3"), _p(5, (rows, D), "fp8e4m3"), _p(6, (rows, D), "fp8e4m3"),
+    _p(7, (rows,), "f16"), _p(8, (rows,), "f16"), _p(9, (rows,), "f16"), _p(10, (rows,), "f16"),
+    _p(11, (D,), "f32"), _p(12, (D,), "f32"), _p(13, (D,), "f32"), _v(14, "s_idx"),
+    rows=rows, c0_q=c0_q, W_q=W_q, S=S, D=D, eps=eps)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -487,6 +594,15 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_mla_combine": _b_mla_combine,
   "amd_kda_decode": _b_kda_decode,
   "amd_mxfp4_unique_gemv": _b_mxfp4_unique_gemv,
+  "amd_iq2_xs_unique_gemv": _b_iq2_xs_unique_gemv,
+  "amd_dual_mxfp4_iq2_xs_unique_gemv": _b_dual_mxfp4_iq2_xs_unique_gemv,
+  "rdna4_expert_mxfp4_fp8": _b_rdna4_expert_mxfp4_fp8,
+  "rdna4_expert_mxfp4_fp8_down": _b_rdna4_expert_mxfp4_fp8_down,
+  "amd_ergo_gather_mxfp8": _b_ergo_gather_mxfp8,
+  "amd_ergo_post_fused": _b_ergo_post_fused,
+  "amd_ergo_rmsnorm_fp8": _b_ergo_rmsnorm_fp8,
+  "amd_ergo_quant_fp8_row": _b_ergo_quant_fp8_row,
+  "amd_ergo_attn_post_fused": _b_ergo_attn_post_fused,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

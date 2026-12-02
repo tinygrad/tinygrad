@@ -369,10 +369,10 @@ static int64_t step_layer(io_t *s, int64_t li) {
   int64_t r = tags(s, b, li, t0);  // (the guesses go on)
   if (r) return r;
   double t1 = now();
-  float logits[4096], sig[4096], tw[512];
-  int64_t sel[64], pos[4096], usel[512], urank[512], ucode[512], codes[512], ms[512], skip[512], tj[512], tc[8], p1[8], nu = 0, nm = 0, nh = 0,
-          late = 0, ns = 0, nf = 0;
-  uint8_t hit[512], need[4096] = {0};
+  float logits[4096], sig[4096], tw[1024];
+  int64_t sel[64], pos[4096], usel[1024], urank[1024], ucnt[1024], ucode[1024], codes[1024], ms[1024], skip[1024], tj[1024], tc[16], p1[16],
+          nu = 0, nm = 0, nh = 0, late = 0, ns = 0, nf = 0;
+  uint8_t hit[1024], need[4096] = {0};
   int64_t full = s->tau > 0 && s->tail ? s->tail : T;
   int32_t slot[4096];
   slots_past_big(s, li, slot);
@@ -387,7 +387,8 @@ static int64_t step_layer(io_t *s, int64_t li) {
     for (int64_t j = 0; j < tc[t]; j++) {
       int64_t e = tj[t * 64 + j];
       if (!need[e]) continue;
-      if (pos[e] < 0) pos[e] = nu, usel[nu] = e, urank[nu++] = j;
+      if (pos[e] < 0) pos[e] = nu, usel[nu] = e, ucnt[nu] = 0, urank[nu++] = j;
+      ucnt[pos[e]]++;
       if (j < urank[pos[e]]) urank[pos[e]] = j;
       tw[t * 64 + c] = tw[t * 64 + j], tj[t * 64 + c++] = pos[e];
     }
@@ -411,10 +412,11 @@ static int64_t step_layer(io_t *s, int64_t li) {
   #define FLYING(u) (hit[u] && s->flying[ucode[u]] > 0)
   #define RANK(u) (!hit[u] ? 2 : FLYING(u) ? 1 : 0)
   #define BUSY(u) (hit[u] ? FLYING(u) : reads)
-  // each token's experts by readiness (stable), its part 1 those in
+  #define PKEY(u) (T > 1 && s->eids ? ((RANK(u) << 24) | ((1023 - ucnt[u]) << 12) | usel[u]) : RANK(u))
+  // each token's experts by readiness (shared experts first on multi-token eids steps to maximize Part 1 dedup)
   for (int64_t t = 0; t < T; t++) {
     int64_t *o = tj + t * 64, c = tc[t], nht = 0; float *ow = tw + t * 64;
-    for (int64_t a = 1; a < c; a++) for (int64_t j = a; j > 0 && RANK(o[j - 1]) > RANK(o[j]); j--) {
+    for (int64_t a = 1; a < c; a++) for (int64_t j = a; j > 0 && PKEY(o[j - 1]) > PKEY(o[j]); j--) {
       int64_t u = o[j]; o[j] = o[j - 1], o[j - 1] = u; float x = ow[j]; ow[j] = ow[j - 1], ow[j - 1] = x;
     }
     for (int64_t j = 0; j < c; j++) nht += RANK(o[j]) == 0;
@@ -422,7 +424,7 @@ static int64_t step_layer(io_t *s, int64_t li) {
     if (c - p1[t] > K2) p1[t] = c - K2;
   }
   // every token's own entries, interleaved j*T+t: no cross product of the union with all tokens
-  for (int64_t g = 0; g < ng; g++) for (int64_t second = 0; second < 2; second++) {
+  for (int64_t g = 0; g < ng; g++) for (int64_t second = 0; second < (K2 ? 2 : 1); second++) {
     int64_t cap = (second ? K2 : K1) * T;
     uint32_t *part = BUF(second ? B_PART2 : B_PART1, g, uint32_t);
     for (int64_t i = 0; i < (2 * s->copies + (s->eids != 0)) * cap; i++) part[1 + i] = 0;

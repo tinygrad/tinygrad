@@ -16,9 +16,10 @@ from tinygrad.uop.ops import Ops, AxisType
 from tinygrad.llm.model import (
   Transformer, FFNBlock, GatedDeltaNetBlock, MLATransformerBlock, AttentionResidual, gated_activation,
   Linear, amd_custom_kernels_supported, partial_sum, partial_reduce_scatter, allgather_last, all_to_all, PARTIALS,
-  ordered_expert_sum, ordered_expert_sum_supported, scatter, ring_sum,
+  ordered_expert_sum, ordered_expert_sum_supported, scatter, scatter_peers, ring_sum,
+  expert_mxfp4_fp8_down, ergo_gather_mxfp8, ergo_post_fused, ergo_rmsnorm_fp8, ergo_quant_fp8_row, ergo_attn_post_fused, _is_rdna4,
 )
-from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed
+from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed, MXFP4
 from extra.k3.kernels import (
   copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS,
   tiles_dtype,
@@ -119,10 +120,10 @@ class Engine:
     assert all(len(set(c["part_bytes"])) == 1 and c["units"] == [self.units] * G and c["lat"] == self.lat for c in self.ms), \
       "a part of every expert on each gpu"
     self.store_part = min(c["part_bytes"][0] for c in self.ms)
-    assert E <= 4096 and K <= 64 and tokens <= 8 and tokens * K <= 512 and 32 * tokens <= 1024, "past the host's fixed arrays"
+    assert E <= 4096 and K <= 64 and tokens <= 16 and tokens * K <= 1024 and 32 * tokens <= 1024, "past the host's fixed arrays"
     self.tokens, self.chunk, n = tokens, chunk, max(tokens, chunk, window)  # (n: a step's or a window's most tokens)
     self.gated = m.get("gated", True)
-    if model.config.residual_gate: self.bank = dtypes.float32
+    if model.config.residual_gate: self.bank = dtypes.bfloat16
     qtype, layers = {n.upper(): t for t, n in QUANT_NAMES.items()}, [b for b in m["layers"] if b < len(stack)]
     self.copies = [[(qtype[t[0]], qtype[t[-1]]) if t else None for t in (c["types"].get(str(b)) if "types" in c else [c["expert_type"]] * 3
                                                                         if b in c["layers"] else None for b in layers)] for c in self.ms]
@@ -142,8 +143,10 @@ class Engine:
     # each layer's host buffers on every gpu: its tag, router scores (a token's rows: the router's, the next layer's guess; a gpu its experts')
     # and the two parts of a step's slots and weights, [ready | slots | weights]: entry j*T+t is token t's j-th expert and its weight (a
     # window's: [ready | an expert's slot], [ready | an expert's count])
-    self.ks = (K // 2, K - K // 2)
-    self.act: Callable = functools.partial(gated_activation, config=model.config) if self.gated else _relu2
+    ks1 = getenv("KS1", 0) or (K // 2)
+    self.ks = (ks1, K - ks1)
+    self.act: Callable = (functools.partial(gated_activation, config=model.config) if self.gated else
+                          _relu2_scaled if model.config.expert_output_norm else _relu2)
     part = [1 + max((2 * len(self.ms) + int(model.config.expert_output_norm)) * k * tokens, E) for k in self.ks]  # (a part's words)
     bufs = [[host_tensor(self.devs, sz, dt) for sz, dt in ((1, dtypes.uint32), (n * 2 * E // G, dtypes.float32), *((p, dtypes.uint32) for p in part))]
             for _ in blocks]
@@ -175,7 +178,7 @@ class Engine:
     # (a draft holding the trunk's weights would realize them as its state: decoded, their quantized kernels lost)
     assert not {id(t) for t in nn.state.get_parameters(draft)} - weights & {id(t) for t in nn.state.get_parameters(model)}, \
       "a draft with the trunk's weights"
-    for b in stack: b._init_state(Tensor.empty(1, 1, model.config.dim, device=self.devs))
+    for b in stack: b._init_state(Tensor.empty(1, max(1, chunk), model.config.dim, device=self.devs))
     # the context's caches (the mla blocks' latents, full-context gqa kv caches, their indexers' keys, the draft's): lent from the pool
     owners = [(o, k) for b in stack for o, k in ((b, "cache_k"), (b, "cache_kv"), (getattr(b, "indexer", None), "cache_kg")) if hasattr(o, k)]
     self.caches = [(o, k) for o, k in owners if max(getattr(o, k).shape) >= model.max_context]
@@ -368,26 +371,33 @@ class Engine:
     y1, w1 = self.experts(li, h[0], first, n1)
     if hasattr(b, "ffn_exp_norm"):
       c, G, D = 2 * len(self.ms), len(self.devs), h.shape[-1]
+      inv_s = 1.0 / EXP_NORM_SCALE if not self.gated else 1.0
       e1 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32)
-      if G > 1 and self.ks[0] % G == 0 and self.ks[1] % G == 0:
-        r1 = partial_reduce_scatter(y1.reshape(G, G, -1, D), exact=True)
+      if G > 1 and n1 % (G * T) == 0 and n2 % (G * T) == 0:
+        r1 = partial_reduce_scatter(y1.reshape(G, G, -1, D), exact=self.gated)
         e1m, w1m = self.kept(e1.reshape(1, G, -1))[0], self.kept(w1.reshape(1, G, -1))[0]
-        o1 = ((r1.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1m]).reshape(G, -1, T, D)
-              * w1m.reshape(G, -1, T, 1)).sum(1).contiguous()
+        o1 = (((r1.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1m]).reshape(G, -1, T, D)
+              * w1m.reshape(G, -1, T, 1)).sum(1)
+        if n2 == 0: return (partial_sum(o1) * self.model.config.routed_scaling_factor).unsqueeze(0)
+        o1 = o1.contiguous()
         second = self.host(li, 1, o1)
         y2, w2 = self.experts(li, h[0], second, n2)
         e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-        r2 = partial_reduce_scatter(y2.reshape(G, G, -1, D), exact=True)
+        r2 = partial_reduce_scatter(y2.reshape(G, G, -1, D), exact=self.gated)
         e2m, w2m = self.kept(e2.reshape(1, G, -1))[0], self.kept(w2.reshape(1, G, -1))[0]
-        o2 = ((r2.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e2m]).reshape(G, -1, T, D)
+        o2 = (((r2.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e2m]).reshape(G, -1, T, D)
               * w2m.reshape(G, -1, T, 1)).sum(1)
         return (partial_sum(o1 + o2) * self.model.config.routed_scaling_factor).unsqueeze(0)
+      if n2 == 0:
+        y = partial_sum(y1.contiguous(), exact=self.gated)
+        y = (y.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1]
+        return ((y.reshape(-1, T, y.shape[-1]) * w1.reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
       y1 = y1.contiguous()
       second = self.host(li, 1, y1)
       y2, w2 = self.experts(li, h[0], second, n2)
       e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-      y = partial_sum(y1.cat(y2, dim=1).contiguous(), exact=True)
-      y = y.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
+      y = partial_sum(y1.cat(y2, dim=1).contiguous(), exact=self.gated)
+      y = (y.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
       return ((y.reshape(-1, T, y.shape[-1]) * w1.cat(w2, dim=0).reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
     y1 = y1.contiguous()  # (a buffer: part 2 waited for after it)
     second = self.host(li, 1, y1)
@@ -453,12 +463,20 @@ class Engine:
   # the window's tokens in a bank, a layer adds to its last one. the graphs are a kind's (blocks of the same buffers): a block's buffers its
   # args, the first of the kind's block captures it
 
+  @property
+  def ergo_fused_post(self) -> bool:
+    c = self.model.config
+    return (c.expert_output_norm and c.shared_expert_output_norm and c.post_norm and c.residual_gate
+            and not self.gated and len(self.devs) == 4 and amd_custom_kernels_supported(self.devs)
+            and c.dim <= 8192 and c.dim % 1024 == 0 and self.W % 4 == 0 and self.chunk % 4 == 0)
+
   def window_init(self, W:int, arenas:dict|None=None):
     """the window's variables and graphs (captured once its state is lent from the pool: window_capture), its state's bytes"""
     m = self.model
     self.chunk_vars = {SHORT_CHUNK: UOp.variable("short_live", 1, SHORT_CHUNK)} if self.chunk > SHORT_CHUNK else {}
     self.chunk_vars[self.chunk] = self.v_live
     self.W, S = W, 1 + sum(map(self.new_stream, m.blk))
+    self.gpu_ids = Tensor(np.arange(len(self.devs), dtype=np.int32)).shard(self.devs, axis=0).realize() if self.ergo_fused_post else None
     self.window_bytes, self.piece_bytes = (sum(round_up(prod(sh) * dt.itemsize, 256) for sh, dt in f().values())
                                            for f in (self.window_shapes, self.piece_shapes))
     self.v_p0 = UOp.variable("p0", 0, self.max_context - 1)  # (a piece's first token in the read window)
@@ -476,7 +494,7 @@ class Engine:
     # of each count of a piece's chunks a tile size takes, the most first: each lane of their scratch allocated once)
     def counts(t:int) -> range:
       most = W if t == TILES[-1] else min(W, t * self.m["n_experts"] // m.config.num_experts_per_tok)
-      return range(-(-most // self.chunk), 0, -1) if m.config.expert_latent_dim else range(1)
+      return range(-(-most // self.chunk), 0, -1) if (m.config.expert_latent_dim or self.ergo_fused_post) else range(1)
     self.routes = {t: (self.wjit(functools.partial(self.window_route, t)),
                        {(ty, n): self.wjit(functools.partial(self.window_experts, t, ty, n)) for ty in dict.fromkeys(self.layer_copies)
                         for n in counts(t)}) for t in TILES}
@@ -567,10 +585,16 @@ class Engine:
     if self.forecast_jit is not None and li + 1 < len(self.types) and (target:=self.m["layers"][li + 1]) < len(self.model.blk):
       self.graph(self.forecast_jit, self.v_wlive.bind(min(self.chunk, SHORT_CHUNK)), b.exp_probs_b["bias"],
                  self.model.blk[target].exp_probs_b["bias"], Tensor(self.tags[li]), self.parts[1][li])
-    for route, experts in self.routes.values():
-      self.graph(route, self.v_wlive.bind(self.chunk), b.exp_probs_b["bias"], Tensor(self.tags[li]), self.parts[1][li])
+    for t, (route, experts) in self.routes.items():
+      cap_t = self.W if t == TILES[-1] else min(self.W, t * self.m["n_experts"] // self.model.config.num_experts_per_tok)
+      self.graph(route, self.v_wlive.bind(min(self.chunk, cap_t)), b.exp_probs_b["bias"], Tensor(self.tags[li]), self.parts[1][li])
       for i, jit in enumerate(j for (tys, _), j in experts.items() if tys == self.layer_copies[li]):
         if not i or jit.captured is None: self.graph(jit, self.pool, self.parts[0][li], Tensor(self.tags[li]))
+
+  def r16(self) -> int:
+    c, E = self.model.config, self.m["n_experts"]
+    most = min(self.W, TILES[0] * E // c.num_experts_per_tok)
+    return round_up(most * c.num_experts_per_tok + (TILES[0] - 1) * E, TILES[0])
 
   def window_shapes(self) -> dict[str, tuple[tuple[int, ...], DType]]:
     """the window's compute state (a piece of W tokens'): the moe's inputs (the routed experts' inputs, each gpu's partials of the shared
@@ -578,15 +602,22 @@ class Engine:
     gpu's rows of the shared experts' outputs (summed by the experts)"""
     c, W, E, K = self.model.config, self.W, self.m["n_experts"], self.model.config.num_experts_per_tok
     R, f32, i32 = max(map(self.rows, TILES)), dtypes.float32, dtypes.int32
-    return {"h": ((W, self.lat), self.tiles_dtype), "shared": ((1, W, c.dim), self.bank), "logits": ((W, E), f32), "w": ((W, K), f32),
+    R_dn = self.r16() if self.ergo_fused_post else R
+    return {"h": ((W, self.lat), self.tiles_dtype), "shared": ((1, W, c.dim), dtypes.half if c.shared_expert_output_norm else self.bank),
+            "logits": ((W, E), f32), "w": ((W, K), f32),
             "pos": ((W * K,), i32), "entries": ((R,), i32), "tiles": ((R // TILES[0],), i32),
-            "act": ((R, self.units), dtypes.half), "down": ((R, self.lat), dtypes.half),
+            "act": ((R, self.units), dtypes.half), "down": ((R_dn, self.lat), dtypes.half),
             **({"sel": ((W, K), i32)} if c.expert_output_norm else {}),
+            **({"down_q4": ((W * K, c.dim // 2), dtypes.uint8), "down_qh": ((W * K, c.dim // 32), dtypes.uint32),
+                "down_sc": ((W * K, c.dim // 32), dtypes.half),
+                "sh_p1": ((1, W // len(self.devs), c.dim), dtypes.half), "sh_p2": ((1, W // len(self.devs), c.dim), dtypes.half),
+                "sh_p3": ((1, W // len(self.devs), c.dim), dtypes.half)} if self.ergo_fused_post else {}),
             **({"guess_logits": ((min(self.chunk, SHORT_CHUNK), E), f32)} if self.forecast_counts is not None else {}),
             **({"shared_rows": ((W // len(self.devs), c.dim), self.bank)} if c.expert_latent_dim else {})}
 
   def window_state(self, at:int) -> dict[str, Tensor]:  # (lent from the pool's slots from at on)
-    return {k: Tensor(t.uop.unshard(0)) if k in ("act", "down", "shared", "shared_rows") else t
+    return {k: Tensor(t.uop.unshard(0)) if k in ("act", "down", "down_q4", "down_qh", "down_sc", "shared", "shared_rows",
+                                                 "sh_p1", "sh_p2", "sh_p3") else t
             for k, t in self.lend(self.window_shapes(), at)[0].items()}
 
   def piece_shapes(self) -> dict[str, tuple[tuple[int, ...], DType]]:
@@ -677,7 +708,8 @@ class Engine:
     stage's first kernels after the stage before's leaves: a chain's copies, issued at the end of a stage, wait under the others' stages"""
     poss, (full, live, streams, s) = args[:n], args[n:n + 4]
     held = [(o, k, getattr(o, k)) for o, k in self.held(b)]
-    chains = [self.attend(b, poss[k], live if k == n - 1 else full, k * self.chunk, streams, s, forecast) for k in range(n)]
+    bank_cur = [Tensor(self.win["bank"].uop)]
+    chains = [self.attend(b, poss[k], live if k == n - 1 else full, k * self.chunk, streams, s, forecast, bank_cur) for k in range(n)]
     running:list[Generator[list[Tensor], list[Tensor], list[Tensor]]] = []
     dep:list[Tensor] = []
     outs:list[Tensor] = []
@@ -709,37 +741,73 @@ class Engine:
     states = [u for u in a.uop.toposort() if u.op is Ops.AFTER and u.storage_base is t.uop.storage_base]
     return Tensor((states[-1] if states else t.uop).after(a.uop))
 
-  def attend(self, b:FFNBlock, pos:UOp, live:UOp, c0:int, n:UOp, s:UOp, forecast:bool) -> Generator[list[Tensor], list[Tensor], list[Tensor]]:
+  def whole_fp8(self, t_fp8:Tensor, t_sc:Tensor, dep:list[Tensor]|None=None) -> Tensor:
+    h_fp8, h_sc = self.whole(t_fp8, dep), self.whole(t_sc, dep)
+    return (h_fp8.float() * h_sc.float()).half().contiguous()
+
+  def attend(self, b:FFNBlock, pos:UOp, live:UOp, c0:int, n:UOp, s:UOp, forecast:bool,
+             bank_cur:list[Tensor]|None=None) -> Generator[list[Tensor], list[Tensor], list[Tensor]]:
     """a chunk's live rows' attention at c0 of the window (positions pos..) on its n streams, added to stream s, then its feed forward's mix: a
     moe's parts before the routed experts into the window's buffers, a dense block's feed forward added to stream s. the rows symbolic: a
     kernel's work the live rows'. in stages, each ending where its copies are issued, its first kernels after dep (the stage before's leaves:
     another chain's), yielding its leaves (a buffer its kernels end in) or dep. its outputs returned"""
     rows = (c0 // len(self.devs), self.chunk // len(self.devs))
+    fused_ergo = (self.ergo_fused_post and bank_cur is not None and hasattr(b, "ffn_gate_inp") and not hasattr(b, "attn_res_score")
+                  and hasattr(b, "post_attn_norm") and hasattr(b, "attn_res_gate") and not isinstance(b, MLATransformerBlock))
     dep = yield []
-    m = self.mix(getattr(b, "attn_res_score", None), self.win["bank"].flatten(1, 2), b.attn_norm, n, rows).cast(self.bank)
-    dep = yield dep
-    h = self.whole(m, dep)[:, :live]
-    if isinstance(b, MLATransformerBlock):
-      latents = b._latents(h)
-      mask = self.window_mask(b, h, pos, c0, latents[0])
-      a = self.partials(lambda: b._attention(h, (pos,), mask, live, latents))
-    else:
+    bk_out:list[Tensor] = []
+    if fused_ergo:
+      assert bank_cur is not None
+      r_m = ergo_rmsnorm_fp8(bank_cur[0], b.attn_norm.weight, s, rows[0], rows[1], self.model.config.norm_eps)
+      assert r_m is not None
+      m_fp8, m_sc = r_m
+      dep = yield dep
+      h = self.whole_fp8(m_fp8, m_sc, dep)[:, :live]
       mask = self.window_mask(b, h, pos, c0)
       a = self.partials(lambda: b._attention(h, (pos,), mask, live))
-    steps = self.scattered(a)
-    for o, k in self.held(b):
-      v = getattr(o, k)
-      setattr(o, k, [self.chained(t, steps[0]) for t in v] if isinstance(v, list) else self.chained(v, steps[0]))
-    dep = yield steps[:1]
-    summed = self.summed(steps, dep)
-    out = b.post_attn_norm(summed.float()) if hasattr(b, "post_attn_norm") else summed
-    self.add(s, c0, out.cast(a.dtype).reshape(1, len(self.devs), -1, out.shape[-1]), gate=getattr(b, "attn_res_gate", None))
-    xm = self.mix(getattr(b, "ffn_res_score", None), self.win["bank"].flatten(1, 2), b.ffn_norm, s + 1, rows).cast(self.bank)
-    dep = yield [summed]
-    x = self.whole(xm, dep)[:, :live]
+      aq = ergo_quant_fp8_row(a, self.chunk, live)
+      assert aq is not None
+      a_fp8, a_sc = aq
+      a_steps, sc_steps = scatter(a_fp8), scatter(a_sc)
+      for o, k in self.held(b):
+        v = getattr(o, k)
+        setattr(o, k, [self.chained(t, a_steps[0]) for t in v] if isinstance(v, list) else self.chained(v, a_steps[0]))
+      dep = yield a_steps[:1]
+      ap = ergo_attn_post_fused(_after(bank_cur[0], dep), a_steps, sc_steps, b.post_attn_norm.weight, b.attn_res_gate.weight,
+                                b.ffn_norm.weight, s, rows[0], self.model.config.norm_eps)
+      assert ap is not None
+      bk_o, xm_fp8, xm_sc = ap
+      bank_cur[0] = bk_o
+      bk_out = [bk_o]
+      dep = yield [xm_fp8]
+      x = self.whole_fp8(xm_fp8, xm_sc, dep)[:, :live]
+    else:
+      m = self.mix(getattr(b, "attn_res_score", None), self.win["bank"].flatten(1, 2), b.attn_norm, n, rows).cast(
+        dtypes.half if hasattr(b, "post_attn_norm") else self.bank)
+      dep = yield dep
+      h = self.whole(m, dep)[:, :live]
+      if isinstance(b, MLATransformerBlock):
+        latents = b._latents(h)
+        mask = self.window_mask(b, h, pos, c0, latents[0])
+        a = self.partials(lambda: b._attention(h, (pos,), mask, live, latents))
+      else:
+        mask = self.window_mask(b, h, pos, c0)
+        a = self.partials(lambda: b._attention(h, (pos,), mask, live))
+      steps = self.scattered(a.cast(dtypes.bfloat16) if hasattr(b, "post_attn_norm") and a.dtype == dtypes.float32 else a)
+      for o, k in self.held(b):
+        v = getattr(o, k)
+        setattr(o, k, [self.chained(t, steps[0]) for t in v] if isinstance(v, list) else self.chained(v, steps[0]))
+      dep = yield steps[:1]
+      summed = self.summed(steps, dep)
+      out = b.post_attn_norm(summed.float()) if hasattr(b, "post_attn_norm") else summed
+      self.add(s, c0, out.cast(a.dtype).reshape(1, len(self.devs), -1, out.shape[-1]), gate=getattr(b, "attn_res_gate", None))
+      xm = self.mix(getattr(b, "ffn_res_score", None), self.win["bank"].flatten(1, 2), b.ffn_norm, s + 1, rows).cast(
+        dtypes.half if hasattr(b, "post_ffn_norm") else self.bank)
+      dep = yield [summed]
+      x = self.whole(xm, dep)[:, :live]
     if not hasattr(b, "ffn_gate_inp"):
       y = self.partials(lambda: b._feed_forward(x))
-      steps = self.scattered(y)
+      steps = self.scattered(y.cast(dtypes.bfloat16) if hasattr(b, "post_ffn_norm") and y.dtype == dtypes.float32 else y)
       dep = yield steps[:1]
       summed = self.summed(steps, dep)
       scale = 1.0 / EXP_NORM_SCALE if b.config.non_gated_ffn and hasattr(b, "post_ffn_norm") else 1.0
@@ -759,7 +827,7 @@ class Engine:
     if predicted is not None:
       guess = self.after("guess_logits", dep)
       result.append(guess.assign(allgather_last(predicted).float().pad_to(guess.shape)))
-    return [*result, shared]
+    return [*result, shared, *bk_out]
 
   @staticmethod
   def new_stream(b:FFNBlock) -> bool: return hasattr(b, "attn_res_score") and b.attn_res_score.new_block
@@ -812,6 +880,7 @@ class Engine:
   def rows(self, tile:int) -> int:  # (a window's rows in tiles of tile rows: its selections, each expert's padded)
     return round_up(self.W * self.model.config.num_experts_per_tok + (tile - 1) * self.m["n_experts"], tile)
   def state_rows(self, tile:int) -> tuple[int, int]:  # (the state's rows, its tiles of tile rows: the largest tile size's)
+    if self.ergo_fused_post and tile == TILES[0]: return (r:=self.r16()), r // tile
     return (R:=max(map(self.rows, TILES))), R // tile
 
   def forecast_route(self, live:UOp, bias:Tensor, next_bias:Tensor, tag:Tensor, part2:Tensor, *_) -> Tensor:
@@ -840,33 +909,60 @@ class Engine:
     rows of down), a latent's shared experts' outputs of a piece's n chunks summed into each gpu's rows (their copies under the experts), then
     the tag 3 (the host pumps the reads till it: a graph's launch waits without)"""
     K, E, C, u = self.model.config.num_experts_per_tok, self.m["n_experts"], len(self.ms), self.units
-    entries, h1, h2 = (Tensor(self.win[k].uop) for k in ("entries", "act", "down"))
-    tiles = Tensor(self.win["tiles"].uop)[:self.state_rows(tile)[1]]
+    R_t, NT_t = self.state_rows(tile)
+    entries = Tensor(self.win["entries"].uop)[:R_t]
+    h1 = (Tensor(self.win["act"].uop) if R_t == self.win["act"].shape[1] else
+          Tensor.empty(len(self.devs) * R_t, u, dtype=dtypes.half, device=self.devs, axis=0))
+    h2 = Tensor(self.win["down"].uop)
+    tiles = Tensor(self.win["tiles"].uop)[:NT_t]
     if self.waits: part1 = Tensor(part1.uop.after(wait(part1.uop)))
     slots = Tensor(part1.uop)[1:1 + E].bitcast(dtypes.int32)
     at, xrow = (tiles >= 0).where(slots[tiles.maximum(0)], -1), (entries >= 0).where(entries // K, -1)
     h, up_f = Tensor(self.win["h"].uop), (2 if self.gated else 1) * u
     wact = _relu2_scaled if not self.gated and self.model.config.expert_output_norm else self.act
-    for c, ty in enumerate(types):
+    act_s = EXP_NORM_SCALE if not self.gated and self.model.config.expert_output_norm else (1.0 if not self.gated else None)
+    deps:list[UOp] = []
+    for c, ty in enumerate(types[:1]):
       if ty is None: continue
       tslot = ((at >= 0) & (at % C == c)).where(at // C, -1)
-      h1 = self.tiles(tile, pool, tslot, h, up_f, self.lat, ty[0], 0, h1, xrow=xrow, act=wact, live=xrow)
-      h2 = self.tiles(tile, pool, tslot, h1, self.lat, u, ty[1], self.nbytes(ty[0], up_f * self.lat), h2, live=xrow)
-    if n:
+      h1 = self.tiles(tile, pool, tslot, h, up_f, self.lat, ty[0], 0, h1, xrow=xrow, act=wact, live=xrow, act_scale=act_s)
+      if self.ergo_fused_post:
+        off_dn = self.nbytes(ty[0], up_f * self.lat)
+        d_q4 = Tensor(self.win["down_q4"].uop).reshape(-1, self.lat // 2)
+        d_qh = Tensor(self.win["down_qh"].uop).reshape(-1, self.lat // 32)
+        d_sc = Tensor(self.win["down_sc"].uop).reshape(-1, self.lat // 32)
+        if tile == 64 and ty[1] == MXFP4 and _is_rdna4(pool.device):
+          dn = expert_mxfp4_fp8_down(self.pools[MXFP4], h1, tslot, entries, d_q4, d_qh, d_sc, self.lat, u, self.part, off_dn, K, self.chunk, self.W)
+          assert dn is not None
+          deps.extend((dn[0].uop, dn[1].uop, dn[2].uop))
+        else:
+          h2 = self.tiles(tile, pool, tslot, h1, self.lat, u, ty[1], off_dn, h2, live=xrow)
+          dn = ergo_gather_mxfp8(h2, Tensor(self.win["pos"].uop), d_q4, d_qh, d_sc, K, self.chunk, self.W)
+          assert dn is not None
+          deps.extend((dn[0].uop, dn[1].uop, dn[2].uop))
+      else:
+        h2 = self.tiles(tile, pool, tslot, h1, self.lat, u, ty[1], self.nbytes(ty[0], up_f * self.lat), h2, live=xrow)
+    if n and self.ergo_fused_post:
+      G, rows = len(self.devs), n * self.chunk // len(self.devs)
+      sh_p = scatter_peers(Tensor(self.win["shared"].uop), rows)
+      for k_p, src_p in enumerate(sh_p, 1):
+        deps.append(Tensor(self.win[f"sh_p{k_p}"].uop)[:, :rows].assign(src_p.reshape(G, rows, self.model.config.dim)).uop)
+    if n and not self.ergo_fused_post:
       G, rows = len(self.devs), n * self.chunk // len(self.devs)
       shared = Tensor(self.win["shared_rows"].uop.after(h2.uop)).reshape(1, G, -1, self.model.config.dim)[:, :, :rows]
       h2 = shared.assign(ring_sum(scatter(Tensor(self.win["shared"].uop), rows)).reshape(shared.shape))
-    return Tensor(tag.uop.after(h2.uop)).assign(tag.const_like(3)).realize()
+    if not deps: deps = [h2.uop]
+    return Tensor(tag.uop.after(*deps)).assign(tag.const_like(3)).realize()
 
   def tiles(self, tile:int, pool:Tensor, tslot:Tensor, x:Tensor, out_f:int, in_f:int, qtype:int, off:int, out:Tensor, xrow:Tensor|None=None,
-            act:Callable|None=None, live:Tensor|None=None) -> Tensor:
+            act:Callable|None=None, live:Tensor|None=None, act_scale:float|None=None) -> Tensor:
     """(gpus, tile * tiles, out_f) into out (the rows of tiles -1 kept): each gpu's units of the experts (of quant type qtype) at off bytes in
     the pool's slots of tiles of tile rows, on their rows of x (xrow: its rows, -1 its first), act(gate, up) of the outputs' halves: the AMD
     tensor cores' expert tiles for TILE_QUANTS (live: the rows' padding -1, left out), else decoded"""
     out = out.reshape(-1, out.shape[-1])
-    if amd_custom_kernels_supported(x.device) and qtype in TILE_QUANTS:
+    if amd_custom_kernels_supported(x.device) and qtype in TILE_QUANTS and out_f % 256 == 0 and in_f % 256 == 0:
       return expert_tiles(self.pools[qtype], tslot, x, out_f, in_f, qtype, self.part, off, xrow=xrow, act=act, out=out, tile=tile, live=live,
-                          dtype=x.dtype, gated=self.gated)
+                          dtype=x.dtype, gated=self.gated, act_scale=act_scale)
     NT, size, isz = tslot.shape[0], self.nbytes(qtype, out_f * in_f), self.word.itemsize
     w = pool.reshape(len(self.devs), -1, self.part // isz)[:, tslot.maximum(0)][..., off // isz:(off + size) // isz]
     w = w.bitcast(dtypes.uint8)
@@ -880,6 +976,28 @@ class Engine:
     """a piece's n chunks' posts in one graph, each its own chain (the last chunk's live rows, the others' whole): a latent's chunks' routed
     experts' outputs gathered one after another, each scattered to their rows' gpus (a chunk's copies under the next one's gather)"""
     chunks = [(k * self.chunk, live if k == n - 1 else self.chunk) for k in range(n)]
+    if self.ergo_fused_post:
+      G, C, D, K = len(self.devs), self.chunk, self.model.config.dim, self.model.config.num_experts_per_tok
+      rows = n * (C // G)
+      d_q4, d_qh, d_sc = Tensor(self.win["down_q4"].uop), Tensor(self.win["down_qh"].uop), Tensor(self.win["down_sc"].uop)
+      s_peers = scatter_peers(d_q4.reshape(G, self.W, K * (D // 2)), rows)
+      qh_peers = scatter_peers(d_qh.reshape(G, self.W, K * (D // 32)), rows)
+      sc_peers = scatter_peers(d_sc.reshape(G, self.W, K * (D // 32)), rows)
+      sel = Tensor(self.win["sel"].uop)[:(n - 1) * C + live].pad_to((n * C, K))
+      w = Tensor(self.win["w"].uop)[:(n - 1) * C + live].pad_to((n * C, K))
+      own_sel = self.kept(sel.reshape(n, G, C // G, K).permute(1, 0, 2, 3).reshape(1, G, rows, K))
+      own_w = self.kept(w.reshape(n, G, C // G, K).permute(1, 0, 2, 3).reshape(1, G, rows, K))
+      assert self.gpu_ids is not None
+      res = ergo_post_fused(
+        Tensor(self.win["bank"].uop), d_q4, [t.reshape(G, rows, K, D // 2) for t in s_peers],
+        d_qh, [t.reshape(G, rows, K, D // 32) for t in qh_peers],
+        d_sc, [t.reshape(G, rows, K, D // 32) for t in sc_peers],
+        own_sel, own_w, b.ffn_exp_norm["weight"],
+        Tensor(self.win["shared"].uop), [Tensor(self.win[f"sh_p{k_p}"].uop) for k_p in (1, 2, 3)],
+        b.ffn_shexp_norm.weight, b.post_ffn_norm.weight, b.ffn_res_gate.weight,
+        self.gpu_ids, s, self.model.config.norm_eps, self.model.config.routed_scaling_factor, 1.0 / EXP_NORM_SCALE)
+      assert res is not None
+      return res.realize()
     if not self.model.config.expert_latent_dim: return Tensor.realize(*(self.post(b, c0, live, s) for c0, live in chunks))[0]
     steps:list[list[Tensor]] = []
     for c0, live in chunks:
@@ -1101,8 +1219,8 @@ class Engine:
       n = s + 1
 
   def experts_post(self, experts:dict, b:FFNBlock, li:int, T:int, s:int):  # (moe block b's (layer li's) experts and posts graphs, a piece of T rows)
-    self.graph(experts[(self.layer_copies[li], -(-T // self.chunk) if self.model.config.expert_latent_dim else 0)], self.pool, self.parts[0][li],
-               Tensor(self.tags[li]))
+    self.graph(experts[(self.layer_copies[li], -(-T // self.chunk) if (self.model.config.expert_latent_dim or self.ergo_fused_post) else 0)],
+               self.pool, self.parts[0][li], Tensor(self.tags[li]))
     jit, args, _, live = self.piece_graph("post", b, self.posts, T)
     self.graph(jit, live, self.v_s.bind(s), *args)
 

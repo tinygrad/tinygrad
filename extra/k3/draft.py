@@ -5,17 +5,22 @@ import json, math
 from typing import Callable, cast
 from tinygrad import Tensor, UOp, dtypes, nn
 from tinygrad.uop.ops import smax
-from tinygrad.helpers import prod, round_up
+from tinygrad.helpers import getenv, prod, round_up
 from tinygrad.llm.model import (
   Transformer, FFNBlock, precompute_freqs_cis, apply_rope, YaRNConfig,
   Linear, amd_custom_kernels_supported, mla_topk_attention, mla_topk_supported, allgather_last, partial_sum, PARTIALS, flash_decode_ctx,
 )
-from extra.k3.kernels import q8_0_linear
+from extra.k3.kernels import q8_0_linear, mxfp4_quantize_linear
 
-def weight(t:Tensor, devs:tuple[str, ...], axis:int|None=None, q8:bool=True) -> Tensor|Linear:
-  """a checkpoint's weight (read once) split over devs on axis (None: a copy on each): a matrix in q8_0 where there's a kernel, else f16"""
+def weight(t:Tensor, devs:tuple[str, ...], axis:int|None=None, q8:bool=True, mxfp4:bool=False) -> Tensor|Linear:
+  """a checkpoint's weight (read once) split over devs on axis (None: a copy on each): a matrix in q8_0/mxfp4 where there's a kernel, else f16"""
   if not q8 or len(t.shape) == 1 or t.shape[1] % (32 * len(devs)) or not amd_custom_kernels_supported(devs):  # (vectors, rows not of blocks)
     return t.to(devs[0]).half().shard(devs, axis).realize()
+  if mxfp4:
+    lin = Linear(t.shape[1], t.shape[0], bias=False)
+    lin.weight = t.to(devs[0]).half().shard(devs, axis if len(devs) > 1 else None)
+    mxfp4_quantize_linear(lin)
+    return lin
   (lin:=q8_0_linear(t.to(devs[0]), devs, axis if len(devs) > 1 else None)).weight.realize()  # (one gpu: whole)
   return lin
 
@@ -98,9 +103,10 @@ def pick(x:Tensor, row:Tensor|int) -> Tensor:  # (x's row row (a tensor's: in th
   return (Tensor.arange(x.shape[0]).to(x.device).reshape(-1, *[1] * (x.ndim - 1)) == row).where(x, 0).sum(0)
 
 def rows16(f:Callable[[Tensor], Tensor], x:Tensor) -> Tensor:
-  """f(x) of a q8 linear (rows (..., in) -> (..., out)), its rows past the gemv kernel's 8 padded to the wmma kernel's 16s"""
+  """f(x) of a q8 linear (rows (..., in) -> (..., out) or partials (G, ..., out)), rows past gemv's 8 padded to wmma's 16s"""
   if (n:=prod(x.shape[:-1])) <= 8 or n % 16 == 0: return f(x)
-  return f(x.reshape(n, x.shape[-1]).pad(((0, round_up(n, 16) - n), (0, 0))))[:n].reshape(*x.shape[:-1], -1)
+  y = f(x.reshape(n, x.shape[-1]).pad(((0, round_up(n, 16) - n), (0, 0))))
+  return y[:, :n].reshape(y.shape[0], *x.shape[:-1], -1) if y.ndim == 3 else y[:n].reshape(*x.shape[:-1], -1)
 
 class DSpark:
   blk:list[FFNBlock] = []
@@ -117,11 +123,21 @@ class DSpark:
     layer_ids = cfg.get("aux_hidden_state_layer_ids") or dc["target_layer_ids"]
     self.taps = [(i - 1, False) for i in layer_ids]  # (the ids count the blocks done)
     self.freqs_cis = precompute_freqs_cis(self.hd, max_context, tl["rope_parameters"]["rope_theta"]).to(devs).realize()
+    self.devs = devs
     st = nn.state.safe_load(f"{path}/model.safetensors")
     # split by heads, by the mlp's rows, the markov term by the vocabulary (a guess at a time reads all of it)
-    split = {"fc": 0, "q_proj": 0, "k_proj": 0, "v_proj": 0, "o_proj": 1, "gate_proj": 0, "up_proj": 0, "down_proj": 1, "markov_w2": 0}
-    self.w = {k[:-len(".weight")]: weight(v, devs, split.get(k.split(".")[-2]), q8 and k.startswith(("layers.", "fc.", "markov_head.markov_w2")))
-              for k, v in st.items() if k.endswith(".weight")}
+    nd, dmxfp4 = len(devs), bool(getenv("DRAFT_MXFP4", 0))
+    def cat0(a:Tensor, b:Tensor) -> Tensor:
+      return a.to(devs[0]).reshape(nd, -1, a.shape[-1]).cat(b.to(devs[0]).reshape(nd, -1, b.shape[-1]), dim=1).reshape(
+        a.shape[0] + b.shape[0], a.shape[-1])
+    split = {"fc": 0, "q_proj": 0, "kv_proj": 0, "o_proj": 1, "gate_up_proj": 0, "down_proj": 1, "markov_w2": 0}
+    fused = {k[:-len(".weight")]: v for k, v in st.items() if k.endswith(".weight")}
+    for l in range(self.L):
+      a, p = f"layers.{l}.self_attn.", f"layers.{l}.mlp."
+      fused[a + "kv_proj"] = cat0(fused.pop(a + "k_proj"), fused.pop(a + "v_proj"))
+      fused[p + "gate_up_proj"] = cat0(fused.pop(p + "gate_proj"), fused.pop(p + "up_proj"))
+    self.w = {k: weight(v, devs, split.get(k.split(".")[-1]), q8 and k.startswith(("layers.", "fc", "markov_head.markov_w2")),
+                        mxfp4=dmxfp4 and k.startswith(("layers.", "fc"))) for k, v in fused.items()}
     self.markov = nn.Embedding(*st["markov_head.markov_w1.weight"].shape)  # (the r-dim embedding of the token before a guess)
     self.markov.weight = cast(Tensor, self.w["markov_head.markov_w1"])
     self.conf_b = st["confidence_head.proj.bias"].to(devs[0]).float().to(devs).realize()
@@ -139,33 +155,40 @@ class DSpark:
       return partial_sum(y, exact=True) if y.ndim == x.ndim + 1 else y
     return rows16(w, x)
   def kv(self, x:Tensor, a:str, freqs:Tensor) -> tuple[Tensor, Tensor]:  # (x (B, T, dim) -> keys, values (B, kv, T, hd), the keys roped)
-    B, T = x.shape[:2]
-    k = self.norm(self.lin(x, a + "k_proj").reshape(B, T, self.KV, self.hd), a + "k_norm").transpose(1, 2)
-    return apply_rope(k, freqs), self.lin(x, a + "v_proj").reshape(B, T, self.KV, self.hd).transpose(1, 2).float()
+    B, T, nd = x.shape[0], x.shape[1], len(self.devs)
+    kv = self.lin(x, a + "kv_proj").reshape(B, T, nd, 2, self.KV // nd, self.hd)
+    k = self.norm(kv[:, :, :, 0].reshape(B, T, self.KV, self.hd), a + "k_norm").transpose(1, 2)
+    return apply_rope(k, freqs), kv[:, :, :, 1].reshape(B, T, self.KV, self.hd).transpose(1, 2).float()
 
-  def fill(self, tokens:Tensor, hidden:Tensor, pos:int|UOp) -> Tensor:
-    """the cache after the context's keys and values of positions pos.. on the target's taps hidden (1, T, taps, dim)"""
+  def _fill_step(self, hidden:Tensor, pos:int|UOp) -> tuple[Tensor, list[tuple[Tensor, Tensor]]]:
     T = hidden.shape[1]
     c = self.norm(allgather_last(self.lin(hidden.reshape(1, T, -1), "fc"), exact=True), "hidden_norm")
-    stores = []
+    stores, step_kvs = [], []
     for l in range(self.L):
       k, v = self.kv(c, f"layers.{l}.self_attn.", self.freqs_cis[pos:pos + T])
       stores.append(self.cache[l, 0, :, :, pos:pos + T].uop.store(k.cast(dtypes.half).uop))
       stores.append(self.cache[l, 1, :, :, pos:pos + T].uop.store((v * self.v_scale).cast(dtypes.half).uop))
-    return Tensor(self.cache.uop.after(*stores))
+      if T > 1: step_kvs.append((k[:, :, 1:], v[:, :, 1:]))
+    return Tensor(self.cache.uop.after(*stores)), step_kvs
+
+  def fill(self, tokens:Tensor, hidden:Tensor, pos:int|UOp) -> Tensor:
+    """the cache after the context's keys and values of positions pos.. on the target's taps hidden (1, T, taps, dim)"""
+    return self._fill_step(hidden, pos)[0]
 
   def guess(self, tokens:Tensor, hidden:Tensor, pos:int|UOp, row:Tensor|int) -> tuple[Tensor, Tensor, None]:
     """a step's block of guesses (width,) after row row's next token (of its rows' (1, T): the anchor, at position pos+row+1) and the confidence
     each is right (given the ones before right), the cache after the rows' keys on the target's taps hidden (1, T, taps, dim) first"""
     T = tokens.shape[1]
     n = min(self.window + T, self.max_context)  # (the keys a block sees: from pos-window on)
-    cache = self.fill(tokens, hidden, pos)
+    cache, step_kvs = self._fill_step(hidden, pos)
     apos = pick((Tensor.arange(T) + (pos + 1)).to(hidden.device), row).reshape(1)
-    guesses, conf, _ = self(pick(tokens[0], row).reshape(1), apos, self.width, (smax(pos + T - n, 0), n), cache=cache, ctx_step=(pos, T))
+    guesses, conf, _ = self(pick(tokens[0], row).reshape(1), apos, self.width, (smax(pos + T - n, 0), n),
+                            cache=cache, ctx_step=(pos, T), step_kvs=step_kvs or None)
     return guesses[0], conf[0], None
 
   def __call__(self, anchors:Tensor, apos:Tensor, k:int, keys:tuple[int|UOp, int], prev:Tensor|None=None,
-               cache:Tensor|None=None, ctx_step:tuple[int|UOp, int]|None=None) -> tuple[Tensor, Tensor, Tensor]:
+               cache:Tensor|None=None, ctx_step:tuple[int|UOp, int]|None=None,
+               step_kvs:list[tuple[Tensor, Tensor]]|None=None) -> tuple[Tensor, Tensor, Tensor]:
     """A blocks of k guesses after anchors (A,) at positions apos (A,) on the cache's positions keys (start, n): their tokens (A, k), the
     confidence each is right (A, k), its logits (A, k, vocab). prev (A, k): the tokens before the guesses taken as given (an evaluation's)"""
     A, (k0, n), cache = anchors.shape[0], keys, self.cache if cache is None else cache
@@ -182,18 +205,23 @@ class DSpark:
     else:
       assert ctx_step is not None
       pos_u, T_step = ctx_step
-      bulk_win = max(self.window - (T_step + k), 0)
+      no_evict = self.max_context <= self.window
+      bulk_win = self.window if no_evict else max(self.window - (T_step + k), 0)
       tail_r = T_step - 1
-      tail_l = (T_step + k) if self.max_context > bulk_win else 0
+      tail_l = 0 if no_evict else ((T_step + k) if self.max_context > bulk_win else 0)
       m_blk = blk.where(0.0, -math.inf).reshape(1, 1, 1, k, k)
       if tail_r > 0:
-        rp = Tensor.arange(tail_r).to(anchors.device) + (pos_u + 1)
-        r_idx = rp.minimum(self.max_context - 1)
-        m_r = (rp.reshape(1, 1, 1, 1, tail_r) < apos.reshape(1, 1, 1, 1, 1)).where(0.0, -math.inf).expand(1, 1, 1, k, tail_r)
+        if step_kvs is not None:
+          rp = Tensor.arange(tail_r).to(anchors.device) + (pos_u + 1)
+          m_r = (rp < apos.reshape(1, 1, 1, 1, 1)).where(0.0, -math.inf).expand(1, 1, 1, k, tail_r)
+        else:
+          r0 = (pos_u + 1).minimum(self.max_context - tail_r) if isinstance(pos_u, UOp) else min(pos_u + 1, self.max_context - tail_r)
+          rp = Tensor.arange(tail_r).to(anchors.device) + r0
+          m_r = ((rp >= pos_u + 1) & (rp < apos.reshape(1, 1, 1, 1, 1))).where(0.0, -math.inf).expand(1, 1, 1, k, tail_r)
       if tail_l > 0:
         lp0 = smax(pos_u + 1 - self.window, 0)
-        lp = Tensor.arange(tail_l).to(anchors.device) + lp0
-        l_idx = lp.minimum(self.max_context - 1)
+        l0 = lp0.minimum(self.max_context - tail_l) if isinstance(lp0, UOp) else min(lp0, self.max_context - tail_l)
+        lp = Tensor.arange(tail_l).to(anchors.device) + l0
         bulk0 = smax(pos_u + 1 - bulk_win, 0)
         m_l = ((lp.reshape(1, 1, 1, 1, tail_l) < bulk0) & (lp.reshape(1, 1, 1, 1, tail_l) > qpos.reshape(1, 1, 1, k, 1) - self.window)).where(
           0.0, -math.inf)
@@ -212,12 +240,16 @@ class DSpark:
         q_g = q.reshape(1, self.KV, G, k, self.hd)
         ks, vs, ms = [kb.unsqueeze(2)], [vb.unsqueeze(2)], [m_blk]
         if tail_r > 0:
-          ks.append(cache[l, 0, :, :, r_idx].float().unsqueeze(2))
-          vs.append((cache[l, 1, :, :, r_idx].float() * inv_vs).unsqueeze(2))
+          if step_kvs is not None:
+            ks.append(step_kvs[l][0].float().unsqueeze(2))
+            vs.append(step_kvs[l][1].float().unsqueeze(2))
+          else:
+            ks.append(cache[l, 0, :, :, r0:r0 + tail_r].float().unsqueeze(2))
+            vs.append((cache[l, 1, :, :, r0:r0 + tail_r].float() * inv_vs).unsqueeze(2))
           ms.append(m_r)
         if tail_l > 0:
-          ks.append(cache[l, 0, :, :, l_idx].float().unsqueeze(2))
-          vs.append((cache[l, 1, :, :, l_idx].float() * inv_vs).unsqueeze(2))
+          ks.append(cache[l, 0, :, :, l0:l0 + tail_l].float().unsqueeze(2))
+          vs.append((cache[l, 1, :, :, l0:l0 + tail_l].float() * inv_vs).unsqueeze(2))
           ms.append(m_l)
         kt, vt, mt = Tensor.cat(*ks, dim=-2), Tensor.cat(*vs, dim=-2), Tensor.cat(*ms, dim=-1)
         st = q_g @ kt.transpose(-1, -2) / math.sqrt(self.hd) + mt
@@ -240,10 +272,11 @@ class DSpark:
         ev = ev.contiguous().reshape(self.KV, C, A, G, k, self.hd).permute(2, 0, 3, 4, 1, 5)
         o = ((ev * w.unsqueeze(-1)).sum(-2) + eb @ vb.unsqueeze(2)) / ((e.sum(-1).contiguous() * w).sum(-1) + eb.sum(-1)).unsqueeze(-1)
       o = o.reshape(A, self.H, k, self.hd).transpose(1, 2).reshape(A, k, -1)
-      x = x + self.lin(o, a + "o_proj")
+      x = x + self.lin(o * self.v_scale, a + "o_proj") * inv_vs
       m = self.norm(x, f"layers.{l}.post_attention_layernorm")
       p = f"layers.{l}.mlp."
-      x = x + self.lin(self.lin(m, p + "gate_proj").silu() * self.lin(m, p + "up_proj"), p + "down_proj")
+      gu = self.lin(m, p + "gate_up_proj").reshape(A, k, len(self.devs), 2, -1)
+      x = x + self.lin(gu[:, :, :, 0].reshape(A, k, -1).silu() * gu[:, :, :, 1].reshape(A, k, -1) * self.v_scale, p + "down_proj") * inv_vs
     h = self.norm(x, "norm")
     logits = rows16(self.head, h).float().contiguous()  # (A, k, vocab) (a buffer: the guesses' argmaxes read it, not recompute it)
     def markov(t:Tensor) -> Tensor: return self.markov(t).float()

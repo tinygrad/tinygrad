@@ -35,13 +35,157 @@ def mxfp4_unique_gemv(pool:Tensor, xq:Tensor, xd:Tensor, slots:Tensor, live:Tens
   if (t := _amd_target(pool.device)) is None or t[0] == 9: return None
   ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0]) if pool.uop.axis == 0 else 1
   n, x_rows, chunks = int(slots.shape[0]), int(xq.uop.max_shard_shape[0]), (in_features // 32 + 31) // 32
-  if not (1 < n <= 32 and out_features % 16 == 0 and in_features % 32 == 0): return None
+  if not (1 < n <= 64 and out_features % 16 == 0 and in_features % 32 == 0): return None
   out_shape = (1, n, out_features, chunks) if ndev > 1 else (n, out_features, chunks)
   raw_bytes = int(prod(int(d) for d in pool.uop.max_shard_shape))
   res = _run_kernel("amd_mxfp4_unique_gemv", (n, out_features, chunks), pool.device, pool, xq, xd, slots, live,
                     axis=0 if ndev > 1 else None, n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
                     stride=stride, offset=offset, chunks=chunks, raw_bytes=raw_bytes, max_per_u=max_per_u)
   return None if res is None else res.reshape((ndev, n, out_features, chunks) if ndev > 1 else out_shape)
+
+def iq2_xs_unique_gemv(pool:Tensor, xq:Tensor, xd:Tensor, slots:Tensor, live:Tensor, out_features:int, in_features:int,
+                       stride:int, offset:int, max_per_u:int) -> Tensor|None:
+  if (t := _amd_target(pool.device)) is None or t[0] == 9: return None
+  ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0]) if pool.uop.axis == 0 else 1
+  n, x_rows, chunks = int(slots.shape[0]), int(xq.uop.max_shard_shape[0]), (in_features // 32 + 31) // 32
+  if not (1 < n <= 64 and out_features % 16 == 0 and in_features % 256 == 0 and stride % 2 == 0 and offset % 2 == 0): return None
+  out_shape = (1, n, out_features, chunks) if ndev > 1 else (n, out_features, chunks)
+  raw_words = int(prod(int(d) for d in pool.uop.max_shard_shape))
+  res = _run_kernel("amd_iq2_xs_unique_gemv", (n, out_features, chunks), pool.device, pool, xq, xd, slots, live, _iq_lut(17, pool.device),
+                    axis=0 if ndev > 1 else None, n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
+                    stride=stride, offset=offset, chunks=chunks, raw_words=raw_words, max_per_u=max_per_u)
+  return None if res is None else res.reshape((ndev, n, out_features, chunks) if ndev > 1 else out_shape)
+
+def dual_mxfp4_iq2_xs_unique_gemv(pool0:Tensor, pool1:Tensor, xq:Tensor, xd:Tensor, slots0:Tensor, live0:Tensor, slots1:Tensor, live1:Tensor,
+                                  out_features:int, in_features:int, stride0:int, offset0:int, stride1:int, offset1:int,
+                                  max_per_u:int) -> Tensor|None:
+  if (t := _amd_target(pool0.device)) is None or t[0] == 9: return None
+  ndev = int(pool0.shape[0]) // int(pool0.uop.shard_shape[0]) if pool0.uop.axis == 0 else 1
+  n, x_rows, chunks = int(slots0.shape[0]), int(xq.uop.max_shard_shape[0]), (in_features // 32 + 31) // 32
+  if not (1 < n <= 128 and out_features % 16 == 0 and in_features % 256 == 0 and stride1 % 2 == 0 and offset1 % 2 == 0): return None
+  out_shape = (1, n, out_features, chunks) if ndev > 1 else (n, out_features, chunks)
+  raw_bytes = int(prod(int(d) for d in pool0.uop.max_shard_shape))
+  raw_words = int(prod(int(d) for d in pool1.uop.max_shard_shape))
+  res = _run_kernel("amd_dual_mxfp4_iq2_xs_unique_gemv", (n, out_features, chunks), pool0.device, pool0, pool1, xq, xd,
+                    slots0, live0, slots1, live1, _iq_lut(17, pool0.device), axis=0 if ndev > 1 else None,
+                    n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
+                    stride0=stride0, offset0=offset0, stride1=stride1, offset1=offset1,
+                    chunks=chunks, raw_bytes=raw_bytes, raw_words=raw_words, max_per_u=max_per_u)
+  return None if res is None else res.reshape((ndev, n, out_features, chunks) if ndev > 1 else out_shape)
+
+def expert_mxfp4_fp8(pool:Tensor, x:Tensor, tslot:Tensor, xrow:Tensor, out:Tensor, out_features:int, in_features:int,
+                     stride:int, offset:int, use_xrow:bool, act_scale:float=0.0) -> Tensor|None:
+  if not _is_rdna4(pool.device) or out_features % 128 != 0 or in_features % 128 != 0 or stride % 4 != 0 or offset % 4 != 0: return None
+  ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0]) if pool.uop.axis == 0 else 1
+  n_tiles, x_rows = int(tslot.shape[0]), int(x.uop.max_shard_shape[0])
+  raw_bytes = int(prod(int(d) for d in pool.uop.max_shard_shape))
+  if (kern := _prep_kernel("rdna4_expert_mxfp4_fp8", pool.device, n_tiles=n_tiles, x_rows=x_rows, out_features=out_features,
+                           in_features=in_features, stride=stride, offset=offset, raw_bytes=raw_bytes,
+                           use_xrow=int(use_xrow), act_scale=float(act_scale))) is None: return None
+  x_in = x.half().contiguous()
+  p_u8 = pool if pool.dtype == dtypes.uint8 else pool.bitcast(dtypes.uint8)
+  res = _call_kernel(kern, (out.uop,), p_u8, x_in, tslot.cast(dtypes.int32), xrow.cast(dtypes.int32))[0]
+  return res.reshape(ndev, n_tiles * 64, out_features) if ndev > 1 else res
+
+def expert_mxfp4_fp8_down(pool:Tensor, x:Tensor, tslot:Tensor, entries:Tensor, out_q4:Tensor, out_qh:Tensor, out_sc:Tensor,
+                          out_features:int, in_features:int, stride:int, offset:int, K:int, C:int, W:int) -> tuple[Tensor, Tensor, Tensor]|None:
+  if not _is_rdna4(pool.device) or out_features % 128 != 0 or in_features % 128 != 0 or stride % 4 != 0 or offset % 4 != 0: return None
+  if W % 4 != 0 or C % 4 != 0: return None
+  x_in = x.reshape(-1, in_features).half().contiguous()
+  n_tiles, x_rows = int(tslot.shape[0]), int(x_in.uop.max_shard_shape[0])
+  raw_bytes = int(prod(int(d) for d in pool.uop.max_shard_shape))
+  if (kern := _prep_kernel("rdna4_expert_mxfp4_fp8_down", pool.device, n_tiles=n_tiles, x_rows=x_rows, out_features=out_features,
+                           in_features=in_features, stride=stride, offset=offset, raw_bytes=raw_bytes,
+                           K=K, C=C, W_q=W // 4)) is None: return None
+  p_u8 = pool if pool.dtype == dtypes.uint8 else pool.bitcast(dtypes.uint8)
+  rq4, rqh, rsc = _call_kernel(kern, (out_q4.uop, out_qh.uop, out_sc.uop), p_u8, x_in, tslot.cast(dtypes.int32), entries.cast(dtypes.int32))
+  return rq4, rqh, rsc
+
+def ergo_gather_mxfp8(down:Tensor, pos:Tensor, out_q4:Tensor, out_qh:Tensor, out_sc:Tensor,
+                      K:int, C:int, W:int) -> tuple[Tensor, Tensor, Tensor]|None:
+  # down: (G, R, D) f16 sharded on axis 0; pos: (W*K,) i32 replicated -> ((G, W*K, D//2) u8, (G, W*K, D//32) u32, (G, W*K, D//32) f16)
+  if not amd_custom_kernels_supported(down.device) or down.dtype != dtypes.half or W % 4 != 0 or C % 4 != 0: return None
+  G, R, D = int(down.shape[0]), int(down.shape[1]), int(down.shape[2])
+  if D % 256 != 0: return None
+  if (kern := _prep_kernel("amd_ergo_gather_mxfp8", down.device, R=R, W=W, K=K, C=C, D=D)) is None: return None
+  rq4, rqh, rsc = _call_kernel(kern, (out_q4.uop, out_qh.uop, out_sc.uop),
+                               down.reshape(-1, D).contiguous(), pos.cast(dtypes.int32).reshape(W * K).contiguous())
+  return rq4.reshape(G, W * K, D // 2), rqh.reshape(G, W * K, D // 32), rsc.reshape(G, W * K, D // 32)
+
+def scatter_peers(p:Tensor, rows:int|None=None) -> list[Tensor]:
+  # Direct 3-peer P2P copy of p (G, W, ...), skipping local own copy (ZERO assign/own copy when p is already a sharded buffer!).
+  devs, S = cast(tuple[str, ...], p.device), p.shape[1:]
+  n, size = len(devs), S[0] // len(devs)
+  rest, kept = tuple((0, s) for s in S[1:]), size if rows is None else rows
+  u = p.uop
+  while u.op is Ops.RESHAPE: u = u.src[0]
+  local = _per_device(Tensor(u) if u.op is Ops.UNSHARD else Tensor.empty(*p.shape, dtype=p.dtype, device=devs, axis=0).assign(p))
+  def part(j:int, i:int) -> UOp: return local.mselect(j).reshape(S).shrink(((i * size, i * size + kept), *rest))
+  return [Tensor(UOp.mstack(*[part((t + k) % n, t).copy_to_device(devs[t]) for t in range(n)]).unshard(0)) for k in range(1, n)]
+
+def ergo_rmsnorm_fp8(bank:Tensor, norm_w:Tensor, s_idx:UOp|int, c0_q:int, rows:int, eps:float) -> tuple[Tensor, Tensor]|None:
+  if not amd_custom_kernels_supported(bank.device) or bank.dtype != dtypes.bfloat16: return None
+  G, W_q, S, D = int(bank.shape[1]), int(bank.uop.max_shard_shape[2]), int(bank.shape[3]), int(bank.shape[4])
+  if D > 8192 or D % 1024 != 0: return None
+  if (kern := _prep_kernel("amd_ergo_rmsnorm_fp8", bank.device, rows=rows, c0_q=c0_q, W_q=W_q, S=S, D=D, eps=float(eps))) is None: return None
+  out_fp8 = UOp.alloc((rows, D), dtypes.fp8e4m3, device=bank.device, axis=0)
+  out_sc = UOp.alloc((rows,), dtypes.half, device=bank.device, axis=0)
+  s_u = s_idx if isinstance(s_idx, UOp) else UOp.const(int(s_idx))
+  rf, rs = _call_kernel(kern, (out_fp8, out_sc), bank[0].reshape(-1, S, D), norm_w.float().contiguous(), s_u)
+  return rf.reshape(1, G * rows, D), rs.reshape(1, G * rows, 1)
+
+def ergo_quant_fp8_row(x:Tensor, C:int, live:UOp|int) -> tuple[Tensor, Tensor]|None:
+  # x: (G, 1, live, D) sharded on axis 0 -> ((G, C, D) fp8e4m3, (G, C) half) sharded on axis 0, zero-padded past live!
+  if not amd_custom_kernels_supported(x.device): return None
+  G, D = int(x.shape[0]), int(x.shape[-1])
+  if D > 8192 or D % 1024 != 0: return None
+  if (kern := _prep_kernel("amd_ergo_quant_fp8_row", x.device, C=C, D=D)) is None: return None
+  x_pad = x[:, 0].pad_to((G, C, D)).half().contiguous()
+  out_fp8 = UOp.alloc((C, D), dtypes.fp8e4m3, device=x.device, axis=0)
+  out_sc = UOp.alloc((C,), dtypes.half, device=x.device, axis=0)
+  lv = live if isinstance(live, UOp) else UOp.const(int(live))
+  rf, rs = _call_kernel(kern, (out_fp8, out_sc), x_pad.reshape(-1, D), lv)
+  return rf.reshape(G, C, D), rs.reshape(G, C)
+
+def ergo_attn_post_fused(bank:Tensor, a_steps:list[Tensor], sc_steps:list[Tensor], post_nw:Tensor, rg_w:Tensor, ffn_nw:Tensor,
+                         s_idx:UOp|int, c0_q:int, eps:float) -> tuple[Tensor, Tensor, Tensor]|None:
+  if len(a_steps) != 4 or len(sc_steps) != 4 or not amd_custom_kernels_supported(bank.device) or bank.dtype != dtypes.bfloat16: return None
+  G, W_q, S, D = int(bank.shape[1]), int(bank.uop.max_shard_shape[2]), int(bank.shape[3]), int(bank.shape[4])
+  rows = int(a_steps[0].uop.max_shard_shape[0])
+  if G != 4 or D > 8192 or D % 1024 != 0: return None
+  if (kern := _prep_kernel("amd_ergo_attn_post_fused", bank.device, rows=rows, c0_q=c0_q, W_q=W_q, S=S, D=D, eps=float(eps))) is None: return None
+  out_fp8 = UOp.alloc((rows, D), dtypes.fp8e4m3, device=bank.device, axis=0)
+  out_sc = UOp.alloc((rows,), dtypes.half, device=bank.device, axis=0)
+  s_u = s_idx if isinstance(s_idx, UOp) else UOp.const(int(s_idx))
+  bk_o, rf, rs = _call_kernel(kern, (bank[0].reshape(-1, S, D).uop, out_fp8, out_sc),
+                              *(a.reshape(-1, D).contiguous() for a in a_steps),
+                              *(sc.reshape(-1).contiguous() for sc in sc_steps),
+                              post_nw.float().contiguous(), rg_w.float().contiguous(), ffn_nw.float().contiguous(), s_u)
+  return bk_o.reshape(1, G, W_q, S, D), rf.reshape(1, G * rows, D), rs.reshape(1, G * rows, 1)
+
+def ergo_post_fused(bank:Tensor, s0:Tensor, s_peers:list[Tensor], qh0:Tensor, qh_peers:list[Tensor], sc0:Tensor, sc_peers:list[Tensor],
+                    own_sel:Tensor, own_w:Tensor, exp_norm:Tensor, sh0:Tensor, sh_peers:list[Tensor], shexp_nw:Tensor,
+                    post_nw:Tensor, rg_w:Tensor, gpu_id:Tensor, s_idx:UOp|int,
+                    eps:float, routed_scale:float, inv_s:float) -> Tensor|None:
+  # Fused 4-GPU Q5_32 routed + 4-GPU half shared sum + RMSNorms + ResidualGate + in-place bank update at stream s_idx!
+  if len(s_peers) != 3 or len(qh_peers) != 3 or len(sc_peers) != 3 or len(sh_peers) != 3 or not amd_custom_kernels_supported(s0.device): return None
+  G, rows, K, D_h = (int(x) for x in s_peers[0].shape)
+  D = D_h * 2
+  W_q, S, E = int(bank.uop.max_shard_shape[2]), int(bank.shape[3]), int(exp_norm.shape[0])
+  if G != 4 or D > 8192 or D % 1024 != 0 or bank.dtype != dtypes.bfloat16: return None
+  if (kern := _prep_kernel("amd_ergo_post_fused", s0.device, rows=rows, W_q=W_q, S=S, K=K, D=D, E=E,
+                           eps=float(eps), routed_scale=float(routed_scale), inv_s=float(inv_s))) is None: return None
+  en_bf16 = exp_norm if exp_norm.dtype == dtypes.bfloat16 else exp_norm.cast(dtypes.bfloat16).contiguous()
+  s_u = s_idx if isinstance(s_idx, UOp) else UOp.const(int(s_idx))
+  res = _call_kernel(kern, (bank[0].reshape(-1, S, D).uop,),
+                     s0.reshape(-1, K, D_h), *(s.reshape(-1, K, D_h) for s in s_peers),
+                     qh0.reshape(-1, K, D // 32), *(q.reshape(-1, K, D // 32) for q in qh_peers),
+                     sc0.reshape(-1, K, D // 32), *(sc.reshape(-1, K, D // 32) for sc in sc_peers),
+                     own_sel[0].cast(dtypes.int32).reshape(-1, K).contiguous(), own_w[0].float().reshape(-1, K).contiguous(),
+                     en_bf16, sh0.reshape(-1, D).half(), *(sh.reshape(-1, D).half() for sh in sh_peers),
+                     shexp_nw.float().contiguous(), post_nw.float().contiguous(), rg_w.float().contiguous(),
+                     gpu_id.cast(dtypes.int32).reshape(-1), s_u)[0]
+  return res.reshape(1, G, W_q, S, D)
 
 def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:
   return tuple(s // ndev if i == axis else s for i, s in enumerate(shape))
@@ -319,7 +463,9 @@ def scatter(p:Tensor, rows:int|None=None) -> list[Tensor]:
   n, size = len(devs), S[0] // len(devs)
   rest, kept = tuple((0, s) for s in S[1:]), size if rows is None else rows
   p = p.cast(dtypes.half if p.dtype == dtypes.float32 and amd_custom_kernels_supported(p.device) else p.dtype)
-  local = _per_device(p if p.uop.op is Ops.UNSHARD else Tensor.empty(*p.shape, dtype=p.dtype, device=devs, axis=0).assign(p))
+  u = p.uop
+  while u.op is Ops.RESHAPE: u = u.src[0]
+  local = _per_device(Tensor(u) if u.op is Ops.UNSHARD else Tensor.empty(*p.shape, dtype=p.dtype, device=devs, axis=0).assign(p))
   def part(j:int, i:int) -> UOp: return local.mselect(j).reshape(S).shrink(((i * size, i * size + kept), *rest))
   own = Tensor(local.reshape(S)._shard(0, UOp.range(n, 0, AxisType.DEVICE)).shrink(((0, kept), *rest)).unshard(0))
   return [own, *(Tensor(UOp.mstack(*[part((t + k) % n, t).copy_to_device(devs[t]) for t in range(n)]).unshard(0)) for k in range(1, n))]
@@ -380,7 +526,15 @@ def partial_reduce_scatter(x:Tensor, exact:bool=False) -> Tensor:
   """x (N, N, *rest) sharded on axis 0 -> (N, *rest) sharded on axis 0 (each peer's slice summed across peers via 1-shot P2P mailbox)."""
   N, m = int(x.shape[0]), int(prod(x.shape[2:]))
   assert int(x.shape[1]) == N
-  if x.uop.axis != 0 or not (shape:=_mailbox_words(x, m, exact)):
+  if x.uop.axis != 0:
+    return Tensor(x.sum(0).uop._shard(0, UOp.range(N, 0, AxisType.DEVICE)).unshard(0))
+  if (shape:=_mailbox_words(x, m, exact)) is None:
+    lim = AR_GROUPS * AR_WORDS * (1 if exact else 2)
+    if amd_custom_kernels_supported(x.device) and _is_rdna4(x.device) and m > lim:
+      k = ceildiv(m, lim)
+      if m % k == 0:
+        chunks = x.reshape(N, N, k, m // k).split(1, dim=2)
+        return Tensor.cat(*(partial_reduce_scatter(c.squeeze(2), exact=exact).unsqueeze(1) for c in chunks), dim=1).reshape(N, *x.shape[2:])
     return Tensor(x.sum(0).uop._shard(0, UOp.range(N, 0, AxisType.DEVICE)).unshard(0))
   fxn = functools.partial(_reduce_scatter_kernel, m=m, T=shape[0], EP=shape[1], per_word=shape[2])
   out = Tensor.empty(N, m, dtype=dtypes.float32, device=x.device, axis=0)
@@ -903,6 +1057,7 @@ class TransformerConfig:
   logit_softcap: float = 0.0
   rel_attn: RelAttnConfig|None = None
   loop: LoopConfig|None = None
+  fused_qkv: bool = False
   streamed_experts: bool = False
   mtp: bool = False
   non_gated_ffn: bool = False
@@ -1175,19 +1330,31 @@ class TransformerBlock(FFNBlock):
     # --- attention projections (all linear, bias-free) ------------------
     q_proj_out       = config.head_dim * config.n_heads * (2 if config.attn_output_gate else 1)
     kv_proj_out      = config.head_dim * config.n_kv_heads
-    self.attn_q      = Linear(config.dim, q_proj_out,  bias=config.qkv_bias)
-    self.attn_k      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
-    self.attn_v      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
+    if config.fused_qkv:
+      self.attn_qkv  = Linear(config.dim, q_proj_out + 2 * kv_proj_out, bias=config.qkv_bias)
+    else:
+      self.attn_q    = Linear(config.dim, q_proj_out,  bias=config.qkv_bias)
+      self.attn_k    = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
+      self.attn_v    = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
     self.attn_output = Linear(config.head_dim * config.n_heads, config.dim, bias=config.attn_output_bias)
     if config.qk_norm: self.attn_q_norm, self.attn_k_norm = nn.RMSNorm(config.qk_norm, config.norm_eps), nn.RMSNorm(config.qk_norm, config.norm_eps)
     if config.attn_sinks: self.attn_sinks = {"weight": Tensor.zeros(config.n_heads)}
     self.indexer = Indexer(config) if config.indexer else None
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, live:UOp|None=None) -> Tensor:
-    q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
-    if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
-
     B, T, _ = x.shape
+    if hasattr(self, 'attn_qkv'):
+      qkv = self.attn_qkv(x)
+      G = len(qkv.device) if isinstance(qkv.device, tuple) and qkv.uop.axis == 2 else 1
+      q_s = (self.config.head_dim * self.config.n_heads * (2 if self.config.attn_output_gate else 1)) // G
+      kv_s = (self.config.head_dim * self.config.n_kv_heads) // G
+      if G > 1:
+        q, k, v = (t.reshape(B, T, -1) for t in qkv.reshape(B, T, G, q_s + 2 * kv_s).split((q_s, kv_s, kv_s), dim=3))
+      else:
+        q, k, v = qkv.split((q_s, kv_s, kv_s), dim=-1)
+    else:
+      q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
+    if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
     if self.config.attn_output_gate:
       qg = q.reshape(B, T, self.config.n_heads, 2, self.config.head_dim)
       q, gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :].reshape(B, T, self.config.n_heads * self.config.head_dim)
@@ -1214,9 +1381,9 @@ class TransformerBlock(FFNBlock):
       else:
         j = Tensor.arange(cap).to(x.device)
         off = (j + cap - Tensor(sp, device=x.device) % cap) % cap
-        kv_pad = kv_in.pad_to((*kv_in.shape[:3], kv_in.max_shape[3], kv_in.shape[4]))
-        idx = off.clip(0, kv_in.max_shape[3] - 1).reshape(1, 1, 1, cap, 1).expand(*kv_pad.shape[:3], cap, kv_pad.shape[4])
-        updated = (off < Tensor(T, device=x.device)).reshape(1, 1, 1, cap, 1).where(kv_pad.gather(3, idx).cast(self.cache_kv.dtype), self.cache_kv)
+        kv_pad = kv_in.pad_to((*kv_in.shape[:3], kv_in.max_shape[3], kv_in.shape[4])).cast(self.cache_kv.dtype).contiguous()
+        idx = off.clip(0, kv_in.max_shape[3] - 1)
+        updated = (off < Tensor(T, device=x.device)).reshape(1, 1, 1, cap, 1).where(kv_pad[:, :, :, idx], self.cache_kv)
         assigned_kv = Tensor(self.cache_kv.uop.after(self.cache_kv.uop.store(updated.uop)))
     else:
       if len(start_pos) == 1:
@@ -2155,9 +2322,11 @@ class Transformer:
       pfx = f'blk.{i}.'
       if (wqkv:=sd.pop(pfx + 'wqkv', None)) is not None:
         if isinstance(wqkv.device, tuple): wqkv = wqkv.to(devices[0])
-        qs = [t.shard(devices, 0).clone() if shard > 1 else t.clone() for t in wqkv.split((q_dim, kv_dim, kv_dim), dim=0)]
-        Tensor.realize(*qs)
-        sd[pfx+'attn_q.weight'], sd[pfx+'attn_k.weight'], sd[pfx+'attn_v.weight'] = qs
+        if shard > 1:
+          qs = [t.reshape(shard, -1, dim) for t in wqkv.split((q_dim, kv_dim, kv_dim), dim=0)]
+          sd[pfx+'attn_qkv.weight'] = Tensor.cat(*qs, dim=1).reshape(-1, dim).shard(devices, 0).clone().realize()
+        else:
+          sd[pfx+'attn_qkv.weight'] = wqkv.clone().realize()
       to_realize = []
       for k in ('ffn_gate_inp.weight', 'ffn_up_shexp.weight', 'ffn_down_shexp.weight', 'ffn_up_exps.weight', 'ffn_down_exps.weight'):
         if pfx + k in sd:
@@ -2200,7 +2369,8 @@ class Transformer:
       routed_scaling_factor=cfg.get('moe_routed_scaling_factor', 1.0), shared_expert_dim=shared_dim, shared_expert_gate=False,
       sliding_window=cfg.get('local_attention_window', 0), sliding_window_layers=local_layers, rope_layers=local_layers,
       global_attention_scale=cfg.get('global_attention_scale'), non_gated_ffn=True, post_norm=True, residual_gate=True,
-      expert_output_norm=cfg.get('moe_expert_output_rms_norm', False), shared_expert_output_norm=shared_dim > 0, streamed_experts=streamed)
+      expert_output_norm=cfg.get('moe_expert_output_rms_norm', False), shared_expert_output_norm=shared_dim > 0, streamed_experts=streamed,
+      fused_qkv=True)
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)

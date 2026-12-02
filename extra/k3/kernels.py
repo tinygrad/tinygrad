@@ -2,7 +2,10 @@ from __future__ import annotations
 import functools, itertools, math, operator, struct
 from typing import Callable, Sequence, cast
 from tinygrad import Tensor, UOp
-from tinygrad.llm.model import Linear, _amd_target, _is_rdna4, amd_custom_kernels_supported, _sys, _carry, _unbind, mxfp4_unique_gemv
+from tinygrad.llm.model import (
+  Linear, _amd_target, _is_rdna4, amd_custom_kernels_supported, _sys, _carry, _unbind,
+  mxfp4_unique_gemv, iq2_xs_unique_gemv, dual_mxfp4_iq2_xs_unique_gemv, expert_mxfp4_fp8,
+)
 from tinygrad.dtype import AddrSpace, DType, dtypes, float_to_fp8
 from tinygrad.helpers import prod, round_up
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
@@ -73,6 +76,51 @@ def q8_0_quantize_linear(lin:Linear) -> None:
     packed = Tensor(raw.uop.src[0].reshape(-1).unshard(0))
   else: packed = raw.flatten()
   lin.ggml_type, lin.shard_axis = Q8_0, axis
+  lin.packed = lin.weight = packed
+
+def mxfp4_quantize_linear(lin:Linear) -> None:
+  w = lin.weight
+  devs, axis = w.device, w.uop.axis
+  out_f, in_f = cast(tuple[int, int], w.shape)
+  if lin.ggml_type is not None or int(w.uop.max_shard_shape[1]) % 32 != 0: return
+  blocks = w.float().reshape(out_f, in_f // 32, 32)
+  amax = blocks.abs().max(-1, keepdim=True)
+  exp_i = (amax > 0).where((amax.maximum(1e-30) / 6.0).log2().ceil().cast(dtypes.int32) + 127, 0).clip(2, 254)
+  scale = ((exp_i - 1) << 23).bitcast(dtypes.float32)
+  s = (amax > 0).where(blocks / scale, 0.0)
+  a = s.abs()
+  mag = ((a >= 0.5).cast(dtypes.uint8) + (a >= 1.5).cast(dtypes.uint8) + (a >= 2.5).cast(dtypes.uint8) +
+         (a >= 3.5).cast(dtypes.uint8) + (a >= 5.0).cast(dtypes.uint8) + (a >= 7.0).cast(dtypes.uint8) + (a >= 10.0).cast(dtypes.uint8))
+  idx = mag | (((s < 0) & (mag > 0)).cast(dtypes.uint8) << 3)
+  packed_b = idx[..., :16] | (idx[..., 16:] << 4)
+  raw = (amax > 0).where(exp_i, 0).cast(dtypes.uint8).cat(packed_b, dim=-1).contiguous().realize()
+  if isinstance(devs, tuple) and axis is not None:
+    assert raw.uop.op is Ops.UNSHARD
+    packed = Tensor(raw.uop.src[0].reshape(-1).unshard(0))
+  else: packed = raw.flatten()
+  lin.ggml_type, lin.shard_axis = MXFP4, axis
+  lin.packed = lin.weight = packed
+
+def iq4_nl_quantize_linear(lin:Linear) -> None:
+  w = lin.weight
+  devs, axis = w.device, w.uop.axis
+  out_f, in_f = cast(tuple[int, int], w.shape)
+  if lin.ggml_type is not None or int(w.uop.max_shard_shape[1]) % 32 != 0: return
+  blocks = w.float().reshape(out_f, in_f // 32, 32)
+  bmax, bmin = blocks.max(-1, keepdim=True), blocks.min(-1, keepdim=True)
+  d_f = (bmax > -bmin).where(-bmax / 127.0, -bmin / 127.0)
+  d_h = d_f.cast(dtypes.half)
+  d_v = d_h.float()
+  s = (d_v != 0).where(blocks / (d_v != 0).where(d_v, 1.0), 0.0)
+  mids = (-115.5, -93.5, -74.0, -57.0, -42.0, -28.5, -16.0, -4.5, 7.0, 19.0, 31.5, 45.5, 61.0, 79.0, 101.0)
+  idx = functools.reduce(operator.add, [(s >= m).cast(dtypes.uint8) for m in mids])
+  packed_b = idx[..., :16] | (idx[..., 16:] << 4)
+  raw = d_h.bitcast(dtypes.uint8).cat(packed_b, dim=-1).contiguous().realize()
+  if isinstance(devs, tuple) and axis is not None:
+    assert raw.uop.op is Ops.UNSHARD
+    packed = Tensor(raw.uop.src[0].reshape(-1).unshard(0))
+  else: packed = raw.flatten()
+  lin.ggml_type, lin.shard_axis = IQ4_NL, axis
   lin.packed = lin.weight = packed
 
 def _amd_dp4a(a:UOp, b:UOp, c:UOp, cdna:bool) -> UOp:
@@ -357,13 +405,32 @@ def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], 
     assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
   ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0])
   xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
-  if len(sets) == 1 and sets[0][2] == MXFP4 and not weighted and sets[0][5] is not None and per == 1 and 1 < int(slots.shape[0]) <= 32 \
-      and out_features % 16 == 0 and not _is_cdna(x.device):
+  is_dual_mi = len(sets) == 2 and {s[2] for s in sets} == {MXFP4, IQ2_XS}
+  if not weighted and per == 1 and 1 < int(slots.shape[0]) <= (128 if is_dual_mi else 64) and out_features % 16 == 0 and not _is_cdna(x.device) \
+      and all(s[2] in (MXFP4, IQ2_XS) and s[5] is not None for s in sets) and (in_features % 256 == 0 or all(s[2] == MXFP4 for s in sets)):
     xq, xd, _ = q8_quantize(x, xrows, in_features, act, gated=gated)
-    mpu = min(xrows, 8) if act is None else min(int(slots.shape[0]), 8)
-    ret = mxfp4_unique_gemv(pool.bitcast(dtypes.uint8), xq, xd, slots.cast(dtypes.int32), sets[0][5].float(),
-                            out_features, in_features, sets[0][3], sets[0][4], mpu)
-    if ret is not None: return ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
+    mpu = min(xrows, 16) if act is None else min(int(slots.shape[0]), 16)
+    if is_dual_mi:
+      s0 = next(s for s in sets if s[2] == MXFP4)
+      s1 = next(s for s in sets if s[2] == IQ2_XS)
+      assert s0[5] is not None and s1[5] is not None
+      p0 = s0[0] if s0[0].dtype == dtypes.uint8 else s0[0].bitcast(dtypes.uint8)
+      p1 = s1[0] if s1[0].dtype == dtypes.uint16 else s1[0].bitcast(dtypes.uint16)
+      ret = dual_mxfp4_iq2_xs_unique_gemv(p0, p1, xq, xd, s0[1].cast(dtypes.int32), s0[5].float(),
+                                          s1[1].cast(dtypes.int32), s1[5].float(),
+                                          out_features, in_features, s0[3], s0[4], s1[3], s1[4], mpu)
+      if ret is not None: return ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
+    outs = []
+    for p_s, sl_s, qt_s, st_s, off_s, lv_s in sets:
+      assert lv_s is not None
+      fn_u, dt_u = (mxfp4_unique_gemv, dtypes.uint8) if qt_s == MXFP4 else (iq2_xs_unique_gemv, dtypes.uint16)
+      p_u = p_s if p_s.dtype == dt_u else p_s.bitcast(dt_u)
+      r = fn_u(p_u, xq, xd, sl_s.cast(dtypes.int32), lv_s.float(), out_features, in_features, st_s, off_s, mpu)
+      if r is None: break
+      outs.append(r)
+    if len(outs) == len(sets):
+      ret = outs[0] if len(outs) == 1 else functools.reduce(operator.add, outs)
+      return ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
   n, groups = slots.shape[0]*per if not weighted else rows, in_features//32 * (1 if not weighted else slots.shape[0]*per//rows)
   out = Tensor.empty(ndev*n, out_features, (groups+31)//32, dtype=dtypes.float32, device=pool.device, axis=0 if ndev > 1 else None)
   fxn = functools.partial(_expert_decode_kernel, out_features=out_features, in_features=in_features, cdna=_is_cdna(x.device), weighted=weighted,
@@ -529,11 +596,17 @@ def tiles_dtype(device:str|tuple[str, ...]|None, ggml_types:Sequence[int]) -> DT
 
 def expert_tiles(pool:Tensor, tiles:Tensor, x:Tensor, out_features:int, in_features:int, ggml_type:int, stride:int, offset:int=0,
                  xrow:Tensor|None=None, act:Callable|None=None, out:Tensor|None=None, tile:int=64, live:Tensor|None=None,
-                 dtype:DType=dtypes.half, gated:bool=True) -> Tensor:
+                 dtype:DType=dtypes.half, gated:bool=True, act_scale:float|None=None) -> Tensor:
   ndev, n = int(pool.shape[0]) // int(pool.uop.shard_shape[0]), tile * tiles.shape[0]
   if out is None:
     out = Tensor.empty(ndev*n, out_features // (1 if act is None or not gated else 2), dtype=dtypes.half, device=pool.device,
                        axis=0 if ndev > 1 else None)
+  if (not gated and ggml_type == MXFP4 and tile == 64 and live is not None and _is_rdna4(pool.device) and
+      out_features % 128 == 0 and in_features % 128 == 0 and stride % 4 == 0 and offset % 4 == 0 and
+      (act is None or act_scale is not None)):
+    res = expert_mxfp4_fp8(pool, x.reshape(-1, in_features), tiles, xrow if xrow is not None else live, out,
+                           out_features, in_features, stride, offset, xrow is not None, 0.0 if act is None else float(act_scale or 0.0))
+    if res is not None: return res
   word = dtypes.uint8 if ggml_type in BYTE_QUANTS else dtypes.uint16 if ggml_type in HALFWORD_QUANTS else dtypes.uint32
   assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
   assert dtype == dtypes.half or ggml_type == IQ3_XXS, f"{dtype} tiles of {QUANT_NAMES[ggml_type]}"

@@ -130,7 +130,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_400_000)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_600_000)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
