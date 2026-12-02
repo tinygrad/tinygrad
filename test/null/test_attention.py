@@ -7,7 +7,8 @@ from test.helpers import assert_jit_cache_len, check_schedule
 def apply_rope(x:Tensor, start_pos:int):
   B, H, T, Hd = x.shape
   precompute_freqs_cis.cache_clear()
-  freqs_cis = precompute_freqs_cis(Hd, start_pos+T)[start_pos:start_pos+T]
+  # table sized by start_pos's max (100), so it doesn't depend on start_pos and can be pruned
+  freqs_cis = precompute_freqs_cis(Hd, 100+T)[start_pos:start_pos+T]
   return apply_rope_new(x, freqs_cis)
 
 class TestAttention(unittest.TestCase):
@@ -21,9 +22,8 @@ class TestAttention(unittest.TestCase):
     check_schedule(attn, 4)
 
   def test_apply_rope_jit_prune(self):
-    def rope_fn(x_in, pos): return apply_rope(x_in, pos)
-    rope_noprune = TinyJit(rope_fn)
-    rope_prune = TinyJit(rope_fn, prune=True)
+    rope_noprune = TinyJit(apply_rope)
+    rope_prune = TinyJit(apply_rope, prune=True)
 
     v_pos = UOp.variable("start_pos", 0, 100)
     for _ in range(3):

@@ -86,7 +86,7 @@ def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Devi
 class ProfileDeviceEvent(ProfileEvent): device:str; tdiff:decimal.Decimal=decimal.Decimal(0); target:Target|None=None # noqa: E702
 
 @dataclass(frozen=True)
-class ProfileProgramEvent(ProfileEvent): device:str; name:str; lib:bytes|None; base:int|None; tag:int|None=None; profile_key:bytes|None=None # noqa: E702
+class ProfileProgramEvent(ProfileEvent): device:str; name:str; lib:bytes|None; tag:int|None=None; profile_key:bytes|None=None # noqa: E702
 
 @dataclass(frozen=True)
 class ProfileGraphEntry: device:str; name:str|TracingKey; st_id:int; en_id:int; profile_key:bytes|None=None # noqa: E702
@@ -242,7 +242,8 @@ class Buffer:
   def copy_from(self, src:Buffer) -> Buffer:
     assert self.nbytes == src.nbytes, f"copy size mismatch, {self.nbytes} != {src.nbytes}"
     assert self.is_allocated() and src.is_allocated(), "copy requires allocated buffers"
-    from tinygrad.engine.realize import compile_linear, link_linear, run_linear
+    from tinygrad.engine.realize import link_linear, run_linear
+    from tinygrad.codegen.compile import compile_linear
     from tinygrad.uop.ops import UOp, Ops
     du, su = UOp.from_buffer(self, dtypes.uint8), UOp.from_buffer(src, dtypes.uint8)
     linear = compile_linear(UOp(Ops.LINEAR, src=(du.as_extern(0).store_call(su.as_extern(1)),)), cache=True)
@@ -361,10 +362,10 @@ class Compiled:
   var_vals: dict[str, int] = {}
 
   # hcq2
-  pm_encode:PatternMatcher
-  pm_lower:PatternMatcher
-  pm_link:PatternMatcher
-  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {}
+  pm_encode:PatternMatcher = PatternMatcher([])
+  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_link:PatternMatcher = PatternMatcher([])
+  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {"timeline": lambda b: Device[b.device].timeline}
 
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
