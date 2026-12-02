@@ -540,9 +540,10 @@ class _Ctx:
     int_saturate = _int_clamp(op.name, srcs) if clmp else None
 
     lane_stores, scalar_stores, slice_stores = [], [], []
+    swap_srcs = [x for _, val in assigns for x in (val if isinstance(val, tuple) else (val,))] if 'SWAP' in op.name else []
     vcc_val, exec_val = None, None
     for dest, val in assigns:
-      after = UOp.group(srcs['S0'], srcs['S1'], *lane_stores) if 'SWAP' in op.name else None
+      after = UOp.group(*swap_srcs, *lane_stores) if swap_srcs else None
       # VGPR assignment: VGPR[lane][reg], or bit-slice VGPR[lane][reg][hi:lo] -> read-modify-write with optional condition
       if dest.startswith('VGPR['):
         if len(val) == 2: new_val = _val_to_u32(val[1])
@@ -550,7 +551,8 @@ class _Ctx:
           hi_bit, lo_bit = int(val[2]), int(val[3])
           new_val = _set_bits(self.vgpr.index(val[0]).load(), _val_to_bits(val[1]), hi_bit - lo_bit + 1, lo_bit).cast(dtypes.uint32)
         active = _lane_active(exec_mask, lane) & _to_bool(val[4]) if len(val) > 4 else _lane_active(exec_mask, lane)
-        lane_stores.append(self.vgpr.index(val[0].valid(active)).store(new_val))
+        buf = self.vgpr.after(after) if after is not None else self.vgpr
+        lane_stores.append(buf.index(val[0].valid(active)).store(new_val))
       elif 'D0' in dest and '[laneId]' in dest: continue  # per-lane mask bits are written via VCC/EXEC assigns instead
       elif dest.startswith('D0'):
         if (dest_suffix := re.match(r'D0\.(\w+)', dest)) is not None:
