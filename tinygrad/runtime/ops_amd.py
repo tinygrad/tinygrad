@@ -448,6 +448,7 @@ class AMDComputeQueue(HWQueue):
       barrier = UOp.extern((0x1000,), dtypes.uint8, self.devs[0], "xcc_barrier_prog").getaddr(self.devs)
       self.wreg(self.gc.regCOMPUTE_PGM_LO, (barrier + 256) >> 8)
       self.wreg(self.gc.regCOMPUTE_PGM_RSRC1, 0, self.gc.regCOMPUTE_PGM_RSRC2.encode(user_sgpr=2))
+      self.wreg(self.gc.regCOMPUTE_PGM_RSRC3, 0)
       self.wreg(self.gc.regCOMPUTE_USER_DATA_0, barrier)
       self.wreg(self.gc.regCOMPUTE_START_X, 0, 0, 0, 1, 1, 1, 0, 0)
       dispatch_init = self.gc.regCOMPUTE_DISPATCH_INITIATOR.encode(force_start_at_000=1, compute_shader_en=1)
