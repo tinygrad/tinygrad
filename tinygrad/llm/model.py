@@ -515,7 +515,8 @@ class Linear(nn.Linear):
     if self.weight.dtype == dtypes.bfloat16:
       xp = x.pad_to(x.max_shape) if not isinstance(x.numel(), int) else x
       out = xp.cast(dtypes.bfloat16).matmul(self.weight.T, dtype=dtypes.float32)
-      if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) if i < x.ndim - 1 else None for i, s in enumerate(x.shape)))
+      if not isinstance(x.numel(), int):
+        out = out.contiguous().shrink(tuple((0, s) if i < x.ndim - 1 else None for i, s in enumerate(x.shape)))
       return out if self.bias is None else out + self.bias
     return super().__call__(x)
 
@@ -1181,7 +1182,7 @@ class TransformerBlock(FFNBlock):
       mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
               _causal_mask(x, start_pos, self.config.sliding_window))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
-    if isinstance(q.shape[2], int) and isinstance(T, UOp): attn = attn[:, :, :T]
+    if isinstance(q.shape[2], int) and isinstance(T, UOp): attn = attn.contiguous()[:, :, :T]
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
 
