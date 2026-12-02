@@ -12,17 +12,16 @@ import numpy as np
 if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: sys.path.insert(0, str(root))
 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key
-from tinygrad.codegen.compile import compile_cache, compile_linear
+from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
+from tinygrad.codegen.compile import compile_linear, hcq_compile
 from tinygrad.device import DEV, HCQ_RUNTIME_DEV, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
-from tinygrad.helpers import ALL2ALL, PARALLEL, ceildiv, colored, prod, unwrap
+from tinygrad.helpers import ALL2ALL, NO_MEMORY_PLANNER, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
-from tinygrad.runtime.support.hcq2 import hcq_compile
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from tinygrad.uop.uir import parse_uir
 
@@ -52,7 +51,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 }
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
-  "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
+  "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
 }
 
 @dataclass(frozen=True)
@@ -367,7 +366,8 @@ def _worker_hcq_compile(task:tuple[int, UOp, str, str, dict[str, Any]]) -> tuple
     return idx, hcq_compile(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
-  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), *[x.value for x in to_program_config])
+  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+          *[x.value for x in to_program_config])
 
 def _sub_programs(linear:UOp, ren:Renderer) -> UOp:
   subs = {c: c.replace(src=(to_program_cache[to_program_key(c.body, ren)], *c.src[1:])) for c in linear.toposort()
@@ -443,9 +443,9 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
       for key, prg in _run(_worker_compile, tasks): to_program_cache[key] = prg
     pri = priorities if priorities is not None else list(range(len(linears)))
     hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for i, lin in enumerate(linears)
-                        if _compile_cache_key(lin) not in compile_cache), key=lambda x: (pri[x[0]], x[0]))
+                        if _compile_cache_key(lin) not in schedule_cache), key=lambda x: (pri[x[0]], x[0]))
     for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (max(1, n_w) * 4))):
-      compile_cache[_compile_cache_key(linears[i])] = hcq_lin
+      schedule_cache[_compile_cache_key(linears[i])] = hcq_lin
   return len(unique_asts), time.perf_counter() - t0
 
 def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, float]:
@@ -464,7 +464,7 @@ def _precompile_specs(specs:list[KernelSpec], dev:str, jobs:int) -> tuple[int, f
     for idx, k, lin, ext_slots in _run(_worker_specialize, spec_tasks, max(1, len(spec_tasks) // (n_w * 4))):
       _SPECIALIZED_CACHE[(uniq_specs[idx].kname, uniq_specs[idx].kw)], linears[idx], exts[idx] = k, lin, ext_slots
     n_comp, _ = _compile_linears(linears, dev, jobs, pool=pool, priorities=[_KNAME_WEIGHT.get(sp.kname, 9) for sp in uniq_specs])
-    for idx, lin in enumerate(linears): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (compile_cache[_compile_cache_key(lin)], exts[idx])
+    for idx, lin in enumerate(linears): _PRECOMPILED_HCQ[(dev, uniq_specs[idx])] = (schedule_cache[_compile_cache_key(lin)], exts[idx])
   return n_comp, time.perf_counter() - t0
 
 # ******** numpy reference verifiers ********
@@ -476,6 +476,21 @@ def _verify_sdpa_np(out_np:np.ndarray, q_np:np.ndarray, k_np:np.ndarray, v_np:np
     scores = np.where(np.arange(k_np.shape[0])[None, :] <= q_start + np.arange(q_np.shape[0])[:, None], scores, np.float32(-np.inf))
   probs = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
   _assert_close(out_np, (probs / np.sum(probs, axis=-1, keepdims=True)) @ v_np, rtol=rtol, atol=atol)
+
+def _rel_attn_ref(q:np.ndarray, kv:np.ndarray, rel:np.ndarray, sink:np.ndarray, start_pos:int, window:int) -> np.ndarray:
+  (_, H, T, D), N, E = q.shape, kv.shape[3], rel.shape[-1]
+  out = np.zeros(q.shape, dtype=np.float32)
+  for t in range(T):
+    L = min(start_pos + 1 + t, N)
+    j = np.arange(max(0, L - window) if window else 0, L)
+    k, v = (np.repeat(kv[i][:, :, j].astype(np.float32), H // kv.shape[2], axis=1) for i in range(2))
+    dist = L - 1 - j
+    s = np.einsum("bhd,bhnd->bhn", q[:, :, t].astype(np.float32), k) / np.sqrt(D)
+    s = s + np.where(dist < E, rel[:, :, t][..., np.minimum(dist, E - 1)], 0.0)
+    m = np.maximum(s.max(-1), sink[:, :, t])
+    p = np.exp(s - m[..., None])
+    out[:, :, t] = np.einsum("bhn,bhnd->bhd", p, v) / (p.sum(-1) + np.exp(sink[:, :, t] - m))[..., None]
+  return out
 
 # ******** exhaustive adversarial benchmark suite ********
 
@@ -605,7 +620,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_dense(w_dt:DType, m:int, n:int, k:int) -> None:
     vc = 4 if k % 128 == 0 else 1
-    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc)
+    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc, arch=target[0])
     spec = KernelSpec(f"amd_gemv_{w_dt.name}_f32", (m, n), (((n, k), w_dt), ((m, k), dtypes.float32)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       w, x = ws.nonuniform((n, k), w_dt, scale=0.25, freq=0.019, phase=0.3), ws.nonuniform((m, k), dtypes.float32, scale=0.5, freq=0.023, phase=0.3)
@@ -685,7 +700,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = (ctx - valid_kv_offset) if valid_len is None else valid_len
     eff_vlen, c_val = vlen_arg + valid_kv_offset, min(max(8, 64 // (b * fhkv)), 64, ceildiv(ctx, 64))
     v_hi = max(ctx, vlen_arg, 1)
-    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset)
+    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset,
+                                      arch=target[0])
     spec = KernelSpec("amd_flash_decode", (b, fh, 1, fd),
                       (((b, fh, 1, fd), dtypes.float16), ((2, b, fhkv, ctx, fd), dtypes.float16), ("valid_kv_len", 0, v_hi)),
                       tuple(sorted(kw.items())))
@@ -705,6 +721,22 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     _add(f"flash_attn_decode_{f'B{b}_' if b > 1 else ''}H{fh}_KV{fhkv}_N{ctx}{f'_V{eff_vlen}' if eff_vlen != ctx else ''}_D{fd}"
          f"{f'_off{valid_kv_offset}' if valid_kv_offset else ''}{'_nantail' if (nan_tail and eff_vlen < ctx) else ''}",
          b * (2 * fhkv * eff_vlen * fd * 2 + fh * fd * 6), 4 * b * fh * eff_vlen * fd, _setup, spec)
+
+  def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int) -> None:
+    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
+                                      C=min(max(8, 64 // fhkv), 64, ceildiv(ctx, 64)), valid_kv_offset=1, window=window, extent=ext)
+    spec = KernelSpec("amd_flash_decode_rel", (1, fh, 1, fd), (((1, fh, 1, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
+                      ((1, fh, 1, ext), dtypes.float32), ((1, fh, 1), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
+    nkv = min(vlen, window) if window else vlen
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      rng_r = np.random.default_rng(137 + ctx + window)
+      q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, 1, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
+      rel_np, sink_np = rng_r.normal(0, 1, (1, fh, 1, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, 1)).astype(np.float32)
+      args = tuple(Tensor(a, device=dev).realize() for a in (q_np, kv_np, rel_np, sink_np))
+      return (*args, UOp.variable("valid_kv_len", 0, ctx).bind(vlen - 1)), lambda out: _assert_close(
+        out.numpy(), _rel_attn_ref(q_np, kv_np, rel_np, sink_np, vlen - 1, window), 5e-3, 5e-3)
+    _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}",
+         2 * fhkv * nkv * fd * 2 + fh * (fd * 6 + ext * 4), 4 * fh * nkv * fd, _setup, spec)
 
   def _add_gd(gh:int, gt:int, gd_k:int, ak:int, *, b:int=1, gd_v:int|None=None, start_pos:int=1, wide_alpha:bool=False) -> None:
     gv = gd_k if gd_v is None else gd_v
@@ -745,7 +777,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          b * gh * (2 * gv * gd_k + gt * (2 * gd_k + 2 * gv + ak + 1)) * 4, b * gh * gt * 6 * gv * gd_k, _setup, spec)
 
   def _add_hc(t_h:int, feats:int, iters:int, *, zero_flat:bool=False, large_mix:bool=False) -> None:
-    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6)
+    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6, arch=target[0])
     spec = KernelSpec("amd_hc_coeffs", (t_h, 24),
                       (((t_h, 24), dtypes.float32), ((t_h, feats), dtypes.float32), ((24,), dtypes.float32), ((3,), dtypes.float32)),
                       tuple(sorted(kw.items())))
@@ -908,6 +940,9 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     (15, 3, 1024, 128, 3, 777, 0), (32, 8, 2048, 128, 4, None, 0), (32, 8, 2048, 128, 8, None, 0), (16, 4, 1024, 128, 16, None, 0),
     (8, 1, 4096, 128, 1, None, 0),
   ): _add_fa_dec(fh, fhkv, ctx, fd, b=b, valid_len=vl, valid_kv_offset=voff, nan_tail=(vl is not None and (vl + voff) < ctx and ctx <= 2048))
+  # relative attention decode (Inkling: sliding window layers and global layers with sink)
+  for fh, fhkv, ctx, fd, vl, win, ext in ((24, 8, 16384, 128, 10000, 1024, 1024), (24, 8, 16384, 128, 10000, 0, 1024),
+                                          (24, 8, 2048, 128, 1000, 1024, 1024)): _add_fa_dec_rel(fh, fhkv, ctx, fd, vl, win, ext)
 
   # ---- 6. Gated Delta Net & KDA (scalar + WMMA, sp=0 NaN state reset, partial super-chunks, wide alpha) ----
   for gh, gt, gk, gv, ak, b, sp in (
@@ -1070,7 +1105,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
   n_comp, _ = _compile_linears([b[4] for b in built], dev, jobs)
   t_compile, out_rows = time.perf_counter() - t0, []
   for name, io_b, flops, out, linear, externs, req, max_k in built:
-    linked = link_linear(compile_cache[_compile_cache_key(linear)], list(externs))
+    linked = link_linear(schedule_cache[_compile_cache_key(linear)], list(externs))
     ectx = ExecContext({f"e{i}": int(x.arg.val) for i, x in enumerate(externs) if x.is_bound_var}, externs, update_stats=False, wait=True, cache=True)
     knames = [kn for raw in linked.src if raw.without_after.arg.hcq is not None for _, kn, *_ in raw.without_after.arg.hcq.kernels]
     for pat, min_cnt in req.items():

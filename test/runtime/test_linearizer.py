@@ -182,9 +182,6 @@ class TestLinearizer(unittest.TestCase):
     # check that the float4 cast collapses for all stores
     for store in local_stores+global_stores:
       assert store.src[1].max_numel() > 1, f"store shape {store.src[1].shape} on {store.addrspace}"
-    # # check the children's vins
-    # TODO: src ALU are not the same, should it?
-    # assert barrier.src == tuple(local_stores)
     assert len([u for u in uops if u.op is Ops.IF])
 
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.has_local, "test requires locals")

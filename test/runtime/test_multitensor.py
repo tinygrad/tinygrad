@@ -350,6 +350,22 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual((a+b).uop.axis, 1)
     np.testing.assert_equal((a+b).numpy(), [[11.,22.,33.,44.]])
 
+  def test_add_shards_of_different_ranks(self):
+    v = Tensor([10, 20, 30, 40]).shard(devices_2, 0)
+    m = Tensor([[1, 2, 3, 4], [5, 6, 7, 8]]).shard(devices_2, 0)
+    self.assertEqual((v+m).tolist(), [[11, 22, 33, 44], [15, 26, 37, 48]])
+
+  def test_add_reversed_shard_coordinate(self):
+    rng = 1 - UOp.range(2, 0, AxisType.DEVICE)
+    a = Tensor([1, 2, 3, 4]).shard(devices_2, 0)
+    b = Tensor(Tensor([10, 20, 30, 40]).uop.copy_to_device(devices_2)._shard(0, rng).unshard(0, rng))
+    self.assertEqual((a+b).tolist(), [11, 22, 33, 44])
+    self.assertEqual((b+a).tolist(), [11, 22, 33, 44])
+    # mixed axes: the first sharded src's coordinate is on a different axis than the output's
+    x, y = a.reshape(2, 2), b.reshape(2, 2).T
+    self.assertEqual((y+x).tolist(), [[11, 32], [23, 44]])
+    self.assertEqual(Tensor.stack(y, x).tolist(), [[[10, 30], [20, 40]], [[1, 2], [3, 4]]])
+
   def test_shard_reduce(self):
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=1), [3.,3.], n=6)
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=0), [2.,2.,2.], n=6)
@@ -456,6 +472,13 @@ class TestMultiTensor(unittest.TestCase):
       tt = Tensor.ones(2, 64).contiguous().realize().shard(devices_2, 0).realize()
       out = f(tt)
       np.testing.assert_allclose(out.numpy(), np.full(64, 2.0))
+
+  def test_multitensor_jit_input_view(self):
+    for shape, view in (((2, 2), lambda x: x.T), ((4,), lambda x: x.reshape(2, 2))):
+      f = TinyJit(lambda x: (x+1).realize())
+      for i in range(3):
+        data = np.arange(i, i+4, dtype=np.int32).reshape(shape)
+        np.testing.assert_array_equal(f(view(Tensor(data).shard(devices_2, 0).realize())).numpy(), view(data)+1)
 
   def _test_matmul_shard_axis(self, shard_x, shard_w, device):
     X = Tensor.kaiming_uniform(N, N).realize()
@@ -674,7 +697,8 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual(t.device, t2.device)
     self.assertEqual(t.dtype, t2.dtype)
     self.assertEqual(t.uop.axis, t2.uop.axis)
-    t2.realize()
+    self.assertEqual(t2.tolist(), [[1.0]*16]*16)
+    check_schedule(Tensor.full_like(t, 1.0), 2)  # one fill per device, no copy
   def test_full_like_on_shard_axis(self): self.test_full_like_on_shard(0)
   def test_full_like_on_shard_no_buffer(self):
     self.assertEqual(Tensor.ones(8, device=devices_2, axis=0).full_like(7, buffer=False).tolist(), [7]*8)

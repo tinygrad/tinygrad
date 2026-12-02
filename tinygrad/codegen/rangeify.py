@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, AddrSpace, Invalid
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, KernelInfo, graph_rewrite, sint, AxisType, BottomUpGate, rewrite_group
 from tinygrad.uop.ops import StageOpts
 from tinygrad.uop.symbolic import symbolic
-from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_single_element
+from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_single_element, to_tuple
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
@@ -26,8 +26,6 @@ def cleanup_dead_axes(b:UOp):
   new_rng = []
   reshape: list[sint] = []
   for s,rng in zip(b.shape, b.src[1:]):
-    # skip for symbolic. TODO: fix this
-    if rng.op is Ops.RANGE and rng.src[0].op is not Ops.CONST: return None
     # CONSTs are already dead axes
     if rng.op is Ops.CONST or (rng.op is Ops.RANGE and rng not in b.src[0].ranges):
       reshape.append(1)
@@ -159,7 +157,7 @@ def insert_stage(ctx:LimitBufsContext, s:UOp) -> UOp:
 
 def _limit_bufs(ctx:LimitBufsContext, root:UOp):
   if (device:=root.device) is None: return None # no device, index related calculations
-  device = device if isinstance(device, str) else device[0].split(":")[0]
+  device = to_tuple(device)[0].split(":")[0]
   if not (MAX_BUFS:=MAX_KERNEL_BUFFERS.value or DEVICE_MAX_BUFS.get(device, 0)): return None
 
   def visitor(u:UOp) -> frozenset[UOp]:

@@ -375,24 +375,23 @@ class TestOps(TensorTestCase):
     (t*(t != 0)).sum().backward()
     np.testing.assert_allclose(t.grad.cpu().numpy(), tt.grad.numpy(), rtol=1e-5)
 
-  # TODO: fix backward of these functions
   def test_trunc(self):
-    helper_test_op([()], lambda x: x.trunc(), forward_only=True)
-    helper_test_op([(45,35)], lambda x: x.trunc(), forward_only=True)
-    helper_test_op(None, lambda x: x.trunc(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501, 1e12, -1e12]], forward_only=True)
+    helper_test_op([()], lambda x: x.trunc())
+    helper_test_op([(45,35)], lambda x: x.trunc())
+    helper_test_op(None, lambda x: x.trunc(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501, 1e12, -1e12]])
   def test_floor(self):
-    helper_test_op([()], lambda x: x.floor(), forward_only=True)
-    helper_test_op([(45,35)], lambda x: x.floor(), forward_only=True)
-    helper_test_op(None, lambda x: x.floor(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]], forward_only=True)
+    helper_test_op([()], lambda x: x.floor())
+    helper_test_op([(45,35)], lambda x: x.floor())
+    helper_test_op(None, lambda x: x.floor(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]])
   def test_ceil(self):
-    helper_test_op([()], lambda x: x.ceil(), forward_only=True)
-    helper_test_op([(45,35)], lambda x: x.ceil(), forward_only=True)
-    helper_test_op(None, lambda x: x.ceil(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]], forward_only=True)
+    helper_test_op([()], lambda x: x.ceil())
+    helper_test_op([(45,35)], lambda x: x.ceil())
+    helper_test_op(None, lambda x: x.ceil(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]])
   def test_round(self):
-    helper_test_op([()], lambda x: x.round(), forward_only=True)
-    helper_test_op([(45,35)], lambda x: x.round(), forward_only=True)
-    helper_test_op(None, lambda x: x.round(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]], forward_only=True)
-    helper_test_op(None, lambda x: x.round(), vals=[[2.5, -1.5]], forward_only=True)
+    helper_test_op([()], lambda x: x.round())
+    helper_test_op([(45,35)], lambda x: x.round())
+    helper_test_op(None, lambda x: x.round(), vals=[[1.499, 1.5, 1.501, 1.0, 2.1, 0.0, -5.0, -2.499, -2.5, -2.501]])
+    helper_test_op(None, lambda x: x.round(), vals=[[2.5, -1.5]])
     helper_test_op(None, lambda x: x.round(), vals=[[16777217, -3, 0]], forward_only=True)
 
   def test_round_quantization_gradient(self):
@@ -654,7 +653,7 @@ class TestOps(TensorTestCase):
     helper_test_op([(45,65)], lambda x: x**8.0)
     helper_test_op([(45,65)], lambda x: x**5.5)
     helper_test_op([(45,65)], lambda x: x**-5.5)
-    # helper_test_op([(45,65)], lambda x: x**-8.0)  # TODO: fix this
+    helper_test_op([(45,65)], lambda x: x**-8.0)
     helper_test_op([(45,65)], lambda x: 1.0**x)
     helper_test_op(None, lambda x: 1.0**x, vals=[[math.nan, math.inf, -math.inf]])
     helper_test_op([(45,65)], lambda x: 5.5**x)
@@ -1616,14 +1615,12 @@ class TestOps(TensorTestCase):
 
   def test_sinh(self):
     helper_test_op([(45,65)], lambda x: x.sinh(), grad_atol=1e-6)
-    # TODO: backward nan instead of inf
-    helper_test_op([(45,65)], lambda x: x.sinh(), grad_atol=1e-6, low=-300, high=-297, forward_only=True)
-    helper_test_op([(45,65)], lambda x: x.sinh(), grad_atol=1e-6, low=300, high=303, forward_only=True)
+    helper_test_op([(45,65)], lambda x: x.sinh(), grad_atol=1e-6, low=-300, high=-297)
+    helper_test_op([(45,65)], lambda x: x.sinh(), grad_atol=1e-6, low=300, high=303)
   def test_cosh(self):
     helper_test_op([(45,65)], lambda x: x.cosh(), grad_atol=1e-6)
-    # TODO: backward nan instead of inf
-    helper_test_op([(45,65)], lambda x: x.cosh(), grad_atol=1e-6, low=-300, high=-297, forward_only=True)
-    helper_test_op([(45,65)], lambda x: x.cosh(), grad_atol=1e-6, low=300, high=303, forward_only=True)
+    helper_test_op([(45,65)], lambda x: x.cosh(), grad_atol=1e-6, low=-300, high=-297)
+    helper_test_op([(45,65)], lambda x: x.cosh(), grad_atol=1e-6, low=300, high=303)
   def test_tanh(self):
     helper_test_op([(45,65)], lambda x: x.tanh(), grad_atol=1e-6)
   def test_tanh_extreme(self):
@@ -2285,11 +2282,10 @@ class TestOps(TensorTestCase):
 
   def test_avg_pool3d(self):
     # TODO: AMD:LLVM has larger atol
-    # TODO: DEV=PYTHON backward hangs?
     atol = 1e-2 if DEV.device == "AMD" and DEV.renderer == "LLVM" else 1e-6
     helper_test_op([(1,1,16,16,16)],
       lambda x: torch.nn.functional.avg_pool3d(x, kernel_size=(8,8,8), stride=5, padding=1, count_include_pad=False),
-      lambda x: Tensor.avg_pool2d(x, kernel_size=(8,8,8), stride=5, padding=1, count_include_pad=False), atol=atol, rtol=1e-5, forward_only=True)
+      lambda x: Tensor.avg_pool2d(x, kernel_size=(8,8,8), stride=5, padding=1, count_include_pad=False), atol=atol, rtol=1e-5)
 
   def test_interpolate_linear(self):
     for in_sz, out_sz in [((52,),(29,)), ((29,),(52,))]:

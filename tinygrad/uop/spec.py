@@ -109,7 +109,7 @@ spec_shared = PatternMatcher([
   # pattern compiler IR ops (not in tensor/program graphs, but spec-compliant)
   (UPat(Ops.PYLITERAL), lambda: True),
 
-  # BARRIER (on any length). TODO: this should only be in spec_program
+  # BARRIER (on any length)
   (UPat(Ops.BARRIER, dtypes.void), lambda: True),
 
   # LOAD(idx) / STORE(idx, val) with gates on the LOAD/STORE; a STORE's value matches its target's dtype
@@ -186,7 +186,7 @@ spec_tensor = PatternMatcher([
   # CONTIGUOUS ensures the source UOp realizes
   (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), src=(UPat(),), arg=None), lambda: True),
 
-  # TODO: this should not be here. STAGE is transformed to BUFFER later
+  # STAGE is transformed to BUFFER later
   (UPat(Ops.STAGE, src=(UPat(),), allow_any_len=True), lambda: True),
 
   # codegen: PROGRAM with progressive sources through the pipeline (SINK, LINEAR?, SOURCE?, BINARY?)

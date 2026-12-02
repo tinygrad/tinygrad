@@ -299,8 +299,8 @@ class RMSNorm:
     self.weight = Tensor.ones(dim) if elementwise_affine else None
 
   def __call__(self, x:Tensor) -> Tensor:
-    x = x.float().rmsnorm(eps=self.eps).cast(x.dtype)
-    return x if self.weight is None else x * self.weight
+    ret = x.float().rmsnorm(eps=self.eps)
+    return (ret if self.weight is None else ret * self.weight).cast(x.dtype)
 
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, AxisType
 def _embedding_bwd(grad_emb:UOp, call:UOp) -> tuple:

@@ -97,14 +97,13 @@ def _prepare_jit_inputs(args, kwargs):
   for x in args + tuple(kwargs.values()):
     it = x if isinstance(x, (tuple,list)) else x.values() if isinstance(x, dict) else []
     tensors += [t for t in it if t.__class__ is Tensor and not any(t is y for y in tensors)]
-  def get_input_uops() -> list[UOp]: return [t.uop.src[0] if t.uop.op is Ops.UNSHARD else t.uop for t in tensors]
-  if any(u.is_virtual for u in get_input_uops()): raise JitError("JIT inputs must be real buffers; use .clone()")
+  if any(t.uop.is_virtual for t in tensors): raise JitError("JIT inputs must be real buffers; use .clone()")
   if len(unrealized_tensors := [x for x in tensors if not x.uop.is_realized]): Tensor.realize(*unrealized_tensors)
-  input_uops = get_input_uops()
+  views = [(t.uop, t.uop.base.unsharded_base) for t in tensors]
   # collect buffer UOps (including MultiBuffer)
-  input_buf_uops: list[UOp] = [u.base for u in input_uops if u.base.realized is not None]
+  input_buf_uops: list[UOp] = [base for _,base in views if base.realized is not None]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
-  inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u in input_uops]
+  inputs = [(*(u.substitute({base:base.param_like(0)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u,base in views]
   _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
   var_vals = {k.expr:v for k,v in _var_vals.items()}
   expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[2], x[3]) for x in inputs]
@@ -118,7 +117,9 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((fn, externs))
+  # schedule the captured export on its storage. the prune needs unplanned storage
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
+    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -154,16 +155,15 @@ class _TinyJit(Generic[ReturnType]):
       _check_no_non_tensor_return(ret)
       if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
-      # schedule the captured exports on their storage. the prune needs unplanned storage, jit_lower plans the memory of all of them together
-      with Context(NO_MEMORY_PLANNER=1): linears = [bind_export(create_linear(fn), externs) for fn,externs in self._exports]
       # combine all the linears into one, memory plan, and compile
-      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l in linears])))
+      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l,_ in self._exports])))
       # the values of the Variables at capture, inputs are replaced every call
       capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs if x.is_bound_var} for _,externs in self._exports])
-      del linears, self._exports
+      input_vars = {x.unbound() for _,externs in self._exports for x in externs if x.is_variable and x.expr in var_vals}
+      del self._exports
 
       if self.prune:
-        big_linear, onetime_linear = prune_linear(big_linear, set(input_buf_uops))
+        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
         run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
         del onetime_linear

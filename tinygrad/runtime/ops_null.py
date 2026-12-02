@@ -5,8 +5,7 @@ from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, dedup, prod, panic, cpu_events, perf_counter_us, NULL_ALLOW_COPYOUT, PROFILE
-from tinygrad.engine.realize import get_call_kernel_args
-from tinygrad.runtime.support.hcq2 import HWQueue, layout_args, pack_args
+from tinygrad.codegen.hcq2 import HWQueue, layout_args, pack_args, get_call_kernel_args
 
 class NullRenderer(CStyleLanguage):
   has_local = False

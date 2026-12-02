@@ -156,8 +156,6 @@ class TestTensorVariable(unittest.TestCase):
 
   def test_variable_empty(self):
     v = Variable("i", 1, 10)
-    # TODO: Tensor creation from unbound variable should assert
-    # with self.assertRaises(AssertionError): t = Tensor.empty(3, v)
     vb = v.bind(3)
     t = Tensor.empty(3, vb).realize()
     assert t.uop.base.buffer.nbytes == 30 * t.dtype.itemsize
