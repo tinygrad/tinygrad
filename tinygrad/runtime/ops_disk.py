@@ -6,7 +6,7 @@ from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, B
 from tinygrad.device import is_iface_usb
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, uopfunc
-from tinygrad.runtime.support.hcq2 import ccall, ins, patch
+from tinygrad.codegen.hcq2 import ccall, ins, patch
 with contextlib.suppress(ImportError):
   import _posixshmem
   from tinygrad.runtime.autogen import io_uring, libc

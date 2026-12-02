@@ -2,7 +2,8 @@ import unittest
 import numpy as np
 from tinygrad import Tensor, GlobalCounters, dtypes, nn, Device, Variable
 from tinygrad.helpers import Context, getenv
-from tinygrad.codegen.compile import estimate_uop, compile_linear
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.codegen.hcq2 import estimate_uop
 from test.helpers import needs_devices, check_schedule, assert_kernel_count, KernelCountException, run_schedule
 
 class TestArange(unittest.TestCase):
@@ -150,8 +151,7 @@ class TestIndexing(unittest.TestCase):
         torch_emb = torch.nn.Embedding(vocab_size, embed_size).eval()
         torch_emb.weight[:] = torch.tensor(emb_w, dtype=torch.float32)
       torch_z = torch_emb(torch.tensor(x.numpy()))
-      # TODO: reshape to match torch, should we do this in nn?
-      np.testing.assert_allclose(z.numpy().reshape(4, embed_size), torch_z.detach().numpy(), atol=1e-8, rtol=1e-8)
+      np.testing.assert_allclose(z.numpy(), torch_z.detach().numpy(), atol=1e-8, rtol=1e-8)
   # at least the arange is being fused
   def test_llama_embedding_opt(self): self.test_llama_embedding(0, 1_736_704_000)
 

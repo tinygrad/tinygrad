@@ -4,10 +4,11 @@ from tinygrad.helpers import Context, getenv, PARALLEL
 
 # generic pool of worker processes for parallel compilation, shared by kernel lowering and BEAM search
 
-# workers should not open devices and should ignore ctrl c and should not launch VIZ
+# workers should not open devices and should ignore ctrl c and should not launch VIZ and should exit when the parent dies
 def _init_worker():
   Context(ALLOW_DEVICE_USAGE=0, VIZ=0, TRACK_MATCH_STATS=0).__enter__()
   signal.signal(signal.SIGINT, signal.SIG_IGN)
+  threading.Thread(target=lambda: (multiprocessing.parent_process().join(), os._exit(0)), daemon=True).start() # type: ignore[union-attr]
 
 # spawn reimports the user's __main__ before _init_worker, replaying top-level code and potentially creating pools recursively.
 # A spec named "__main__" makes multiprocessing.spawn skip that import.

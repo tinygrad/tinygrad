@@ -583,6 +583,20 @@ class TestExp(unittest.TestCase):
     self.assertGreater(result, 1e20)
 
 
+class TestVGPRIndexing(unittest.TestCase):
+  """VGPR indexing (v_movrel*/v_swaprel): VGPRs addressed by register number plus M0."""
+
+  def test_v_movrels_b32(self):
+    """V_MOVRELS_B32 reads VGPR[src0 + M0]."""
+    st = run_program([v_mov_b32_e32(v[3], 7), s_mov_b32(M0, 2), v_movrels_b32_e32(v[0], v[1])], n_lanes=1)
+    self.assertEqual(st.vgpr[0][0], 7)
+
+  def test_v_swaprel_b32_partial_exec(self):
+    """V_SWAPREL_B32 swaps VGPR[src0 + M0[9:0]] and VGPR[vdst + M0[25:16]] in active lanes only."""
+    st = run_program([v_mov_b32_e32(v[4], v[255]), v_mov_b32_e32(v[6], 9), s_mov_b32(M0, (5 << 16) | 2), s_mov_b32(EXEC_LO, 0b0101),
+                      v_swaprel_b32_e32(v[1], v[2])], n_lanes=4)
+    self.assertEqual([(st.vgpr[lane][4], st.vgpr[lane][6]) for lane in range(4)], [(9, 0), (1, 9), (9, 2), (3, 9)])
+
 class TestReadFirstLane(unittest.TestCase):
   """Tests for V_READFIRSTLANE_B32."""
 

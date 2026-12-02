@@ -1,6 +1,7 @@
 import unittest
-from tinygrad import Tensor, TinyJit
+from tinygrad import Tensor, TinyJit, Context
 from tinygrad.engine.jit import JitError
+from test.helpers import assert_jit_cache_len
 
 class TestJit(unittest.TestCase):
   def test_jit_duplicate_fail(self):
@@ -43,6 +44,14 @@ class TestJit(unittest.TestCase):
     f(a, b, 1)
     with self.assertRaisesRegex(JitError, "non-Tensor value"):
       f(a, b, 1)
+
+  def test_jit_schedules_in_realize_context(self):
+    @TinyJit
+    def f(a):
+      with Context(SPLIT_REDUCEOP=0): return a.sum().realize()
+    with Context(SCACHE=0, SPLIT_REDUCEOP=1):
+      for _ in range(2): f(Tensor.empty(65536).realize())
+    assert_jit_cache_len(f, 1)
 
 if __name__ == '__main__':
   unittest.main()

@@ -1,43 +1,15 @@
-from typing import Sequence
 from dataclasses import replace
-from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, colored, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, ALL2ALL, size_to_str, PROFILE
-from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, sym_infer, graph_rewrite, ProgramInfo, KernelInfo
-from tinygrad.uop.ops import pm_flatten_linear
-from tinygrad.device import Device, Buffer, DEV, HCQ_RUNTIME_DEV
+from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
+from tinygrad.helpers import diskcache_get, diskcache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
+from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
+from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
 from tinygrad.dtype import AddrSpace
-from tinygrad.renderer import Estimates, Renderer
-from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config
+from tinygrad.renderer import Renderer
+from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
+from tinygrad.codegen import create_linear
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
-
-# **** call helpers
-
-def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
-
-def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
-  ast = call.body
-  if call.arg.hcq is not None: return (), ()
-  if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
-  if ast.op is Ops.STORE: return (0,), (1,)
-  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
-  return (), ()
-
-def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|None=None) -> str:
-  def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(prod(uop.shape) * uop.dtype.itemsize, var_vals or {}))
-  def _dev_str(buf:Buffer|UOp) -> str: return ', '.join(d[:7] for d in to_tuple(buf.device))
-
-  ast, arg_uops = call.body, get_call_arg_uops(call)
-  if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
-  if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(arg_uops[0]):>10}, {_dev_str(bufs[0]):>7s} <- {_dev_str(bufs[1]):7s}", "yellow")
-  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(arg_uops[0])}", "yellow")
-  raise NotImplementedError("get_call_name is not implemented")
-
-def estimate_uop(call:UOp) -> Estimates:
-  call = call.without_after
-  if call.arg.hcq is not None: return call.arg.hcq.estimates
-  if (ast:=call.body).op is Ops.PROGRAM and (est:=ast.src[0].arg.estimates): return Estimates(*map(call.bind_symbols, (est.ops, est.lds, est.mem)))
-  if ast.op is Ops.STORE or (ast.op is Ops.NATIVE and ast.arg.code == "encdec"):
-    return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
-  return Estimates()
 
 # **** parallel lowering + compilation
 
@@ -95,17 +67,30 @@ pm_beam = PatternMatcher([
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
 
-from tinygrad.runtime.support.hcq2 import hcq_compile # noqa: E402 # down here, hcq2 imports compile
+@rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
+def hcq_compile(linear:UOp, profile:bool) -> UOp:
+  if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
 
-compile_cache:dict[tuple, UOp] = {}
+  linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
+  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
+  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
+
+def get_targets(u:UOp) -> list[Target]:
+  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
+  return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device})]
+
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
-  key = (linear, beam, bool(validate), profile, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), *[x.value for x in to_program_config])
-  if cache and (hit:=compile_cache.get(key)) is not None: return hit
+  key = (linear, beam, bool(validate), profile, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+         *[x.value for x in to_program_config+schedule_config])
+  if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
+  disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
+  if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
+  if linear.op is Ops.SINK: linear = create_linear(linear)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
   ret = hcq_compile(lower_and_compile(ret), profile)
-  if cache and ret is not linear: compile_cache[key] = ret
+  if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else diskcache_put("schedule_cache", disk_key, ret)
   return ret

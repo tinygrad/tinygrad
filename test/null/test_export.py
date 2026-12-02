@@ -79,27 +79,6 @@ class TestExport(unittest.TestCase):
     schedule_cache.clear()
     self.assertIs(create_linear(fn), linear)
 
-  def test_create_linear_cached(self):
-    # the linear of a function is cached for as long as its schedule is
-    from unittest.mock import patch
-    from tinygrad import Context
-    import tinygrad.codegen as codegen
-    @function(precompile=True)
-    def add_one(x): return (x+1).contiguous()
-    fn, _ = Tensor.export((add_one(buf())*2+3).contiguous())
-    codegen.schedule_cache.clear()
-    with patch("tinygrad.codegen.memory_plan_rewrite", wraps=codegen.memory_plan_rewrite) as plan:
-      linear = create_linear(fn)
-      self.assertIs(create_linear(fn), linear)
-      self.assertEqual(plan.call_count, 1)
-      # the jit defers the memory plan, a planned linear is not what it gets
-      with Context(NO_MEMORY_PLANNER=1): self.assertIsNot(create_linear(fn), linear)
-      with Context(SCACHE=0): self.assertIs(create_linear(fn), linear)
-      self.assertEqual(plan.call_count, 3)
-      codegen.schedule_cache.clear()
-      self.assertIs(create_linear(fn), linear)
-      self.assertEqual(plan.call_count, 4)
-
   def test_linear_cache_isolation(self):
     from tinygrad import Context
     from tinygrad.codegen import schedule_cache
@@ -109,10 +88,17 @@ class TestExport(unittest.TestCase):
       linear = create_linear(fn)
       self.assertEqual(len(linear.src), 1)
       with Context(SCACHE=0, SPLIT_REDUCEOP=1): self.assertEqual(len(create_linear(fn).src), 2)
-      self.assertIs(create_linear(fn), linear)  # disabled cache didn't overwrite the planned entry
+      self.assertIs(create_linear(fn), linear)  # disabled cache didn't overwrite the entry
       schedule_cache.clear()
       with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=1): self.assertEqual(len(create_linear(fn).src), 2)
-      self.assertEqual(len(create_linear(fn).src), 2)  # use the rebuilt schedule, not the old planned entry
+      with Context(NO_MEMORY_PLANNER=1): self.assertEqual(len(create_linear(fn).src), 1)
+
+  def test_compile_cache_schedule_config(self):
+    from tinygrad import Context
+    from test.helpers import jit_cache_count
+    fn, _ = Tensor.export(buf(65536).sum())
+    with Context(SCACHE=1, SPLIT_REDUCEOP=0): self.assertEqual(jit_cache_count(Tensor.compile(fn)), 1)
+    with Context(SCACHE=1, SPLIT_REDUCEOP=1): self.assertEqual(jit_cache_count(Tensor.compile(fn)), 2)
 
 if __name__ == "__main__":
   unittest.main()

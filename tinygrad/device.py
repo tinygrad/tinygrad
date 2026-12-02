@@ -362,10 +362,10 @@ class Compiled:
   var_vals: dict[str, int] = {}
 
   # hcq2
-  pm_encode:PatternMatcher
-  pm_lower:PatternMatcher
-  pm_link:PatternMatcher
-  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {}
+  pm_encode:PatternMatcher = PatternMatcher([])
+  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_link:PatternMatcher = PatternMatcher([])
+  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {"timeline": lambda b: Device[b.device].timeline}
 
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime

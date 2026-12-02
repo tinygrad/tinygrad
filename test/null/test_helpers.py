@@ -52,7 +52,7 @@ class TestContextVars(unittest.TestCase):
         self.assertEqual(VARIABLE.value, 2)
         self.assertEqual(MORE.value, 2)
       self.assertEqual(VARIABLE.value, 1)
-      self.assertEqual(MORE.value, 2)  # TODO: should this raise?
+      self.assertEqual(MORE.value, 2)
     self.assertEqual(VARIABLE.value, 0)
 
   def test_decorator(self):

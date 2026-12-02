@@ -3,7 +3,8 @@ import functools
 import numpy as np
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
-from tinygrad.codegen.compile import estimate_uop, lower_and_compile
+from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen.hcq2 import estimate_uop
 from tinygrad.renderer import Estimates
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import getenv, Context

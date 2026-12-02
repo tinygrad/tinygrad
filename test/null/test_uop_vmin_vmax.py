@@ -105,7 +105,6 @@ class TestVminVmaxProperties(unittest.TestCase):
     x = UOp.const(0.0)
     y = UOp.load(UOp.param(0, dtypes.float, 1), UOp.const(0))
     uop = x * y
-    # TODO: these should be 0, but definitely should not be nan
     self.assertEqual(uop.vmin, -math.inf)
     self.assertEqual(uop.vmax, math.inf)
 
