@@ -271,10 +271,9 @@ class Tensor(Mixin):
     """Triggers the computation needed to create these Tensor(s)."""
     to_realize = [x for x in (self,)+lst if x.uop.base.needs_storage()]
     if len(to_realize):
-      fn, externs = Tensor.export(*to_realize)
-      # a capturing jit compiles and runs its captured exports later
-      if capturing and CAPTURING: capturing[0].add_export(fn, externs)
-      else: Tensor.run(Tensor.compile(fn), externs, do_update_stats=do_update_stats)
+      # a capturing jit exports all it was asked to realize at once, later
+      if capturing and CAPTURING: capturing[0].add_realize(to_realize)
+      else: Tensor.run(Tensor.compile((fe:=Tensor.export(*to_realize))[0]), fe[1], do_update_stats=do_update_stats)
     return self
 
   def replace(self, x:Tensor) -> Tensor:

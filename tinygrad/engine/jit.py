@@ -1,8 +1,7 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 import functools
-from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
-from tinygrad.device import Buffer, MultiBuffer
+from tinygrad.tensor import Tensor
+from tinygrad.helpers import merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
 from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
 from tinygrad.engine.realize import capturing, link_linear, run_linear
@@ -23,21 +22,12 @@ def prune_linear(linear:UOp, needed:set[UOp]) -> tuple[UOp, UOp]:
     else: onetime.append(si)
   return linear.replace(src=tuple(kept)), linear.replace(src=tuple(onetime))
 
-# a captured export is scheduled on the table of the jit's storage: the EXTERNs are its externs, the ALLOCs get fresh storage
-def bind_export(linear:UOp, externs:tuple[UOp, ...], table:dict[UOp, UOp]) -> UOp:
-  storage = {x.as_extern(i): x.unbound() if x.is_variable else x for i,x in enumerate(externs)}
-  allocs = {b: UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in linear.toposort() if b.op is Ops.ALLOC and b.addrspace is AddrSpace.GLOBAL}
-  return linear.substitute({k: v if v.is_variable else table.setdefault(v, v.as_extern(len(table))) for k,v in (storage | allocs).items()}, walk=True)
-
 @rewrite_group(lambda linear,held_bufs,input_uops,ret=(): f"JIT {pluralize('call', len(linear.src))}")
 def jit_lower(linear:UOp, held_bufs:dict[UOp, UOp], input_uops:list[UOp]) -> tuple[UOp, tuple[UOp, ...]]:
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View captured linear")
 
   # parametrize input buffers: map each input buffer UOp to a PARAM with the correct slot index
   linear = linear.substitute({u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_uops)}, walk=True)
-  # storage no one outside the jit holds is scratch: it's planned and bound at link
-  scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.EXTERN and u not in held_bufs}
-  linear = linear.substitute(scratch, walk=True)
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
   held = tuple(u for u in linear.toposort() if u.op is Ops.EXTERN)
   linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
@@ -120,8 +110,7 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  # schedule the captured export on its storage
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((bind_export(create_linear(fn), externs, self._table), externs))
+  def add_realize(self, tensors:list[Tensor]): self._realized += tensors
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -147,40 +136,38 @@ class _TinyJit(Generic[ReturnType]):
       # jit capture
       assert self.fxn is not None
       if capturing: raise RuntimeError(f"having TinyJit inside another TinyJit is not supported {len(capturing)=} {capturing=}")
-      self._exports: list[tuple[UOp, tuple[UOp, ...]]] = []
-      self._table: dict[UOp, UOp] = {}
+      self._realized: list[Tensor] = []
       capturing.append(self)
       try:
         ret = self.fxn(*args, **kwargs)
         if len(params:=get_parameters(ret)): Tensor.realize(*params)
       finally: capturing.clear()
-      if not len(self._exports): raise JitError("didn't JIT anything!")
+      if not len(self._realized): raise JitError("didn't JIT anything!")
       _check_no_non_tensor_return(ret)
-      if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
-      inputs = [u.substitute(self._table, walk=True) for u in input_buf_uops]
-      # combine all the linears into one, memory plan, and compile
-      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l,_ in self._exports])))
+      # all it was asked to realize is one export: its externs are the inputs and the storage the jit holds
+      fn, externs = Tensor.export(*dict.fromkeys(self._realized))
+      del self._realized
+      table = {x: x.as_extern(i) for i,x in enumerate(externs)}
+      big_linear = create_linear(fn).substitute({e: x.unbound() for x,e in table.items() if x.is_variable}, walk=True)
+      inputs = [u.substitute(table, walk=True) for u in input_buf_uops]
       # the values of the Variables at capture, inputs are replaced every call
-      capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs if x.is_bound_var} for _,externs in self._exports])
-      input_vars = {x.unbound() for _,externs in self._exports for x in externs if x.is_variable and x.expr in var_vals}
-      del self._exports
+      capture_var_vals = {x.expr: x.arg.val for x in externs if x.is_bound_var}
+      input_vars = {x.unbound() for x in externs if x.is_variable and x.expr in var_vals}
 
       if self.prune:
         big_linear, onetime_linear = prune_linear(big_linear, {b for u in inputs for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
-        run_linear(link_linear(compile_linear(onetime_linear), list(self._table)), capture_var_vals, tuple(self._table))
+        # storage the pruned calls leave for the kept ones is held
+        def allocs(l:UOp) -> set[UOp]: return {b for b in l.toposort() if b.op is Ops.ALLOC and b.addrspace is AddrSpace.GLOBAL}
+        cross = {b: UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in allocs(big_linear) & allocs(onetime_linear)}
+        cross = {b: table.setdefault(nb, nb.as_extern(len(table))) for b,nb in cross.items()}
+        big_linear, onetime_linear = big_linear.substitute(cross, walk=True), onetime_linear.substitute(cross, walk=True)
+        run_linear(link_linear(compile_linear(onetime_linear), list(table)), capture_var_vals, tuple(table))
         del onetime_linear
 
-      # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
-      # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
-      def _buf_or_none(u:UOp) -> Buffer|MultiBuffer|None: return u.arg.buffer if u.op is Ops.BUFFER else None
-      held_bufs = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if _buf_or_none(u) is not None}
-      held_bufs |= {u for u in self._table if (b:=_buf_or_none(u)) is not None and b.is_allocated()}
-      linear, held = jit_lower(big_linear, {self._table[u]: u for u in held_bufs if u in self._table}, inputs)
-      # drop the pre-planning graph: it keeps the whole capture-time working set allocated (big_linear) or referenced (held_bufs).
-      # the planned linear only uses the arena/held buffers, so the intermediates must be freed before linking and first exec
-      del big_linear, held_bufs, self._table
+      linear, held = jit_lower(big_linear, {e: x for x,e in table.items()}, inputs)
+      del big_linear, table
       self.captured = CapturedJit(ret, linear, held, names, expected_input_info, capture_var_vals)
       ret = self.captured(input_buf_uops, var_vals)
     elif self.cnt >= 2:
