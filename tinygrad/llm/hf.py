@@ -13,7 +13,7 @@ def hf_load(path:pathlib.Path, devices:tuple[str, ...], names:dict[str, str|list
     _, _, metadata = nn.state.safe_load_metadata(path / "model.safetensors")
     weight_map = dict.fromkeys(metadata, "model.safetensors")
   needed = {s for source in names.values() for s in (source if isinstance(source, list) else [source])}
-  needed |= {s + "_scale_inv" for s in needed}
+  needed |= {s + suf for s in needed for suf in ("_scale_inv", "_scale")}
   weights:dict[str, tuple[Tensor, dict]] = {}
 
   def pop_tensor(source:str|list[str], axis:int|None) -> Tensor:
@@ -62,11 +62,11 @@ def hf_load(path:pathlib.Path, devices:tuple[str, ...], names:dict[str, str|list
     if first not in weight_map: continue
     axis = shard_map.get(name)
     w = pop_tensor(source, axis)
-    scale_source = [s + "_scale_inv" for s in source] if isinstance(source, list) else source + "_scale_inv"
-    scale = pop_tensor(scale_source, axis) if first + "_scale_inv" in weight_map else None
-    if scale is not None and use_fnuz:
+    scale_suf = next((suf for suf in ("_scale_inv", "_scale") if first + suf in weight_map), None)
+    scale = pop_tensor([s + scale_suf for s in source] if isinstance(source, list) else source + scale_suf, axis) if scale_suf else None
+    if scale is not None and scale_suf == "_scale_inv" and use_fnuz:
       w, scale = e4m3fn_to_fnuz(w, scale)
       Tensor.realize(w, scale)
     state_dict[name] = w.realize()
-    if scale is not None: state_dict[name + "_scale_inv"] = scale
+    if scale_suf is not None and scale is not None: state_dict[name + scale_suf] = scale
   return state_dict

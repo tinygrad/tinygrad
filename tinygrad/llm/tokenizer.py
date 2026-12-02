@@ -1,49 +1,57 @@
-import sys, codecs, itertools, typing, re, string, unicodedata, json, pathlib
+import sys, codecs, heapq, itertools, typing, re, string, unicodedata, json, pathlib
 from tinygrad.helpers import partition
 
 class SimpleTokenizer:
   def __init__(self, normal_tokens:dict[str, int], special_tokens:dict[str, int], preset:str="llama3",
-               bos_id:int|None=None, add_bos:bool=True, eos_id:int=0, eot_id:int|None=None, eom_id:int|None=None, chat_template:str|None=None):
+               bos_id:int|None=None, add_bos:bool=True, eos_id:int=0, eot_id:int|None=None, eom_id:int|None=None, chat_template:str|None=None,
+               merges:list[tuple[str, str]]|None=None):
     marks = preset in ("qwen35", "qwen35moe")
     preset = {"qwen35":"qwen2","qwen35moe":"qwen2","minimax-m2":"gpt-4o","inkling2":"gpt-4o","deepseek-v3":"joyai-llm"}.get(preset, preset)
-    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","kimi-k2","tekken","glm4","gpt-4o","joyai-llm","bailingmoe2"):
+    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","kimi-k2","tekken","glm4","gpt-4o","joyai-llm","bailingmoe2","spm"):
       raise ValueError(f"Invalid tokenizer preset '{preset}'")
-    # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9
-    bs = [*range(33, 127), *range(161, 173), *range(174, 256)]  # bytes that map to themselves
-    self._byte_decoder = {chr(b): b for b in bs} | {chr(256+i): b for i,b in enumerate(b for b in range(256) if b not in bs)}
-
-    # https://github.com/ggml-org/llama.cpp/blob/94933c8c2eeaa9a7983e3f6c08af76bd86724094/src/llama-vocab.cpp#L286
-    # each limit is one past the category's max codepoint (Z→U+3000, N→U+1FBF9, L→U+323AF, M→U+E01EF, P→U+1E95F, S→U+1FBCA)
-    # compact adjacent codepoints into ranges: listing them all makes re spend seconds on large prompts
-    def ucat_range(pre:str|tuple[str, ...]) -> str:
-      limits = {"Z": 0x3001, "N": 0x1fbfa, "L": 0x323b0, "M": 0xe01f0, "P": 0x1e960, "S": 0x1fbcb}
-      limit = max(limits[p if p in limits else p[0]] for p in (pre if isinstance(pre, tuple) else (pre,)))
-      cps = enumerate(cp for cp in range(limit) if unicodedata.category(chr(cp)).startswith(pre))
-      runs = [list(g) for _, g in itertools.groupby(cps, lambda e: e[1]-e[0])]
-      return "".join(re.escape(chr(g[0][1])) + (f"-{re.escape(chr(g[-1][1]))}" if len(g) > 1 else "") for g in runs)
-    r_ws, r_p_N, r_p_L = r"\t\n\x0b\x0c\r\x85" + ucat_range("Z"), ucat_range("N"), ucat_range(("L", "M") if marks else "L")
-    contr, r_l, r_n = "(?i:'s|'t|'re|'ve|'m|'ll|'d)", f"[^\\r\\n{r_p_N}{r_p_L}]?", f"[{r_p_N}]" if preset == "tekken" else f"[{r_p_N}]{{1,3}}"
-    r_p, r_w, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n]*", f"{contr}|{r_l}[{r_p_L}]+", f"[{r_ws}]*[\\r\\n]+|[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
-    if preset == "olmo":
-      r_w, r_n = f"'s|'t|'re|'ve|'m|'ll|'d| ?[{r_p_L}]+", f" ?[{r_p_N}]+"
-      r_p, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+", f"[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
-    if preset in ("tekken", "gpt-4o", "kimi-k2"):
-      r_up, r_lo = ucat_range(("Lu","Lt","Lm","Lo","M")), ucat_range(("Ll","Lm","Lo","M"))
-      sfx = "" if preset == "tekken" else f"{contr}?"
-      r_w = f"{r_l}[{r_up}]*[{r_lo}]+{sfx}|{r_l}[{r_up}]+[{r_lo}]*{sfx}"
-      if preset != "kimi-k2": r_p = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n/]*"
-    self._pre_split = None
-    if preset == "joyai-llm":
-      r_ps = ucat_range(("P", "S"))
-      r_p, r_w = f" ?[{r_ps}]+[\\r\\n]*", f"[{re.escape(string.punctuation)}][A-Za-z]+|[^\\r\\n{r_p_L}{r_ps}]?[{r_p_L}{ucat_range('M')}]+"
-      # numbers and CJK runs are split off before the words
-      self._pre_split = re.compile(f"({r_n}|[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+)")
-    self._split_to_word = re.compile(f"({r_w}|{r_n}|{r_p}|{r_t})")
-    self._split_to_sentence = re.compile("|".join(re.escape(tok) for tok in special_tokens.keys()) if special_tokens else r"(?!)")
-
-    self._normal_tokens = {bytes(self._byte_decoder[c] for c in tok): tid for tok, tid in normal_tokens.items()}
     self._special_tokens = special_tokens
-    self._tok2bytes = {tid: tok for tok, tid in self._normal_tokens.items()} | {tid: tok.encode() for tok, tid in self._special_tokens.items()}
+    self._split_to_sentence = re.compile("|".join(re.escape(tok) for tok in special_tokens.keys()) if special_tokens else r"(?!)")
+    if preset == "spm":
+      self._spm_vocab, self._merges = normal_tokens, {m: i for i, m in enumerate(merges or ())}
+      self._tok2bytes = {tid: (bytes([int(tok[3:5], 16)]) if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">")
+                               else tok.replace("\u2581", " ").encode()) for tok, tid in normal_tokens.items()} | \
+                        {tid: tok.encode() for tok, tid in special_tokens.items()}
+      self._normal_tokens, self._pre_split = {}, None
+    else:
+      # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9
+      bs = [*range(33, 127), *range(161, 173), *range(174, 256)]  # bytes that map to themselves
+      self._byte_decoder = {chr(b): b for b in bs} | {chr(256+i): b for i,b in enumerate(b for b in range(256) if b not in bs)}
+
+      # https://github.com/ggml-org/llama.cpp/blob/94933c8c2eeaa9a7983e3f6c08af76bd86724094/src/llama-vocab.cpp#L286
+      # each limit is one past the category's max codepoint (Z→U+3000, N→U+1FBF9, L→U+323AF, M→U+E01EF, P→U+1E95F, S→U+1FBCA)
+      # compact adjacent codepoints into ranges: listing them all makes re spend seconds on large prompts
+      def ucat_range(pre:str|tuple[str, ...]) -> str:
+        limits = {"Z": 0x3001, "N": 0x1fbfa, "L": 0x323b0, "M": 0xe01f0, "P": 0x1e960, "S": 0x1fbcb}
+        limit = max(limits[p if p in limits else p[0]] for p in (pre if isinstance(pre, tuple) else (pre,)))
+        cps = enumerate(cp for cp in range(limit) if unicodedata.category(chr(cp)).startswith(pre))
+        runs = [list(g) for _, g in itertools.groupby(cps, lambda e: e[1]-e[0])]
+        return "".join(re.escape(chr(g[0][1])) + (f"-{re.escape(chr(g[-1][1]))}" if len(g) > 1 else "") for g in runs)
+      r_ws, r_p_N, r_p_L = r"\t\n\x0b\x0c\r\x85" + ucat_range("Z"), ucat_range("N"), ucat_range(("L", "M") if marks else "L")
+      contr, r_l, r_n = "(?i:'s|'t|'re|'ve|'m|'ll|'d)", f"[^\\r\\n{r_p_N}{r_p_L}]?", f"[{r_p_N}]" if preset == "tekken" else f"[{r_p_N}]{{1,3}}"
+      r_p, r_w, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n]*", f"{contr}|{r_l}[{r_p_L}]+", f"[{r_ws}]*[\\r\\n]+|[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
+      if preset == "olmo":
+        r_w, r_n = f"'s|'t|'re|'ve|'m|'ll|'d| ?[{r_p_L}]+", f" ?[{r_p_N}]+"
+        r_p, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+", f"[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
+      if preset in ("tekken", "gpt-4o", "kimi-k2"):
+        r_up, r_lo = ucat_range(("Lu","Lt","Lm","Lo","M")), ucat_range(("Ll","Lm","Lo","M"))
+        sfx = "" if preset == "tekken" else f"{contr}?"
+        r_w = f"{r_l}[{r_up}]*[{r_lo}]+{sfx}|{r_l}[{r_up}]+[{r_lo}]*{sfx}"
+        if preset != "kimi-k2": r_p = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n/]*"
+      self._pre_split = None
+      if preset == "joyai-llm":
+        r_ps = ucat_range(("P", "S"))
+        r_p, r_w = f" ?[{r_ps}]+[\\r\\n]*", f"[{re.escape(string.punctuation)}][A-Za-z]+|[^\\r\\n{r_p_L}{r_ps}]?[{r_p_L}{ucat_range('M')}]+"
+        # numbers and CJK runs are split off before the words
+        self._pre_split = re.compile(f"({r_n}|[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+)")
+      self._split_to_word = re.compile(f"({r_w}|{r_n}|{r_p}|{r_t})")
+      self._normal_tokens = {bytes(self._byte_decoder[c] for c in tok): tid for tok, tid in normal_tokens.items()}
+      self._tok2bytes = {tid: tok for tok, tid in self._normal_tokens.items()} | {tid: tok.encode() for tok, tid in self._special_tokens.items()}
+      self._spm_vocab, self._merges = {}, {}
     self.preset, self.chat_template = preset, chat_template
     self.bos_id, self.add_bos, self.eos_id, self.eot_id, self.eom_id = bos_id, add_bos, eos_id, eot_id, eom_id
 
@@ -59,18 +67,56 @@ class SimpleTokenizer:
       eom_id=kv.get('tokenizer.ggml.eom_token_id'), chat_template=kv.get('tokenizer.chat_template'))
 
   @staticmethod
-  def from_hf(path:str|pathlib.Path, preset:str):
+  def from_hf(path:str|pathlib.Path, preset:str|None=None):
     path = pathlib.Path(path)
     cfg, tok = (json.loads((path / name).read_text()) for name in ("config.json", "tokenizer.json"))
     tok_cfg = json.loads((path / "tokenizer_config.json").read_text()) if (path / "tokenizer_config.json").exists() else {}
     added = {t["content"]: t["id"] for t in tok.get("added_tokens", [])}
     vocab = tok["model"]["vocab"]
+    if preset is None:
+      norm = tok.get("normalizer") or {}
+      preset = "spm" if norm.get("content") == "\u2581" or tok["model"].get("byte_fallback") else "glm4"
+    merges:list[tuple[str, str]]|None = ([(p[0], p[1]) for m in tok["model"].get("merges", ())
+                                          for p in [m.split(" ", 1) if isinstance(m, str) else m]] if preset == "spm" else None)
     eos = cfg.get("eos_token_id", 0)
     eos = eos if isinstance(eos, list) else [eos]
+    cfg_eos = tok_cfg.get("eos_token")
+    cfg_eos_id = vocab.get(cfg_eos["content"] if isinstance(cfg_eos, dict) else cfg_eos)
+    eot_id = eos[1] if len(eos) > 1 else (cfg_eos_id if cfg_eos_id is not None and cfg_eos_id != eos[0] else None)
     return SimpleTokenizer({t: i for t, i in vocab.items() if t not in added}, added, preset,
-      bos_id=vocab.get(tok_cfg.get("bos_token")), eos_id=eos[0],
-      eot_id=eos[1] if len(eos) > 1 else None, eom_id=eos[2] if len(eos) > 2 else None,
-      chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"))
+      bos_id=vocab.get(tok_cfg.get("bos_token")), add_bos=tok_cfg.get("add_bos_token", True), eos_id=eos[0],
+      eot_id=eot_id, eom_id=eos[2] if len(eos) > 2 else None,
+      chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"),
+      merges=merges)
+
+  def _encode_spm(self, chunk:str) -> list[int]:
+    if not chunk: return []
+    parts: list[str] = []
+    for ch in chunk.replace(" ", "\u2581"):
+      if ch in self._spm_vocab: parts.append(ch)
+      else: parts.extend(f"<0x{b:02X}>" for b in ch.encode())
+    n = len(parts)
+    if n <= 1: return [self._spm_vocab[p] for p in parts]
+    prev, nxt = list(range(-1, n - 1)), [*range(1, n), -1]
+    heap: list[tuple[int, int]] = []
+    for i in range(n - 1):
+      if (r:=self._merges.get((parts[i], parts[i + 1]))) is not None: heapq.heappush(heap, (r, i))
+    while heap:
+      r, i = heapq.heappop(heap)
+      j = nxt[i]
+      if j == -1 or prev[j] != i or self._merges.get((parts[i], parts[j])) != r: continue
+      parts[i] = parts[i] + parts[j]
+      nxt[i] = nj = nxt[j]
+      prev[j] = nxt[j] = -1
+      if nj != -1: prev[nj] = i
+      if (pi:=prev[i]) != -1 and (nr:=self._merges.get((parts[pi], parts[i]))) is not None: heapq.heappush(heap, (nr, pi))
+      if nj != -1 and (nr:=self._merges.get((parts[i], parts[nj]))) is not None: heapq.heappush(heap, (nr, i))
+    out: list[int] = []
+    cur = 0
+    while cur != -1:
+      out.append(self._spm_vocab[parts[cur]])
+      cur = nxt[cur]
+    return out
 
   def _encode_word(self, word:bytes) -> list[int]:
     if (early_token:=self._normal_tokens.get(word)) is not None: return [early_token]
@@ -83,6 +129,7 @@ class SimpleTokenizer:
     try: return [self._normal_tokens[p] for p in parts]
     except KeyError: raise RuntimeError("token not found")
   def _encode_sentence(self, chunk:str) -> list[int]:
+    if self.preset == "spm": return self._encode_spm(chunk)
     if self._pre_split is None: words = self._split_to_word.findall(chunk)
     else: words = [w for p in self._pre_split.split(chunk) for w in self._split_to_word.split(p) if w]
     return [tok for word in words for tok in self._encode_word(word.encode())]
