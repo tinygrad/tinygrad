@@ -27,26 +27,27 @@ class WallTimeEvent:
     bench_log(self.field, self.time)
     return False
 
-@atexit.register
-def write_events():
-  if not (log_name := getenv("BENCHMARK_LOG", "")) or not _events: return
-
+if (BENCHMARK_LOG := getenv("BENCHMARK_LOG", "")):
   from influxdb_client_3 import InfluxDBClient3, Point, WriteOptions, write_client_options
   from influxdb_client_3.write_client.client.write_api import WriteType
 
-  ref, commit = getenv("GITHUB_REF_NAME", ""), getenv("GITHUB_SHA", "")
-  run, attempt = getenv("GITHUB_RUN_NUMBER", ""), getenv("GITHUB_RUN_ATTEMPT", "")
+  @atexit.register
+  def write_events():
+    if not _events: return
 
-  points = []
-  for field, values in _events.items():
-    run_id = str(uuid.uuid4())
-    for i, value in enumerate(values):
-      point = Point(log_name.replace(":", "_").replace(".", "_")).tag("id", run_id).tag("index", i)
-      point = point.tag("device", Device.DEFAULT).tag("attempt", attempt).tag("ref", ref).tag("commit", commit)
-      points.append(point.field(field, value).field("x", run))
+    ref, commit = getenv("GITHUB_REF_NAME", ""), getenv("GITHUB_SHA", "")
+    run, attempt = getenv("GITHUB_RUN_NUMBER", ""), getenv("GITHUB_RUN_ATTEMPT", "")
 
-  wco = write_client_options(write_options=WriteOptions(write_type=WriteType.synchronous, retry_interval=5000, max_retries=5,
-                                                        max_retry_delay=30000, exponential_base=2))
-  with InfluxDBClient3(host=getenv("INFLUXDB_HOST", ""), org=getenv("INFLUXDB_ORG", "tiny"), token=getenv("INFLUXDB_TOKEN", ""),
-                       auth_scheme="Basic", database="benchmarks", write_client_options=wco) as client:
-    client.write(points)
+    points = []
+    for field, values in _events.items():
+      run_id = str(uuid.uuid4())
+      for i, value in enumerate(values):
+        point = Point(BENCHMARK_LOG.replace(":", "_").replace(".", "_")).tag("id", run_id).tag("index", i)
+        point = point.tag("device", Device.DEFAULT).tag("attempt", attempt).tag("ref", ref).tag("commit", commit)
+        points.append(point.field(field, value).field("x", run))
+
+    wco = write_client_options(write_options=WriteOptions(write_type=WriteType.synchronous, retry_interval=5000, max_retries=5,
+                                                          max_retry_delay=30000, exponential_base=2))
+    with InfluxDBClient3(host=getenv("INFLUXDB_HOST", ""), org=getenv("INFLUXDB_ORG", "tiny"), token=getenv("INFLUXDB_TOKEN", ""),
+                         auth_scheme="Basic", database="benchmarks", write_client_options=wco) as client:
+      client.write(points)
