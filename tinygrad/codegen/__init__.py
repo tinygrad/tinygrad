@@ -6,7 +6,7 @@ from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, 
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS
-from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
+from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType, ParamArg
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
@@ -14,6 +14,7 @@ from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
 from tinygrad.renderer import Renderer, Estimates, TinyELF
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.renderer.cstyle import CStyleLanguage
 
 # import all pattern matchers here
 from tinygrad.codegen.gpudims import pm_group_gpudims, pm_range_to_special
@@ -267,6 +268,35 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
+@dataclass
+class RemoveRangeCtx:
+  slots: itertools.count
+  rw: dict[UOp, UOp] = field(default_factory=dict)
+
+def remove_from_end(ctx, end:UOp, rng: UOp, bnd:UOp, body: UOp):
+  acc = UOp.placeholder((1,), rng.commit_dtype(dtypes.int), next(ctx.slots), AddrSpace.REG).after(*end.ranges)[0].set(0)
+  if bnd.vmin <= 0:
+    # IF must be strongly ordered immediately before the loop header, should be done in CFGContext?
+    inputs = dedup(s for x in end.src[0].toposort(lambda x: rng in x.ranges) for s in x.src_without_body if rng not in s.ranges)
+    entry = UOp(Ops.IF, src=((bnd > 0).after(acc, *inputs), UOp(Ops.NOOP)))
+  else: entry = UOp(Ops.NOOP).after(acc, bnd)
+  loop = rng.replace(src=(entry,))
+  ctx.rw[rng] = acc.after(loop)[0].load()
+  cond = (inc := ctx.rw[rng] + 1).alu(Ops.CMPNE, bnd.without_after).after(acc.after(body)[0].store(inc))
+  edge = body.backedge(loop, cond)
+  ctx.rw[end] = UOp(Ops.ENDIF, src=(entry, edge)) if entry.op is Ops.IF else edge
+
+pm_remove_range = PatternMatcher([
+  (UPat(Ops.END, src=(UPat.var("body"), UPat(Ops.RANGE, src=(UPat.var("bnd"),), name="rng")), allow_any_len=True, name="end"), remove_from_end)
+])
+
+def remove_range(sink:UOp, renderer:Renderer):
+  if isinstance(renderer, CStyleLanguage): return sink
+  acc_slots = itertools.count(max((u.arg.slot+1 for u in sink.toposort() if isinstance(u.arg, ParamArg)), default=0))
+  ctx = RemoveRangeCtx(acc_slots)
+  graph_rewrite(sink, pm_remove_range, ctx=ctx, name="remove range ctx")
+  return sink.substitute(ctx.rw, extra_pm=pm_cast_const, name="remove_range")
+
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
@@ -395,11 +425,9 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
 
 # inject IF/ENDIF. only needed if device doesn't support gated stores
 pm_linearize_cleanups = PatternMatcher([
-  # if statements are not allowed in the graph
-  (UPat((Ops.IF, Ops.ENDIF)), lambda: panic(RuntimeError, "if not allowed in graph")),
   # gated STORE becomes IF-STORE-ENDIF. this is the only use of IF-ENDIF
   (UPat(Ops.STORE, name="u", src=(UPat((Ops.INDEX, Ops.SHRINK)).or_casted(), UPat(), UPat(name="gate", dtype=dtypes.bool))),
-   lambda u, gate: ((st:=u.replace(src=u.src[0:2])), [mif:=UOp(Ops.IF, src=(gate, u.src[0])), st, UOp(Ops.ENDIF, src=(mif,))])),
+   lambda u, gate: ((st:=u.replace(src=u.src[0:2])), [mif:=UOp(Ops.IF, src=(gate, u.src[0])), st, UOp(Ops.ENDIF, src=(mif,st))])),
 ])
 
 # requires lst be toposorted. like graph rewrite, but for lines
@@ -427,8 +455,9 @@ def lower_call(ctx:LowerCallsCtx, call:UOp, b:UOp) -> UOp|None:
   ki = KernelInfo(name + (f"_{i}" if (i:=bodies.setdefault(b, len(bodies))) else ""), optimized=True, kernel=False)
   if ctx.renderer.inline_prefix:
     b = graph_rewrite(b, pm_lower_calls, ctx=ctx, name="lower calls", walk=True)
-    b = UOp(Ops.LINEAR, src=tuple(linearize_cleanups(list(b.src[1].src) if b.op is Ops.PROGRAM \
-        else linearize(full_rewrite_to_sink(b, ctx.renderer, optimize=False)))), arg=ki.name)
+    if b.op is Ops.PROGRAM: lst = list(b.src[1].src)
+    else: lst = linearize(remove_range(full_rewrite_to_sink(b, ctx.renderer, optimize=False), ctx.renderer))
+    b = UOp(Ops.LINEAR, src=tuple(linearize_cleanups(lst)), arg=ki.name)
   else: b = to_program(b.substitute({b.src[0]:b.src[0].replace(arg=ki)}) if b.op is Ops.PROGRAM else b.replace(arg=ki), ctx.renderer)
   return call.replace(src=(b,)+call.src[1:])
 
@@ -503,6 +532,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
     if full_sink.arg.estimates is None:
       full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
+    full_sink = remove_range(full_sink, renderer)
     if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params)
     # instruction selection
     if isinstance(renderer, ISARenderer):
