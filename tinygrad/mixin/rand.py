@@ -79,8 +79,12 @@ class RandMixin(OpMixin):
     """
     if isinstance(self.device, tuple):
       if kwargs.pop("device", None) is not None: raise RuntimeError("cannot specify `device` on `*_like` of a multi device tensor")
+      from tinygrad.uop.ops import UOp
       dtype = kwargs.pop("dtype", self.dtype)
-      return self._multi_like(lambda shape, dev: type(self).rand(*shape, dtype=dtype, device=dev, **kwargs))
+      # replicas share one draw, each shard draws its own
+      if self._uop.axis is None: return self._wrap_uop(type(self).rand(*self.shape, dtype=dtype, **kwargs)._uop.shard(self.device, None))
+      return self._wrap_uop(UOp.mstack(*[type(self).rand(*self._uop.shard_shape, dtype=dtype, device=d, **kwargs)._uop
+                                         for d in self.device]).unshard(self._uop.axis))
     return type(self).rand(*self.shape, device=kwargs.pop("device", self.device), dtype=kwargs.pop("dtype", self.dtype), **kwargs)
 
   def randn_like(self, dtype:DTypeLike|None=None, **kwargs) -> Self:

@@ -690,7 +690,8 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual(t.device, t2.device)
     self.assertEqual(t.dtype, t2.dtype)
     self.assertEqual(t.uop.axis, t2.uop.axis)
-    t2.realize()
+    self.assertEqual(t2.tolist(), [[1.0]*16]*16)
+    check_schedule(Tensor.full_like(t, 1.0), 2)  # one fill per device, no copy
   def test_full_like_on_shard_axis(self): self.test_full_like_on_shard(0)
   def test_full_like_on_shard_no_buffer(self):
     self.assertEqual(Tensor.ones(8, device=devices_2, axis=0).full_like(7, buffer=False).tolist(), [7]*8)
