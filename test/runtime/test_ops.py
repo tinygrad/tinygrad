@@ -2585,8 +2585,9 @@ class TestOps(TensorTestCase):
       lambda src: x.scatter_reduce(dim=1, index=a, src=src, reduce="prod"), forward_only=True)
 
   def test_scaled_dot_product_attention_half_overflow(self):
-    helper_test_op(None, torch.nn.functional.scaled_dot_product_attention, Tensor.scaled_dot_product_attention,
-                   vals=[np.array(x, dtype=np.float16) for x in ([[250, 250]], [[250, 250]], [[1]])])
+    helper_test_op(None, lambda q,k,v: torch.nn.functional.scaled_dot_product_attention(q,k,v,attn_mask=torch.tensor([[70000.]])),
+                   lambda q,k,v: q.scaled_dot_product_attention(k,v,attn_mask=Tensor([[70000.]])),
+                   vals=[np.array(x, dtype=np.float16) for x in ([[1]], [[1]], [[1]])])
 
   @slow_test
   def test_scaled_dot_product_attention_causal(self):
