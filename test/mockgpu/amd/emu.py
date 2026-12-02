@@ -1853,19 +1853,19 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   wg = UOp.range(gx*gy*gz, 0, dtype=dtypes.u64)
   wave = UOp.range(n_waves, 1, dtype=dtypes.int)
   # alloc register and LDS buffers
-  sgpr = UOp.alloc((n_waves*SGPR_COUNT,), dtypes.u32, -1, AddrSpace.REG, name="sgpr")
-  vgpr = UOp.alloc((n_waves*256*wave_size,), dtypes.u32, -1, AddrSpace.REG, name="vgpr")
+  sgpr = UOp.alloc((n_waves*SGPR_COUNT,), dtypes.u32, AddrSpace.REG)
+  vgpr = UOp.alloc((n_waves*256*wave_size,), dtypes.u32, AddrSpace.REG)
   lds_size = ((rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE_SHIFT)*512
-  lds = UOp.alloc((max(lds_size//4, 1),), dtypes.u32, -1, AddrSpace.REG, name="lds")
-  scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, -1, AddrSpace.REG, name="scratch")
-  accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, -1, AddrSpace.REG, name="agpr") if wave_size == 64 else vgpr
+  lds = UOp.alloc((max(lds_size//4, 1),), dtypes.u32, AddrSpace.REG)
+  scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, AddrSpace.REG)
+  accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, AddrSpace.REG) if wave_size == 64 else vgpr
   args_ptr = UOp.variable("args_ptr", 0, dtypes.u64.max, dtypes.u64)
   ctx = _Ctx(wave_size)
   buffers = {ctx.sgpr:(sgpr, SGPR_COUNT), ctx.vgpr:(vgpr, 256*wave_size), ctx.vmem:(ctx.vmem, 0),
              ctx.lds:(lds, 0), ctx.scratch:(scratch, scratch_size*wave_size)}
   if wave_size == 64: buffers[ctx.accvgpr] = (accvgpr, 256*wave_size)
-  routes = UOp.alloc((n_waves,), dtypes.int, -1, AddrSpace.REG, name="routes")
-  active = UOp.alloc((1,), dtypes.bool, -1, AddrSpace.REG, name="active")
+  routes = UOp.alloc((n_waves,), dtypes.int, AddrSpace.REG)
+  active = UOp.alloc((1,), dtypes.bool, AddrSpace.REG)
   route = UOp.param(-1, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
   taken, fallthrough = [UOp.param(-1, dtypes.int, name=name, addrspace=AddrSpace.ALU) for name in ("taken", "fallthrough")]
   buffers[route] = (routes, 1)
