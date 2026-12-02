@@ -318,7 +318,7 @@ class _Ctx:
     return result & exec_mask if apply_exec else result
 
   @staticmethod
-  def inst_word(dword_idx: int) -> UOp: return UOp.param(-2-dword_idx, dtypes.uint32, name=f"inst_w{dword_idx}", addrspace=AddrSpace.ALU)
+  def inst_word(dword_idx: int) -> UOp: return UOp.param(-1, dtypes.uint32, name=f"inst_w{dword_idx}", addrspace=AddrSpace.ALU)
 
   def inst_field(self, field) -> UOp:
     """Extract field bits from instruction encoding. Tracks field for canonical key computation."""
