@@ -2758,3 +2758,60 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
     ep_group = UOp.group(ep_w1, ep_wk)
   kname = f"linear_{QUANT_NAMES[ggml_type]}_fp8_wmma" if isinstance(ggml_type, int) else "linear_quant_fp8_wmma"
   return ep_group.end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+
+# ******** unique-expert MXFP4 multi-token decode GEMV (loads each unique expert weight once across tokens) ********
+
+@functools.cache
+def _mxfp4_dedup_kernel(u_info:UOp, slots:UOp, live:UOp, *, n:UOp, max_per_u:UOp) -> UOp:
+  lane = UOp.range(32, -1, AxisType.WARP)
+  ok_l, li = lane < n, lane.minimum(n - 1)
+  lds = UOp.alloc((32,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  s_i = (ok_l & live[li].load().ne(0.0)).where(slots[li].load(), UOp.const(-1, dtypes.int32))
+  lds_r = lds.after(lds[lane].store(s_i).barrier())
+  j = UOp.range(n, 10)
+  target = lds_r[j].load()
+  m = _nat("__builtin_amdgcn_ballot_w32({0})", dtypes.uint32, (s_i >= 0) & s_i.eq(target))
+  prev = m & ((UOp.const(1, dtypes.uint32) << j.cast(dtypes.uint32)) - UOp.const(1, dtypes.uint32))
+  is_first = (target >= 0) & prev.eq(0)
+  cnt = _nat("__builtin_popcount({})", dtypes.int32, m)
+  rank = _nat("__builtin_popcount({})", dtypes.int32,
+              m & ((UOp.const(1, dtypes.uint32) << lane.cast(dtypes.uint32)) - UOp.const(1, dtypes.uint32)))
+  st_row = u_info[j.valid(ok_l & is_first & s_i.eq(target)), (1 + rank).minimum(max_per_u).cast(dtypes.weakint)].store(lane.cast(dtypes.int32))
+  final_cnt = (target < 0).where(UOp.const(-1, dtypes.int32), prev.ne(0).where(UOp.const(0, dtypes.int32), cnt))
+  st_cnt = u_info[j.valid(lane.eq(0)), UOp.const(0, dtypes.weakint)].store(final_cnt)
+  return UOp.group(st_row, st_cnt).end(j, lane).sink(arg=KernelInfo(name="mxfp4_dedup", opts_to_apply=()))
+
+@functools.cache
+def _mxfp4_unique_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xd:UOp, slots:UOp, u_info:UOp, *,
+                              n:UOp, x_rows:UOp, out_features:UOp, in_features:UOp, stride:UOp, offset:UOp,
+                              chunks:UOp, max_per_u:UOp) -> UOp:
+  u, rb, chunk = UOp.range(n, 0, AxisType.GLOBAL), UOp.range(out_features // 16, 1, AxisType.GLOBAL), UOp.range(chunks, 2, AxisType.GLOBAL)
+  wave, lane = UOp.range(4, 3, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  gpk = in_features // 32
+  group = chunk * 32 + lane
+  ok_g, gs = group < gpk, group.minimum(gpk - 1)
+  cnt = u_info[u, UOp.const(0, dtypes.weakint)].load()
+  r_z = UOp.range(cnt.eq(-1).cast(dtypes.weakint), 5)
+  st_z = UOp.group(*[out.after(r_z)[u, (rb * 4 + wave) * 4 + o, chunk.valid(lane.eq(0))].store(UOp.const(0.0, dtypes.float32))
+                     for o in range(4)]).end(r_z)
+  r_w = UOp.range((cnt > 0).cast(dtypes.weakint), 6)
+  raw_w, u_w = raw.after(r_w), u_info.after(r_w)
+  sl = slots.after(r_w)[u].load().cast(dtypes.weakint)
+  st_ws = []
+  for o in range(4):
+    out_row = (rb * 4 + wave) * 4 + o
+    base = sl * stride + offset + (out_row * gpk + gs) * 17
+    pv = _ld_ua(raw_w[base + 1], 4)
+    sc = _e8m0_halved(raw_w[base].load())
+    ws = [_nibble_lut(pv[i % 4], (i // 4) * 4, MXFP4_LUT) for i in range(8)]
+    b = UOp.range(cnt.maximum(0).cast(dtypes.weakint), 10 + o)
+    row = u_w.after(b)[u, (1 + b).minimum(max_per_u)].load().cast(dtypes.weakint)
+    xt = (x_rows < n).where(row % x_rows, row)
+    xw = _amd_load(xq.after(r_w, b)[xt, gs, 0], 8)
+    dot = UOp.const(0, dtypes.int32)
+    for i in range(8): dot = _sudot4(ws[i], xw[i], dot)
+    val = ok_g.where(dot.float() * sc * xd.after(r_w, b)[xt, gs].load(), UOp.const(0.0, dtypes.float32))
+    tot = warp_reduce(val, full_wave=True, dpp=True)
+    st_ws.append(out.after(r_w, b)[row, out_row, chunk.valid(lane.eq(0))].store(tot).end(b))
+  st_w = UOp.group(*st_ws).end(r_w)
+  return UOp.group(st_z, st_w).end(lane, wave, chunk, rb, u).sink(arg=KernelInfo(name="mxfp4_unique_gemv", opts_to_apply=()))

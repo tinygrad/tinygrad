@@ -322,5 +322,25 @@ class TestErgoStreamedEngine(unittest.TestCase):
       logits19 = eng.forward(Tensor([[tokens[19]]], dtype=dtypes.int32), 19)[0].numpy()[0]
       np.testing.assert_allclose(logits19, ref[19], rtol=4e-2, atol=4e-2)
 
+  def test_q8_0_quantize_linear_and_reduce_scatter(self):
+    from tinygrad import Device
+    from tinygrad.llm.model import Linear, partial_reduce_scatter
+    from extra.k3.kernels import q8_0_linear, q8_0_quantize_linear
+    rng = np.random.default_rng(13)
+    devs = (f"{Device.DEFAULT}:0", f"{Device.DEFAULT}:1")
+    for axis in (0, 1, None):
+      w_np = rng.normal(0, 0.3, (64, 128)).astype(np.float32)
+      lin = Linear(128, 64, bias=False)
+      lin.weight = Tensor(w_np).cast(dtypes.bfloat16).shard(devs, axis).realize()
+      q8_0_quantize_linear(lin)
+      ref_lin = q8_0_linear(Tensor(w_np).cast(dtypes.bfloat16), devs, axis)
+      self.assertEqual((lin.ggml_type, lin.shard_axis), (8, axis))
+      assert lin.packed is not None and ref_lin.packed is not None
+      np.testing.assert_array_equal(lin.packed.numpy(), ref_lin.packed.numpy())
+    y_np = rng.normal(0, 0.5, (2, 2, 4, 32)).astype(np.float32)
+    y = Tensor(y_np).shard(devs, 0).realize()
+    got = partial_reduce_scatter(y, exact=True).numpy()
+    np.testing.assert_allclose(got, y_np.sum(0), rtol=1e-5, atol=1e-5)
+
 if __name__ == "__main__":
   unittest.main()

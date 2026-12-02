@@ -8,7 +8,7 @@ from tinygrad.uop.ops import smax
 from tinygrad.helpers import prod, round_up
 from tinygrad.llm.model import (
   Transformer, FFNBlock, precompute_freqs_cis, apply_rope, YaRNConfig,
-  Linear, amd_custom_kernels_supported, mla_topk_attention, mla_topk_supported, allgather_last,
+  Linear, amd_custom_kernels_supported, mla_topk_attention, mla_topk_supported, allgather_last, partial_sum, PARTIALS, flash_decode_ctx,
 )
 from extra.k3.kernels import q8_0_linear
 
@@ -107,14 +107,15 @@ class DSpark:
   def __init__(self, path:str, embed:Callable[[Tensor], Tensor], head:Callable[[Tensor], Tensor], devs:tuple[str, ...], max_context:int,
                width:int=1, q8:bool=True):
     cfg = json.load(open(f"{path}/config.json"))
-    tl = cfg["transformer_layer_config"]
+    tl, dc = cfg.get("transformer_layer_config", cfg), cfg.get("dflash_config", cfg)
     self.H, self.KV, self.hd, self.L = tl["num_attention_heads"], tl["num_key_value_heads"], tl["head_dim"], tl["num_hidden_layers"]
-    self.eps, self.window, self.mask_id, self.embed = tl["rms_norm_eps"], tl["sliding_window"], cfg["mask_token_id"], embed
+    self.eps, self.window, self.mask_id, self.embed = tl["rms_norm_eps"], tl["sliding_window"], cfg.get("mask_token_id", dc["mask_token_id"]), embed
     # (the target's head in a closure: not the draft's parameters, an engine realizes those (a quantized head's decoded weights, its kernel lost))
     self.head:Callable[[Tensor], Tensor] = lambda x: head(x)
     self.width, self.max_context, self.scored = width, max_context, True  # (a step's block of guesses after each row, scored: the confidence)
-    assert cfg["sample_from_anchor"] and cfg["markov_head_type"] == "vanilla" and tl["rope_parameters"]["rope_type"] == "default"
-    self.taps = [(i - 1, False) for i in cfg["aux_hidden_state_layer_ids"]]  # (the ids count the blocks done)
+    assert cfg.get("sample_from_anchor", True) and dc["markov_head_type"] == "vanilla" and tl["rope_parameters"]["rope_type"] == "default"
+    layer_ids = cfg.get("aux_hidden_state_layer_ids") or dc["target_layer_ids"]
+    self.taps = [(i - 1, False) for i in layer_ids]  # (the ids count the blocks done)
     self.freqs_cis = precompute_freqs_cis(self.hd, max_context, tl["rope_parameters"]["rope_theta"]).to(devs).realize()
     st = nn.state.safe_load(f"{path}/model.safetensors")
     # split by heads, by the mlp's rows, the markov term by the vocabulary (a guess at a time reads all of it)
@@ -124,10 +125,19 @@ class DSpark:
     self.markov = nn.Embedding(*st["markov_head.markov_w1.weight"].shape)  # (the r-dim embedding of the token before a guess)
     self.markov.weight = cast(Tensor, self.w["markov_head.markov_w1"])
     self.conf_b = st["confidence_head.proj.bias"].to(devs[0]).float().to(devs).realize()
+    # exact power-of-2 scale keeps large bf16 v_proj outputs within fp16 range so flash_decode_ctx can read fp16 cache directly
+    self.v_scale = 1.0 / 256.0 if cfg.get("dtype") == "bfloat16" else 1.0
     self.cache = Tensor.zeros(self.L, 2, 1, self.KV, max_context, self.hd, dtype=dtypes.half).contiguous().shard(devs, 3).realize()
 
   def norm(self, x:Tensor, name:str) -> Tensor: return x.float().rmsnorm(eps=self.eps) * self.w[name]
-  def lin(self, x:Tensor, name:str) -> Tensor: return rows16(w, x) if isinstance(w:=self.w[name], Linear) else x.half() @ w.T
+  def lin(self, x:Tensor, name:str) -> Tensor:
+    if not isinstance(w:=self.w[name], Linear): return x.half() @ w.T
+    if w.shard_axis == 1 and isinstance(w.weight.device, tuple):
+      PARTIALS[0] = True
+      try: y = rows16(w, x)
+      finally: PARTIALS[0] = False
+      return partial_sum(y, exact=True) if y.ndim == x.ndim + 1 else y
+    return rows16(w, x)
   def kv(self, x:Tensor, a:str, freqs:Tensor) -> tuple[Tensor, Tensor]:  # (x (B, T, dim) -> keys, values (B, kv, T, hd), the keys roped)
     B, T = x.shape[:2]
     k = self.norm(self.lin(x, a + "k_proj").reshape(B, T, self.KV, self.hd), a + "k_norm").transpose(1, 2)
@@ -139,8 +149,9 @@ class DSpark:
     c = self.norm(allgather_last(self.lin(hidden.reshape(1, T, -1), "fc"), exact=True), "hidden_norm")
     stores = []
     for l in range(self.L):
-      for i, x in enumerate(self.kv(c, f"layers.{l}.self_attn.", self.freqs_cis[pos:pos + T])):
-        stores.append(self.cache[l, i, :, :, pos:pos + T].uop.store(x.cast(dtypes.half).uop))
+      k, v = self.kv(c, f"layers.{l}.self_attn.", self.freqs_cis[pos:pos + T])
+      stores.append(self.cache[l, 0, :, :, pos:pos + T].uop.store(k.cast(dtypes.half).uop))
+      stores.append(self.cache[l, 1, :, :, pos:pos + T].uop.store((v * self.v_scale).cast(dtypes.half).uop))
     return Tensor(self.cache.uop.after(*stores))
 
   def guess(self, tokens:Tensor, hidden:Tensor, pos:int|UOp, row:Tensor|int) -> tuple[Tensor, Tensor, None]:
@@ -150,42 +161,84 @@ class DSpark:
     n = min(self.window + T, self.max_context)  # (the keys a block sees: from pos-window on)
     cache = self.fill(tokens, hidden, pos)
     apos = pick((Tensor.arange(T) + (pos + 1)).to(hidden.device), row).reshape(1)
-    guesses, conf, _ = self(pick(tokens[0], row).reshape(1), apos, self.width, (smax(pos + T - n, 0), n), cache=cache)
+    guesses, conf, _ = self(pick(tokens[0], row).reshape(1), apos, self.width, (smax(pos + T - n, 0), n), cache=cache, ctx_step=(pos, T))
     return guesses[0], conf[0], None
 
   def __call__(self, anchors:Tensor, apos:Tensor, k:int, keys:tuple[int|UOp, int], prev:Tensor|None=None,
-               cache:Tensor|None=None) -> tuple[Tensor, Tensor, Tensor]:
+               cache:Tensor|None=None, ctx_step:tuple[int|UOp, int]|None=None) -> tuple[Tensor, Tensor, Tensor]:
     """A blocks of k guesses after anchors (A,) at positions apos (A,) on the cache's positions keys (start, n): their tokens (A, k), the
     confidence each is right (A, k), its logits (A, k, vocab). prev (A, k): the tokens before the guesses taken as given (an evaluation's)"""
     A, (k0, n), cache = anchors.shape[0], keys, self.cache if cache is None else cache
     qpos = apos.reshape(A, 1) + Tensor.arange(k).to(anchors.device).reshape(1, k)  # (A, k)
     freqs = self.freqs_cis[qpos.flatten()].reshape(A, k, -1)
-    # a query sees the context before its anchor in the window, its block causally
-    kp = (Tensor.arange(n).to(anchors.device) + k0).reshape(1, 1, 1, n)
-    ctx = (kp < apos.reshape(A, 1, 1, 1)) & (kp > qpos.reshape(A, 1, k, 1) - self.window)
     blk = Tensor.ones(k, k, dtype=dtypes.bool, device=anchors.device).tril().reshape(1, 1, k, k)
-    mask = ctx.expand(A, 1, k, n).cat(blk.expand(A, 1, k, k), dim=-1).where(0.0, -math.inf).reshape(A, 1, 1, k, n + k)
+    use_fd = (A == 1 and ctx_step is not None and amd_custom_kernels_supported(anchors.device) and
+              self.hd % 64 == 0 and self.H // self.KV <= 8 and self.max_context % 64 == 0 and 1 <= k <= 16)
+    if not use_fd:
+      # a query sees the context before its anchor in the window, its block causally
+      kp = (Tensor.arange(n).to(anchors.device) + k0).reshape(1, 1, 1, n)
+      ctx = (kp < apos.reshape(A, 1, 1, 1)) & (kp > qpos.reshape(A, 1, k, 1) - self.window)
+      mask = ctx.expand(A, 1, k, n).cat(blk.expand(A, 1, k, k), dim=-1).where(0.0, -math.inf).reshape(A, 1, 1, k, n + k)
+    else:
+      assert ctx_step is not None
+      pos_u, T_step = ctx_step
+      bulk_win = max(self.window - (T_step + k), 0)
+      tail_r = T_step - 1
+      tail_l = (T_step + k) if self.max_context > bulk_win else 0
+      m_blk = blk.where(0.0, -math.inf).reshape(1, 1, 1, k, k)
+      if tail_r > 0:
+        rp = Tensor.arange(tail_r).to(anchors.device) + (pos_u + 1)
+        r_idx = rp.minimum(self.max_context - 1)
+        m_r = (rp.reshape(1, 1, 1, 1, tail_r) < apos.reshape(1, 1, 1, 1, 1)).where(0.0, -math.inf).expand(1, 1, 1, k, tail_r)
+      if tail_l > 0:
+        lp0 = smax(pos_u + 1 - self.window, 0)
+        lp = Tensor.arange(tail_l).to(anchors.device) + lp0
+        l_idx = lp.minimum(self.max_context - 1)
+        bulk0 = smax(pos_u + 1 - bulk_win, 0)
+        m_l = ((lp.reshape(1, 1, 1, 1, tail_l) < bulk0) & (lp.reshape(1, 1, 1, 1, tail_l) > qpos.reshape(1, 1, 1, k, 1) - self.window)).where(
+          0.0, -math.inf)
     x = self.embed(anchors.reshape(A, 1).pad(((0, 0), (0, k - 1)), value=self.mask_id)).float()  # (A, k, dim)
-    G = self.H // self.KV
+    G, inv_vs = self.H // self.KV, 1.0 / self.v_scale
     for l in range(self.L):
       a = f"layers.{l}.self_attn."
       h = self.norm(x, f"layers.{l}.input_layernorm")
       q = apply_rope(self.norm(self.lin(h, a + "q_proj").reshape(A, k, self.H, self.hd), a + "q_norm").transpose(1, 2), freqs)
       kb, vb = self.kv(h, a, freqs)
-      # every block's queries on one copy of the context's keys (kv, n, hd), a block's own keys (A, kv, k, hd) apart
-      kc, vc = (cache[l, i, 0, :, k0:k0 + n].float() for i in range(2))
-      q = q.reshape(A, self.KV, G, k, self.hd)
-      def flat(x:Tensor) -> Tensor: return x.permute(1, 0, 2, 3, 4).reshape(self.KV, A * G * k, -1)  # ((A, kv, G, k, d) -> (kv, A*G*k, d))
-      def unflat(x:Tensor) -> Tensor: return x.reshape(self.KV, A, G, k, -1).permute(1, 0, 2, 3, 4)
-      C, N = 32, round_up(n, 32)
-      sc = (unflat(flat(q) @ kc.transpose(-1, -2)) / math.sqrt(self.hd) + mask[..., :n]).pad((None,) * 4 + ((0, N - n),), value=-math.inf)
-      sc, sb = sc.reshape(A, self.KV, G, k, C, N // C), q @ kb.unsqueeze(2).transpose(-1, -2) / math.sqrt(self.hd) + mask[..., n:]
-      cm = sc.max(-1).maximum(-1e30).contiguous()
-      top = cm.max(-1).maximum(sb.max(-1)).unsqueeze(-1)
-      e, w, eb = (sc - cm.unsqueeze(-1)).exp(), (cm - top).exp(), (sb - top).exp()
-      ev = e.permute(1, 4, 0, 2, 3, 5).reshape(self.KV, C, A * G * k, N // C) @ vc.pad((None, (0, N - n), None)).reshape(self.KV, C, N // C, -1)
-      ev = ev.contiguous().reshape(self.KV, C, A, G, k, self.hd).permute(2, 0, 3, 4, 1, 5)
-      o = ((ev * w.unsqueeze(-1)).sum(-2) + eb @ vb.unsqueeze(2)) / ((e.sum(-1).contiguous() * w).sum(-1) + eb.sum(-1)).unsqueeze(-1)
+      if use_fd:
+        fd = flash_decode_ctx(q, cache, pos_u, l, window=bulk_win, valid_kv_offset=1)
+        assert fd is not None
+        o_ctx = (fd[0] * inv_vs).reshape(1, self.KV, G, k, self.hd)
+        m_ctx, l_ctx = fd[1][..., 0].reshape(1, self.KV, G, k), fd[1][..., 1].reshape(1, self.KV, G, k)
+        q_g = q.reshape(1, self.KV, G, k, self.hd)
+        ks, vs, ms = [kb.unsqueeze(2)], [vb.unsqueeze(2)], [m_blk]
+        if tail_r > 0:
+          ks.append(cache[l, 0, :, :, r_idx].float().unsqueeze(2))
+          vs.append((cache[l, 1, :, :, r_idx].float() * inv_vs).unsqueeze(2))
+          ms.append(m_r)
+        if tail_l > 0:
+          ks.append(cache[l, 0, :, :, l_idx].float().unsqueeze(2))
+          vs.append((cache[l, 1, :, :, l_idx].float() * inv_vs).unsqueeze(2))
+          ms.append(m_l)
+        kt, vt, mt = Tensor.cat(*ks, dim=-2), Tensor.cat(*vs, dim=-2), Tensor.cat(*ms, dim=-1)
+        st = q_g @ kt.transpose(-1, -2) / math.sqrt(self.hd) + mt
+        top = m_ctx.maximum(st.max(-1))
+        w_ctx, et = (m_ctx - top).exp() * l_ctx, (st - top.unsqueeze(-1)).exp()
+        o = (o_ctx * w_ctx.unsqueeze(-1) + et @ vt) / (w_ctx + et.sum(-1)).unsqueeze(-1)
+      else:
+        # every block's queries on one copy of the context's keys (kv, n, hd), a block's own keys (A, kv, k, hd) apart
+        kc, vc = cache[l, 0, 0, :, k0:k0 + n].float(), cache[l, 1, 0, :, k0:k0 + n].float() * inv_vs
+        q = q.reshape(A, self.KV, G, k, self.hd)
+        def flat(x:Tensor) -> Tensor: return x.permute(1, 0, 2, 3, 4).reshape(self.KV, A * G * k, -1)  # ((A, kv, G, k, d) -> (kv, A*G*k, d))
+        def unflat(x:Tensor) -> Tensor: return x.reshape(self.KV, A, G, k, -1).permute(1, 0, 2, 3, 4)
+        C, N = 32, round_up(n, 32)
+        sc = (unflat(flat(q) @ kc.transpose(-1, -2)) / math.sqrt(self.hd) + mask[..., :n]).pad((None,) * 4 + ((0, N - n),), value=-math.inf)
+        sc, sb = sc.reshape(A, self.KV, G, k, C, N // C), q @ kb.unsqueeze(2).transpose(-1, -2) / math.sqrt(self.hd) + mask[..., n:]
+        cm = sc.max(-1).maximum(-1e30).contiguous()
+        top = cm.max(-1).maximum(sb.max(-1)).unsqueeze(-1)
+        e, w, eb = (sc - cm.unsqueeze(-1)).exp(), (cm - top).exp(), (sb - top).exp()
+        ev = e.permute(1, 4, 0, 2, 3, 5).reshape(self.KV, C, A * G * k, N // C) @ vc.pad((None, (0, N - n), None)).reshape(self.KV, C, N // C, -1)
+        ev = ev.contiguous().reshape(self.KV, C, A, G, k, self.hd).permute(2, 0, 3, 4, 1, 5)
+        o = ((ev * w.unsqueeze(-1)).sum(-2) + eb @ vb.unsqueeze(2)) / ((e.sum(-1).contiguous() * w).sum(-1) + eb.sum(-1)).unsqueeze(-1)
       o = o.reshape(A, self.H, k, self.hd).transpose(1, 2).reshape(A, k, -1)
       x = x + self.lin(o, a + "o_proj")
       m = self.norm(x, f"layers.{l}.post_attention_layernorm")
@@ -233,5 +286,7 @@ class MTP:
 def load(path:str, embed:Callable[[Tensor], Tensor], head:Callable[[Tensor], Tensor], devs:tuple[str, ...], max_context:int,
          width:int) -> Eagle3|DSpark:
   """the draft at path (its config's kind), its blocks of width guesses (a block draft's)"""
-  if json.load(open(f"{path}/config.json")).get("speculators_model_type") == "dspark": return DSpark(path, embed, head, devs, max_context, width)
+  cfg = json.load(open(f"{path}/config.json"))
+  if cfg.get("speculators_model_type") == "dspark" or "DSparkDraftModel" in cfg.get("architectures", ()):
+    return DSpark(path, embed, head, devs, max_context, width)
   return Eagle3(path, embed, devs, max_context)

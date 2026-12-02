@@ -53,7 +53,8 @@ def key(eng) -> str:
   """a start's key: the code, the model's gguf, the draft's shape, every knob, the engine's shape"""
   h = hashlib.sha256(code() + files(eng.source))
   draft = [(type(eng.draft).__name__, eng.width, eng.taps), *((k, t.shape, t.dtype) for k, t in nn.state.get_state_dict(eng.draft).items())]
-  h.update(repr(draft).encode())
+  trunk = [(k, t.shape, t.dtype) for k, t in nn.state.get_state_dict(eng.model).items()]
+  h.update(repr((draft, trunk)).encode())
   h.update(json.dumps({k: str(v.value) for k, v in sorted(ContextVar._cache.items())}).encode())
   h.update(repr((eng.model.config, eng.ms, eng.devs, eng.tokens, sorted(eng.jits), eng.chunk, eng.W, eng.slots, eng.tail, eng.dump_taps,
                    eng.keep_logits, eng.part, eng.layer_spans, eng.forecast_counts is not None)).encode())

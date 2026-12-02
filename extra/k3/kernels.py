@@ -2,10 +2,10 @@ from __future__ import annotations
 import functools, itertools, math, operator, struct
 from typing import Callable, Sequence, cast
 from tinygrad import Tensor, UOp
-from tinygrad.llm.model import Linear, _amd_target, _is_rdna4, amd_custom_kernels_supported, _sys, _carry, _unbind
+from tinygrad.llm.model import Linear, _amd_target, _is_rdna4, amd_custom_kernels_supported, _sys, _carry, _unbind, mxfp4_unique_gemv
 from tinygrad.dtype import AddrSpace, DType, dtypes, float_to_fp8
 from tinygrad.helpers import prod, round_up
-from tinygrad.uop.ops import AxisType, KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from tinygrad.renderer import Estimates
 
 GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
@@ -59,6 +59,22 @@ def q8_0_linear(w:Tensor, devices:tuple[str, ...]|str, axis:int|None=None) -> Li
   lin.packed = lin.weight = packed
   return lin
 
+def q8_0_quantize_linear(lin:Linear) -> None:
+  w = lin.weight
+  devs, axis = w.device, w.uop.axis
+  out_f, in_f = cast(tuple[int, int], w.shape)
+  if lin.ggml_type is not None or int(w.uop.max_shard_shape[1]) % 32 != 0: return
+  blocks = w.float().reshape(out_f, in_f // 32, 32)
+  d = blocks.abs().max(-1, keepdim=True) / 127
+  q = (blocks / (d == 0).where(1, d)).round().cast(dtypes.int8)
+  raw = d.half().bitcast(dtypes.uint8).cat(q.bitcast(dtypes.uint8), dim=-1).contiguous().realize()
+  if isinstance(devs, tuple) and axis is not None:
+    assert raw.uop.op is Ops.UNSHARD
+    packed = Tensor(raw.uop.src[0].reshape(-1).unshard(0))
+  else: packed = raw.flatten()
+  lin.ggml_type, lin.shard_axis = Q8_0, axis
+  lin.packed = lin.weight = packed
+
 def _amd_dp4a(a:UOp, b:UOp, c:UOp, cdna:bool) -> UOp:
   return UOp.native("__builtin_amdgcn_sdot4({}, {}, {}, false)" if cdna else "__builtin_amdgcn_sudot4(true, {}, true, {}, {}, false)",
                     shape=a.shape, dtype=dtypes.int32, fmt=True).call(a, b, c, inline=True)
@@ -70,6 +86,13 @@ def _amd_byte_perm(a:UOp, b:UOp, selectors:UOp) -> UOp:
 def _load_byte(raw:UOp, base:UOp, offset:int|UOp) -> UOp:
   size = raw.dtype.itemsize
   return (raw[base + offset//size].cast(dtypes.uint32) >> ((offset%size)*8)) & 255
+
+def _ld_ua(ptr:UOp, n:int, stream:bool=False) -> list[UOp]:
+  reg, tok = UOp.alloc((n,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  ld_e = f"__builtin_nontemporal_load((const _u{n}*)({{1}}))" if stream else f"*((const _u{n}*)({{1}}))"
+  code = f"({{{{ typedef unsigned int _u{n} __attribute__((ext_vector_type({n}), aligned(1))); *((_u{n}*)({{0}})) = {ld_e}; 0; }}}})"
+  rr = reg.after(tok[0].store(UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(reg[0], ptr, inline=False)))
+  return [rr[i].load() for i in range(n)]
 
 def _load_u32(raw:UOp, base:UOp, offset:int|UOp, stream:bool=False) -> UOp:
   if raw.dtype == dtypes.uint8:
@@ -253,10 +276,14 @@ def _quant_decode_body(out:UOp, xq:UOp, xd:UOp, xs:UOp, sets:tuple[tuple[UOp, tu
     def word(offset): return _load_u32(raw, base, offset)
     xwords = _amd_load(xq[token, group, 0], 8)
     dots = [UOp.const(0, dtypes.int32)] * (1 if ggml_type in (Q4_K, Q5_K, IQ4_XS, MXFP4) else 2)
-    for i in range(8):
-      weights = _quant_word(raw, base, subgroup, i, ggml_type, grid)
-      acc = i//(8//len(dots))
-      dots[acc] = _amd_dp4a(weights, xwords[i], dots[acc], cdna)
+    if ggml_type == MXFP4:
+      pv = _ld_ua(raw[base + 1], 4)
+      for i in range(8): dots[0] = _amd_dp4a(_mxfp4_bytes(pv[i % 4], 4 * (i // 4)), xwords[i], dots[0], cdna)
+    else:
+      for i in range(8):
+        weights = _quant_word(raw, base, subgroup, i, ggml_type, grid)
+        acc = i//(8//len(dots))
+        dots[acc] = _amd_dp4a(weights, xwords[i], dots[acc], cdna)
     if ggml_type in (Q4_K, Q5_K):
       d, dmin, scale, minimum = _q5_scales(raw, base, subgroup)
       total = dots[0].float()*d*scale - (xs[token, group, 0].load()+xs[token, group, 1].load())*dmin*minimum
@@ -330,6 +357,13 @@ def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], 
     assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
   ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0])
   xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
+  if len(sets) == 1 and sets[0][2] == MXFP4 and not weighted and sets[0][5] is not None and per == 1 and 1 < int(slots.shape[0]) <= 32 \
+      and out_features % 16 == 0 and not _is_cdna(x.device):
+    xq, xd, _ = q8_quantize(x, xrows, in_features, act, gated=gated)
+    mpu = min(xrows, 8) if act is None else min(int(slots.shape[0]), 8)
+    ret = mxfp4_unique_gemv(pool.bitcast(dtypes.uint8), xq, xd, slots.cast(dtypes.int32), sets[0][5].float(),
+                            out_features, in_features, sets[0][3], sets[0][4], mpu)
+    if ret is not None: return ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
   n, groups = slots.shape[0]*per if not weighted else rows, in_features//32 * (1 if not weighted else slots.shape[0]*per//rows)
   out = Tensor.empty(ndev*n, out_features, (groups+31)//32, dtype=dtypes.float32, device=pool.device, axis=0 if ndev > 1 else None)
   fxn = functools.partial(_expert_decode_kernel, out_features=out_features, in_features=in_features, cdna=_is_cdna(x.device), weighted=weighted,
@@ -442,18 +476,19 @@ def _expert_wmma_kernel(out:UOp, raw:UOp, x:UOp, tiles:UOp, *extra:UOp, out_feat
     bfrags.append([])
     for o, base in enumerate(bases):
       bfrags[k].append([])
+      mx_pv = _ld_ua(src[base + sub * 17 + 1 + ph * 8], 2) if ggml_type == MXFP4 else None
       for h in range(2):
         scale, zero, minimum = _wmma_scale(src, base, sub, h, ggml_type)
         scale = scale.cast(dtypes.half)
         zero2, bias2 = UOp.const((0x6400 + zero) * 0x10001, dtypes.uint32), pair(-minimum)
-        def word(i:UOp, half:int) -> list[UOp]:
+        def word(i:UOp, half:int, mx_pv=mx_pv) -> list[UOp]:
           if tables and fp8:
             sw = _load_u32(src, base, 66+sub*4)
             return [grid[(sw >> 28)*256 + _load_byte(src, base, 2+sub*8+i)].load() ^ signs[((sw >> (7*(i//2))) & 127)*2 + half].load()]
           if tables:
             q, bits = _load_byte(src, base, 2+sub*8+i)*2, ((_load_u32(src, base, 66+sub*4) >> (7*(i//2))) & 127)*4 + half*2
             return [v for p in range(2) for v in halves(_F16_SIGNED.call(grid[q + p].load(), pair(scale), signs[bits + p].load()))]
-          q = (_mxfp4_bytes(_load_u32(src, base, sub*17 + 1 + (i % 4)*4), 4*(i // 4), bias=True) if ggml_type == MXFP4
+          q = (_mxfp4_bytes(mx_pv[half], 4*h, bias=True) if mx_pv is not None
                else _quant_word(src, base, sub, i, ggml_type, None))
           return [v for sel in (0x04010400, 0x04030402) for v in halves(_F16_PAIR.call(q, zero2, pair(scale), bias2, UOp.const(sel, dtypes.uint32)))]
         bfrag = UOp.stack(*(v for j in range(2) for v in word(h*4 + 2*ph + j, j)))

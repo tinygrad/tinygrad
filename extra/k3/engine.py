@@ -15,12 +15,13 @@ from tinygrad.engine.jit import _TinyJit
 from tinygrad.uop.ops import Ops, AxisType
 from tinygrad.llm.model import (
   Transformer, FFNBlock, GatedDeltaNetBlock, MLATransformerBlock, AttentionResidual, gated_activation,
-  Linear, amd_custom_kernels_supported, partial_sum, allgather_last, all_to_all, PARTIALS,
+  Linear, amd_custom_kernels_supported, partial_sum, partial_reduce_scatter, allgather_last, all_to_all, PARTIALS,
   ordered_expert_sum, ordered_expert_sum_supported, scatter, ring_sum,
 )
 from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed
 from extra.k3.kernels import (
-  copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype,
+  copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS,
+  tiles_dtype,
 )
 from extra.k3.host import IoT, host_c, wait, reads, free_bytes, host_tensor, VICTIMS
 from extra.k3.draft import Eagle3, DSpark, MTP, load
@@ -197,7 +198,8 @@ class Engine:
     self.temperature, (self.temperature_np,) = host_tensor(self.devs[0], 1, dtypes.float32)
     self.key, (self.key_np,) = host_tensor(self.devs[0], 2, dtypes.uint32)
     self.rng = np.random.default_rng()
-    self.jits = {T: TinyJit(functools.partial(self.run, T), capture_first=True) for T in sorted({1, tokens, *widths})}
+    self.step_arenas:dict = {}
+    self.jits = {T: TinyJit(functools.partial(self.run, T), arenas=self.step_arenas, capture_first=True) for T in sorted({1, tokens, *widths})}
     self.keep_jits = (TinyJit(self.keep, capture_first=True), TinyJit(self.unkeep, capture_first=True))
     self.widths = sorted({tokens, *widths}) if draft is not None and draft.scored else [tokens]
     # (measured: a step's seconds, the chain's that guessed for it too)
@@ -260,8 +262,14 @@ class Engine:
                   "span": np.array(self.spans, np.int64), "span_group": self.span_groups,
                   "bias": np.array([b.ctypes.data for b in self.bias], np.uint64),
                   "bufs": np.array([[[v.ctypes.data for v in views] for _, views in b] for b in bufs], np.uint64)}
-    self.io = IoT(layers=L, E=E, ngpu=G, k=K, kmin=K // 4, k1=self.ks[0], rows=2, slots=slots, tau=TAU, tauc=TAUC, beta=BETA, pf=PREFETCH,
-                  fill=FILL, decay=0.5 ** (1 / 8), copies=len(self.ms), big=BIG, slot_groups=len(self.spans),
+    # Ergo's MXFP4 experts are ~6x larger (8.9 MB/gpu) with flatter sigmoid weights; tune streaming defaults unless overridden by env.
+    ergo = bool(model.config.expert_output_norm)
+    tau = TAU if "TAU" in os.environ or not ergo else 0.10
+    beta = BETA if "BETA" in os.environ or not ergo else 0.14
+    fill = FILL if "FILL" in os.environ or not ergo else 0
+    pf = PREFETCH if "PREFETCH" in os.environ or not ergo else 6
+    self.io = IoT(layers=L, E=E, ngpu=G, k=K, kmin=K // 4, k1=self.ks[0], rows=2, slots=slots, tau=tau, tauc=TAUC, beta=beta, pf=pf,
+                  fill=fill, decay=0.5 ** (1 / 8), copies=len(self.ms), big=BIG, slot_groups=len(self.spans),
                   pf_tail=2, tail=1, eids=int(model.config.expert_output_norm))
     for name, a in self.state.items(): setattr(self.io, name, a.ctypes.data)
     if window:
@@ -358,15 +366,32 @@ class Engine:
     T = h.shape[1]
     n1, n2 = self.ks[0] * T, self.ks[1] * T
     y1, w1 = self.experts(li, h[0], first, n1)
-    y1 = y1.contiguous()  # (a buffer: part 2 waited for after it)
-    second = self.host(li, 1, y1)
-    y2, w2 = self.experts(li, h[0], second, n2)
     if hasattr(b, "ffn_exp_norm"):
-      c = 2 * len(self.ms)
-      e1, e2 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32), second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
+      c, G, D = 2 * len(self.ms), len(self.devs), h.shape[-1]
+      e1 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32)
+      if G > 1 and self.ks[0] % G == 0 and self.ks[1] % G == 0:
+        r1 = partial_reduce_scatter(y1.reshape(G, G, -1, D), exact=True)
+        e1m, w1m = self.kept(e1.reshape(1, G, -1))[0], self.kept(w1.reshape(1, G, -1))[0]
+        o1 = ((r1.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1m]).reshape(G, -1, T, D)
+              * w1m.reshape(G, -1, T, 1)).sum(1).contiguous()
+        second = self.host(li, 1, o1)
+        y2, w2 = self.experts(li, h[0], second, n2)
+        e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
+        r2 = partial_reduce_scatter(y2.reshape(G, G, -1, D), exact=True)
+        e2m, w2m = self.kept(e2.reshape(1, G, -1))[0], self.kept(w2.reshape(1, G, -1))[0]
+        o2 = ((r2.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e2m]).reshape(G, -1, T, D)
+              * w2m.reshape(G, -1, T, 1)).sum(1)
+        return (partial_sum(o1 + o2) * self.model.config.routed_scaling_factor).unsqueeze(0)
+      y1 = y1.contiguous()
+      second = self.host(li, 1, y1)
+      y2, w2 = self.experts(li, h[0], second, n2)
+      e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
       y = partial_sum(y1.cat(y2, dim=1).contiguous(), exact=True)
       y = y.float().rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
       return ((y.reshape(-1, T, y.shape[-1]) * w1.cat(w2, dim=0).reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
+    y1 = y1.contiguous()  # (a buffer: part 2 waited for after it)
+    second = self.host(li, 1, y1)
+    y2, w2 = self.experts(li, h[0], second, n2)
     if self.m["layers"][li] < len(self.model.blk) and ordered_expert_sum_supported(y1.device):
       y = ordered_expert_sum(y1, y2, w1, w2, T)
     else:
@@ -717,7 +742,8 @@ class Engine:
       steps = self.scattered(y)
       dep = yield steps[:1]
       summed = self.summed(steps, dep)
-      out = b.post_ffn_norm(summed.float()) if hasattr(b, "post_ffn_norm") else summed
+      scale = 1.0 / EXP_NORM_SCALE if b.config.non_gated_ffn and hasattr(b, "post_ffn_norm") else 1.0
+      out = b.post_ffn_norm(summed.float() * scale) if hasattr(b, "post_ffn_norm") else summed
       return [self.add(s, c0, out.cast(y.dtype).reshape(1, len(self.devs), -1, out.shape[-1]), gate=getattr(b, "ffn_res_gate", None))]
     scores = (w(x[0]) if isinstance(w:=self.scorer(b), Linear) else x[0] @ w.T).float().reshape(live, len(self.devs), 2, -1)
     logits = scores[:, :, 0].reshape(live, -1).contiguous()
@@ -725,7 +751,6 @@ class Engine:
     routed = b._expert_input(x)[0]
     shared = self.own(self.shared(), c0)
     shexp = self.as_partials(self.partials(lambda: b._shared(x)))[:, 0]
-    if hasattr(b, "ffn_shexp_norm"): shexp = shexp * EXP_NORM_SCALE
     shared = shared.assign(shexp.pad_to((len(self.devs), self.chunk, shexp.shape[-1])).reshape(shared.shape).cast(shared.dtype))
     dep = yield dep
     # (a gpu's experts' logits, everyone's on every gpu)
@@ -885,7 +910,7 @@ class Engine:
       normed = normed * b.ffn_exp_norm["weight"][own_sel]
       routed = (normed * own_w.unsqueeze(-1)).sum(-2) * self.model.config.routed_scaling_factor
       shexp = self.split(shared)
-      if hasattr(b, "ffn_shexp_norm"): shexp = b.ffn_shexp_norm(shexp.float() * (1.0 / EXP_NORM_SCALE))
+      if hasattr(b, "ffn_shexp_norm"): shexp = b.ffn_shexp_norm(shexp.float() * (1.0 / EXP_NORM_SCALE if not self.gated else 1.0))
       out = routed + shexp
     else:
       out = self.split(self.routed_out(Tensor(self.win["down"].uop), c0, live).unsqueeze(1) + shared)
@@ -1169,8 +1194,8 @@ class Engine:
     gc.freeze()
 
   def dry_steps(self):
-    for T, jit in self.jits.items():
-      jit(self.v_pos.bind(0))[0].tolist()
+    for T in sorted(self.jits, reverse=True):
+      self.jits[T](self.v_pos.bind(0))[0].tolist()
       self.stage(f"step graph of {T}")
     for n in range(1, self.tokens): self.model.rollback(n)  # (their jits captured too, after a verify step)
     for i, save in itertools.product(range(len(self.model._sets)), (True, False)): self.model._copy(i, save)  # (and save's)
@@ -1276,8 +1301,8 @@ class Engine:
     while a wider step's expected. a scored draft's block of the whole step and the context's copy: the draft's guesses up to the first one
     the copy differs at, the copy's from there, scored by the copy's verified guesses' rate (one both guess the higher). the guesses and the
     draft's scores of its own"""
-    chain, seen = None, [(T, t) for T in self.widths for t in self.step_s[T]]
-    line = np.polyfit(*zip(*seen), 1) if len(self.widths) > 1 and all(self.step_s[T] for T in self.widths) else None
+    chain, seen = None, [(T, float(np.median(self.step_s[T]))) for T in self.widths if self.step_s[T]]
+    line = np.polyfit(*zip(*seen), 1) if len(self.widths) > 1 and len(seen) == len(self.widths) else None
     own, copied = len(g), score is not None and len(copy) == len(g)
     if copied:
       own, copy_s = next((j for j, (a, b) in enumerate(zip(g, copy)) if a != b), own), (self.copied[1] + 1) / (self.copied[0] + 2)
@@ -1289,7 +1314,7 @@ class Engine:
         if copied: s[:own], s[own:len(g)] = np.maximum(s[:own], copy_s), copy_s
         def rate(T:int) -> float:
           if not (t:=self.step_s[T]): return math.inf
-          tokens, seconds = 1 + np.cumprod(s[:T - 1]).sum(), np.mean(t) if line is None else np.polyval(line, T)
+          tokens, seconds = 1 + np.cumprod(s[:T - 1]).sum(), float(np.median(t)) if line is None else np.polyval(line, T)
           return tokens - pace * seconds if pace else tokens / seconds
         n = max(self.widths, key=rate) - 1
       if len(g) >= n: return g[:n], None if score is None else score[:min(n, own)]
@@ -1479,6 +1504,14 @@ if __name__ == "__main__":
     stores = [open_store(devs, int(at)) for at in getenv("STORE", str(512 << 30)).split(",")]
     reader = (lambda o, n: read_disk_tensor(stores[0][0][0], o, n, devs[0])) if os.path.exists(os.path.join(sys.argv[1], "trunk.json")) else None
     model, kv = Transformer.from_hf(sys.argv[1], max_context=getenv("CTX", 4096), shard=shard, trunk_reader=reader)
+    if getenv("Q8_TRUNK", 1) and amd_custom_kernels_supported(tuple(devs)):
+      if model.token_embd.weight.dtype == dtypes.float32:
+        model.token_embd.weight = model.token_embd.weight.cast(dtypes.bfloat16).contiguous().realize()
+      for m in [*model.blk, model]:
+        if hasattr(m, "ffn_exp_norm") and m.ffn_exp_norm["weight"].dtype == dtypes.float32:
+          m.ffn_exp_norm["weight"] = m.ffn_exp_norm["weight"].cast(dtypes.bfloat16).contiguous().realize()
+        for k, v in vars(m).items():
+          if isinstance(v, Linear) and k != "ffn_gate_inp": q8_0_quantize_linear(v)
     tok = SimpleTokenizer.from_hf(sys.argv[1])
     print(f"model in {time.perf_counter() - st:.0f} s", flush=True)
   else:
@@ -1499,7 +1532,8 @@ if __name__ == "__main__":
   # TAPS=b,b..: without a draft, the streams a window keeps after blocks b (bm: as the next block's attention residual mixes them), for a DUMP
   taps = [(int(t.rstrip("m")), t.endswith("m")) for t in getenv("TAPS", "").split(",") if t]
   eng = Engine(model, stores[0][1], tokens=max(widths) if draft else 1, guess=getenv("GUESS", ""), draft=draft, logits=bool(getenv("EVAL", "")),
-               chunk=getenv("CHUNK", 256), window=getenv("WINDOW", 0), taps=taps, widths=tuple(widths), source=sys.argv[1],
+               chunk=getenv("CHUNK", 256), window=getenv("WINDOW", 0), taps=taps, widths=tuple(widths),
+               source=sys.argv[1] if getenv("PERSIST", 1) else "",
                copies=tuple(m for _, m in stores[1:]), short_window=getenv("SHORT_WINDOW", 0))
   eng.drives(*(d for d, _ in stores))
   eng.warm()

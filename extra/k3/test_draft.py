@@ -116,6 +116,37 @@ class TestDSpark(unittest.TestCase):
       got_given, _, _ = draft(at, ap, k, (0, 32), prev)
       self.assertEqual(got_given.numpy()[:, 0].tolist(), first.tolist())
 
+  def test_ergo_dspark_config_and_v_scale(self):  # Ergo DSparkDraftModel layout + large bf16 v_proj (>fp16 max) stays finite via v_scale
+    from extra.k3.draft import load as load_draft
+    rng, devs, N, k = np.random.default_rng(17), (Device.DEFAULT,), 8, 3
+    emb, out = rng.normal(0, 0.3, (VOCAB, DIM)).astype(np.float16), rng.normal(0, 0.3, (VOCAB, DIM)).astype(np.float16)
+    E, O = Tensor(emb).shard(devs).realize(), Tensor(out).shard(devs).realize()
+    with tempfile.TemporaryDirectory() as folder, patch("extra.k3.draft.amd_custom_kernels_supported", return_value=False):
+      path = dspark(folder, rng, taps=3, window=6)
+      cfg = json.load(open(f"{path}/config.json"))
+      tl = cfg.pop("transformer_layer_config")
+      ergo_cfg = {**tl, "architectures": ["DSparkDraftModel"], "dtype": "bfloat16",
+                  "dflash_config": {"target_layer_ids": cfg["aux_hidden_state_layer_ids"],
+                                    "mask_token_id": cfg["mask_token_id"], "markov_head_type": "vanilla"}}
+      json.dump(ergo_cfg, open(f"{path}/config.json", "w"))
+      # Verify bf16 Ergo-dspark config detection, 1-based tap mapping, v_scale=1/256 cache scaling, and exact match vs dspark_ref
+      draft = load_draft(path, lambda t: E[t], lambda x: x.half() @ O.T, devs, 32, k)
+      self.assertIsInstance(draft, DSpark)
+      assert isinstance(draft, DSpark)
+      self.assertEqual(draft.v_scale, 1.0 / 256.0)
+      self.assertEqual(draft.taps, [(0, False), (1, False), (2, False)])
+      toks, hidden = rng.integers(0, VOCAB - 1, N).tolist(), rng.normal(0, 1, (N, 3, DIM)).astype(np.float32)
+      draft.fill(None, Tensor(hidden[None]).shard(devs), 0).realize()
+      # Confirm values are stored scaled by 1/256 in fp16 cache (so >fp16-max bf16/q8 v_proj outputs up to 16M stay finite)
+      self.assertLess(float(np.abs(draft.cache[:, 1, :, :, :N].numpy()).max()), 0.1)
+      got, conf, logits = draft(Tensor([toks[5]], dtype=dtypes.int32).shard(devs), Tensor([5], dtype=dtypes.int32).shard(devs), k, (0, 32))
+      self.assertTrue(np.all(np.isfinite(conf.numpy())) and np.all(np.isfinite(logits.numpy())))
+      # Also verify against dspark_ref (restore nested config view for reference helper)
+      json.dump({**cfg, "transformer_layer_config": tl}, open(f"{path}/config.json", "w"))
+      want, want_logits = dspark_ref(path, emb, out, toks, hidden, 5, k)
+      np.testing.assert_allclose(logits.numpy()[0], want_logits, rtol=3e-2, atol=2e-2 * np.abs(want_logits).max())
+      self.assertEqual(got.numpy()[0].tolist(), want)
+
 @unittest.skipUnless(amd_custom_kernels_supported(Device.DEFAULT), "AMD attention kernel")
 class TestDraftAttention(unittest.TestCase):
   def test_attention(self):

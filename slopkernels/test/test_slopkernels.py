@@ -130,7 +130,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_200_000)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_400_000)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -173,6 +173,93 @@ class TestSlopKernelsUIR(unittest.TestCase):
     got = _krun(f"{arch}_flash_attn", (1, 2, 32, 64), dev, _rt(q_np), _rt(kv_np), UOp.const(64), UOp.const(32),
                 B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=1).numpy()
     np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 64, causal=True), rtol=5e-3, atol=5e-3)
+
+  def test_exact_flash_decode_mt_and_ctx(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import flash_decode_ctx
+    rng = np.random.default_rng(31)
+    def _win_ref(q_np:np.ndarray, kv_np:np.ndarray, sp:int, window:int, ring:bool, causal:bool=True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+      q, cap, qt = q_np.astype(np.float32), kv_np.shape[3], q_np.shape[2]
+      g = q.shape[1] // kv_np.shape[2]
+      end = sp + qt if causal else sp
+      k_start = max(0, (sp + 1 - window) if causal else (end - window)) if window > 0 else 0
+      k_pos = np.arange(k_start, end)
+      phys = k_pos % cap if ring else k_pos
+      k = np.repeat(kv_np[0][:, :, phys].astype(np.float32), g, axis=1)
+      v = np.repeat(kv_np[1][:, :, phys].astype(np.float32), g, axis=1)
+      s = np.einsum("bhmd,bhnd->bhmn", q, k) * np.float32(1.0 / np.sqrt(q.shape[-1]))
+      if causal:
+        q_pos = sp + np.arange(qt)[:, None]
+        allowed = (k_pos[None, :] <= q_pos) & ((k_pos[None, :] > q_pos - window) if window > 0 else True)
+        s = np.where(allowed[None, None], s, np.float32(-np.inf))
+      m = np.max(s, axis=-1)
+      p = np.exp(s - m[..., None])
+      l = np.sum(p, axis=-1)
+      return np.einsum("bhmn,bhnd->bhmd", p / l[..., None], v), m, l
+    # 1. amd_flash_decode_mt: global and sliding+ring wraparound across qt=1,2,4,8
+    kv_np = rng.normal(0, 0.5, (2, 1, 2, 128, 64)).astype(np.float16)
+    kv = _rt(kv_np)
+    for qt, sp, win, ring in ((1, 53, 0, 0), (4, 60, 0, 0), (8, 95, 0, 0), (4, 150, 96, 1), (8, 125, 96, 1)):
+      q_np = rng.normal(0, 0.5, (1, 6, qt, 64)).astype(np.float16)
+      got = _krun("amd_flash_decode_mt", (1, 6, qt, 64), dev, _rt(q_np), kv, UOp.const(sp),
+                  B=1, H_KV=2, G=3, d_blks=1, n_blks=2, C=2, q_len=qt, window=win, ring=ring, valid_kv_offset=qt).numpy()
+      ref, _, _ = _win_ref(q_np, kv_np, sp, win, bool(ring), causal=True)
+      np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+    # 2. amd_flash_decode_ctx: non-causal multi-token + layer-indexed 6D cache returning (o, [m, l])
+    cache_np = rng.normal(0, 0.5, (3, 2, 1, 2, 128, 128)).astype(np.float16)
+    q_ctx = rng.normal(0, 0.5, (1, 4, 7, 128)).astype(np.float16)
+    fd = flash_decode_ctx(_rt(q_ctx), _rt(cache_np), 85, layer_idx=2, window=64, valid_kv_offset=1)
+    assert fd is not None
+    ref_o, ref_m, ref_l = _win_ref(q_ctx, cache_np[2], 86, 64, False, causal=False)
+    np.testing.assert_allclose(fd[0].numpy(), ref_o, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(fd[1].numpy()[..., 0], ref_m, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(fd[1].numpy()[..., 1], ref_l, rtol=2e-2, atol=2e-2)
+
+  def test_exact_rdna4_flash_attn_win(self):
+    dev, tgt = self._require_amd(no_cdna=True)
+    if tgt[0] != 12: self.skipTest("RDNA4 required")
+    rng = np.random.default_rng(32)
+    kv_np = rng.normal(0, 0.5, (2, 1, 2, 128, 128)).astype(np.float16)
+    kv = _rt(kv_np)
+    for sp, qt, win, ring in ((32, 32, 64, 0), (112, 32, 64, 1), (140, 20, 64, 1)):
+      q_np = rng.normal(0, 0.5, (1, 4, 32, 128)).astype(np.float16)
+      got = _krun("rdna4_flash_attn_win", (1, 4, 32, 128), dev, _rt(q_np), kv, UOp.const(sp), UOp.const(qt),
+                  B=1, H=4, H_KV=2, m_blks=1, d_blks=2, n_blks=4, valid_kv_offset=0, q_start_from_end=0, window=win, ring=ring).numpy()
+      end = sp + qt
+      k_pos = np.arange(max(0, sp + 1 - win), end)
+      phys = k_pos % 128 if ring else k_pos
+      k = np.repeat(kv_np[0][:, :, phys].astype(np.float32), 2, axis=1)
+      v = np.repeat(kv_np[1][:, :, phys].astype(np.float32), 2, axis=1)
+      s = np.einsum("bhmd,bhnd->bhmn", q_np[:, :, :qt].astype(np.float32), k) * np.float32(1.0 / np.sqrt(128))
+      q_pos = sp + np.arange(qt)[:, None]
+      s = np.where(((k_pos[None, :] <= q_pos) & (k_pos[None, :] > q_pos - win))[None, None], s, np.float32(-np.inf))
+      p = np.exp(s - np.max(s, axis=-1, keepdims=True))
+      ref = np.einsum("bhmn,bhnd->bhmd", p / np.sum(p, axis=-1, keepdims=True), v)
+      np.testing.assert_allclose(got[:, :, :qt], ref, rtol=1e-2, atol=1e-2)
+
+  def test_exact_mxfp4_unique_gemv(self):
+    dev, tgt = self._require_amd(no_cdna=True)
+    from tinygrad.llm.model import mxfp4_unique_gemv
+    from extra.k3.kernels import MXFP4, q8_quantize
+    rng = np.random.default_rng(34)
+    n_slots, out_f, in_f = 6, 64, 256
+    stride = out_f * (in_f // 32) * 17
+    raw_slots = rng.integers(0, 256, size=(n_slots, stride), dtype=np.uint8)
+    for s in range(n_slots): raw_slots[s, ::17] = rng.integers(118, 129, size=(out_f * (in_f // 32),), dtype=np.uint8)
+    w_ref = np.stack([ggml_data_to_tensor(_rt(raw_slots[s]), out_f * in_f, MXFP4).numpy().reshape(out_f, in_f) for s in range(n_slots)])
+    pool = _rt(raw_slots.reshape(-1))
+    # duplicate slots + zero-weight padded entries, both shared x (x_rows < n) and per-row x (x_rows == n)
+    slots_np = np.array([2, 0, 2, 4, 2, 0, 5, 4, 1, 2, 0, 3], dtype=np.int32)
+    live_np = np.array([0.4, 0.0, 0.3, 0.5, 0.2, 0.6, 0.0, 0.1, 0.7, 0.2, 0.0, 0.9], dtype=np.float32)
+    for xr in (4, len(slots_np)):
+      x_np = rng.normal(0, 0.5, (xr, in_f)).astype(np.float32)
+      xq, xd, _ = q8_quantize(_rt(x_np), xr, in_f)
+      got_t = mxfp4_unique_gemv(pool, xq, xd, _rt(slots_np, dtypes.int32), _rt(live_np), out_f, in_f, stride, 0, min(xr, 8))
+      assert got_t is not None
+      got = got_t.sum(-1).numpy()
+      for r in range(len(slots_np)):
+        if live_np[r] == 0.0: np.testing.assert_array_equal(got[r], 0.0)
+        else: _close(got[r], w_ref[slots_np[r]] @ x_np[r % xr], 4e-2, 4e-2)
 
   def test_exact_gdn_and_hc(self):
     dev, tgt = self._require_amd()

@@ -30,6 +30,19 @@ def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: retur
 def _is_rdna4(device:str|tuple[str, ...]|None) -> bool: return (t := _amd_target(device)) is not None and t[0] == 12
 def ordered_expert_sum_supported(device:str|tuple[str, ...]|None) -> bool: return _is_rdna4(device)
 
+def mxfp4_unique_gemv(pool:Tensor, xq:Tensor, xd:Tensor, slots:Tensor, live:Tensor, out_features:int, in_features:int,
+                      stride:int, offset:int, max_per_u:int) -> Tensor|None:
+  if (t := _amd_target(pool.device)) is None or t[0] == 9: return None
+  ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0]) if pool.uop.axis == 0 else 1
+  n, x_rows, chunks = int(slots.shape[0]), int(xq.uop.max_shard_shape[0]), (in_features // 32 + 31) // 32
+  if not (1 < n <= 32 and out_features % 16 == 0 and in_features % 32 == 0): return None
+  out_shape = (1, n, out_features, chunks) if ndev > 1 else (n, out_features, chunks)
+  raw_bytes = int(prod(int(d) for d in pool.uop.max_shard_shape))
+  res = _run_kernel("amd_mxfp4_unique_gemv", (n, out_features, chunks), pool.device, pool, xq, xd, slots, live,
+                    axis=0 if ndev > 1 else None, n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
+                    stride=stride, offset=offset, chunks=chunks, raw_bytes=raw_bytes, max_per_u=max_per_u)
+  return None if res is None else res.reshape((ndev, n, out_features, chunks) if ndev > 1 else out_shape)
+
 def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:
   return tuple(s // ndev if i == axis else s for i, s in enumerate(shape))
 
@@ -119,6 +132,26 @@ def topk_indices(scores:Tensor, k:int, valid:int|UOp) -> Tensor:
 
 def mla_topk_supported(device:str|tuple[str, ...]|None, values:int) -> bool:
   return amd_custom_kernels_supported(device) and values % 32 == 0
+
+def flash_decode_ctx(q:Tensor, cache:Tensor, valid_kv_len:int|UOp, layer_idx:int, window:int=0,
+                     valid_kv_offset:int=0) -> tuple[Tensor, Tensor]|None:
+  if _amd_target(q.device) is None: return None
+  q_in = q.half().contiguous()
+  q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
+  sh_b, sh_h, sh_m, D = q_shard
+  n_layers, _, _, sh_hkv, N_phys, _ = (int(d) for d in cache.uop.max_shard_shape)
+  if not (1 <= sh_m <= 16 and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0): return None
+  eff_n = min(window, N_phys) if window > 0 else N_phys
+  c_val = min(max(4, 64 // (sh_b * sh_m * sh_hkv)), 32, ceildiv(eff_n, 64))
+  q_axis = q_in.uop.axis
+  kern = _prep_kernel("amd_flash_decode_ctx", q_in.device, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64, n_blks=N_phys // 64,
+                      C=c_val, q_len=sh_m, window=window, n_layers=n_layers, layer_idx=layer_idx, valid_kv_offset=valid_kv_offset)
+  if kern is None: return None
+  vkl = valid_kv_len if isinstance(valid_kv_len, UOp) else UOp.const(int(valid_kv_len))
+  o_u = UOp.alloc(q_shard, dtypes.float32, device=q_in.device, axis=q_axis)
+  lse_u = UOp.alloc((sh_b, sh_h, sh_m, 2), dtypes.float32, device=q_in.device, axis=q_axis)
+  out, lse = _call_kernel(kern, (o_u, lse_u), q_in, cache, vkl)
+  return out, lse
 
 def mla_wmma_attention(q:Tensor, cache:Tensor, idx:Tensor|None, start:int|UOp, values:int, scale:float) -> Tensor:
   B, H, T, D = q.shape
@@ -311,6 +344,47 @@ def partial_sum(x:Tensor, exact:bool=False) -> Tensor:
   fxn = functools.partial(_allreduce_kernel, n=n, T=shape[0], EP=shape[1], per_word=shape[2])
   out = Tensor.empty(n, dtype=dtypes.float32, device=x.device)
   return Tensor.custom_kernel(out, x.float().reshape(x.shape[0], n).contiguous(), *_mailboxes(x.device), fxn=fxn)[0].reshape(x.shape[1:])
+
+@functools.cache
+def _reduce_scatter_kernel(out:UOp, x:UOp, counter:UOp, *mb:UOp, m:int, T:int, EP:int, per_word:int) -> UOp:
+  N, G, dt = len(mb), m // (T * EP * per_word), AR_VALUES[per_word][0]
+  wg, t = UOp.range(G, 0, AxisType.GLOBAL), UOp.range(T, 1, AxisType.LOCAL)
+  li = [t * EP + i for i in range(EP)]
+  els = [(wg * T * EP + l) * per_word + j for l in li for j in range(per_word)]
+  epoch, me = (counter[wg].load() + 1).cast(dtypes.uint32), counter[AR_GROUPS].load().cast(dtypes.weakint)
+  deadline = _sys("__builtin_readsteadycounter()", dtypes.uint64, epoch) + AR_TIMEOUT_MS * 100000
+  par = (epoch & 1).cast(dtypes.weakint)
+  def reg(s:int|UOp, l:UOp) -> UOp: return ((wg * 2 + par) * (N + 1) + s) * AR_WORDS + l
+  xf = x.reshape(N, m)
+  own_vals = [xf[me, e].load().float().cast(dt).float() for e in els]
+  sent_stores = [mb[k][reg(me, l)].store(w) for k in range(1, N)
+                 for l, w in zip(li, _words(epoch, [xf[(me + k) % N, e].load().float().cast(dt).float() for e in els], per_word))]
+  fenced = _sys('__builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");', dtypes.void, UOp.const(0, dtypes.int).after(*sent_stores))
+  once = UOp.range((t < 32).where(1, 0).after(UOp.group(fenced).barrier()), next(UOp.unique_num), AxisType.LOOP)
+  sent = _sys('__builtin_amdgcn_fence(__ATOMIC_RELEASE, "");', dtypes.void, once).end(once).barrier()
+  loop = UOp.loop(next(UOp.unique_num)).replace(src=(UOp(Ops.NOOP).after(sent),))
+  got = [_sys("__hip_atomic_load({0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)", dtypes.uint64,
+              mb[0].after(loop).index(reg(s, l))) for s in range(N) for l in li]
+  stale = functools.reduce(lambda a, b: a | b, [me.ne(s) & (g >> 32).cast(dtypes.uint32).ne(epoch)
+                                             for s in range(N) for g in got[s * EP:(s + 1) * EP]])
+  words = UOp.alloc((N * EP,), dtypes.uint64, addrspace=AddrSpace.REG)
+  kept = UOp.group(*[words[i].store(g) for i, g in enumerate(got)])
+  words = words.after(kept.backedge(loop, stale & (_sys("__builtin_readsteadycounter()", dtypes.uint64, stale) < deadline)))
+  theirs = [_values(epoch, [words[s * EP + i].load() for i in range(EP)], per_word) for s in range(N)]
+  stores = [out.reshape(-1)[e].store(functools.reduce(lambda a, b: a + b, [me.eq(s).where(v, theirs[s][i]) for s in range(N)]))
+            for i, (e, v) in enumerate(zip(els, own_vals))]
+  done = counter.after(UOp.group(*stores).barrier())[wg.valid(t.eq(0))].store(epoch.cast(dtypes.int32))
+  return UOp.group(*stores, done).end(wg, t).sink(arg=KernelInfo(name="reduce_scatter", opts_to_apply=()))
+
+def partial_reduce_scatter(x:Tensor, exact:bool=False) -> Tensor:
+  """x (N, N, *rest) sharded on axis 0 -> (N, *rest) sharded on axis 0 (each peer's slice summed across peers via 1-shot P2P mailbox)."""
+  N, m = int(x.shape[0]), int(prod(x.shape[2:]))
+  assert int(x.shape[1]) == N
+  if x.uop.axis != 0 or not (shape:=_mailbox_words(x, m, exact)):
+    return Tensor(x.sum(0).uop._shard(0, UOp.range(N, 0, AxisType.DEVICE)).unshard(0))
+  fxn = functools.partial(_reduce_scatter_kernel, m=m, T=shape[0], EP=shape[1], per_word=shape[2])
+  out = Tensor.empty(N, m, dtype=dtypes.float32, device=x.device, axis=0)
+  return Tensor.custom_kernel(out, x.float().reshape(N, N * m).contiguous(), *_mailboxes(x.device), fxn=fxn)[0].reshape(N, *x.shape[2:])
 
 def keyed_empty(key:tuple, shape:tuple[sint, ...], dtype, device:str|tuple[str, ...]|None, axis:int|None=None) -> Tensor:
   local = tuple(s // len(device) if i == axis and isinstance(device, tuple) else s for i, s in enumerate(shape))
@@ -1029,7 +1103,11 @@ class FFNBlock:
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
     if hasattr(self, 'ffn_gate_inp'): return self._expert_output(self._routed(x, self._expert_input(x), tokens), self._shared(x))
-    if self.config.non_gated_ffn: return self.ffn_down(self.ffn_up(x).relu().square())
+    if self.config.non_gated_ffn:
+      if hasattr(self, 'post_ffn_norm'):
+        y = self.ffn_down((self.ffn_up(x).relu().square() * (1.0 / 256.0)).contiguous())
+        return y if PARTIALS[0] else y * 256.0
+      return self.ffn_down(self.ffn_up(x).relu().square())
     return self.ffn_down(gated_activation(self.ffn_gate(x), self.ffn_up(x), self.config))
 
   def _expert_input(self, x:Tensor) -> Tensor: return allgather_last(self.ffn_routed_down(x)) if self.config.expert_latent_dim else x
@@ -1037,8 +1115,10 @@ class FFNBlock:
     if not hasattr(self, 'ffn_up_shexp'): return None
     act = self.ffn_up_shexp(x).relu().square() if self.config.non_gated_ffn else gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x),
                                                                                                   self.config)
+    scaled = self.config.non_gated_ffn and hasattr(self, 'ffn_shexp_norm')
+    if scaled: act = act * (1.0 / 256.0)
     shexp = self.ffn_down_shexp(act.contiguous())
-    if hasattr(self, 'ffn_shexp_norm') and not PARTIALS[0]: shexp = self.ffn_shexp_norm(shexp.float())
+    if hasattr(self, 'ffn_shexp_norm') and not PARTIALS[0]: shexp = self.ffn_shexp_norm(shexp.float() * (256.0 if scaled else 1.0))
     return shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid() if hasattr(self, 'ffn_gate_inp_shexp') else shexp
   def _expert_output(self, out:Tensor, shexp:Tensor|None) -> Tensor:
     if self.config.expert_latent_dim: out = allgather_last(self.ffn_routed_up(self.ffn_routed_norm(out)))
@@ -1126,7 +1206,8 @@ class TransformerBlock(FFNBlock):
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     kv_in, cap = Tensor.stack(k, v), int(self.cache_kv.shape[3])
-    if cap < self.config.max_context:
+    is_ring = cap < self.config.max_context
+    if is_ring:
       assert len(start_pos) == 1 and cap >= self.config.sliding_window - 1 + int(kv_in.max_shape[3])
       sp = start_pos[0]
       if not resolve(T != 1): assigned_kv = _update_cache(self.cache_kv, kv_in, (sp % cap,), 3)
@@ -1137,6 +1218,47 @@ class TransformerBlock(FFNBlock):
         idx = off.clip(0, kv_in.max_shape[3] - 1).reshape(1, 1, 1, cap, 1).expand(*kv_pad.shape[:3], cap, kv_pad.shape[4])
         updated = (off < Tensor(T, device=x.device)).reshape(1, 1, 1, cap, 1).where(kv_pad.gather(3, idx).cast(self.cache_kv.dtype), self.cache_kv)
         assigned_kv = Tensor(self.cache_kv.uop.after(self.cache_kv.uop.store(updated.uop)))
+    else:
+      if len(start_pos) == 1:
+        assigned_kv = _update_cache(self.cache_kv, kv_in, start_pos, 3)
+      else:
+        assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), kv_in.transpose(0, 1), start_pos, 3)
+    # optional custom flash attention speedup on the KV cache (full, sliding-window, ring-buffered, and multi-token verify)
+    if idx_mask is None and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 and (target := _amd_target(x.device)) is not None:
+      kv, T_real, sp, sw = assigned_kv, q.shape[2], start_pos[0], self.config.sliding_window
+      q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
+      q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
+      sh_b, sh_h, sh_m, D = q_shard
+      _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
+      q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
+      valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
+      if resolve(T_real == 1, False) and sh_m == 1 and not sw and not is_ring and D % 64 == 0 and 1 <= D <= 512 \
+          and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
+                           d_blks=D // 64, n_blks=N_phys // 64, C=min(max(8, 64 // (sh_b * sh_hkv)), 64, ceildiv(N_phys, 64)),
+                           valid_kv_offset=valid_kv_offset)
+      elif isinstance(T_real, int) and 1 <= sh_m <= 16 and D % 64 == 0 and 1 <= D <= 512 \
+          and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+        eff_n = min(sw, N_phys) if sw > 0 else N_phys
+        attn = _run_kernel("amd_flash_decode_mt", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
+                           d_blks=D // 64, n_blks=N_phys // 64, C=min(max(4, 64 // (sh_b * sh_m * sh_hkv)), 32, ceildiv(eff_n, 64)),
+                           q_len=sh_m, window=sw, ring=int(is_ring), valid_kv_offset=valid_kv_offset)
+      elif target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
+        if sw or is_ring:
+          if target[0] == 12:
+            attn = _run_kernel("rdna4_flash_attn_win", q_shard, q_in.device, q_in, kv, valid_kv,
+                               T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv,
+                               m_blks=q_t // 32, d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset,
+                               q_start_from_end=0 if isinstance(T_real, UOp) else 1, window=sw, ring=int(is_ring))
+        else:
+          attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
+                             T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
+                             d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset,
+                             q_start_from_end=0 if isinstance(T_real, UOp) else 1)
+      if attn is not None:
+        attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
+        return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+    if is_ring:
       k, v = assigned_kv[0], assigned_kv[1]
       end = Tensor(sp, device=x.device) + Tensor(T, device=x.device)
       pad_q = isinstance(T, UOp) and int(q.max_shape[2]) >= 16
@@ -1149,33 +1271,6 @@ class TransformerBlock(FFNBlock):
         k.dtype if pad_q else x.dtype)
       if pad_q: q = q.pad_to(q.max_shape).cast(k.dtype)
     else:
-      if len(start_pos) == 1:
-        assigned_kv = _update_cache(self.cache_kv, kv_in, start_pos, 3)
-      else:
-        assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), kv_in.transpose(0, 1), start_pos, 3)
-      # optional custom flash attention speedup on the KV cache
-      if idx_mask is None and not self.config.sliding_window and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
-          and (target := _amd_target(x.device)) is not None:
-        kv, T_real, sp = assigned_kv, q.shape[2], start_pos[0]
-        q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
-        q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
-        sh_b, sh_h, sh_m, D = q_shard
-        _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
-        q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
-        valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
-        if resolve(T_real == 1, False) and sh_m == 1 and D % 64 == 0 and 1 <= D <= 512 \
-            and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
-          attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
-                             d_blks=D // 64, n_blks=N_phys // 64, C=min(max(8, 64 // (sh_b * sh_hkv)), 64, ceildiv(N_phys, 64)),
-                             valid_kv_offset=valid_kv_offset)
-        elif target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
-          attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
-                             T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                             d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset,
-                             q_start_from_end=0 if isinstance(T_real, UOp) else 1)
-        if attn is not None:
-          attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
-          return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
       assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3)
       if len(start_pos) > 1: assigned_kv = assigned_kv.transpose(0, 1)
       k, v = assigned_kv[0], assigned_kv[1]
