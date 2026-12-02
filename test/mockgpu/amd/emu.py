@@ -1833,14 +1833,15 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
 
 def call_post_lift(call:UOp):
   body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
-  if body.op is Ops.NATIVE: body = body.src[0]
   return call.replace(src=(body,)+call.src_without_body)
 
 pm_post_lift = PatternMatcher([
-  # remove NATIVE and recursively call post lift
-  (UPat(Ops.CALL, name="call"), call_post_lift),
+  # remove NATIVE
+  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
   # renumber ALLOC
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace))
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
+  # recursively call post lift
+  (UPat(Ops.CALL, name="call"), call_post_lift),
 ])
 
 # instructions that directly read/write PC
