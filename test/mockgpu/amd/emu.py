@@ -1,8 +1,8 @@
 # RDNA3 emulator v2 - compiles pcode to UOps executed via tinygrad CPU backend
 # Each instruction is compiled to a kernel that operates on buffers:
-#   arg=0: sgpr - sgpr[0-127], inline constants[128-255], SCC=258
-#   arg=1: vgpr - vgpr[reg * 32 + lane]
-#   arg=2: vmem - base address 0, INDEX offsets directly to host memory
+#   arg=0: vmem - base address 0, INDEX offsets directly to host memory
+#   arg=1: sgpr - sgpr[0-127], inline constants[128-255], SCC=258
+#   arg=2: vgpr - vgpr[reg * 32 + lane]
 #   arg=3: lds - local data share
 #   arg=4: scratch - per-lane scratch memory
 import ctypes, functools, itertools, re, platform, subprocess, tempfile, traceback
@@ -290,8 +290,8 @@ def _int_clamp(op_name: str, srcs: dict) -> UOp | None:
 class _Ctx:
   """Context for instruction compilation - holds buffers and helpers."""
   __slots__ = ('dyn_fields', '_axis_id', 'wave_size', 'vgpr', 'accvgpr', 'branch_cond')
-  sgpr = UOp.param(0, dtypes.uint32, SGPR_COUNT, name="sgpr", addrspace=AddrSpace.REG)
-  vmem = UOp.param(2, dtypes.uint32, 1 << 46, name="vmem", addrspace=AddrSpace.GLOBAL)
+  sgpr = UOp.param(1, dtypes.uint32, SGPR_COUNT, name="sgpr", addrspace=AddrSpace.REG)
+  vmem = UOp.param(0, dtypes.uint32, 1 << 46, name="vmem", addrspace=AddrSpace.GLOBAL)
   lds = UOp.param(3, dtypes.uint32, 16384, name="lds", addrspace=AddrSpace.REG)
   scratch = UOp.param(4, dtypes.uint8, 1 << 30, name="scratch", addrspace=AddrSpace.REG)
   scratch_stride = UOp.param(9, dtypes.uint32, name="scratch_stride", addrspace=AddrSpace.ALU)
@@ -299,7 +299,7 @@ class _Ctx:
   def __init__(self, wave_size: int = 32):
     self._axis_id, self.wave_size = 0, wave_size
     self.dyn_fields: list[tuple[int, int]] = []  # (lo, hi) of fields read dynamically
-    self.vgpr = UOp.param(1, dtypes.uint32, 256 * wave_size, name="vgpr", addrspace=AddrSpace.REG)
+    self.vgpr = UOp.param(2, dtypes.uint32, 256 * wave_size, name="vgpr", addrspace=AddrSpace.REG)
     self.accvgpr = UOp.param(5, dtypes.uint32, 256 * wave_size, name="accvgpr", addrspace=AddrSpace.REG) if wave_size == 64 else self.vgpr
     self.branch_cond: UOp | None = None
 
@@ -1846,6 +1846,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   regions = cfg_regions(cfg["paths"], 0)
   routed = any(body or len(cfg["paths"][pc]) > 1 for pc, body in regions)
   axes = itertools.count(sum(inst.size() for inst in insts.values()))
+  slots = itertools.count(1)
   gx, gy, gz, lx, ly, lz, rsrc2, scratch_size = dispatch
   # init ranges
   wave_size, total_threads = _wave_size(arch), lx*ly*lz
@@ -1853,21 +1854,21 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   wg = UOp.range(gx*gy*gz, 0, dtype=dtypes.u64)
   wave = UOp.range(n_waves, 1, dtype=dtypes.int)
   # alloc register and LDS buffers
-  sgpr = UOp.alloc((n_waves*SGPR_COUNT,), dtypes.u32, 0, AddrSpace.REG)
-  vgpr = UOp.alloc((n_waves*256*wave_size,), dtypes.u32, 1, AddrSpace.REG)
+  sgpr = UOp.alloc((n_waves*SGPR_COUNT,), dtypes.u32, next(slots), AddrSpace.REG)
+  vgpr = UOp.alloc((n_waves*256*wave_size,), dtypes.u32, next(slots), AddrSpace.REG)
   lds_size = ((rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE_SHIFT)*512
-  lds = UOp.alloc((max(lds_size//4, 1),), dtypes.u32, 3, AddrSpace.REG)
-  scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, 4, AddrSpace.REG)
-  accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, 5, AddrSpace.REG) if wave_size == 64 else vgpr
+  lds = UOp.alloc((max(lds_size//4, 1),), dtypes.u32, next(slots), AddrSpace.REG)
+  scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, next(slots), AddrSpace.REG)
+  accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, next(slots), AddrSpace.REG) if wave_size == 64 else vgpr
   args_ptr = UOp.variable("args_ptr", 0, dtypes.u64.max, dtypes.u64)
   ctx = _Ctx(wave_size)
   buffers = {ctx.sgpr:(sgpr, SGPR_COUNT), ctx.vgpr:(vgpr, 256*wave_size), ctx.vmem:(ctx.vmem, 0),
              ctx.lds:(lds, 0), ctx.scratch:(scratch, scratch_size*wave_size)}
   if wave_size == 64: buffers[ctx.accvgpr] = (accvgpr, 256*wave_size)
-  routes = UOp.alloc((n_waves,), dtypes.int, 6, AddrSpace.REG)
-  active = UOp.alloc((1,), dtypes.bool, 7, AddrSpace.REG)
-  route = UOp.param(6, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
-  taken, fallthrough = [UOp.param(i, dtypes.int, name=name, addrspace=AddrSpace.ALU) for i,name in enumerate(("taken", "fallthrough"), 7)]
+  routes = UOp.alloc((n_waves,), dtypes.int, next(slots), AddrSpace.REG)
+  active = UOp.alloc((1,), dtypes.bool, next(slots), AddrSpace.REG)
+  route = UOp.param(routes.arg.slot, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
+  taken, fallthrough = [UOp.param(next(slots), dtypes.int, name=name, addrspace=AddrSpace.ALU) for name in ("taken", "fallthrough")]
   buffers[route] = (routes, 1)
   # construct basic blocks
   block_calls:dict[int, UOp] = {}
