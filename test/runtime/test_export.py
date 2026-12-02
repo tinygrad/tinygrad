@@ -41,13 +41,13 @@ class TestExportRun(unittest.TestCase):
       self.assertEqual(out.tolist(), [n, 2*n, 3*n])
 
   def test_capture_export(self):
-    # a capturer gets the export, a function with no runtime state and its externs. nothing is compiled or run until it does
+    # a capturer gets the tensors to realize. nothing is exported, compiled or run until it does
     from tinygrad.engine.realize import capturing
     from tinygrad.helpers import GlobalCounters
     from tinygrad.uop.ops import Ops
     class Capture:
-      def __init__(self): self.exports = []
-      def add_export(self, fn, externs): self.exports.append((fn, externs))
+      def __init__(self): self.realized = []
+      def add_realize(self, tensors): self.realized += tensors
     a = Tensor([1, 2, 3]).realize()
     capturing.append(cap:=Capture())
     try:
@@ -55,7 +55,7 @@ class TestExportRun(unittest.TestCase):
       out = (a + 1).realize()
       with Context(CAPTURING=0): ran = (a + 2).realize()
     finally: capturing.clear()
-    (fn, externs), = cap.exports
+    fn, externs = Tensor.export(*cap.realized)
     self.assertFalse(any(u.op is Ops.BUFFER for u in fn.toposort(enter_calls=True)))
     self.assertEqual(GlobalCounters.kernel_count, kernel_count+1)
     self.assertFalse(out.uop.base.buffer.is_allocated())
