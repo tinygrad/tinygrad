@@ -915,10 +915,10 @@ class Parser:
         for i in range(4): val = val | (mindex(idx + _const(adt, i)).load().cast(dtypes.uint32) << _u32(i * 8))
     else:
       idx = addr >> _const(addr.dtype, 2)
-      val = mindex(idx)
+      val = mindex(idx).load()
       if dt in (dtypes.uint64, dtypes.int64, dtypes.float64):
         idx2 = (addr + _const(adt, 4)) >> _const(adt, 2)
-        val = val.cast(dtypes.uint64) | (mindex(idx2).cast(dtypes.uint64) << _u64(32))
+        val = val.cast(dtypes.uint64) | (mindex(idx2).load().cast(dtypes.uint64) << _u64(32))
       elif dt in (dtypes.uint8, dtypes.int8): val = (val >> ((addr & _const(adt, 3)).cast(dtypes.uint32) * _u32(8))) & _u32(0xFF)
       else:
         # Handle unaligned 16/32-bit loads: combine two consecutive dwords and shift.
