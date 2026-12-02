@@ -620,7 +620,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_dense(w_dt:DType, m:int, n:int, k:int) -> None:
     vc = 4 if k % 128 == 0 else 1
-    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc)
+    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc, arch=target[0])
     spec = KernelSpec(f"amd_gemv_{w_dt.name}_f32", (m, n), (((n, k), w_dt), ((m, k), dtypes.float32)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       w, x = ws.nonuniform((n, k), w_dt, scale=0.25, freq=0.019, phase=0.3), ws.nonuniform((m, k), dtypes.float32, scale=0.5, freq=0.023, phase=0.3)
@@ -700,7 +700,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = (ctx - valid_kv_offset) if valid_len is None else valid_len
     eff_vlen, c_val = vlen_arg + valid_kv_offset, min(max(8, 64 // (b * fhkv)), 64, ceildiv(ctx, 64))
     v_hi = max(ctx, vlen_arg, 1)
-    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset)
+    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset,
+                                      arch=target[0])
     spec = KernelSpec("amd_flash_decode", (b, fh, 1, fd),
                       (((b, fh, 1, fd), dtypes.float16), ((2, b, fhkv, ctx, fd), dtypes.float16), ("valid_kv_len", 0, v_hi)),
                       tuple(sorted(kw.items())))
@@ -722,7 +723,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          b * (2 * fhkv * eff_vlen * fd * 2 + fh * fd * 6), 4 * b * fh * eff_vlen * fd, _setup, spec)
 
   def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int) -> None:
-    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64,
+    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
                                       C=min(max(8, 64 // fhkv), 64, ceildiv(ctx, 64)), valid_kv_offset=1, window=window, extent=ext)
     spec = KernelSpec("amd_flash_decode_rel", (1, fh, 1, fd), (((1, fh, 1, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
                       ((1, fh, 1, ext), dtypes.float32), ((1, fh, 1), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
@@ -776,7 +777,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          b * gh * (2 * gv * gd_k + gt * (2 * gd_k + 2 * gv + ak + 1)) * 4, b * gh * gt * 6 * gv * gd_k, _setup, spec)
 
   def _add_hc(t_h:int, feats:int, iters:int, *, zero_flat:bool=False, large_mix:bool=False) -> None:
-    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6)
+    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6, arch=target[0])
     spec = KernelSpec("amd_hc_coeffs", (t_h, 24),
                       (((t_h, 24), dtypes.float32), ((t_h, feats), dtypes.float32), ((24,), dtypes.float32), ((3,), dtypes.float32)),
                       tuple(sorted(kw.items())))
