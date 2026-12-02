@@ -92,5 +92,7 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
   ret = hcq_compile(lower_and_compile(ret), profile)
+  allocs = [u for u in ret.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+  ret = ret.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else diskcache_put("schedule_cache", disk_key, ret)
   return ret
