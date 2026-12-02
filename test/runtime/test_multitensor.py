@@ -473,6 +473,13 @@ class TestMultiTensor(unittest.TestCase):
       out = f(tt)
       np.testing.assert_allclose(out.numpy(), np.full(64, 2.0))
 
+  def test_multitensor_jit_input_view(self):
+    for shape, view in (((2, 2), lambda x: x.T), ((4,), lambda x: x.reshape(2, 2))):
+      f = TinyJit(lambda x: (x+1).realize())
+      for i in range(3):
+        data = np.arange(i, i+4, dtype=np.int32).reshape(shape)
+        np.testing.assert_array_equal(f(view(Tensor(data).shard(devices_2, 0).realize())).numpy(), view(data)+1)
+
   def _test_matmul_shard_axis(self, shard_x, shard_w, device):
     X = Tensor.kaiming_uniform(N, N).realize()
     W = Tensor.kaiming_uniform(N, N).realize()
