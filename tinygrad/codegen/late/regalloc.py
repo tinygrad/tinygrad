@@ -42,7 +42,6 @@ class LinearScanRegallocContext:
       next_use = {v:next((j for j in lr[v] if j >= i), len(uops)) for v in live}
       def available_until(r:UOp): return min((next_use[owners[lane]] for lane in lanes(r) if lane in owners), default=len(uops))
       reg = max(cons, key=available_until)
-      if reg.op is Ops.STACK and available_until(reg) < len(uops): raise RuntimeError("no free contiguous register block")
       for lane in lanes(reg):
         if lane in owners: live.pop(owners[lane], None)
       return reg

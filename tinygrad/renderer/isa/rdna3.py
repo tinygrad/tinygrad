@@ -1,6 +1,6 @@
 from __future__ import annotations
 # flake8: noqa: E702
-import itertools
+import itertools, functools, operator
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
 from tinygrad.helpers import Target, unwrap
@@ -12,32 +12,22 @@ import tinygrad.renderer.amd.dsl as dsl
 import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
 from tinygrad.renderer.isa import IselContext, ISARenderer, LinearContext, vreg, regs, vdef, rdef, register_choices
 from tinygrad.renderer.cstyle import create_non_native_float_pats, pm_manual_bf16_cast
-from tinygrad.renderer.tc import pm_validate_wmma_rdna3
+from tinygrad.renderer.tc import pm_validate_wmma_rdna3, get_amd
 
 ISA_DT = dict(f16=dtypes.float16, f32=dtypes.float32, f64=dtypes.float64, i16=dtypes.int16, i32=dtypes.int32, i64=dtypes.int64,
               u16=dtypes.uint16, u32=dtypes.uint32, u64=dtypes.uint64)
 DT_ISA = {v:k for k,v in ISA_DT.items()}
-insdefs = {
-  Ops.MAX: "f16=v_max_f16_e64 f32=v_max_f32_e32 f64=v_max_f64 i32=v_max_i32_e32 u32=v_max_u32_e32",
-  Ops.ADD: "f16=v_add_f16_e64 f32=v_add_f32_e32 f64=v_add_f64 i16=v_add_nc_i16 u16=v_add_nc_u16 i32=v_add_nc_i32 u32=v_add_nc_u32_e32",
-  Ops.SUB: "f16=v_sub_f16_e64 f32=v_sub_f32_e32 i16=v_sub_nc_i16 u16=v_sub_nc_u16 i32=v_sub_nc_i32 u32=v_sub_nc_u32_e32",
-  Ops.MUL: "f16=v_mul_f16_e64 f32=v_mul_f32_e32 f64=v_mul_f64 u16=v_mul_lo_u16 u32=v_mul_lo_u32",
-  Ops.LOG2: "f16=v_log_f16_e64 f32=v_log_f32_e32",
-  Ops.EXP2: "f16=v_exp_f16_e64 f32=v_exp_f32_e32",
-  Ops.SQRT: "f16=v_sqrt_f16_e64 f32=v_sqrt_f32_e32 f64=v_sqrt_f64_e32",
-  Ops.RECIP: "f16=v_rcp_f16_e64 f32=v_rcp_f32_e32 f64=v_rcp_f64_e32",
-  Ops.TRUNC: "f16=v_trunc_f16_e64 f32=v_trunc_f32_e32 f64=v_trunc_f64_e32",
-  Ops.MULACC: "f16=v_fma_f16 f32=v_fma_f32 f64=v_fma_f64",
-}
-OP_INS = {op: {ISA_DT[dt]: getattr(RDNA3Ops, name) for dt,name in (item.split("=") for item in spec.split())} for op,spec in insdefs.items()}
-CMP_INS = {op: {enc: {dt: getattr(RDNA3Ops, f"v_cmp_{fop if dt in dtypes.floats else iop}_{name}_e{enc}") for name,dt in ISA_DT.items()}
-                for enc in (32, 64)} for op,(fop,iop) in {Ops.CMPLT:("lt", "lt"), Ops.CMPEQ:("eq", "eq"), Ops.CMPNE:("neq", "ne")}.items()}
-LO_INS = {Ops.ADD: RDNA3Ops.v_add_co_u32, Ops.SUB: RDNA3Ops.v_sub_co_u32}
-HI_INS = {Ops.ADD: RDNA3Ops.v_add_co_ci_u32, Ops.SUB: RDNA3Ops.v_sub_co_ci_u32}
-SHIFT_INS = {Ops.SHL: {2:RDNA3Ops.v_lshlrev_b16, 4:RDNA3Ops.v_lshlrev_b32_e32, 8:RDNA3Ops.v_lshlrev_b64},
-  Ops.SHR: {2:RDNA3Ops.v_lshrrev_b16, 4:RDNA3Ops.v_lshrrev_b32_e32, 8:RDNA3Ops.v_lshrrev_b64}}
+# instructions are v_{name}_{dtype} with an optional encoding suffix, 16 bit operands need e64 to address v128-v255
+def ins(name:str, e64:bool=False):
+  return next((op for sfx in (("_e64", "", "_e32") if e64 else ("_e32", "", "_e64")) if (op:=getattr(RDNA3Ops, name+sfx, None))), None)
+def vins(name:str, dt:DType, e64:bool=False): return ins(f"v_{name}_{DT_ISA[dt]}", e64 or dt.itemsize == 2)
+# (float name, int name) of each alu op, comparisons write an sgpr mask so they are always e64
+ALU_NAMES = {Ops.ADD:("add", "add_nc"), Ops.SUB:("sub", "sub_nc"), Ops.MUL:("mul", "mul_lo"), Ops.MAX:("max",)*2, Ops.LOG2:("log",)*2,
+  Ops.EXP2:("exp",)*2, Ops.SQRT:("sqrt",)*2, Ops.RECIP:("rcp",)*2, Ops.TRUNC:("trunc",)*2, Ops.MULACC:("fma",)*2,
+  Ops.CMPLT:("cmp_lt",)*2, Ops.CMPEQ:("cmp_eq",)*2, Ops.CMPNE:("cmp_neq", "cmp_ne")}
+def alu_ins(op:Ops, dt:DType): return vins(ALU_NAMES[op][not dtypes.is_float(dt)], dt, op in GroupOp.Comparison)
 WMMA_INS = {(dtypes.half, dtypes.float):RDNA3Ops.v_wmma_f32_16x16x16_f16, (dtypes.half, dtypes.half):RDNA3Ops.v_wmma_f16_16x16x16_f16,
-            (dtypes.bfloat16, dtypes.float):RDNA3Ops.v_wmma_f32_16x16x16_bf16}
+            (dtypes.bfloat16, dtypes.float):RDNA3Ops.v_wmma_f32_16x16x16_bf16, (dtypes.int8, dtypes.int32):RDNA3Ops.v_wmma_i32_16x16x16_iu8}
 S_CMP = { Ops.CMPNE:RDNA3Ops.s_xor_b32, Ops.XOR:RDNA3Ops.s_xor_b32, Ops.OR: RDNA3Ops.s_or_b32, Ops.AND:RDNA3Ops.s_and_b32,
           Ops.CMPLT: RDNA3Ops.s_and_not1_b32, Ops.CMPEQ:RDNA3Ops.s_xnor_b32 }
 
@@ -47,17 +37,20 @@ class PseudoOps(Enum):
 SGPR = tuple(UOp.placeholder((1,), dtypes.uint32, i, AddrSpace.REG, name=f"s{i}") for i in range(106))
 VGPR = tuple(UOp.placeholder((1,), dtypes.uint32, 256+i, AddrSpace.REG, name=f"v{i}") for i in range(256))
 KERNARG_PTR, WGIDS  = SGPR[:2], SGPR[2:5]
-# v0 holds the workitem ids, the last vgprs hold spilled sgprs one per lane
-VREGS, LANE_VGPRS = VGPR[1:252], VGPR[252:]
-PHYSICAL = {r.arg.name:r for r in SGPR+VGPR}
+# s105 saves exec around gated stores
+SREGS, SAVE_EXEC = SGPR[5:105], SGPR[105]
+# v0 holds the workitem ids, v255 moves spilled sgprs to scratch
+VREGS, SPILL_TMP = VGPR[1:255], VGPR[255]
+NULL_REG = UOp.placeholder((1,), dtypes.uint32, 124, AddrSpace.REG, name="null")
+EXEC_REG = UOp.placeholder((1,), dtypes.uint32, 126, AddrSpace.REG, name="exec_lo")
+PHYSICAL = {r.arg.name:r for r in SGPR+VGPR+(NULL_REG, EXEC_REG)}
 
 def physical_reg(x:UOp) -> UOp|None: return PHYSICAL.get(x.arg.name)
-def regbuf_reg(x:UOp, i:int=0) -> tuple[UOp, ...]:
-  if physical_reg(x) is not None: return (x,)
-  return vreg(x.arg.slot, x.dtype, vgprs(x.dtype), name=f"buffer{i}")
+# each element of a register buffer is its own virtual register
 def regbuf(idx:UOp) -> tuple[UOp, tuple[UOp, ...]]:
-  buf = idx.src[0] if idx.op is Ops.INDEX else idx
-  return buf, regbuf_reg(buf.without_after, const_val(idx.src[1]) if idx.op is Ops.INDEX else 0)
+  buf, i = (idx.src[0], const_val(idx.src[1])) if idx.op is Ops.INDEX else (idx, 0)
+  if physical_reg(b:=buf.without_after) is not None: return buf, (b,)
+  return buf, vreg(b.arg.slot, b.dtype, vgprs(b.dtype), name=f"buffer{i}")
 SLOTS = {r.arg.slot:r for r in SGPR+VGPR}
 def reg_at(x:UOp, i:int=0) -> UOp: return SLOTS[unwrap(rdef(x)).arg.slot+i]
 def lanes(r:UOp) -> tuple[UOp, ...]: return r.src if r.op is Ops.STACK else (r,)
@@ -66,32 +59,26 @@ def dwords(x:UOp) -> int: return max(1, x.max_numel() * x.dtype.itemsize // 4)
 def wide_choices(width:int, choices:tuple[UOp,...], align:int=1) -> tuple[UOp, ...]:
   return tuple(UOp(Ops.STACK, src=choices[i:i+width]) for i in range(0, len(choices)-width+1) if choices[i].arg.slot%align == 0)
 def vgprs(dt:DType) -> tuple[UOp, ...]: return VREGS if dt.itemsize <= 4 else wide_choices(2, VREGS)
-def smux(dt:DType, sdt:DType, udt:DType) -> DType: return udt if dtypes.is_unsigned(dt) else sdt
+def i32(dt:DType) -> DType: return dtypes.uint32 if dtypes.is_unsigned(dt) else dtypes.int32
 def const(v, dtype=dtypes.uint32): return UOp.cconst(v, dtype)
 def is_const(x:UOp) -> bool: return x.op is Ops.CONST or x.op in (Ops.CAST, Ops.BITCAST) and is_const(x.src[0])
 def const_val(x:UOp):
   if x.op is Ops.CONST: return x.val
   val = const_val(x.src[0])
   return bitcast(val, x.src[0].dtype, x.dtype) if x.op is Ops.BITCAST else x.dtype.const(val)
-def copy_op(dt:DType):
-  if dt.itemsize == 4: return getattr(RDNA3Ops, "v_mov_b32_e32")
-  raise NotImplementedError(dt)
 def vcopy(x:UOp, dt:DType|None=None, *defs:UOp) -> UOp:
-  if (dt:=dt or x.dtype).itemsize == 8:
-    if is_const(x): return const64(x, *defs)
-    else: return UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
+  if (dt:=dt or x.dtype).itemsize == 8: return UOp.ins(PseudoOps.PACK_REGS, (gep(x,0), gep(x,1)), dt, *defs)
   return UOp.ins(RDNA3Ops.v_mov_b32_e32, (x,), dt, *defs)
 def recast(u:UOp, dt:DType) -> UOp: return UOp(u.op, src=tuple(s.cast(dt) for s in u.src)).cast(u.dtype)
 
 def special(x:UOp) -> UOp:
   if x.arg[:-1] == 'lidx': return UOp.ins(RDNA3Ops.v_bfe_u32, (VGPR[0], const(10*int(x.arg[-1])), const(10)), dtypes.uint32).cast(x.dtype)
-  return UOp.ins(copy_op(x.dtype), (WGIDS[int(x.arg[-1])],), x.dtype)
+  return vcopy(WGIDS[int(x.arg[-1])], x.dtype)
 
 # packed args are loaded from the kernarg segment into sgprs
 ARG_LOAD = UPat(Ops.PARAM).bitcast().index(UPat.var("i")).load(name="x")
 def kernarg(x:UOp, i:UOp) -> UOp:
-  op = RDNA3Ops.s_load_b32 if x.dtype.itemsize <= 4 else RDNA3Ops.s_load_b64
-  return UOp.ins(op, (KERNARG_PTR[0], const(const_val(i)*x.dtype.itemsize)), x.dtype)
+  return UOp.ins(ins(f"s_load_b{32*dwords(x)}"), (KERNARG_PTR[0], const(const_val(i)*x.dtype.itemsize)), x.dtype)
 
 def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   if x.dtype is dtypes.void: return None
@@ -101,18 +88,20 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
   else:
     op = x.body.arg.code
     writes_sgpr = (not isinstance(op, PseudoOps) and op.func is RDNA3Ops.SMEM) or x.dtype is dtypes.bool
-    width = max(1, x.max_numel() * x.dtype.itemsize // 4)
-    choices = SGPR[5:] if writes_sgpr else VREGS
+    width, choices = dwords(x), SREGS if writes_sgpr else VREGS
     defs = ctx.vreg(x.dtype, choices if width == 1 else wide_choices(width, choices, align=2 if writes_sgpr else 1))
   return UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
 
 def byte_offset(idx:UOp, size:int=4) -> UOp:
-  return const(const_val(idx)*size, dtypes.int32) if is_const(idx) else idx << const(size.bit_length()-1, dtypes.int32)
+  if is_const(idx): return const(const_val(idx)*size, dtypes.int32)
+  if idx.dtype.itemsize < 4: idx = idx.cast(i32(idx.dtype))
+  return idx << const(size.bit_length()-1, idx.dtype)
 
-# global: (vaddr, saddr), lds: (vaddr, offset, buffer)
+# global: (vaddr, saddr) with a 64 bit index as a full vaddr and no saddr, lds: (vaddr, offset, buffer)
 def mem_src(idx:UOp, sz:int) -> tuple[UOp, ...]:
   buf, i = idx.src[:2]
-  if idx.addrspace is not AddrSpace.LOCAL: return (byte_offset(i, sz), buf)
+  if idx.addrspace is not AddrSpace.LOCAL:
+    return (byte_offset(i, sz) + buf.bitcast(i.dtype), NULL_REG) if i.dtype.itemsize == 8 and not is_const(i) else (byte_offset(i, sz), buf)
   off = 0
   if i.op is Ops.ADD and is_const(i.src[1]) and const_val(i.src[1]) >= 0:
     i, off = i.src[0], const_val(i.src[1])
@@ -123,7 +112,7 @@ def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   if idx.addrspace is AddrSpace.REG:
     buf, reg = regbuf(idx)
     return vcopy(reg[0].after(buf), x.dtype)
-  width = max(1, x.max_numel() * x.dtype.itemsize // 4)
+  width = dwords(x)
   if (sz:=x.max_numel() * x.dtype.itemsize) < 4: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
   else: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_b{width*32}")
   dst = ctx.vreg(x.dtype, wide_choices(width, VREGS), x.shape) if width > 1 else ()
@@ -134,44 +123,36 @@ def store(x:UOp, idx:UOp, val:UOp) -> UOp:
     buf, reg = regbuf(idx)
     return UOp(Ops.STACK).after(vcopy(val.after(buf), buf.dtype, *reg))
   op = getattr(RDNA3Ops, f"{mem_op(idx)}_store_b{8 * val.dtype.itemsize * val.max_numel()}")
-  return UOp.ins(op, (*mem_src(idx, x.src[0].dtype.itemsize), val), dtypes.void)
+  # a gate stays the last src, the store is masked by it after regalloc
+  return UOp.ins(op, (*mem_src(idx, x.src[0].dtype.itemsize), val, *x.src[2:3]), dtypes.void)
 
 # **** 64 bit helpers ****
-def gep(u:UOp, idx:int) -> UOp: return UOp.ins(PseudoOps.EXTRACT_REG, (u, const(idx)), dtypes.uint32)
+def bits64(x:UOp) -> int: return bitcast(const_val(x), x.dtype, dtypes.uint64)
+def gep(u:UOp, idx:int) -> UOp:
+  return const(bits64(u) >> 32*idx & 0xffffffff) if is_const(u) else UOp.ins(PseudoOps.EXTRACT_REG, (u, const(idx)), dtypes.uint32)
 def pack(*src: UOp, dt:DType): return UOp.ins(PseudoOps.PACK_REGS, src, dt)
 
 def arith64(x:UOp, a:UOp, b:UOp):
-  lo = UOp.ins(LO_INS[x.op], (gep(a,0), gep(b,0)), dtypes.uint32)
-  hi = UOp.ins(HI_INS[x.op], (gep(a,1).after(lo), gep(b,1).after(lo)), dtypes.uint32)
+  lo = UOp.ins(ins(f"v_{x.op.name.lower()}_co_u32"), (gep(a,0), gep(b,0)), dtypes.uint32)
+  hi = UOp.ins(getattr(RDNA3Ops, f"v_{x.op.name.lower()}_co_ci_u32"), (gep(a,1).after(lo), gep(b,1).after(lo)), dtypes.uint32)
   return pack(lo, hi, dt=x.dtype)
 
+def mad(a:UOp, b:UOp, c:UOp=const(0, dtypes.uint64)) -> UOp: return UOp.ins(RDNA3Ops.v_mad_u64_u32, (a,b,c), dtypes.uint64)
 def mul64(x:UOp, a:UOp, b:UOp) -> UOp:
-  def _mad(a:UOp, b:UOp, c:UOp=const(0, dtypes.uint64)):
-    return UOp.ins(RDNA3Ops.v_mad_u64_u32, (a,b,c), dtypes.uint64)
-  p1 = _mad(gep(a,1), gep(b,0)) << 32
-  p2 = _mad(gep(a,0), gep(b,1)) << 32
-  return _mad(gep(a,0), gep(b,0), p1 + p2).bitcast(x.dtype)
-
-def const64(x:UOp, *defs:UOp) -> UOp:
-  bits = bitcast(const_val(x), x.dtype, dtypes.uint64)
-  return UOp.ins(PseudoOps.PACK_REGS, (const(bits & 0xffffffff), const(bits >> 32)), x.dtype, *defs)
+  return mad(gep(a,0), gep(b,0), (mad(gep(a,1), gep(b,0)) << 32) + (mad(gep(a,0), gep(b,1)) << 32)).bitcast(x.dtype)
 
 def f64_to_i64(y:UOp, dt:DType) -> UOp:
-  hi_dt = smux(dt, dtypes.int32, dtypes.uint32)
   hi = UOp.ins(RDNA3Ops.v_floor_f64_e32, (y.trunc() * const(2**-32, dtypes.double),), dtypes.double)
-  lo = y.trunc() - hi * const(2**32, dtypes.double)
-  return pack(lo.cast(dtypes.uint32), hi.cast(hi_dt), dt=dt)
-
+  return pack((y.trunc() - hi * const(2**32, dtypes.double)).cast(dtypes.uint32), hi.cast(i32(dt)), dt=dt)
 def i64_to_f64(x:UOp) -> UOp:
-  hi_dt = smux(x.dtype, dtypes.int32, dtypes.uint32)
-  return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(hi_dt).double() * const(2**32, dtypes.double)
+  return gep(x,0).cast(dtypes.uint32).double() + gep(x,1).bitcast(i32(x.dtype)).double() * const(2**32, dtypes.double)
 
 # v_rcp is approximate, newton steps r += r*(1-b*r) refine it, div_fixup restores 0/inf/nan
 def recip(b:UOp) -> UOp:
-  r = UOp.ins(OP_INS[Ops.RECIP][b.dtype], (b,), b.dtype)
+  r = UOp.ins(alu_ins(Ops.RECIP, b.dtype), (b,), b.dtype)
   for _ in range(b.dtype.itemsize // 4):
     r = r.alu(Ops.MULACC, (b * const(-1, b.dtype)).alu(Ops.MULACC, r, const(1, b.dtype)), r)
-  return UOp.ins(getattr(RDNA3Ops, f"v_div_fixup_{DT_ISA[b.dtype]}"), (r, b, const(1, b.dtype)), b.dtype)
+  return UOp.ins(vins("div_fixup", b.dtype), (r, b, const(1, b.dtype)), b.dtype)
 
 def sqrt64(x:UOp) -> UOp:
   y = UOp.ins(RDNA3Ops.v_sqrt_f64_e32, (x,), x.dtype)
@@ -180,17 +161,27 @@ def sqrt64(x:UOp) -> UOp:
   return mid.where(d.alu(Ops.MULACC, recip(y) * const(0.5, x.dtype), y), y)
 
 # **** integer division ****
-def mulhi(a:UOp, b:UOp) -> UOp: return UOp.ins(RDNA3Ops.v_mul_hi_u32, (a, b), dtypes.uint32)
+def mulhi(a:UOp, b:UOp) -> UOp:
+  if a.dtype.itemsize == 4: return UOp.ins(RDNA3Ops.v_mul_hi_u32, (a, b), dtypes.uint32)
+  def mul(x:UOp, y:UOp) -> UOp: return pack(x * y, mulhi(x, y), dt=dtypes.uint64)
+  a0, a1, b0, b1 = gep(a,0), gep(a,1), gep(b,0), gep(b,1)
+  t = mul(a1, b0) + mulhi(a0, b0).cast(dtypes.uint64)
+  return mul(a1, b1) + (t >> 32) + ((mul(a0, b1) + gep(t, 0).cast(dtypes.uint64)) >> 32)
 def flip(v:UOp, s:UOp) -> UOp: return (v ^ s).alu(Ops.SUB, s)
 
-# truncated division: one newton approximation step and two correction steps
+# truncated division: z ~= 2**w/b from a float reciprocal, newton steps square its error, then two correction steps
 def idiv(x:UOp, a:UOp, b:UOp) -> UOp:
+  u, i = (dtypes.uint64, dtypes.int64) if x.dtype.itemsize == 8 else (dtypes.uint32, dtypes.int32)
   if signed:=dtypes.is_int(x.dtype) and not dtypes.is_unsigned(x.dtype):
-    sa, sb = a.cast(dtypes.int32) >> 31, b.cast(dtypes.int32) >> 31
-    a, b, s = flip(a.cast(dtypes.int32), sa), flip(b.cast(dtypes.int32), sb), (sa ^ sb).bitcast(dtypes.uint32)
-  a, b = a.cast(dtypes.uint32), b.cast(dtypes.uint32)
-  z = (b.float().reciprocal() * (2**32 - 2**10)).cast(dtypes.uint32)
-  z = z + mulhi(z, const(0, dtypes.int32).alu(Ops.SUB, (b * z).bitcast(dtypes.int32)).bitcast(dtypes.uint32))
+    sa, sb = a.cast(i) >> (8*i.itemsize-1), b.cast(i) >> (8*i.itemsize-1)
+    a, b, s = flip(a.cast(i), sa), flip(b.cast(i), sb), (sa ^ sb).bitcast(u)
+  a, b = a.cast(u), b.cast(u)
+  if u is dtypes.uint32: z = (b.float().reciprocal() * (2**32 - 2**10)).cast(u)
+  else:
+    m = (gep(b,1).float() * 2**32 + gep(b,0).float()).reciprocal() * (2**64 - 2**42)
+    t = (m * 2**-32).trunc()
+    z = pack((t * -2**32 + m).cast(dtypes.uint32), t.cast(dtypes.uint32), dt=u)
+  for _ in range(u.itemsize // 4): z = z + mulhi(z, const(0, i).alu(Ops.SUB, (b * z).bitcast(i)).bitcast(u))
   q = mulhi(a, z)
   r = a.alu(Ops.SUB, q * b)
   for _ in range(2): q, r = (r < b).where(q, q + 1), (r < b).where(r, r.alu(Ops.SUB, b))
@@ -203,14 +194,13 @@ def gated_load(idx:UOp, alt:UOp, gate:UOp) -> UOp:
   return UOp(Ops.STACK, src=tuple(gate.where(lane(ld, i), lane(alt, i)) for i in range(n)))
 
 PERM_LO16_HI16 = 0x05040100 # v_perm_b32 byte select: lo half of src1 into [15:0], lo half of src0 into [31:16]
-
 def route_cast(y:UOp, x:UOp) -> UOp|None:
   s, d, narrow = y.dtype, x.dtype, dtypes.int8s+dtypes.int16s
   if d in dtypes.int64s and dtypes.is_float(s): return f64_to_i64(y.double(), d)
   if s in dtypes.int64s and dtypes.is_float(d): return i64_to_f64(y).cast(d)
   if dtypes.half in (s, d) and dtypes.float32 not in (s, d): return y.float().cast(d)
-  if dtypes.is_float(s) and d in narrow: return y.cast(smux(d, dtypes.int32, dtypes.uint32)).cast(d)
-  if dtypes.is_float(d) and s in narrow: return y.cast(smux(s, dtypes.int32, dtypes.uint32)).cast(d)
+  if dtypes.is_float(s) and d in narrow: return y.cast(i32(d)).cast(d)
+  if dtypes.is_float(d) and s in narrow: return y.cast(i32(s)).cast(d)
   return None
 
 # **** lowering passes ****
@@ -227,8 +217,8 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.SQRT, dtypes.double, (UPat.var("x"),)), sqrt64),
   (UPat((Ops.TRUNCDIV, Ops.TRUNCMOD), dtypes.ints, (UPat.var("x"), UPat.cvar("d")), name="u"),
     lambda ctx,u,x,d: None if (q:=fast_idiv(ctx, x, d.val)) is None else q if u.op is Ops.TRUNCDIV else x - d*q),
-  (UPat(Ops.TRUNCMOD, dwints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.alu(Ops.SUB, b * a.alu(Ops.TRUNCDIV, b))),
-  (UPat(Ops.TRUNCDIV, dwints, (UPat.var("a"), UPat.var("b")), name="x"), idiv),
+  (UPat(Ops.TRUNCMOD, dtypes.ints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.alu(Ops.SUB, b * a.alu(Ops.TRUNCDIV, b))),
+  (UPat(Ops.TRUNCDIV, dtypes.ints, (UPat.var("a"), UPat.var("b")), name="x"), idiv),
   # expand unsupported instruction forms
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
@@ -239,10 +229,10 @@ extra_matcher = PatternMatcher([
 
 pre_isel_matcher = PatternMatcher([
   # **** general casts ****
-  (UPat.cvar("c").cast((dtypes.double,)+dtypes.int64s, name="x"), lambda c,x: const64(x)),
+  (UPat.cvar("c").cast((dtypes.double,)+dtypes.int64s, name="x"), lambda c,x: vcopy(x)),
   (UPat.var("x", dtype=dtypes.ints).cast(dtypes.int64s, name="c"),
     lambda x,c: x.bitcast(c.dtype) if x.dtype in dtypes.int64s else
-    pack(y:=x.cast(smux(x.dtype, dtypes.int32, dtypes.uint32)), const(0) if dtypes.is_unsigned(x.dtype) else y >> 31, dt=c.dtype)),
+    pack(y:=x.cast(i32(x.dtype)), const(0) if dtypes.is_unsigned(x.dtype) else y >> 31, dt=c.dtype)),
   # **** casts without a v_cvt route through f64 (int64), f32 (half) or a 32 bit int (8/16 bit ints) ****
   (UPat.var("y").cast(name="x"), route_cast),
   # **** buffer pointers stay in sgprs ****
@@ -256,19 +246,22 @@ pre_isel_matcher = PatternMatcher([
     x.replace(src=(idx.bitcast(dtypes.uint8), val.where(const(1, dtypes.uint8), const(0, dtypes.uint8)), *x.src[2:]))),
   # **** i8/i16/i32 *****
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
-  (UPat(Ops.MAX, dtypes.int16s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
-  (UPat(GroupOp.ALU-{Ops.WHERE}, dtypes.int8s, name="x"), lambda x: recast(x, smux(x.dtype, dtypes.int32, dtypes.uint32))),
+  (UPat(GroupOp.ALU-{Ops.WHERE}, dtypes.int8s, name="x"), lambda x: recast(x, i32(x.dtype))),
   # **** vectors ****
   (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="v"), UPat.var("i"))), lambda v,i: v.src[const_val(i)] if is_const(i) else None),
   (UPat(Ops.BITCAST, src=(UPat(Ops.STACK, name="v"),), name="x"), lambda v,x:
     UOp(Ops.STACK, src=tuple(s.bitcast(x.dtype) for s in v.src)) if v.dtype.itemsize == x.dtype.itemsize else None),
+  # 8 bit STACKs bitcast to u32 are packed four bytes per dword
+  (UPat(Ops.BITCAST, dtypes.uint32, src=(UPat(Ops.STACK, dtypes.int8s, name="v"),)), lambda v: UOp(Ops.STACK, src=tuple(
+    functools.reduce(operator.or_, [b.bitcast(dtypes.uint8).cast(dtypes.uint32) << const(8*j) for j,b in enumerate(v.src[i:i+4])])
+    for i in range(0, len(v.src), 4)))),
   # **** 64 bit decomp ****
   (UPat((Ops.SHR, Ops.SHL), src=(UPat.var("val"), UPat.var("n", dtypes.int64s+(dtypes.double,))), name="x"),
     lambda val,n,x: x.replace(src=(val, n.cast(dtypes.uint32)))),
   (UPat((Ops.AND, Ops.OR, Ops.XOR, Ops.WHERE), dtypes.int64s+(dtypes.double,), name="x"), lambda x: pack(*[UOp(x.op,
     src=tuple(gep(s,i) if s.dtype.itemsize == 8 else s for s in x.src)) for i in range(2)], dt=x.dtype)),
   # *** int8 alu *****
-  (UPat(GroupOp.Comparison, src=(UPat(dtype=dwints), UPat()), name="x"), lambda x: recast(x, smux(x.src[0].dtype, dtypes.int32, dtypes.uint32))),
+  (UPat(GroupOp.Comparison, src=(UPat(dtype=dwints), UPat()), name="x"), lambda x: recast(x, i32(x.src[0].dtype))),
 ])
 
 isel_matcher = PatternMatcher([
@@ -280,12 +273,11 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.MUL, dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), mul64),
   (UPat((Ops.ADD, Ops.SUB), dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), arith64),
   # **** alu ****
-  (UPat(GroupOp.Comparison, name="x"), lambda x: UOp.ins(CMP_INS[x.op][64][x.src[0].dtype], x.src, dtypes.bool)),
-  (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(
-    RDNA3Ops.v_ashrrev_i64 if x.dtype is dtypes.int64 else RDNA3Ops.v_ashrrev_i32_e32, x.src[::-1], x.dtype)),
-  (UPat((Ops.SHL, Ops.SHR), name="x"), lambda x: UOp.ins(SHIFT_INS[x.op][x.dtype.itemsize], x.src[::-1], x.dtype)),
-  (UPat(tuple(OP_INS.keys()), name="x"), lambda x: UOp.ins(OP_INS[x.op][x.dtype], x.src, x.dtype)),
-  (UPat((Ops.AND, Ops.OR, Ops.XOR), name="x"), lambda x: UOp.ins(getattr(RDNA3Ops, f"v_{x.op.name.lower()}_b32_e32"), x.src, x.dtype)),
+  (UPat(GroupOp.Comparison, name="x"), lambda x: UOp.ins(alu_ins(x.op, x.src[0].dtype), x.src, dtypes.bool)),
+  (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(vins("ashrrev", x.dtype), x.src[::-1], x.dtype)),
+  (UPat((Ops.SHL, Ops.SHR), name="x"), lambda x: UOp.ins(ins(f"v_l{x.op.name.lower()}rev_b{8*x.dtype.itemsize}"), x.src[::-1], x.dtype)),
+  (UPat(tuple(ALU_NAMES), name="x"), lambda x: UOp.ins(op, x.src, x.dtype) if (op:=alu_ins(x.op, x.dtype)) else None),
+  (UPat((Ops.AND, Ops.OR, Ops.XOR), name="x"), lambda x: UOp.ins(ins(f"v_{x.op.name.lower()}_b32"), x.src, x.dtype)),
   (UPat.var("pred").where(UPat.var("a"), UPat.var("b")).named("x"),
     lambda pred,a,b,x: UOp.ins(RDNA3Ops.v_cndmask_b32_e64, (b,a,pred), x.dtype)),
   # **** casts ****
@@ -293,9 +285,12 @@ isel_matcher = PatternMatcher([
     UOp.ins(RDNA3Ops.v_bfe_u32 if dtypes.is_unsigned(y.dtype) else RDNA3Ops.v_bfe_i32, (y, const(0), const(8*y.dtype.itemsize)), x.dtype)),
   (UPat.var("y", dtypes.int32s).cast(dtypes.int32s, name="x"), lambda y,x: y.bitcast(x.dtype)),
   (UPat.var("y").cast(name="x"), lambda y,x: UOp.ins(op, (y,), x.dtype)
-    if (op:=getattr(RDNA3Ops, f"v_cvt_{DT_ISA.get(x.dtype)}_{DT_ISA.get(y.dtype)}_e32", None)) else None),
+    if (op:=ins(f"v_cvt_{DT_ISA.get(x.dtype)}_{DT_ISA.get(y.dtype)}", 2 in (x.dtype.itemsize, y.dtype.itemsize))) else None),
   # **** memory ops *****
   (ARG_LOAD, lambda x,i: vcopy(kernarg(x, i))),
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="n"), UPat(Ops.INDEX, name="idx"), UPat.var("val"))), lambda n,idx,val:
+    UOp.ins(getattr(RDNA3Ops, f"global_atomic_add_{DT_ISA[val.dtype]}"), (*mem_src(idx, val.dtype.itemsize), val), dtypes.void)
+    if isinstance(n.arg.code, str) and "atomic_fetch_add" in n.arg.code else None),
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().store(UPat.var("val"), allow_any_len=True).named("x"), store),
   (UPat((Ops.INDEX, Ops.SHRINK), name="idx").or_bitcasted().load(name="x", allow_any_len=True), load),
   # **** general/ABI ****
@@ -328,23 +323,23 @@ def imm(x:UOp):
   val = const_val(x)
   if x.dtype not in dtypes.floats: return val
   if x.dtype.itemsize >= 4 and float(val) in dsl.SrcField._FLOAT_ENC: return float(val)
-  uint_by_size = {1:dtypes.uint8, 2:dtypes.uint16, 4:dtypes.uint32, 8:dtypes.uint64}
-  return bitcast(val, x.dtype, uint_by_size[x.dtype.itemsize])
+  return bitcast(val, x.dtype, dtypes.uints[x.dtype.itemsize.bit_length()-1])
 
-commutative = {i for op in (Ops.ADD, Ops.MUL, Ops.MAX) for i in OP_INS[op].values()} | {
+commutative = {alu_ins(op, dt) for op in (Ops.ADD, Ops.MUL, Ops.MAX) for dt in ISA_DT.values()} - {None} | {
   RDNA3Ops.v_and_b32_e32, RDNA3Ops.v_or_b32_e32, RDNA3Ops.v_xor_b32_e32}
 
 vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.GLOBAL:(0, 2), RDNA3Ops.DS:(0, 3)}
 def literal(s:UOp) -> int|None: return v & 0xffffffff if is_const(s) and dsl._needs_literal(v:=imm(s)) else None
 
-# consts in vgpr only operands, 64 bit literals and all but one distinct 32 bit literal get moved to a vgpr
+# consts in vgpr only operands, consts ordered by an AFTER, 64 bit literals and all but one distinct 32 bit literal get moved to a vgpr
 def realize_operands(x:UOp):
   if isinstance(op:=x.body.arg.code, PseudoOps) or (reg_only:=vgpr_operands.get(op.func)) is None: return None
   src = [s.cast(x.dtype) if s.dtype in dtypes.weaks else s for s in x.src_without_body]
   if op in commutative and is_const(src[1]) and not is_const(src[0]): src.reverse()
   lit = next((l for i,s in enumerate(src) if i not in reg_only and s.dtype.itemsize <= 4 and (l:=literal(s)) is not None), None)
   moves = {i:vcopy(s, s.dtype, *vreg(i, s.dtype, vgprs(s.dtype), name=x.key.hex())) for i,s in enumerate(src)
-           if is_const(s) and (i in reg_only or (l:=literal(s)) is not None and (s.dtype.itemsize > 4 or l != lit))}
+           if is_const(s) and (i in reg_only or (l:=literal(s)) is not None and (s.dtype.itemsize > 4 or l != lit))
+           or s.op is Ops.AFTER and is_const(s.without_after)}
   return (ret:=x.replace(src=(x.body, *[moves.get(i, s) for i,s in enumerate(src)]))), [*moves.values(), ret]
 
 # lane at byte offset b of a vector register: move its dword, then shift sub dword lanes down
@@ -363,30 +358,46 @@ pre_regalloc_matcher = PatternMatcher([
 ])
 
 def expand_range(x:UOp):
-  msk = UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void)
-  jmp = UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)
-  return x, [x, msk, jmp]
+  return x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void), UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)]
 
 def expand_end(x:UOp): return x, [x, UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void)]
 
 def wide(rs:tuple[UOp, ...]) -> UOp:
   return rs[0] if len(rs) == 1 else UOp.param(rs[0].arg.slot, dtypes.uint32, (len(rs),), name=rs[0].arg.name, addrspace=AddrSpace.REG)
 
-# sgprs move to a lane of LANE_VGPRS, vgprs move to scratch at most 4 dwords at a time
-def spill_fill(x:UOp) -> tuple[UOp, list[UOp]]:
-  slot, spill = const_val(x.src[-1]), x.body.arg.code is PseudoOps.SPILL
-  rs = tuple(reg_at(x.src[1], i) for i in range(dwords(x.src[1]))) if spill else lanes(regs(x)[0])
-  ops = []
-  for i in range(0, len(rs), 1 if is_sgpr(rs[0]) else 4):
-    if is_sgpr(rs[0]):
-      v, l = LANE_VGPRS[(slot+i)//32], const((slot+i)%32)
-      if spill: ops.append(UOp.ins(RDNA3Ops.v_writelane_b32, (rs[i], l), dtypes.uint32, v))
-      else: ops.append(UOp.ins(RDNA3Ops.v_readlane_b32, (v, l), dtypes.uint32, rs[i]))
-    else:
-      op, r = getattr(RDNA3Ops, f"scratch_{'store' if spill else 'load'}_b{32*len(rs[i:i+4])}"), wide(rs[i:i+4])
-      if spill: ops.append(UOp.ins(op, (const(slot+4*i), r), dtypes.void))
-      else: ops.append(UOp.ins(op, (const(slot+4*i),), dtypes.uint32, r))
+# vgprs move to scratch at most 4 dwords at a time, sgprs (uniform) go through SPILL_TMP one dword at a time
+def spill_regs(x:UOp) -> tuple[UOp, list[UOp]]:
+  slot, val = const_val(x.src[-1]), x.src[1]
+  rs, ops = tuple(reg_at(val, i) for i in range(dwords(val))), []
+  if is_sgpr(rs[0]):
+    for i,r in enumerate(rs):
+      ops.append(UOp.ins(RDNA3Ops.v_mov_b32_e32, (r,), dtypes.uint32, SPILL_TMP))
+      ops.append(UOp.ins(RDNA3Ops.scratch_store_b32, (const(slot+4*i), SPILL_TMP), dtypes.void))
+  else:
+    for i in range(0, len(rs), 4):
+      op = getattr(RDNA3Ops, f"scratch_store_b{32*len(rs[i:i+4])}")
+      ops.append(UOp.ins(op, (const(slot+4*i), wide(rs[i:i+4])), dtypes.void))
   return x, ops
+
+def fill_regs(x:UOp) -> tuple[UOp, list[UOp]]:
+  slot, rs, ops = const_val(x.src[-1]), lanes(regs(x)[0]), []
+  if is_sgpr(rs[0]):
+    for i,r in enumerate(rs):
+      ops.append(UOp.ins(RDNA3Ops.scratch_load_b32, (const(slot+4*i),), dtypes.uint32, SPILL_TMP))
+      ops.append(UOp.ins(RDNA3Ops.v_readfirstlane_b32_e32, (SPILL_TMP,), dtypes.uint32, r))
+  else:
+    for i in range(0, len(rs), 4):
+      op = getattr(RDNA3Ops, f"scratch_load_b{32*len(rs[i:i+4])}")
+      ops.append(UOp.ins(op, (const(slot+4*i),), dtypes.uint32, wide(rs[i:i+4])))
+  return x, ops
+
+# a store with a gate src runs with exec masked by the gate
+def masked_store(x:UOp) -> tuple[UOp, list[UOp]]|None:
+  if isinstance(op:=x.body.arg.code, PseudoOps) or op.func not in (RDNA3Ops.GLOBAL, RDNA3Ops.DS): return None
+  if (gate:=x.src[-1]).dtype is not dtypes.bool: return None
+  save = UOp.ins(RDNA3Ops.s_and_saveexec_b32, (gate,), dtypes.uint32, SAVE_EXEC)
+  restore = UOp.ins(RDNA3Ops.s_mov_b32, (SAVE_EXEC,), dtypes.uint32, EXEC_REG)
+  return x, [save, x.replace(src=x.src[:-1]), restore]
 
 post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
@@ -395,20 +406,23 @@ post_regalloc_matcher = PatternMatcher([
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (reg_at(base, const_val(idx)),), dtypes.uint32, *regs(x))])),
   (UPat(Ops.CALL, name="x"), lambda x: None if x.body.arg.code != PseudoOps.PACK_REGS else
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, reg_at(x, i)) for i,s in enumerate(x.src_without_body)])),
-  (UPat(Ops.CALL, name="x"), lambda x: spill_fill(x) if x.body.arg.code in (PseudoOps.SPILL, PseudoOps.FILL) else None),
+  (UPat(Ops.CALL, name="x"), lambda x: spill_regs(x) if x.body.arg.code is PseudoOps.SPILL else None),
+  (UPat(Ops.CALL, name="x"), lambda x: fill_regs(x) if x.body.arg.code is PseudoOps.FILL else None),
+  (UPat(Ops.CALL, dtypes.void, name="x"), masked_store),
   # ***** control flow *****
   (UPat(Ops.RANGE, name="x"), expand_range),
   (UPat(Ops.END, name="x"), expand_end),
   # ***** other *****
   (UPat(Ops.SINK, name="x"), lambda x: (x, [UOp.ins(RDNA3Ops.s_endpgm, (), dtypes.void)])),
-  (UPat((Ops.CONST, Ops.CAST, Ops.BITCAST, Ops.AFTER, Ops.BUFFER, Ops.PARAM, Ops.SPECIAL, Ops.STACK), name="x"), lambda x: (x, [])),
+  (UPat((Ops.CONST, Ops.CAST, Ops.BITCAST, Ops.AFTER, Ops.BUFFER, Ops.PARAM, Ops.SPECIAL, Ops.STACK, Ops.NOOP), name="x"), lambda x: (x, [])),
 ])
 
 # (dst, *srcs) field names per encoding, dst is only set when the instruction has a result
 ENC_FIELDS: dict[type, tuple[str, ...]] = {RDNA3Ops.SOP1:("sdst", "ssrc0"), RDNA3Ops.SOP2:("sdst", "ssrc0", "ssrc1"), RDNA3Ops.SOPP:("",),
-  RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP1:("vdst", "src0"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"),
-  RDNA3Ops.VOPC:("", "src0", "vsrc1"), RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"), RDNA3Ops.SCRATCH:("vdst", "offset", "data"),
+  RDNA3Ops.SMEM:("sdata", "sbase", "offset"), RDNA3Ops.VOP2:("vdst", "src0", "vsrc1"), RDNA3Ops.VOPC:("", "src0", "vsrc1"),
+  RDNA3Ops.GLOBAL:("vdst", "addr", "saddr", "data"), RDNA3Ops.SCRATCH:("vdst", "offset", "data"),
   RDNA3Ops.DS:("vdst", "addr", "offset0", "", "data0"),
+  **{f:("vdst", "src0") for f in (RDNA3Ops.VOP1, RDNA3Ops.VOP1_SDST)},
   **{f:("vdst", "src0", "src1", "src2") for f in (RDNA3Ops.VOP3, RDNA3Ops.VOP3_SDST, RDNA3Ops.VOP3SD, RDNA3Ops.VOP3P)}}
 ENC_FIXED = {RDNA3Ops.SOPP:{"simm16":0}, RDNA3Ops.SMEM:{"sbase":dsl.s[0:1]}, RDNA3Ops.VOP3SD:{"sdst":dsl.VCC_LO}}
 
@@ -420,39 +434,31 @@ def encode(x:UOp):
   op, src = x.body.arg.code, x.src_without_body
   dst, *names = ENC_FIELDS[op.func]
   fields = {n:encfield(s) for n,s in zip(names, src) if n} | ENC_FIXED.get(op.func, {})
-  if op in HI_INS.values(): fields["src2"] = dsl.VCC_LO
+  if op in (RDNA3Ops.v_add_co_ci_u32, RDNA3Ops.v_sub_co_ci_u32): fields["src2"] = dsl.VCC_LO
+  if op is RDNA3Ops.v_wmma_i32_16x16x16_iu8: fields["neg"] = 3
   if op.func is RDNA3Ops.DS: fields["offset0"], fields["offset1"] = fields["offset0"] & 0xff, fields["offset0"] >> 8
   if x.dtype is not dtypes.void: fields[dst] = encfield(x)
   return op(**fields)
 
-
 class RDNA3LinearContext(LinearContext):
-  def __init__(self, ren:ISARenderer): super().__init__(ren); self.lanes = 0
-  # sgprs get lanes of LANE_VGPR, vgprs get per workitem scratch bytes
+  # spilled registers get per workitem scratch bytes
   def assign_spill_slot(self, r:UOp) -> int:
-    if is_sgpr(r):
-      if (slot:=self.lanes) + len(lanes(r)) > 32*len(LANE_VGPRS): raise RuntimeError("out of sgpr spill lanes")
-      self.lanes += len(lanes(r))
-    elif (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
-    else: self.stack_size += 4*len(lanes(r))
+    if (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
+    self.stack_size += 4*len(lanes(r))
     return slot
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
   has_shared, shared_max, packed_args = True, 65536, True
   linear_ctx_type = RDNA3LinearContext
-  pre_isel_matcher = pre_isel_matcher
-  isel_matcher = isel_matcher
-  extra_matcher = extra_matcher
-  post_regalloc_matcher = post_regalloc_matcher
-  pre_regalloc_matcher = pre_regalloc_matcher
+  extra_matcher, pre_isel_matcher, isel_matcher = extra_matcher, pre_isel_matcher, isel_matcher
+  pre_regalloc_matcher, post_regalloc_matcher = pre_regalloc_matcher, post_regalloc_matcher
   code_for_op = {x: lambda: None for x in ( Ops.SQRT, Ops.LOG2, Ops.EXP2, Ops.SUB, Ops.NEG, Ops.RECIP, Ops.TRUNC, Ops.CMPLT,
                                               Ops.CMPEQ, Ops.CMPNE, Ops.XOR, Ops.SHR, Ops.SHL, Ops.MAX, Ops.AND, Ops.OR)}
 
   def __init__(self, target: Target):
     if target.arch.split(",")[0] != "gfx1100": raise RuntimeError(f"RDNA3Renderer only supports gfx1100, got {target.arch}")
     super().__init__(target)
-    from tinygrad.renderer.tc import get_amd
     self.tensor_cores = get_amd(target.arch)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s}
