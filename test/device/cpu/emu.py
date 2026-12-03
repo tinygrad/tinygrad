@@ -3,7 +3,7 @@
 This is a functional emulator for leaf functions, not a system emulator. Instructions and control flow are lifted to
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
-import collections, ctypes, functools, itertools, re
+import collections, copy, ctypes, functools, itertools, re
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
 
@@ -1522,7 +1522,8 @@ class X86Machine:
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
     with Context(DEV="CPU:CLANG", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
-      renderer = Device["CPU"].renderer
+      renderer = copy.copy(Device["CPU"].renderer)
+      renderer.inline_prefix = "__attribute__((always_inline))"  # compile helpers in the same translation unit as the lifted function
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
         cache_stats["method_misses"] += 1
