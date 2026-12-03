@@ -121,6 +121,14 @@ class TestX86Emulator(unittest.TestCase):
     machine64 = X86Machine(f64)
     self.assertAlmostEqual(machine64.run_f64(7.0, 2.0), fn64(7.0, 2.0), places=12)
 
+  def test_clang_half(self):
+    code, lib = compile_program("float entry(float x) { return (_Float16)x; }")
+    fn = lib.entry
+    fn.argtypes, fn.restype = [ctypes.c_float], ctypes.c_float
+    machine = X86Machine(code)
+    for value in (1.0, 2.5, -3.25, 0.5):
+      with self.subTest(value=value): self.assertEqual(machine.run_f32(value), fn(value))
+
   def test_llvm_ir(self):
     code, lib = compile_program("""
       define i32 @entry(i32 %a, i32 %b) {
