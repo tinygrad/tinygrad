@@ -310,6 +310,10 @@ class Tensor(Mixin):
     if not assigned_to.has_buffer_identity() and not any(_tensor_holds(u) for u in views[1:]):
       self.uop = (x.uop.src[0] if x.uop.op is Ops.STAGE else x.uop).clone()
       return self
+    # TODO: this is a proxy for one to one mapping
+    # an EXPAND with more elements than its source repeats storage cells, so a write through it has many sources for one cell
+    if any(u.op is Ops.EXPAND and u.max_numel() > u.src[0].max_numel() for u in views):
+      raise RuntimeError("cannot assign through an expanded view; assign to the tensor before expand")
     # STORE+AFTER: STORE is the write effect (void), AFTER wraps the view for correct shape/ranging
     ib = next((u for u in reversed(views) if u.has_buffer_identity() and (u is self.uop or _tensor_holds(u))), views[-1])
     if ib is not self.uop:
