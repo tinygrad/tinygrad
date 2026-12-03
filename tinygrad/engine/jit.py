@@ -2,7 +2,7 @@ from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc, SCACHE
-from tinygrad.dtype import DType, AddrSpace
+from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
@@ -159,9 +159,7 @@ class _TinyJit(Generic[ReturnType]):
       del self._exports
 
       if self.prune:
-        allocs = [b for b in big_linear.toposort() if b.op is Ops.ALLOC and b.addrspace is AddrSpace.GLOBAL]
-        big_linear = big_linear.substitute({b: UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in allocs}, walk=True)
-        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
+        big_linear, onetime_linear = prune_linear(link_linear(big_linear), {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
         run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
         del onetime_linear
