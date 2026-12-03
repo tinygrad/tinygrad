@@ -44,6 +44,43 @@ def _c(v:int, dt=dtypes.uint64) -> UOp: return UOp.const(v, dt)
 def _mask(size:int) -> int: return (1 << (size * 8)) - 1
 def _bool(v:UOp) -> UOp: return v if v.dtype == dtypes.bool else v.ne(_c(0, v.dtype))
 
+def _half_to_float(value:UOp) -> UOp:
+  """Convert raw IEEE binary16 bits to raw binary32 bits without host compiler-rt calls."""
+  value = value.cast(dtypes.uint32)
+  c = functools.partial(_c, dt=dtypes.uint32)
+  sign, exponent, mantissa = (value & c(0x8000)) << c(16), (value >> c(10)) & c(0x1f), value & c(0x3ff)
+  normal = sign | ((exponent + c(112)) << c(23)) | (mantissa << c(13))
+  special = sign | c(0x7f800000) | (mantissa << c(13))
+  subnormal = (mantissa.cast(dtypes.float32) * UOp.const(2**-24, dtypes.float32)).bitcast(dtypes.uint32) | sign
+  return exponent.eq(c(0)).where(mantissa.eq(c(0)).where(sign, subnormal), exponent.eq(c(0x1f)).where(special, normal))
+
+def _float_to_half(value:UOp, rounding:int=0) -> UOp:
+  """Convert raw binary32 bits to binary16, including subnormals and the four x86 rounding modes."""
+  value = value.cast(dtypes.uint32)
+  c = functools.partial(_c, dt=dtypes.uint32)
+  sign, exponent, mantissa = (value >> c(16)) & c(0x8000), (value >> c(23)) & c(0xff), value & c(0x7fffff)
+  remainder = mantissa & c(0x1fff)
+  normal = sign | ((exponent - c(112)) << c(10)) | (mantissa >> c(13))
+  shift = c(126) - exponent
+  shift = (shift < c(26)).where(shift, c(25))
+  significand = mantissa | exponent.ne(c(0)).where(c(0x800000), c(0))
+  subnormal = sign | (significand >> shift)
+  sub_remainder = significand & ((c(1) << shift) - c(1))
+  sub_halfway = c(1) << (shift - c(1))
+  base = (exponent < c(113)).where(subnormal, normal)
+  rem = (exponent < c(113)).where(sub_remainder, remainder)
+  halfway = (exponent < c(113)).where(sub_halfway, c(0x1000))
+  nearest = (rem > halfway) | (rem.eq(halfway) & (base & c(1)).ne(c(0)))
+  directed = rem.ne(c(0)) & (sign.ne(c(0)) if rounding == 1 else sign.eq(c(0)))
+  increment = nearest if rounding in (0, 4) else directed if rounding in (1, 2) else UOp.const(False)
+  rounded = base + increment.cast(dtypes.uint32)
+  inf, max_finite = sign | c(0x7c00), sign | c(0x7bff)
+  if rounding in (0, 4): overflow = inf
+  elif rounding == 3: overflow = max_finite
+  else: overflow = (sign.eq(c(0)) if rounding == 2 else sign.ne(c(0))).where(inf, max_finite)
+  special = mantissa.eq(c(0)).where(inf, sign | c(0x7e00) | (mantissa >> c(13)))
+  return exponent.eq(c(0xff)).where(special, (exponent > c(142)).where(overflow, rounded)).cast(dtypes.uint16)
+
 @functools.cache
 def _decoder():
   md = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -171,6 +208,7 @@ class _Instruction:
     elif m in ("vpermps", "vpermpd", "vpermd"):
       self._permute_qwords(m) if self.insn.operands[-1].type == cs_x86.X86_OP_IMM else self._permute_variable(m)
     elif m in ("blendps", "blendpd", "vblendps", "vblendpd", "pblendw", "vpblendw", "pblendd", "vpblendd"): self._blend(m)
+    elif m in ("vblendvps", "vblendvpd"): self._blend_variable(m)
     elif m in ("sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "vsqrtss", "vsqrtsd", "vsqrtps", "vsqrtpd"): self._sqrt_vector(m)
     elif m in ("vblendmps", "vblendmpd", "vblendmd", "vblendmq", "vpblendmb", "vpblendmw", "vpblendmd", "vpblendmq"): self._blend_masked(m)
     elif m in ("vrndscaleps", "vrndscalepd", "vrndscaless", "vrndscalesd", "roundps", "roundpd", "roundss", "roundsd",
@@ -793,10 +831,18 @@ class _Instruction:
     source_kind = name.split("2")[0]
     src_dt = dtypes.half if "ph" in source_kind else dtypes.float32 if "ps" in source_kind else dtypes.float64 if "pd" in source_kind else \
       SINT_DT[src_size] if signed else UINT_DT[src_size]
-    count = self._vector_size(src.reg) // src_size if src.type == cs_x86.X86_OP_REG else self._vector_size(dst.reg) // dst_size
+    # Conversion count is set by the destination width (or by the source for narrowing stores to memory).
+    count = self._vector_size(src.reg) // src_size if dst.type == cs_x86.X86_OP_MEM else self._vector_size(dst.reg) // dst_size
     values = self._read_vector_operand(src, src_size, count)
+    rounding = ops[-1].imm & 7 if name == "ps2ph" and ops[-1].type == cs_x86.X86_OP_IMM else 0
     converted = []
     for value in values:
+      if name == "ph2ps":
+        converted.append(_half_to_float(value))
+        continue
+      if name == "ps2ph":
+        converted.append(_float_to_half(value, rounding))
+        continue
       value = value.bitcast(src_dt) if src_dt in (dtypes.half, dtypes.float32, dtypes.float64) else value.cast(src_dt)
       if name.startswith(("tps2", "tpd2")): value = UOp(Ops.TRUNC, src=(value,))
       elif name == "ps2dq": value = value.round()
@@ -1061,6 +1107,15 @@ class _Instruction:
     source = self._read_vector_operand(src, size, count)
     values = self._select_lanes(source, self._read_vector_operand(indices, size, count), size)
     self._vec_write(dst.reg, values, size)
+
+  def _blend_variable(self, m:str) -> None:
+    dst, left, right, mask = self.insn.operands
+    size = 4 if m.endswith("ps") else 8
+    count = self._vector_size(dst.reg) // size
+    a, b = self._vec_read(left.reg, size, count), self._read_vector_operand(right, size, count)
+    masks = self._vec_read(mask.reg, size, count)
+    values = [_bool(v >> _c(size * 8 - 1, v.dtype)).where(y, x) for x,y,v in zip(a, b, masks)]
+    self._vec_write(dst.reg, values, size, predicated=False)
 
   def _blend_masked(self, m:str) -> None:
     dst, left, right = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
