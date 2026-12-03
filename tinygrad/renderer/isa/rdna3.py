@@ -1,18 +1,24 @@
 from __future__ import annotations
 # flake8: noqa: E702
-import itertools, functools, operator
+import itertools, functools, operator, types
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
-from tinygrad.helpers import Target, unwrap
+from tinygrad.helpers import Target, unwrap, prod, round_up, ceildiv
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
 from tinygrad.codegen.decomp.op import fast_idiv
 import tinygrad.renderer.amd.dsl as dsl
-import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
+import tinygrad.runtime.autogen.amd.rdna3.ins as rdna3_ins
 from tinygrad.renderer.isa import IselContext, ISARenderer, LinearContext, vreg, regs, vdef, rdef, register_choices
 from tinygrad.renderer.cstyle import create_non_native_float_pats, pm_manual_bf16_cast
 from tinygrad.renderer.tc import pm_validate_wmma_rdna3, get_amd
+
+# opcodes print as v_add_f32_e32 and repr as RDNA3Ops.v_add_f32_e32, which evals back to the same opcode in this module
+class RDNA3Op(functools.partial):
+  def __str__(self): return self.args[0].name.lower()
+  def __repr__(self): return f"RDNA3Ops.{self}"
+RDNA3Ops = types.SimpleNamespace(**{k:RDNA3Op(v.func, *v.args) if isinstance(v, functools.partial) else v for k,v in vars(rdna3_ins).items()})
 
 ISA_DT = dict(f16=dtypes.float16, f32=dtypes.float32, f64=dtypes.float64, i16=dtypes.int16, i32=dtypes.int32, i64=dtypes.int64,
               u16=dtypes.uint16, u32=dtypes.uint32, u64=dtypes.uint64)
@@ -518,6 +524,10 @@ class RDNA3Renderer(ISARenderer):
       insts.append((u, inst))
       if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void:
         pending |= regs(inst, ("sdata",) if op.func is RDNA3Ops.SMEM else ("vdst",))
+    # in CU mode a workgroup's waves share the 1536 vgprs (24 granular) of 2 simds, a workgroup that doesn't fit faults the gpu
+    threads = prod(prg.arg.local_size)
+    nvgpr = max((r-255 for _,inst in insts for r in regs(inst) if 256 <= r < 512), default=0)
+    if round_up(nvgpr, 24) * ceildiv(ceildiv(threads, 32), 2) > 1536: raise RuntimeError(f"{nvgpr} vgprs don't fit {threads} threads")
     pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
     for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):
