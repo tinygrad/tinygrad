@@ -540,20 +540,48 @@ class _Instruction:
       sign = self._read_gpr(src).cast(SINT_DT[size]) >> _c(size * 8 - 1, SINT_DT[size])
       self._write_gpr(dst, sign.cast(UINT_DT[size]))
 
+  def _unsigned_div_128(self, hi:UOp, lo:UOp, divisor:UOp) -> tuple[UOp, UOp]:
+    quotient, remainder = _c(0), _c(0)
+    for i in reversed(range(128)):
+      bit = ((hi if i >= 64 else lo) >> _c(i % 64)) & _c(1)
+      carry = remainder >> _c(63)
+      shifted = (remainder << _c(1)) | bit
+      subtract = carry.ne(_c(0)) | (shifted >= divisor)
+      remainder = subtract.where(shifted - divisor, shifted)
+      if i < 64: quotient = quotient | (subtract.cast(dtypes.uint64) << _c(i))
+    return quotient, remainder
+
   def _div(self, signed:bool) -> None:
-    op = self.insn.operands[0]
-    if op.size != 4: raise NotImplementedError("only 32-bit div/idiv is implemented")
-    hi = self._read_gpr(cs_x86.X86_REG_EDX).cast(dtypes.uint64) << _c(32)
-    lo = self._read_gpr(cs_x86.X86_REG_EAX).cast(dtypes.uint64)
-    divisor = self._read_operand(op).cast(dtypes.uint32)
-    if signed:
-      dividend = (hi | lo).bitcast(dtypes.int64)
-      divisor = divisor.cast(dtypes.int32).cast(dtypes.int64)
-    else: dividend = hi | lo
-    quotient = dividend.alu(Ops.TRUNCDIV, divisor)
-    remainder = dividend.alu(Ops.TRUNCMOD, divisor)
-    self._write_gpr(cs_x86.X86_REG_EAX, quotient.cast(dtypes.uint32))
-    self._write_gpr(cs_x86.X86_REG_EDX, remainder.cast(dtypes.uint32))
+    op, size = self.insn.operands[0], self.insn.operands[0].size
+    divisor = self._read_operand(op)
+    if size == 8:
+      hi, lo = self._read_gpr(cs_x86.X86_REG_RDX), self._read_gpr(cs_x86.X86_REG_RAX)
+      if signed:
+        sign = _c(1 << 63)
+        negative = (hi & sign).ne(_c(0))
+        divisor_negative = (divisor & sign).ne(_c(0))
+        abs_lo = negative.where(-lo, lo)
+        abs_hi = negative.where(~hi + lo.eq(_c(0)).cast(dtypes.uint64), hi)
+        quotient, remainder = self._unsigned_div_128(abs_hi, abs_lo, divisor_negative.where(-divisor, divisor))
+        quotient, remainder = (negative ^ divisor_negative).where(-quotient, quotient), negative.where(-remainder, remainder)
+      else: quotient, remainder = self._unsigned_div_128(hi, lo, divisor)
+    else:
+      wide_size = size * 2
+      wide_udt, wide_sdt = UINT_DT[wide_size], SINT_DT[wide_size]
+      if size == 1: dividend = self._read_gpr(cs_x86.X86_REG_AX)
+      else:
+        hi_reg = {2:cs_x86.X86_REG_DX, 4:cs_x86.X86_REG_EDX}[size]
+        lo_reg = {2:cs_x86.X86_REG_AX, 4:cs_x86.X86_REG_EAX}[size]
+        dividend = (self._read_gpr(hi_reg).cast(wide_udt) << _c(size * 8, wide_udt)) | self._read_gpr(lo_reg).cast(wide_udt)
+      divisor = divisor.cast(SINT_DT[size] if signed else UINT_DT[size]).cast(wide_sdt if signed else wide_udt)
+      if signed: dividend = dividend.bitcast(wide_sdt)
+      quotient, remainder = dividend.alu(Ops.TRUNCDIV, divisor), dividend.alu(Ops.TRUNCMOD, divisor)
+    if size == 1:
+      value = quotient.cast(dtypes.uint8).cast(dtypes.uint16) | (remainder.cast(dtypes.uint8).cast(dtypes.uint16) << _c(8, dtypes.uint16))
+      self._write_gpr(cs_x86.X86_REG_AX, value)
+    else:
+      self._write_gpr({2:cs_x86.X86_REG_AX, 4:cs_x86.X86_REG_EAX, 8:cs_x86.X86_REG_RAX}[size], quotient.cast(UINT_DT[size]))
+      self._write_gpr({2:cs_x86.X86_REG_DX, 4:cs_x86.X86_REG_EDX, 8:cs_x86.X86_REG_RDX}[size], remainder.cast(UINT_DT[size]))
 
   def _push(self) -> None:
     op = self.insn.operands[0]

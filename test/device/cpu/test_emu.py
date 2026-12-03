@@ -27,6 +27,15 @@ class TestX86Emulator(unittest.TestCase):
     self.assertFalse(any(u.op is Ops.NATIVE for call in lowered for u in call.toposort()))
     self.assertEqual(X86Machine(bytes.fromhex("8d0437c3")).run_i32(20, 22), 42)
 
+  def test_division(self):
+    div8 = X86Machine(bytes.fromhex("6689f84088f130e4f6f1c3"))
+    self.assertEqual(div8.run_i32(100, 7), 0x020e)  # AL = 14, AH = 2
+    div32 = X86Machine(bytes.fromhex("89f889f131d2f7f1c3"))
+    self.assertEqual(div32.run_i32(100, 7), 14)
+    idiv64 = X86Machine(bytes.fromhex("4889f84889f1489948f7f9c3"))
+    for a, b in ((100,7), (100,-7), (-100,7), (-100,-7), (-2**63,1)):
+      self.assertEqual(ctypes.c_int64(idiv64.run(a, b)).value, int(a / b))
+
   def test_instruction_cache_dynamic_fields(self):
     first, second = decode(bytes.fromhex("4883c001"))[0], decode(bytes.fromhex("4883c002"))[0]
     lowered_first, _ = instruction_call(first)
