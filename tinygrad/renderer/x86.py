@@ -495,8 +495,7 @@ def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
   idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
-  cmp = UOp.ins(X86Ops.CMP, (idx, bound), dtypes.void) if (i:=to_imm(bound)) is None else UOp.ins(X86Ops.CMPi, (idx, i), dtypes.void)
-  return idx.after(x), [idx, x, start:=label(x), cmp, UOp.ins(X86Ops.JGE, (start, cmp), dtypes.void)]
+  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx < bound), UOp.ins(X86Ops.JGE, (start, c), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
   inc = UOp.ins(X86Ops.ADDi, (c, unwrap(to_imm(UOp.cconst(1, c.dtype)))), c.dtype, *regs(c.src[0]))
