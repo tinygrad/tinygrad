@@ -12,7 +12,6 @@ from tinygrad.renderer.wgsl import WGSLRenderer
 from tinygrad.runtime.ops_python import PythonRenderer
 from tinygrad.uop.ops import ParamArg, PatternMatcher, UPat, dtype_from_uop, exec_alu, graph_rewrite  # noqa: F401  # ParamArg used by eval(str(uop)) roundtrip tests
 from tinygrad.codegen.late.coalesce import memory_coalescing
-from tinygrad.codegen.decomp.op import get_late_rewrite_patterns
 from tinygrad.renderer import Renderer
 from tinygrad.uop.weak import pm_lower_weak
 from tinygrad.uop.spec import spec_shared, type_verify
@@ -439,11 +438,6 @@ class TestFastIdiv(unittest.TestCase):
     # (((ridx0>>6)*18725)>>17) instead of (int)((((long)(ridx0)*1198373)>>29))
     self.assertNotIn(dtypes.long, [x.dtype for x in uops])
     self.assertNotIn(Ops.TRUNCDIV, [x.op for x in uops])
-
-  def test_uint_div_by_typed_pow2(self):
-    # UOp.const(16, uint8) is a CAST of a weak CONST
-    a = UOp.variable("a", 0, 255).cast(dtypes.uint8)
-    self.assertIs(graph_rewrite(a.alu(Ops.TRUNCDIV, UOp.const(16, dtypes.uint8)), get_late_rewrite_patterns((Ops.SHR,), True)).op, Ops.SHR)
 
   def test_uint_div_by_pow2_where(self):
     def d(r:UOp) -> UOp: return (r<1).where(UOp.const(1, dtypes.uint8), UOp.const(16, dtypes.uint8))

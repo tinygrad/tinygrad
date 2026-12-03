@@ -62,11 +62,10 @@ def floormod_to_mod(a:UOp, b:UOp) -> UOp:
   return r + (r.ne(0) & (a<0).ne(b<0)).where(b, b.const_like(0))
 
 powers_of_two: dict[int, int] = {2**i:i for i in range(64)}
-# log2 of a power of two const (bare or typed), or of a select of them
-def log2_const(d:UOp) -> UOp|None:
-  if d.op is Ops.WHERE: return None if (a:=log2_const(d.src[1])) is None or (b:=log2_const(d.src[2])) is None else d.src[0].where(a, b)
-  is_const = d.op is Ops.CONST or (d.op is Ops.CAST and d.src[0].op is Ops.CONST)
-  return d.const_like(v) if is_const and (v:=powers_of_two.get(d.val)) is not None else None
+# log2 of a (nested) select of power of two consts. its arms stay typed CAST(CONST) since uncast_const can't drop them
+def log2_select(d:UOp) -> UOp|None:
+  if d.op is Ops.WHERE: return None if (a:=log2_select(d.src[1])) is None or (b:=log2_select(d.src[2])) is None else d.src[0].where(a, b)
+  return d.const_like(v) if d.op is Ops.CAST and d.src[0].op is Ops.CONST and (v:=powers_of_two.get(d.val)) is not None else None
 @functools.cache
 def get_simplifying_rewrite_patterns(ops:tuple[Ops, ...]) -> PatternMatcher:
   # these are rewrites that make things simpler
@@ -92,8 +91,11 @@ def get_late_rewrite_patterns(ops:tuple[Ops, ...], disable_fast_idiv:bool) -> Pa
   # rewrite MUL/TRUNCDIV to SHL+SHR: x*(2**y) -> shl(x,y) and x//(2**y) -> shr(x,y)
   if Ops.SHL in ops: pat += [(UPat.var("x", dtypes.ints)*UPat.cvar("c"), lambda c,x: x << v if (v:=powers_of_two.get(c.val, 0)) else None)]
   if Ops.SHR in ops:
-    # uint TRUNCDIV by 2**v (or a select of them) -> x >> v (DIV is lowered to TRUNCDIV by the rule above before reaching here)
-    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.uints), UPat.var("d"))), lambda x,d: None if (v:=log2_const(d)) is None else x >> v)]
+    # uint TRUNCDIV by 2**v -> x >> v (DIV is lowered to TRUNCDIV by the rule above before reaching here)
+    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.uints), UPat.cvar("c"))),
+      lambda x,c: x >> v if (v:=powers_of_two.get(c.val, 0)) else None)]
+    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.uints), UPat(Ops.WHERE, name="d"))),
+      lambda x,d: None if (v:=log2_select(d)) is None else x >> v)]
     # signed TRUNCDIV by 2**v -> (x + (x<0 ? c-1 : 0)) >> v
     pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), UPat.cvar("c"))),
       lambda x,c: (x+(l.const_like(l.vmin) if (l:=(x<0)).vmin==l.vmax else l).where(c-1, 0)) >> v
