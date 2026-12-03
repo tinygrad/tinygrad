@@ -1,4 +1,4 @@
-import os, sys, gc, time, struct, unittest, contextlib
+import sys, gc, struct, unittest, contextlib
 from dataclasses import replace
 from typing import Any, Callable, Iterator
 import numpy as np
@@ -9,14 +9,13 @@ from tinygrad.tensor import _to_np_dtype
 from tinygrad.codegen import to_program
 from tinygrad.dtype import DType, truncate, AddrSpace
 from tinygrad.nn.state import get_parameters
-from tinygrad.helpers import T, Target, DEV, DEBUG, Context, GlobalCounters
+from tinygrad.helpers import Target, DEV, DEBUG, Context, GlobalCounters, VALIDATE_WITH_CPU
 from tinygrad.renderer import Renderer, TinyELF
 from tinygrad.codegen import full_rewrite_to_sink, linearize_cleanups
 from tinygrad.codegen.late.linearizer import linearize
-from tinygrad.engine.realize import compile_linear
-
-# decorator to skip slow tests by default, run with RUN_SLOW=1 to include them
-slow = unittest.skipUnless(os.getenv("RUN_SLOW"), "slow test, set RUN_SLOW=1 to run")
+from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.engine.jit import bind_export
 from tinygrad.runtime.ops_python import PythonRenderer
 
 def full_rewrite(sink:UOp, ren:Renderer|None=None) -> UOp:
@@ -45,14 +44,21 @@ class KernelCountException(Exception):
     self.expected, self.got = expected, got
     super().__init__(f"expected {expected}, got {got}")
 
+def bound_schedule(*ts:Tensor) -> UOp: return bind_export(*Tensor.linear_with_externs(*ts))
+
+def run_schedule(linear:UOp, externs:tuple[UOp, ...]=(), var_vals:dict[str, int]|None=None, update_stats=True, wait=False) -> None:
+  var_vals = {**{f"e{i}": x.arg.val for i,x in enumerate(externs) if x.is_bound_var}, **(var_vals or {})}
+  linked = link_linear(compile_linear(linear, validate=VALIDATE_WITH_CPU), list(externs))
+  run_linear(linked, var_vals, externs, update_stats=update_stats, wait=wait)
+
 def check_schedule(t:Tensor|list[Tensor]|UOp, allowed:int, to_prerealize:list[Tensor]|None=None, filter_sink=True):
   if to_prerealize:
     with Context(DEBUG=0, TRACK_MATCH_STATS=0): Tensor.realize(*to_prerealize)
-  if isinstance(t, Tensor): linear, var_vals = t.linear_with_vars()
-  elif isinstance(t, list) and isinstance(t[0], Tensor): linear, var_vals = Tensor.linear_with_vars(*t)
+  if isinstance(t, Tensor): linear, externs = t.linear_with_externs()
+  elif isinstance(t, list) and isinstance(t[0], Tensor): linear, externs = Tensor.linear_with_externs(*t)
   else:
     assert isinstance(t, UOp), f"can't schedule {t}"
-    linear, var_vals = Tensor(t).linear_with_vars()
+    linear, externs = Tensor(t).linear_with_externs()
   # test compiling the linear
   compile_linear(linear)
   kernel_cnt = sum((len(call.device) if isinstance(call.device, tuple) else 1)
@@ -64,7 +70,7 @@ def check_schedule(t:Tensor|list[Tensor]|UOp, allowed:int, to_prerealize:list[Te
         print("kernel", i+1)
         print(call.src[0])
     raise KernelCountException(allowed, kernel_cnt)
-  return linear, var_vals
+  return linear, externs
 
 @contextlib.contextmanager
 def measure_mem() -> Iterator[Callable[[], int]]:
@@ -78,7 +84,7 @@ def assert_kernel_count(expected:int):
   if got != expected: raise KernelCountException(expected, got)
 
 def is_hcq2_device() -> bool: # an hcq2 device stages every copy from the host through a pinned buffer: such a copy is two calls, not one
-  from tinygrad.runtime.support.hcq2 import HCQ_DEVS
+  from tinygrad.codegen.hcq2 import HCQ_DEVS
   return Device.DEFAULT.split(":")[0] in HCQ_DEVS
 
 def jit_cache_count(linear:UOp) -> int:
@@ -135,11 +141,6 @@ def rand_for_dtype(dt:DType, size:int, allow_subnormal=True):
   if dt == dtypes.bfloat16 or dt in dtypes.fp8s: ret = np.array([truncate[dt](x) for x in ret], dtype=ret.dtype)
   if not allow_subnormal: ret = np.where(np.abs(ret) < min_normal(dt), 0, ret)
   return ret
-
-def timeit(fxn:Callable[..., T], *args, **kwargs) -> tuple[T, float]:
-  st = time.perf_counter_ns()
-  ret = fxn(*args, **kwargs)
-  return ret, (time.perf_counter_ns()-st)*1e-6
 
 def eval_uop(uop:UOp, inputs:list[tuple[DType, list[Any]]]|None=None, vals:tuple[int, ...]=()):
   dev = Device['PYTHON']

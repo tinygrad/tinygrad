@@ -1,4 +1,4 @@
-import unittest, threading, time, json, socket
+import unittest, threading, time, json, socket, re
 from unittest.mock import Mock, patch
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.llm.serve import Request, StreamRouter, disconnected, parse_tool_call, DSML
@@ -518,6 +518,16 @@ class TestTransformerGenerate(unittest.TestCase):
     router = StreamRouter({}, reasoning=True)
     self.assertEqual(list(router.route("reasoning</think>answer")),
                      [("reasoning_content", "reasoning"), ("content", "answer")])
+
+  def test_inkling_output(self):
+    def msg(kind, body, name=''): return f'<|message_model|>{name}<|content_{kind}|>{body}<|end_message|>'
+    calls = msg('invoke_tool_json', '{"name":"read","args":{"n":3}}', 'read') + msg('invoke_tool_json', '{"name":"ls","args":{}}', 'ls')
+    output = msg('thinking', 'a') + msg('text', 'b') + msg('text', 'c') + msg('thinking', 'd') + msg('text', 'e') + calls
+    router = StreamRouter({"<|content_invoke_tool_json|>": 0})
+    deltas = [d for ch in output for d in router.route(ch)] + list(router.route("", final=True))
+    self.assertEqual(''.join(t for f, t in deltas if f == 'reasoning_content'), 'ad')
+    self.assertEqual(''.join(t for f, t in deltas if f == 'content'), 'bce')
+    self.assertEqual([parse_tool_call(m.group(1)) for m in re.finditer(router.call, router.buf, re.DOTALL)], [('read', {'n':3}), ('ls', {})])
 
 if __name__ == '__main__':
   unittest.main()

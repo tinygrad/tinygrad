@@ -8,8 +8,7 @@ from tinygrad.device import BufferStorage, BufferSpec, HostAllocator, Compiled, 
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.engine.realize import get_call_kernel_args
-from tinygrad.runtime.support.hcq2 import HWQueue, ccall, encode_cmdbuf, make_program
+from tinygrad.codegen.hcq2 import HWQueue, ccall, encode_cmdbuf, make_program, get_call_kernel_args
 
 CC_CB = c.CFUNCTYPE[None, [c.POINTER[ctypes.c_char], c.POINTER[None], cl.size_t, c.POINTER[None]]]
 BP_CB = c.CFUNCTYPE[None, [cl.cl_program, c.POINTER[None]]]
@@ -47,7 +46,6 @@ def cl_run(buf:UOp, cmds:tuple) -> UOp: # one in-order queue, every call after t
   return cb.sink()
 
 class CLQueue(HWQueue):
-  dev:CLDevice
   def q64(self, *vals) -> int: return self.q(*[UOp.const(v, dtypes.uint64) if isinstance(v, int) else v.cast(dtypes.uint64) for v in vals])
   @property
   def handles(self) -> list[UOp]: return [UOp.variable(to_name(self.devs[0], n), 0, 2**64 - 1, dtypes.uint64) for n in ("context", "queue")]

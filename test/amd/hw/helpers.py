@@ -9,9 +9,7 @@ import tinygrad.runtime.autogen.amd.rdna4.ins as r4
 
 from test.mockgpu.amd.emu import run_asm
 from tinygrad.renderer.amd.dsl import NULL, SCC, VCC_LO, VCC_HI, EXEC_LO, EXEC_HI, M0
-
-def _i32(f: float) -> int: return struct.unpack('<I', struct.pack('<f', f))[0]
-def _f32(i: int) -> float: return struct.unpack('<f', struct.pack('<I', i & 0xFFFFFFFF))[0]
+from test.helpers import run_schedule
 
 # f16 conversion helpers
 def f16(i: int) -> float: return struct.unpack('<e', struct.pack('<H', i & 0xFFFF))[0]
@@ -52,7 +50,6 @@ def get_gpu_target() -> tuple[int, int, int]:
 
 def skip_unless_gfx(min_major: int, min_minor: int = 0, reason: str = ""):
   """Skip test if GPU target is below the minimum required version."""
-  import unittest
   def decorator(test_func):
     if not USE_HW: return test_func
     target = get_gpu_target()
@@ -69,8 +66,8 @@ def _out_bytes(n_lanes: int) -> int: return max(N_VGPRS * n_lanes * 4, _VGPR_REG
 OUT_BYTES = _out_bytes(WAVE_SIZE)  # default for single-wave (backward compat)
 
 # Float conversion helpers
-def f2i(f: float) -> int: return _i32(f)
-def i2f(i: int) -> float: return _f32(i)
+def f2i(f: float) -> int: return struct.unpack('<I', struct.pack('<f', f))[0]
+def i2f(i: int) -> float: return struct.unpack('<f', struct.pack('<I', i & 0xFFFFFFFF))[0]
 def f2i64(f: float) -> int: return struct.unpack('<Q', struct.pack('<d', f))[0]
 def i642f(i: int) -> float: return struct.unpack('<d', struct.pack('<Q', i))[0]
 
@@ -102,14 +99,13 @@ def run_rdna4(instructions: list, out_reg: int = 2) -> list[int]:
   from tinygrad.device import Device, Buffer
   from tinygrad.dtype import dtypes
   from tinygrad.uop.ops import UOp, Ops, KernelInfo
-  from tinygrad.engine.realize import run_linear
 
   dev = Device['AMD']
   if not dev.renderer.target.arch.startswith('gfx12'): raise unittest.SkipTest('requires RDNA4 hardware')
   out_gpu = Buffer(dev.device, WAVE_SIZE * 4).ensure_allocated()
   sink = UOp.sink(UOp.param(0, dtypes.uint32, (WAVE_SIZE,)), UOp.special(WAVE_SIZE, 'lidx0'), arg=KernelInfo('test'))
   prg = UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(UOp.native(x).call() for x in instructions))))
-  run_linear(UOp(Ops.LINEAR, src=(prg.call(UOp.from_buffer(out_gpu, dtypes.uint32)),)), wait=True)
+  run_schedule(UOp(Ops.LINEAR, src=(prg.call(UOp.from_buffer(out_gpu, dtypes.uint32)),)), wait=True)
   hw = list(out_gpu.as_memoryview().cast('I'))
   if emu != hw:
     diffs = [f"lane {i}: emu=0x{e:08x} hw=0x{h:08x}" for i, (e, h) in enumerate(zip(emu, hw)) if e != h]
@@ -214,7 +210,6 @@ def run_program_hw(instructions: list, n_lanes: int = 1) -> WaveState:
   from tinygrad.device import Device, Buffer
   from tinygrad.dtype import dtypes, AddrSpace
   from tinygrad.uop.ops import UOp, Ops, KernelInfo
-  from tinygrad.engine.realize import run_linear
 
   dev = Device["AMD"]
   prologue, epilogue = get_prologue_epilogue(n_lanes)
@@ -226,7 +221,7 @@ def run_program_hw(instructions: list, n_lanes: int = 1) -> WaveState:
   sink = UOp.sink(UOp.param(0, dtypes.uint32, (buf_sz // 4,)), UOp.special(n_lanes, "lidx0"), lds, scratch, arg=KernelInfo("test"))
   body = UOp(Ops.LINEAR, src=tuple(UOp.native(x).call() for x in prologue + instructions + epilogue))
   prg = UOp(Ops.PROGRAM, src=(sink, body))
-  run_linear(UOp(Ops.LINEAR, src=(prg.call(UOp.from_buffer(out_gpu, dtypes.uint32)),)), wait=True)
+  run_schedule(UOp(Ops.LINEAR, src=(prg.call(UOp.from_buffer(out_gpu, dtypes.uint32)),)), wait=True)
 
   out_buf = out_gpu.as_memoryview()
 
@@ -245,7 +240,7 @@ def compare_wave_states(emu_st: WaveState, hw_st: WaveState, n_lanes: int, n_vgp
       emu_val = emu_st.vgpr[lane][i]
       hw_val = hw_st.vgpr[lane][i]
       if emu_val != hw_val:
-        emu_f, hw_f = _f32(emu_val), _f32(hw_val)
+        emu_f, hw_f = i2f(emu_val), i2f(hw_val)
         if math.isnan(emu_f) and math.isnan(hw_f):
           continue
         # Check ULP difference for floats (only for same-sign values)

@@ -1,12 +1,10 @@
 import unittest
-from tinygrad import dtypes
+from tinygrad import dtypes, Variable
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import Ops, UOp, AxisType
 from tinygrad.uop.validate import validate_index_with_z3
 from test.helpers import to_uops_list
-
-def Variable(name, nmin, nmax): return UOp.variable(name, nmin, nmax)
 
 class TestValidateOOB(unittest.TestCase):
   """Test z3 validation of index bounds for different ALU ops and patterns."""
@@ -226,6 +224,18 @@ class TestValidateOOB(unittest.TestCase):
       shrink = UOp(Ops.SHRINK, src=(buf0, UOp.const(0, dtypes.int), UOp.const(4)))
       ld0 = shrink.load().index(0)
       to_uops_list([buf1.index(ld0.valid((ld0 >= 0) & (ld0 < 64))).load()])
+
+  def test_shrink_access(self):
+    with Context(CHECK_OOB=1, SPEC=2):
+      r = UOp.range(4, 0, AxisType.GLOBAL)
+      def shrink(n): return UOp(Ops.SHRINK, src=(UOp.param(0, dtypes.int, n), r*4, UOp.const(4)))
+      vals = UOp.stack(*[UOp.const(0, dtypes.int)]*4)
+      to_uops_list([shrink(16).load()])  # 0..15 valid
+      to_uops_list([shrink(16).store(vals)])
+      with self.assertRaises(RuntimeError):
+        to_uops_list([shrink(15).load()])  # the last access reads 12..15 of 15
+      with self.assertRaises(RuntimeError):
+        to_uops_list([shrink(15).store(vals)])  # the last access writes 12..15 of 15
 
   def test_load_bool_as_mask(self):
     with Context(CHECK_OOB=1, SPEC=2):

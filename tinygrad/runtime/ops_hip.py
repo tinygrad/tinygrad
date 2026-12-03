@@ -6,7 +6,7 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.device import Compiled
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.runtime.autogen import hip
-from tinygrad.runtime.support.hcq2 import ccall
+from tinygrad.codegen.hcq2 import ccall
 from tinygrad.runtime.support.c import init_c_var
 from tinygrad.runtime.ops_cuda import cuda_submit, CUDADevice, check
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import

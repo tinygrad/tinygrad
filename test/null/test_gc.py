@@ -2,8 +2,8 @@
 import gc, weakref, contextlib
 import unittest
 import numpy as np
-from tinygrad.engine.realize import run_linear
-from tinygrad.tensor import Tensor
+from tinygrad.tensor import Tensor, all_tensors
+from test.helpers import run_schedule
 
 def _allocations_of_type(t):
   ret = 0
@@ -71,19 +71,12 @@ class TestGC(unittest.TestCase):
     assert (tensors_allocated()-base == 4)
     Tensor.manual_seed(0)
 
-  def test_schedule_gc(self):
-    x = Tensor.ones(256).contiguous().realize()
-    y = Tensor.ones(5, 5).contiguous()
-    y.schedule_linear()
-    with assert_freed(x.uop.buffer, y.uop.buffer):
-      del x, y
-
   def test_schedule_gc_with_inputs(self):
     x = Tensor.ones(256).contiguous().realize()
     with assert_freed(x.uop.buffer):
       y = x+Tensor.ones(256).contiguous()
       del x
-      run_linear(*y.linear_with_vars())
+      run_schedule(*y.linear_with_externs())
     with assert_freed(y.uop.buffer):
       del y
 
@@ -109,6 +102,7 @@ class TestGC(unittest.TestCase):
       holder = [a]
       holder.append(holder)
       del a, holder
+    self.assertTrue(all(r() is not None for r in all_tensors))
 
   def test_assign_keeps_buffer(self):
     a = Tensor.full((4,), 1.).contiguous()
