@@ -8,7 +8,6 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear, canonical_alloc_slots
-from tinygrad.codegen.memory import memory_plan_rewrite
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
@@ -70,6 +69,8 @@ pm_beam = PatternMatcher([
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
+  if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
+
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
@@ -86,9 +87,8 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
   if linear.op is Ops.SINK: linear = create_linear(linear)
-  if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
-  ret = memory_plan_rewrite(linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True))
+  ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
   ret = canonical_alloc_slots(hcq_compile(lower_and_compile(ret), profile))
