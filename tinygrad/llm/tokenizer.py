@@ -13,11 +13,10 @@ class SimpleTokenizer:
                                          if special_tokens else r"(?!)")
     self._special_tokens = special_tokens
     if preset == "spm":
-      self._spm_vocab = dict(normal_tokens)
+      self._spm_vocab = {**normal_tokens, **special_tokens}
       self._merges = {m: i for i, m in enumerate(merges or ())}
-      self._tok2bytes = ({tid: bytes([int(tok[3:5], 16)]) if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">")
-                          else tok.replace("\u2581", " ").encode() for tok, tid in normal_tokens.items()}
-                         | {tid: tok.encode() for tok, tid in special_tokens.items()})
+      self._tok2bytes = {tid: bytes([int(tok[3:5], 16)]) if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">")
+                         else tok.replace("\u2581", " ").encode() for tok, tid in self._spm_vocab.items()}
       self._byte_decoder, self._normal_tokens, self._pre_split = {}, {}, None
     else:
       # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9
