@@ -16,7 +16,7 @@ class IselContext:
     self.reg_n = itertools.count()
     # register buffers indexed at runtime can't be split into one register per element
     self.indexed_regs = {u.src[0].without_after for u in sink.toposort() if u.op is Ops.INDEX and u.addrspace is AddrSpace.REG
-                         and u.src[1].op is not Ops.CONST} if sink is not None else set()
+                         and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST} if sink is not None else set()
   def vreg(self, dtype:DType, choices:tuple[UOp, ...], shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER

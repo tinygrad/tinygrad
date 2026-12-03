@@ -231,6 +231,7 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.TRUNCDIV, dtypes.ints, (UPat.var("a"), UPat.var("b")), name="x"), idiv),
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
+  (UPat.var("a", dtypes.floats)*UPat.var("b")+UPat.var("c"), lambda a,b,c: a.alu(Ops.MULACC, b, c)),
   # **** no bool casting ****
   (UPat.var("x").cast(dtypes.bool), lambda x: x.alu(Ops.CMPEQ, const(1, x.dtype))),
   (UPat.var("y", dtypes.bool).cast(name="x"), lambda y,x: y.where(const(1, x.dtype), const(0, x.dtype))),
@@ -465,7 +466,7 @@ class RDNA3LinearContext(LinearContext):
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
-  has_shared, shared_max, packed_args = True, 65536, True
+  has_shared, shared_max, packed_args, byte_load_widths = True, 65536, True, (16, 8, 4)
   linear_ctx_type = RDNA3LinearContext
   extra_matcher, pre_isel_matcher, isel_matcher = extra_matcher, pre_isel_matcher, isel_matcher
   pre_regalloc_matcher, post_regalloc_matcher = pre_regalloc_matcher, post_regalloc_matcher
@@ -494,18 +495,29 @@ class RDNA3Renderer(ISARenderer):
       d[b] = sum(map(nbytes, d))
     spills = sum(map(nbytes, scr))
     WAITCNT = RDNA3Ops.s_waitcnt(simm16=0)
+    pending:set[int] = set()
+    def regs(inst, names=None):
+      return {r for n,f in inst._fields if not isinstance(f, dsl.FixedBitField) and (names is None or n in names)
+              and isinstance(v:=getattr(inst, n), dsl.Reg) for r in range(v.offset, v.offset+v.sz)}
     for u in lin.src:
       if u.op is Ops.RANGE: starts[u] = len(insts); continue
       if u.op is Ops.END: ends[u.src[1]] = len(insts); continue
       if u.op is not Ops.CALL: raise RuntimeError(f"cannot assemble {u.op}")
-      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT))
+      if isinstance(u.body.arg.code, dsl.Inst):
+        if pending: insts.append((None, WAITCNT)); pending.clear()
+        insts.append((None, u.body.arg.code)); continue
+      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT)); pending.clear()
       if op.func in (RDNA3Ops.DS, RDNA3Ops.SCRATCH):
         addr, off, buf, *data = u.src_without_body
         if is_const(buf): scratch = max(scratch, const_val(off) + 16)
         base = lds[buf.without_after] if op.func is RDNA3Ops.DS else scr.get(buf.without_after, spills)
         u = u.replace(src=(u.body, addr, const(const_val(off) + base), buf, *data))
-      insts.append((u, encode(u)))
-      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void: insts.append((None, WAITCNT))
+      inst = encode(u)
+      if pending and (op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) or pending & regs(inst)):
+        insts.append((None, WAITCNT)); pending.clear()
+      insts.append((u, inst))
+      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void:
+        pending |= regs(inst, ("sdata",) if op.func is RDNA3Ops.SMEM else ("vdst",))
     pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
     for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):
