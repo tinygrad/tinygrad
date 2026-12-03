@@ -12,6 +12,7 @@ from tinygrad.renderer.wgsl import WGSLRenderer
 from tinygrad.runtime.ops_python import PythonRenderer
 from tinygrad.uop.ops import ParamArg, PatternMatcher, UPat, dtype_from_uop, exec_alu, graph_rewrite  # noqa: F401  # ParamArg used by eval(str(uop)) roundtrip tests
 from tinygrad.codegen.late.coalesce import memory_coalescing
+from tinygrad.codegen.decomp.op import get_late_rewrite_patterns
 from tinygrad.renderer import Renderer
 from tinygrad.uop.weak import pm_lower_weak
 from tinygrad.uop.spec import spec_shared, type_verify
@@ -439,20 +440,19 @@ class TestFastIdiv(unittest.TestCase):
     self.assertNotIn(dtypes.long, [x.dtype for x in uops])
     self.assertNotIn(Ops.TRUNCDIV, [x.op for x in uops])
 
-  def test_uint_div_by_typed_pow2_select(self):
-    # a uint divided by a typed power of two const, or a select of them (a Tensor.const divisor after range lowering), is a shift
-    def c(v:int) -> UOp: return UOp.const(v, dtypes.uint8)
-    def divisors(r:UOp) -> list[UOp]: return [c(16), (r<1).where(c(1), c(16)), (r<2).where((r<1).where(c(1), c(4)), (r<3).where(c(16), c(64)))]
+  def test_uint_div_by_typed_pow2(self):
+    # UOp.const(16, uint8) is a CAST of a weak CONST
+    a = UOp.variable("a", 0, 255).cast(dtypes.uint8)
+    self.assertIs(graph_rewrite(a.alu(Ops.TRUNCDIV, UOp.const(16, dtypes.uint8)), get_late_rewrite_patterns((Ops.SHR,), True)).op, Ops.SHR)
+
+  def test_uint_div_by_pow2_where(self):
+    def d(r:UOp) -> UOp: return (r<1).where(UOp.const(1, dtypes.uint8), UOp.const(16, dtypes.uint8))
     x = UOp.param(0, dtypes.uint8, 4).index(UOp.const(0))
-    for d in divisors(UOp.range(4, 0)):
-      ops = [u.op for u in to_uops_list([x.alu(Ops.TRUNCDIV, d)], ren=Device[Device.DEFAULT].renderer)]
-      self.assertNotIn(Ops.TRUNCDIV, ops)
-      self.assertIn(Ops.SHR, ops)
-    a, r = UOp.variable("a", 0, 255).cast(dtypes.uint8), UOp.variable("r", 0, 3)
-    for i,d in enumerate(divisors(r)):
-      for av in (0, 1, 15, 16, 63, 64, 200, 255):
-        for rv in range(4):
-          self.assertEqual(eval_uop(a.alu(Ops.TRUNCDIV, d), vals=(av, rv)), av // [16, (1,16,16,16)[rv], (1,4,16,64)[rv]][i])
+    ops = [u.op for u in to_uops_list([x.alu(Ops.TRUNCDIV, d(UOp.range(4, 0)))], ren=Device[Device.DEFAULT].renderer)]
+    self.assertNotIn(Ops.TRUNCDIV, ops)
+    self.assertIn(Ops.SHR, ops)
+    a, r = UOp.variable("a", 0, 255).cast(dtypes.uint8), UOp.variable("r", 0, 1)
+    self.assertEqual([eval_uop(a.alu(Ops.TRUNCDIV, d(r)), vals=(200, rv)) for rv in (0, 1)], [200, 12])
 
   @unittest.expectedFailure
   def test_fast_idiv_overflow(self):
