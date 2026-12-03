@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate
 from tinygrad.helpers import flatten, DEBUG, EMULATED_DTYPES
 from tinygrad.uop import GroupOp
@@ -30,7 +30,11 @@ def l2i(op: Ops, dt: DType, *uops:UOp):
       if x.dtype is dtypes.bool or x.dtype in dtypes.uints: return lo, lo.const_like(0)
       return lo, (x < x.const_like(0)).where(lo.const_like(-1), lo.const_like(0))
     case Ops.CAST if dt in (dtypes.long, dtypes.ulong):
-      return (lo:=uops[0].cast(l2i_dt[dt])), (uops[0] / 2**32).cast(l2i_dt[dt]) - ((uops[0] < 0) & lo.ne(0))
+      # the words of |trunc(x)| are exact in float, a negative x negates the pair
+      x = uops[0] if uops[0].dtype == dtypes.float64 else uops[0].cast(dtypes.float32)
+      hi = ((a:=x.trunc().abs()) / 2**32).trunc()
+      w = tuple(v.cast(dtypes.uint).bitcast(l2i_dt[dt]) for v in (a - hi * 2**32, hi))
+      return tuple((x < 0).where(n, p) for n,p in zip(l2i(Ops.NEG, l2i_dt[dt], *w), w))
     case Ops.CAST if dt in dtypes.floats:
       small = (a1.eq(0) & (a0 >= 0)) | (a1.eq(-1) & (a0 < 0))
       cdt = dt if dt == dtypes.float64 else dtypes.float32
@@ -124,21 +128,16 @@ def f2f(v, fr:DType, to:DType, sat=True):
     return (sign | (nosign > inf).where(nan, nosign.eq(inf).where(top, underflow.where(0, norm)))).cast(f2f_dt[to])
   else: raise NotImplementedError(f"unsupported decomp {fr} -> {to}")
 
-@dataclass(frozen=True)
-class FloatDecompCtx:
-  fr: DType
-  to: DType
+def f2f_load(x: UOp, fr:DType) -> UOp:
+  storage_idx = f2f_rewrite(fr, x.src[0])
+  if (n:=x.max_numel()) == 1: return f2f(storage_idx.load(*x.src[1:]), fr, dtypes.float)
+  return UOp(Ops.STACK, src=tuple(f2f(reindex(storage_idx, i, 1).load(*x.src[1:]), fr, dtypes.float) for i in range(n)))
 
-def f2f_load(x: UOp, fr:DType, to:DType) -> UOp:
-  storage_idx = graph_rewrite(x.src[0], pm_float_decomp, ctx=FloatDecompCtx(fr, to), bottom_up=True)
-  if (n:=x.max_numel()) == 1: return f2f(storage_idx.load(*x.src[1:]), fr, to)
-  return UOp(Ops.STACK, src=tuple(f2f(reindex(storage_idx, i, 1).load(*x.src[1:]), fr, to) for i in range(n)))
+def f2f_store(st, idx, val, fr:DType):
+  if (n:=val.max_numel()) == 1: return st.replace(src=(idx, f2f(val.bitcast(dtypes.uint), dtypes.float, fr)))
+  return UOp.group(*(st.replace(src=(reindex(idx, i, 1), f2f(val.index(i).bitcast(dtypes.uint), dtypes.float, fr))) for i in range(n)))
 
-def f2f_store(st, idx, val, fr:DType, to:DType):
-  if (n:=val.max_numel()) == 1: return st.replace(src=(idx, f2f(val.bitcast(f2f_dt[to]), to, fr)))
-  return UOp.group(*(st.replace(src=(reindex(idx, i, 1), f2f(val.index(i).bitcast(f2f_dt[to]), to, fr))) for i in range(n)))
-
-def f2f_rewrite(ctx:FloatDecompCtx, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True)
+def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True)
 
 pm_long_decomp: PatternMatcher = PatternMatcher([
   # the decomp's own bottom-up rewrite can mint bare consts mid-flight: word splitting commits them at the long sibling's dtype
@@ -165,47 +164,36 @@ pm_long_decomp: PatternMatcher = PatternMatcher([
 # float decomposition patterns
 pm_float_decomp: PatternMatcher = PatternMatcher([
   (UPat(GroupOp.Defines, name="x"), lambda ctx,x:
-   x.replace(arg=replace(x.arg, dtype=f2f_dt[ctx.fr])) if x.dtype == ctx.fr else None),
+   x.replace(arg=replace(x.arg, dtype=f2f_dt[ctx])) if x.dtype == ctx else None),
   # INDEX into a LOAD/STACK selects a lane of an already converted value, the load rules below own those
   (UPat((Ops.INDEX, Ops.SHRINK), src=(UPat(GroupOp.All-{Ops.LOAD, Ops.STACK}),), allow_any_len=True, name="x"), lambda ctx,x:
-   x.replace(src=(f2f_rewrite(ctx, x.src[0]), *x.src[1:])) if x.dtype == ctx.fr else None),
-  (UPat(Ops.LOAD, dtypes.floats, name="x"), lambda ctx,x: f2f_load(x, ctx.fr, ctx.to) if x.dtype == ctx.fr else None),
+   x.replace(src=(f2f_rewrite(ctx, x.src[0]), *x.src[1:])) if x.dtype == ctx else None),
+  (UPat(Ops.LOAD, dtypes.floats, name="x"), lambda ctx,x: f2f_load(x, ctx) if x.dtype == ctx else None),
   # bitcasted load should just replace load
   (UPat(Ops.BITCAST, src=(UPat(Ops.LOAD, name="ld"),), name="bc"), lambda ctx,bc,ld:
-   f2f_rewrite(ctx, ld.src[0]).load(*ld.src[1:]).bitcast(bc.dtype) if ld.dtype == ctx.fr else None),
+   f2f_rewrite(ctx, ld.src[0]).load(*ld.src[1:]).bitcast(bc.dtype) if ld.dtype == ctx else None),
   # bitcast from
   (UPat(Ops.BITCAST, src=(UPat.var("x", dtypes.floats),), name="bc"), lambda ctx,bc,x:
-   bc.replace(src=(f2f(x.bitcast(f2f_dt[ctx.to]), ctx.to, ctx.fr),)) if x.dtype == ctx.to and bc.dtype.bitsize == ctx.fr.bitsize else None),
+   bc.replace(src=(f2f(x.bitcast(dtypes.uint), dtypes.float, ctx),)) if x.dtype == dtypes.float and bc.dtype.bitsize == ctx.bitsize else None),
   # bitcast to
   (UPat(Ops.BITCAST, src=(UPat.var("x"),), name="bc"), lambda ctx,bc,x:
-   f2f(x.bitcast(f2f_dt[ctx.fr]), ctx.fr, ctx.to) if bc.dtype == ctx.fr else None),
+   f2f(x.bitcast(f2f_dt[ctx]), ctx, dtypes.float) if bc.dtype == ctx else None),
   (UPat(Ops.CAST, dtypes.floats, src=(UPat.var("val"),), name="x"), lambda ctx,x,val:
-   f2f(f2f(val.cast(ctx.to).bitcast(f2f_dt[ctx.to]), ctx.to, ctx.fr), ctx.fr, ctx.to) if x.dtype == ctx.fr else None),
+   f2f(f2f(val.cast(dtypes.float).bitcast(dtypes.uint), dtypes.float, ctx), ctx, dtypes.float) if x.dtype == ctx else None),
   (UPat(GroupOp.ALU|{Ops.STACK, Ops.INDEX}, dtypes.floats, name="x"), lambda ctx,x:
-   x.replace(src=tuple(s.cast(ctx.to) if s.dtype == ctx.fr else s for s in x.src)) if x.dtype == ctx.fr else None),
+   x.replace(src=tuple(s.cast(dtypes.float) if s.dtype == ctx else s for s in x.src)) if x.dtype == ctx else None),
   (UPat(Ops.STORE, src=(UPat.var("idx").or_casted(), UPat.var("val", dtypes.floats)), name='st'), lambda ctx,st,idx,val:
-   f2f_store(st, idx, val, ctx.fr, ctx.to) if val.dtype == ctx.to and idx.dtype == f2f_dt[ctx.fr] else None),
+   f2f_store(st, idx, val, ctx) if val.dtype == dtypes.float and idx.dtype == f2f_dt[ctx] else None),
 ])
 
-@dataclass
-class DTypeDecompCtx:
-  renderer: Renderer
-  dtypes: set[DType] = field(default_factory=set)
-
-def do_dtype_decomps(sink:UOp, ctx:DTypeDecompCtx) -> UOp:
-  def _should_emulate(dt): return dt in EMULATED_DTYPES.tolist(dtypes) or dt not in ctx.renderer.supported_dtypes()
-  for fr in sorted(filter(_should_emulate, ctx.dtypes)):
+def do_dtype_decomps(sink:UOp, ctx:Renderer) -> UOp:
+  present = {dtypes.long if u.dtype is dtypes.ulong else u.dtype for u in sink.backward_slice}
+  for fr in sorted(present & {*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.long}):
+    if fr not in EMULATED_DTYPES.tolist(dtypes) and fr in ctx.supported_dtypes(): continue
     to = dtypes.int if fr == dtypes.long else dtypes.float
     if DEBUG >= 2: print(f"emulating {fr} as {to}")
     pm = pm_float_decomp if fr in dtypes.floats else pm_long_decomp
-    sink = graph_rewrite(sink, pm, name=f"decomp {fr} -> {to}", ctx=FloatDecompCtx(fr, to), bottom_up=True)
-  ctx.dtypes.clear()
+    sink = graph_rewrite(sink, pm, name=f"decomp {fr} -> {to}", ctx=fr, bottom_up=True)
   return sink
 
-pm_dtype_decomps = PatternMatcher([
-  # detect dtypes to decompose
-  (UPat(GroupOp.All, (*dtypes.fp8s, dtypes.bfloat16, dtypes.half, dtypes.long, dtypes.ulong), name="x"), lambda x,ctx:
-   ctx.dtypes.add({dtypes.ulong:dtypes.long}.get(dt:=x.dtype, dt))),
-  # do the rewrites
-  (UPat(Ops.SINK, name="sink"), do_dtype_decomps),
-])
+pm_dtype_decomps = PatternMatcher([(UPat(Ops.SINK, name="sink"), do_dtype_decomps)])

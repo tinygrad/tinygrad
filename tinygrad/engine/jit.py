@@ -2,7 +2,6 @@ from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
-from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
 from tinygrad.engine.realize import capturing, link_linear, run_linear
@@ -37,10 +36,9 @@ def jit_lower(linear:UOp, held_bufs:set[UOp], input_uops:list[UOp]) -> tuple[UOp
   linear = linear.substitute({u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_uops)}, walk=True)
   # storage no one outside the jit holds is scratch: it's planned and bound at link
   scratch = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in linear.toposort() if u.op is Ops.BUFFER and u not in held_bufs}
-  linear = memory_plan_rewrite(linear.substitute(scratch, walk=True))
   # the storage it holds is linked after the inputs: the compiled linear has no buffers
-  held = tuple(u for u in linear.toposort() if u.op is Ops.BUFFER)
-  linear = linear.substitute({u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True)
+  held = tuple(u for u in linear.toposort() if u.op is Ops.BUFFER and u in held_bufs)
+  linear = memory_plan_rewrite(linear.substitute(scratch | {u: u.as_extern(len(input_uops)+i) for i,u in enumerate(held)}, walk=True))
   linear = compile_linear(linear, beam=getenv("JITBEAM", BEAM.value))
   if VIZ: graph_rewrite(linear, PatternMatcher([]), name="View compiled linear")
   return linear, held
@@ -63,7 +61,8 @@ class CapturedJit(Generic[ReturnType]):
   expected_names: list[int|str]
   expected_input_info: list[tuple[UOp, tuple[Variable, ...], DType, str]]  # (view, variables, dtype, device) per input
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
-  _linears: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked linear with copies, staging)
+  _linked: UOp|None = None
+  _copies: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
 
   def __reduce__(self): return self.__class__, (self.ret, self._linear, self._externs, self.expected_names, self.expected_input_info, self.var_vals)
 
@@ -75,20 +74,21 @@ class CapturedJit(Generic[ReturnType]):
     return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
 
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
+    if self._linked is None: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
     # aliased inputs
-    if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._linears:
+    if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
       staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
-      copies = compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))
-      self._linears[aliased] = (link_linear(self._linear.replace(src=copies.src+self._linear.src), [*input_uops, *self._externs]), staging)
+      self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
 
-    linear, staging = self._linears[aliased]
-    if DEBUG >= 1 and len(linear.src) >= 10: print(f"jit execs {len(linear.src)} calls")
-    run_linear(linear, {**self.var_vals, **var_vals}, input_uops=tuple(staging.get(u, u) for u in input_uops)+self._externs, jit=True)
+    copies, staging = self._copies[aliased]
+    if DEBUG >= 1 and len(self._linked.src) >= 10: print(f"jit execs {len(self._linked.src)} calls")
+    run_linear(copies, jit=True)
+    run_linear(self._linked, {**self.var_vals, **var_vals}, input_uops=tuple(staging.get(u, u) for u in input_uops)+self._externs, jit=True)
     for t,u,vals in self._symbolic_ret: t.uop = u.substitute({v:v.bind(var_vals.get(v.expr, i)) for v,i in vals.items()}, walk=True)
     return self.ret
 
-  def free_intermediates(self): self._linears.clear()
+  def free_intermediates(self): self._linked, self._copies = None, {}
 
 def _prepare_jit_inputs(args, kwargs):
   input_tensors: list[tuple[int|str, Tensor]] = [(name,t) for name,t in list(enumerate(args))+sorted(kwargs.items()) if t.__class__ is Tensor]
@@ -118,7 +118,9 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((fn, externs))
+  # schedule the captured export on its storage. the prune needs unplanned storage
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
+    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -154,25 +156,23 @@ class _TinyJit(Generic[ReturnType]):
       _check_no_non_tensor_return(ret)
       if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
-      # schedule the captured exports on their storage. the prune needs unplanned storage, jit_lower plans the memory of all of them together
-      with Context(NO_MEMORY_PLANNER=1): linears = [bind_export(create_linear(fn), externs) for fn,externs in self._exports]
       # combine all the linears into one, memory plan, and compile
-      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l in linears])))
+      big_linear = UOp(Ops.LINEAR, src=tuple(flatten([l.src for l,_ in self._exports])))
       # the values of the Variables at capture, inputs are replaced every call
       capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs if x.is_bound_var} for _,externs in self._exports])
-      del linears, self._exports
+      input_vars = {x.unbound() for _,externs in self._exports for x in externs if x.is_variable and x.expr in var_vals}
+      del self._exports
 
       if self.prune:
-        big_linear, onetime_linear = prune_linear(big_linear, set(input_buf_uops))
+        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
         run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
         del onetime_linear
 
       # hold all buffers with real storage reachable from live Tensors (e.g. lazy .grad created during capture) and all buffers with
       # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
-      def _buf_or_none(u:UOp) -> Buffer|MultiBuffer|None: return u.arg.buffer if u.op is Ops.BUFFER else None
-      held_bufs = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if _buf_or_none(u) is not None}
-      held_bufs |= {u for u in big_linear.toposort() if (b:=_buf_or_none(u)) is not None and b.is_allocated()}
+      held_bufs = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
+      held_bufs |= {u for u in big_linear.toposort() if u.op is Ops.BUFFER and u.buffer.is_allocated()}
       linear, held = jit_lower(big_linear, held_bufs, input_buf_uops)
       # drop the pre-planning graph: it keeps the whole capture-time working set allocated (big_linear) or referenced (held_bufs).
       # the planned linear only uses the arena/held buffers, so the intermediates must be freed before linking and first exec

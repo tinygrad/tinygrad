@@ -1,5 +1,5 @@
 from tinygrad.helpers import all_same, prod, getenv, ALLREDUCE_CAST
-from tinygrad.uop.ops import Ops, UOp, PatternMatcher, UPat, GroupOp, AxisType, graph_rewrite, broadcast_axes, _broadcast_shape, sint_to_uop
+from tinygrad.uop.ops import Ops, UOp, PatternMatcher, UPat, GroupOp, AxisType, graph_rewrite, broadcast_axes, sint_to_uop
 from tinygrad.dtype import dtypes
 from tinygrad.codegen.allreduce import handle_allreduce
 
@@ -54,30 +54,6 @@ if not getenv("LATE_ALLREDUCE", 1): replace_allreduce = _early_allreduce + repla
 
 # ***** multi functions *****
 
-def shard_srcs(msrcs:tuple[UOp, ...], axis:int) -> list[UOp]:
-  # normalize srcs to local shards on axis
-  devices = [x.device for x in msrcs if x.device is not None]
-  assert all_same(devices), f"all buffers must have the same device {devices}"
-  # without devices the sharding range comes from the UNSHARD itself (e.g. a LOCAL thread range);
-  # device shards range over the devices instead
-  if len(devices): sharding_rng = UOp.range(len(devices[0]), 0, AxisType.DEVICE)
-  else:
-    sharding_rng = next((m.src[1] for m in msrcs if m.op is Ops.UNSHARD), None)
-    assert sharding_rng is not None, "shard_srcs requires a device or a sharding range"
-
-  out_shape = _broadcast_shape(*[x.shape for x in msrcs])
-  srcs:list[UOp] = []
-  for mlb in msrcs:
-    src_axis = axis - (len(out_shape)-len(mlb.shape))
-    if mlb.axis == src_axis:
-      # same axis, just copy through
-      srcs.append(mlb.src[0])
-    else:
-      # otherwise every shard gets the full copy, sharded iff this src has the axis (broadcast srcs stay whole)
-      full = mlb if mlb.axis is None else copy_multi(mlb, mlb.device)
-      srcs.append(full if axis in broadcast_axes(mlb.shape, out_shape) else full._shard(src_axis, sharding_rng))
-  return srcs
-
 def shard_subview(full:UOp, multi:UOp) -> UOp:
   """the sub-view of an unsharded full-shape value (shape == multi.shape) that belongs to this shard:
   _shard along every sharded axis (contiguous blocks, like the device path)."""
@@ -87,22 +63,35 @@ def shard_subview(full:UOp, multi:UOp) -> UOp:
   for ax, rng in multi.sharding: full = full._shard(ax, rng)
   return full
 
-def alu_multi(root:UOp):
+def elementwise_multi(root:UOp):
   target = next(m for m in root.src if m.op is Ops.UNSHARD)
   def can_handle(m:UOp) -> bool:
     # same sharding (peel the UNSHARD), or a whole unsharded value of the full tile shape (takes its per-shard
     # sub-view), or a broadcast scalar
-    if m.sharding: return m.sharding == target.sharding
+    if m.sharding: return m.sharding == target.sharding and m.ndim == target.ndim
     return m.shape == () or m.shape == target.shape
   if all(can_handle(m) for m in root.src):
-    # every src either has the target sharding or is whole on every shard: run the alu per-shard
+    # every src either has the target sharding or is whole on every shard: run the op per-shard
     srcs = [m.src[0] if m.op is Ops.UNSHARD else m if m.shape == () else shard_subview(m, target) for m in root.src]
-    return srcs[0].alu(root.op, *srcs[1:]).unshard(target.arg, target.src[1:])
-  # resharding: single-axis fallback via shard_srcs
+    # STACK adds a leading axis: the output is sharded one axis above its srcs
+    return UOp(root.op, src=tuple(srcs)).unshard(tuple(ax+root.ndim-target.ndim for ax in target.arg), target.src[1:])
+  # resharding: right-align the sources on the output axis
   axis = root.axis
   assert axis is not None
-  srcs = shard_srcs(root.src, axis)
-  return srcs[0].alu(root.op, *srcs[1:]).unshard(axis, target.src[1])
+  sharding_rng = target.src[1]
+  devices = [m.device for m in root.src if m.device is not None]
+  assert all_same(devices), f"all buffers must have the same device {devices}"
+  srcs = []
+  for m in root.src:
+    src_axis = axis - (root.ndim-m.ndim)
+    if m.sharding == ((src_axis, sharding_rng),):
+      # same axis and shard coordinate, just copy through
+      srcs.append(m.src[0])
+    else:
+      # otherwise every shard gets the full copy, sharded iff this src has the axis (broadcast srcs stay whole)
+      full = m if m.axis is None else copy_multi(m, m.device)
+      srcs.append(full if axis in broadcast_axes(m.shape, root.shape) else full._shard(src_axis, sharding_rng))
+  return UOp(root.op, src=tuple(srcs)).unshard(axis, sharding_rng)
 
 def reduce_multi(root:UOp, multi:UOp):
   op, num_axes = root.arg
@@ -120,14 +109,12 @@ def reduce_multi(root:UOp, multi:UOp):
 def reshape_multi(root:UOp, multi:UOp):
   if prod(multi.shape) != prod(new_shape:=root.marg): raise RuntimeError("reshape must maintain prod(shape)")
   # map every sharded axis through the reshape: the axis boundary must survive intact and stay divisible by its shard count
-  new_axes, new_counts = [], {}
+  new_counts = {}
   for ax, rng in multi.sharding:
     count = int(rng.vmax)+1
-    new_ax = root._axis_after(ax, count)
-    new_axes.append(new_ax)
-    new_counts[new_ax] = count
+    new_counts[root._axis_after(ax, count)] = count
   new_shape = tuple(s//new_counts.get(a, 1) for a,s in enumerate(new_shape))
-  return multi.src[0].reshape(new_shape).unshard(tuple(new_axes), multi.src[1:])
+  return multi.src[0].reshape(new_shape).unshard(tuple(new_counts), multi.src[1:])
 
 def pad_multi(root:UOp, multi:UOp):
   for ax in multi.arg:
@@ -143,33 +130,18 @@ def shrink_multi(root:UOp, multi:UOp):
   for ax, rng in multi.sharding:
     shard_sz = multi.src[0].shape[ax]
     s, l = root.marg[ax]  # SHRINK marg is (start, length)
+    local_marg[ax] = (0, shard_sz)  # the sharded axis is always whole locally, the other axes shrink as given
     if sint_to_uop(l).ssimplify() == shard_sz and (sint_to_uop(s)-rng*shard_sz).ssimplify() == 0:
-      local_marg[ax] = (0, shard_sz)
       remaining.remove((ax, rng))
-      continue
-    part_bounds = tuple((i*shard_sz, shard_sz) for i in range(int(rng.vmax)+1))
-    if (s, l) == (0, multi.shape[ax]): local_marg[ax] = (0, shard_sz)  # full axis stays sharded, shrink the other axes locally
-    else:
+    elif (s, l) != (0, multi.shape[ax]):
       # NOTE: otherwise a shrink on the shard axis is only allowed on the legacy device path, selecting a single
       # partition (which is copied to all the devices and optimized out later)
+      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(int(rng.vmax)+1))
       if len(multi.sharding) != 1 or not isinstance(multi.device, tuple) or (s, l) not in part_bounds:
         raise RuntimeError(f"shrinking not supported for {root.marg=}")
-      non_shard_shrink = tuple((0, shard_sz) if i == ax else t for i, t in enumerate(root.marg))
-      return multi.src[0].mselect(part_bounds.index((s, l))).copy_to_device(multi.device)._mop(Ops.SHRINK, non_shard_shrink)
+      return multi.src[0].mselect(part_bounds.index((s, l))).copy_to_device(multi.device)._mop(Ops.SHRINK, tuple(local_marg))
   val = multi.src[0]._mop(Ops.SHRINK, tuple(local_marg))
   return val if not remaining else val.unshard(tuple(a for a,_ in remaining), tuple(r for _,r in remaining))
-
-def stack_multi(root:UOp):
-  # STACK adds a leading axis: srcs are sharded one axis below the output
-  multis = [m for m in root.src if m.op is Ops.UNSHARD]
-  sharding = multis[0].sharding
-  if all(m.sharding == sharding for m in multis):
-    srcs = [m.src[0] if m.op is Ops.UNSHARD else shard_subview(m, multis[0]) for m in root.src]
-    return UOp(Ops.STACK, src=tuple(srcs)).unshard(tuple(ax+1 for ax in multis[0].arg), multis[0].src[1:])
-  # resharding: single-axis fallback
-  axis = root.axis
-  assert axis is not None
-  return UOp(Ops.STACK, src=tuple(shard_srcs(root.src, axis-1))).unshard(axis, multis[0].src[1])
 
 def index_multi(root:UOp, multi:UOp):
   # INDEX on UNSHARD: resolve each sharded axis into this range's own contiguous block.
@@ -212,10 +184,10 @@ def store_value_multi(dest:UOp, multi:UOp):
 
 def store_dest_multi(root:UOp, multi:UOp):
   # STORE with a sharded dest: every shard stores into its own shard of the dest.
-  # the value is handled like in alu_multi: UNSHARD srcs peel, full-shape values take their per-shard sub-view
+  # the value is handled like in elementwise_multi: UNSHARD srcs peel, full-shape values take their per-shard sub-view
   # (scalars arrive EXPANDed to the full shape by UOp.store's const_like, so they sub-view like everything else)
-  srcs = [multi.src[0]] + [x.src[0] if x.op is Ops.UNSHARD else shard_subview(x, multi) if x.shape == multi.shape else x for x in root.src[1:]]
-  return UOp(root.op, src=tuple(srcs), arg=root.arg)
+  srcs = tuple(x.src[0] if x.op is Ops.UNSHARD else shard_subview(x, multi) if x.shape == multi.shape else x for x in root.src)
+  return root.replace(src=srcs)
 
 def passthrough_multi(root:UOp, multi:UOp):
   new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src[1:])
@@ -231,14 +203,12 @@ def rewrite_into_function(call:UOp):
 
 # NOTE: this is the same pattern as unrolled ranges
 multi_pm = PatternMatcher([
-  (UPat(GroupOp.ALU, name="root", custom_early_reject=set([Ops.UNSHARD])), alu_multi),
+  (UPat(GroupOp.ALU | {Ops.STACK}, name="root", custom_early_reject=set([Ops.UNSHARD])), elementwise_multi),
   (UPat(Ops.REDUCE, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), reduce_multi),
   (UPat(Ops.RESHAPE, src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), reshape_multi),
-  (UPat(Ops.EXPAND, src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), passthrough_multi),
+  (UPat((Ops.EXPAND, Ops.PERMUTE), src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), passthrough_multi),
   (UPat(Ops.PAD, src=(UPat(Ops.UNSHARD, name="multi"), UPat(), UPat()), name="root"), pad_multi),
   (UPat(Ops.SHRINK, src=(UPat(Ops.UNSHARD, name="multi"), UPat(), UPat()), name="root"), shrink_multi),
-  (UPat(Ops.PERMUTE, src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), passthrough_multi),
-  (UPat(Ops.STACK, name="root", custom_early_reject=set([Ops.UNSHARD])), stack_multi),
   (UPat(Ops.INDEX, src=(UPat(Ops.UNSHARD, name="multi"),), name="root", allow_any_len=True), index_multi),
   (UPat(Ops.AFTER, src=(UPat(Ops.UNSHARD), UPat(Ops.STORE, src=(UPat(Ops.UNSHARD, name="dest"), UPat(Ops.UNSHARD, name="src"))))), store_after_multi),
   # a COPY of a sharded value copies every shard to the target device

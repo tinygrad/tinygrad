@@ -59,7 +59,7 @@ def flash_attention(q:Tensor, assigned_kv:Tensor, valid_end:int|UOp) -> Tensor:
     if decode and M == 1 and D in (64, 128, 256) and (grp := H // H_KV) in (1, 2, 4, 8) and N_phys % 64 == 0:
       ch = min(48, ceildiv(N_phys, 64))
       kf = unwrap(slopkernels.get("amd_flash_decode")).specialize(
-        B=B, H_KV=H_KV, G=grp, d_blks=D // 64, n_blks=N_phys // 64, C=ch, valid_kv_offset=v_off)
+        B=B, H_KV=H_KV, G=grp, d_blks=D // 64, n_blks=N_phys // 64, C=ch, valid_kv_offset=v_off, arch=target[0])
       if kf.op is Ops.SINK and kf.arg is None:
         kf = kf.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(q.device), arg=replace(b.arg, device=q.device))
                             for b in kf.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
@@ -169,7 +169,7 @@ class TestQ8Quantize(unittest.TestCase):
     self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1280, out_features=16, token_counts=token_counts)
     if basis: self._test_wmma_dequantization_basis((typ,))
   def test_q2_k_linear(self): self._test_split_k_and_wmma(10)
-  def test_q3_k_linear(self): self._test_split_k_and_wmma(11)
+  def test_q3_k_linear(self): self._test_split_k_and_wmma(11, (2,))
   def test_iq2_xxs_linear(self): self._test_split_k_and_wmma(16, basis=True)
   def test_iq2_xs_linear(self): self._test_split_k_and_wmma(17, (1, 3), basis=True)
   def test_iq3_xxs_linear(self): self._test_split_k_and_wmma(18, basis=True)

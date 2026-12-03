@@ -7,7 +7,7 @@ from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbit
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import import_soc
-from tinygrad.runtime.support.hcq2 import get_time_ms, ccall, patch
+from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
 
 # **** access
 

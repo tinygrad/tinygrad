@@ -5,7 +5,7 @@ import os, functools, re, contextlib, operator, hashlib, pickle, sqlite3, tempfi
 from collections import defaultdict
 import shutil, math, types, copyreg, inspect, importlib, decimal, itertools, difflib
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, Generator, cast, overload, TYPE_CHECKING
+from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, Generator, overload, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 
 T = TypeVar("T")
@@ -125,13 +125,9 @@ def pad_bytes(b:bytes, align:int) -> bytes: return b + b'\x00' * ((align - (len(
 def panic(e:type[Exception]|None=None, *arg): raise e(*arg) if e is not None else RuntimeError("PANIC!")
 
 @functools.cache
-def canonicalize_strides(shape:tuple[T, ...], strides:tuple[T, ...]) -> tuple[T, ...]:
-  return tuple(cast(T, 0) if s == 1 else st for s, st in zip(shape, strides))
-
-@functools.cache
-def strides_for_shape(shape:tuple[T, ...]) -> tuple[T, ...]:
+def strides_for_shape(shape:tuple[T, ...]) -> tuple[T|int, ...]:
   strides = tuple(itertools.accumulate(reversed(shape[1:]), operator.mul, initial=1))[::-1]
-  return canonicalize_strides(shape, strides)
+  return tuple(0 if s == 1 else st for s, st in zip(shape, strides))
 
 def suppress_finalizing(func):
   def wrapper(*args, **kwargs):
@@ -324,7 +320,9 @@ class GlobalCounters:
 
 class Timing(contextlib.ContextDecorator):
   def __init__(self, prefix="", on_exit=None, enabled=True): self.prefix, self.on_exit, self.enabled = prefix, on_exit, enabled
-  def __enter__(self): self.st = time.perf_counter_ns()
+  def __enter__(self):
+    self.st = time.perf_counter_ns()
+    return self
   def __exit__(self, *exc):
     self.et = time.perf_counter_ns() - self.st
     if self.enabled: print(f"{self.prefix}{self.et*1e-6:6.2f} ms"+(self.on_exit(self.et) if self.on_exit else ""))

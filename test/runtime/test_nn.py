@@ -4,11 +4,15 @@ import numpy as np
 import torch
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.helpers import Context
-from tinygrad.nn import BatchNorm, ConvTranspose1d, Conv2d, LSTMCell
+from tinygrad.nn import BatchNorm, ConvTranspose1d, Conv2d, LSTMCell, RMSNorm
 from tinygrad.nn.state import load_state_dict
 from test.helpers import needs_devices
 
 class TestNN(unittest.TestCase):
+  def test_rmsnorm_mixed_precision_dtype(self):
+    x = Tensor.empty(1, dtype=dtypes.float16)
+    self.assertEqual(RMSNorm(1)(x).dtype, x.dtype)
+
   def test_batchnorm_mixed_precision_running_stats(self):
     with Context(DEFAULT_FLOAT=dtypes.float16, TRAINING=1):
       bn = BatchNorm(1, momentum=0.5)

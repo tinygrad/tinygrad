@@ -4,7 +4,7 @@ from tinygrad.helpers import Target, Context
 from tinygrad.codegen import to_program, pack_args
 from tinygrad.uop import Ops
 from tinygrad.uop.ops import UOp, dtypes, graph_rewrite, ProgramInfo, KernelInfo
-from tinygrad.renderer.x86 import X86Renderer, X86Ops, IselContext
+from tinygrad.renderer.x86 import X86Renderer, X86Ops
 
 # INDEX on a register value with a constant index extracts a single element (the old GEP)
 def lane(y:UOp, i:int) -> UOp: return y.index(UOp.cconst(i, dtypes.int))
@@ -12,7 +12,7 @@ def lane(y:UOp, i:int) -> UOp: return y.index(UOp.cconst(i, dtypes.int))
 class TestIselX86(unittest.TestCase):
   def isel_rewrite(self, x:UOp):
     x = pack_args(x, ProgramInfo.from_sink(x).params)
-    return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, IselContext(), bottom_up=True)
+    return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, bottom_up=True)
 
   def test_cmove(self):
     a = UOp.variable("a", 0, 0, dtypes.int32)

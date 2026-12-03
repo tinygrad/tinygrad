@@ -9,13 +9,13 @@ def _param_like(u:UOp, slot:int) -> UOp: return u.param_like(slot, name=u.arg.na
 
 def lower_body(sink:UOp, name:str) -> UOp:
   """Turn an instruction/body SINK into a CALL with its PARAMs collected and renumbered."""
-  bufs = sorted((u for u in sink.toposort() if u.op is Ops.PARAM), key=lambda u:u.arg.slot)
+  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
   body = sink.substitute({b:_param_like(b, i) for i,b in enumerate(bufs)}, walk=True)
   return body.replace(arg=KernelInfo(name)).call(*bufs)
 
 def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
   """Compose instruction CALLs into an explicitly ordered PROGRAM and return its external buffers."""
-  bufs = sorted({buf for call in instructions for b in call.src[1:] if (buf:=b.buf_uop).op is Ops.PARAM}, key=lambda b:b.arg.slot)
+  bufs = list(dict.fromkeys(buf for call in instructions for b in call.src[1:] if (buf:=b.buf_uop).op is Ops.PARAM))
   params = {b:_param_like(b, i) for i,b in enumerate(bufs)}
   linear = list(UOp.sink(*params.values()).toposort())[:-1]
   seen:set[UOp] = set()
