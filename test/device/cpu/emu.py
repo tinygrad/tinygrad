@@ -955,9 +955,9 @@ class _Instruction:
     self._write_xmm(cs_x86.X86_REG_XMM0, result, "ss" if ret_dt == dtypes.float32 else "sd")
 
   def _compare_vector_mask(self, m:str) -> None:
-    ops = [op for op in self.insn.operands if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
-    dst = ops[0]
-    left, right = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
+    dst = self.insn.operands[0]
+    ops = [op for op in self.insn.operands[1:] if op.type != cs_x86.X86_OP_REG or not self.insn.reg_name(op.reg).startswith("k")]
+    left, right = (dst, ops[0]) if len(self.insn.operands) == 2 else (ops[0], ops[1])
     size = 4 if m.endswith(("ss", "ps")) else 8
     count = 1 if m.endswith(("ss", "sd")) else self._vector_size(left.reg) // size
     dt = dtypes.float32 if size == 4 else dtypes.float64
