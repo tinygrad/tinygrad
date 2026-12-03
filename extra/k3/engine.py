@@ -265,12 +265,13 @@ class Engine:
                   "bufs": np.array([[[v.ctypes.data for v in views] for _, views in b] for b in bufs], np.uint64)}
     # Ergo's MXFP4 experts are ~6x larger (8.9 MB/gpu) with flatter sigmoid weights; tune streaming defaults unless overridden by env.
     ergo = bool(model.config.expert_output_norm)
-    tau = TAU if "TAU" in os.environ or not ergo else 0.10
-    beta = BETA if "BETA" in os.environ or not ergo else 0.14
+    tau = TAU if "TAU" in os.environ or not ergo else 0.06
+    beta = BETA if "BETA" in os.environ or not ergo else 0.06
     fill = FILL if "FILL" in os.environ or not ergo else 0
-    pf = PREFETCH if "PREFETCH" in os.environ or not ergo else 6
+    pf = PREFETCH if "PREFETCH" in os.environ or not ergo else 2
+    big = BIG if "BIG" in os.environ or not ergo else K
     self.io = IoT(layers=L, E=E, ngpu=G, k=K, kmin=K // 4, k1=self.ks[0], rows=2, slots=slots, tau=tau, tauc=TAUC, beta=beta, pf=pf,
-                  fill=fill, decay=0.5 ** (1 / 8), copies=len(self.ms), big=BIG, slot_groups=len(self.spans),
+                  fill=fill, decay=0.5 ** (1 / 8), copies=len(self.ms), big=big, slot_groups=len(self.spans),
                   pf_tail=2, tail=1, eids=int(model.config.expert_output_norm))
     for name, a in self.state.items(): setattr(self.io, name, a.ctypes.data)
     self.gpu_stream = GPUStream(self.devs, L, E, K, tokens, len(self.ms), slots, self.part, self.layer_spans, self.span_groups,
