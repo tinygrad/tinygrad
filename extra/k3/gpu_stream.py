@@ -60,18 +60,25 @@ def _fmt_c(code:str) -> str:
   import re
   return re.sub(r"@(\w+)@", r"{\1}", code.replace("{", "{{").replace("}", "}}"))
 
-def _plan_nw(E:int, T:int, is_amd:bool) -> int: return min(T, 8) if is_amd and E <= 512 else 1
+def _plan_par_pf(E:int, T:int, ND:int, is_amd:bool) -> bool: return ND > 0 and is_amd and E <= 1024 and T <= 4
 
-def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int) -> tuple[int, str]:
+def _plan_nw(E:int, T:int, is_amd:bool, ND:int=0) -> int:
+  if not (is_amd and E <= 1024): return 1
+  return 2 * T if _plan_par_pf(E, T, ND, is_amd) else min(T, 8)
+
+def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, par_pf:bool=False) -> tuple[int, str]:
   N, E4, N4, pin_w = K * T, ceildiv(E, 4), ceildiv(K * T, 4), ceildiv(max(SLOTS, 1), 32)
   offs, cur = {}, 0
-  for name, sz in [("sig", nw * E), ("key", nw * E), ("slot_pb", E), ("pos", E), ("pin_bits", pin_w),
-                   ("red_v", 8), ("red_i", 8), ("tj", N), ("tw", N), ("tneed", N4), ("tc", T), ("need", E4),
-                   ("sel", nw * K), ("sv", nw * K), ("usel", N), ("urank", N), ("ucode", N), ("usl", N), ("hit", N4),
-                   ("miss_u", N), ("miss_codes", N), ("miss_slots", N), ("meta", 8)]:
+  items = [("key", nw * E), ("slot_pb", E), ("pos", E), ("pin_bits", pin_w),
+           ("red_v", 8), ("red_i", 8), ("tj", N), ("tw", N), ("tneed", N4), ("tc", T), ("need", E4),
+           ("sel", nw * K), ("sv", nw * K), ("usel", N), ("urank", N), ("ucode", N), ("usl", N), ("hit", N4),
+           ("miss_u", N), ("miss_codes", N), ("miss_slots", N), ("meta", 8)]
+  if par_pf: items += [("pf_slot_pb", E), ("pf_tj", N), ("pf_tc", T)]
+  for name, sz in items:
     offs[name], cur = cur, cur + sz
+  pf_decls = (f"int *sh_pf_slot_pb = (int *)(lds + {offs['pf_slot_pb']}); "
+              f"int *sh_pf_tj = (int *)(lds + {offs['pf_tj']}); int *sh_pf_tc = (int *)(lds + {offs['pf_tc']});" if par_pf else "")
   decls = f"""
-    float *sh_sig = (float *)(lds + {offs['sig']});
     float *sh_key = (float *)(lds + {offs['key']});
     int *sh_slot_pb = (int *)(lds + {offs['slot_pb']});
     int *sh_pos = (int *)(lds + {offs['pos']});
@@ -94,6 +101,7 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int) -> tuple[int, str]:
     int *sh_miss_codes = (int *)(lds + {offs['miss_codes']});
     int *sh_miss_slots = (int *)(lds + {offs['miss_slots']});
     int *sh_m = (int *)(lds + {offs['meta']});
+    {pf_decls}
   """
   return cur, decls
 
@@ -114,8 +122,9 @@ def _wave_argmin(v:str, i:str) -> str:
 def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, is_amd:bool, max_wave_sqes:int) -> str:
   # C/HIP statement expression formatted with buffer pointers @0@..@p_off+3@, @li@, and (on AMD) @tid@, @lds@.
   # Runs with 256 threads (8 waves) on AMD GPU (parallel per-wave token routing via ds_swizzle + O(1) LDS bitset LFU), 1 thread on CPU.
-  N, nw, pin_w = K * T, _plan_nw(E, T, is_amd), ceildiv(max(SLOTS, 1), 32)
-  lds_words, lds_decls = _lds_layout(E, K, T, SLOTS, nw)
+  par_pf = _plan_par_pf(E, T, ND, is_amd)
+  N, nw, pin_w = K * T, _plan_nw(E, T, is_amd, ND), ceildiv(max(SLOTS, 1), 32)
+  lds_words, lds_decls = _lds_layout(E, K, T, SLOTS, nw, par_pf)
   sync = "__builtin_amdgcn_s_barrier();" if is_amd else ""
   tid_decl = ("int tid = @tid@; int wid = tid >> 5; int lane = tid & 31; unsigned int *lds = (unsigned int *)(@lds@);" if is_amd
               else f"int tid = 0; int wid = 0; int lane = 0; unsigned int lds_arr[{lds_words}]; unsigned int *lds = lds_arr;")
@@ -199,18 +208,164 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   """
   wave_red_min = (_wave_argmin("best_s", "best_b") + " if (lane == 0) { sh_red_v[wid] = best_s; sh_red_i[wid] = best_b; }"
                   if is_amd else "sh_red_v[0] = best_s; sh_red_i[0] = best_b;")
-  if is_amd and E <= 512:
-    route_code = f"""
-      // Parallel per-wave routing across up to {nw} waves (zero s_barrier inside top-K via ds_swizzle + register used bitmask!)
-      if (wid < {nw}) {{
-        float *wsig = sh_sig + wid * {E};
+  def _lfu_evict(layer_var:str, n_var:str, fallback_zero:bool) -> str:
+    def commit(idx_expr:str) -> str:
+      body = f"""
+            int sl = gb * w;
+            for (int k = 0; k < w; k++) {{
+              int old = expert_in[sl + k];
+              if (old >= 0) {{
+                int oc = old / ({L} * {E});
+                int oli = (old % ({L} * {E})) / {E};
+                int ow = (int)(meta_cl[(oc * {L} + oli) * 4 + 3] & 0xffffLL);
+                int osl = slot_of[old];
+                for (int q = 0; q < ow; q++) expert_in[osl + q] = -1;
+                slot_of[old] = -1;
+              }}
+            }}
+            int code = sh_miss_codes[{idx_expr}];
+            for (int k = 0; k < w; k++) {{
+              expert_in[sl + k] = code;
+              sh_pin_bits[(sl + k) >> 5] |= (1u << ((sl + k) & 31));
+            }}
+            slot_of[code] = sl;
+            sh_miss_slots[{idx_expr}] = sl;
+      """
+      return (f"if (gb < 0) gb = 0;\n{body}" if fallback_zero else f"if (gb >= 0) {{\n{body}\n}} else {{ sh_miss_slots[{idx_expr}] = -1; }}")
+    return f"""
+      for (int m0 = 0; m0 < {n_var}; ) {{
+        if (tid == 0) {{
+          int c0 = sh_miss_codes[m0] / ({L} * {E});
+          int w0 = (int)(meta_cl[(c0 * {L} + {layer_var}) * 4 + 3] & 0xffffLL);
+          int bsz = 1;
+          while (bsz < 4 && m0 + bsz < {n_var}) {{
+            int cm = sh_miss_codes[m0 + bsz] / ({L} * {E});
+            if ((int)(meta_cl[(cm * {L} + {layer_var}) * 4 + 3] & 0xffffLL) != w0) break;
+            bsz++;
+          }}
+          sh_m[3] = w0; sh_m[5] = bsz;
+        }}
+        {sync}
+        int w = sh_m[3], bsz = sh_m[5], nb = {SLOTS} / w;
+        if (bsz == 1) {{
+          float best_s = 1e38f; int best_b = -1;
+          for (int b = tid; b < nb; b += {nt}) {{
+            int sl0 = b * w, ok = 1; float sc = 0.0f;
+            for (int k = 0; k < w; k++) {{
+              int u = sl0 + k;
+              if (mask[u] || ((sh_pin_bits[u >> 5] >> (u & 31)) & 1u)) {{ ok = 0; break; }}
+              int old = expert_in[u];
+              sc += (old >= 0) ? freq[old] : -1.0f;
+            }}
+            if (ok && (sc < best_s || (sc == best_s && (best_b < 0 || b < best_b)))) {{ best_s = sc; best_b = b; }}
+          }}
+          {wave_red_min}
+          {sync}
+          if (tid == 0) {{
+            float gs = 1e38f; int gb = -1;
+            for (int l = 0; l < {n_waves}; l++) {{
+              if (sh_red_i[l] >= 0 && (sh_red_v[l] < gs || (sh_red_v[l] == gs && (gb < 0 || sh_red_i[l] < gb)))) {{
+                gs = sh_red_v[l]; gb = sh_red_i[l];
+              }}
+            }}
+            {commit("m0")}
+          }}
+          {sync}
+        }} else {{
+          float tv0 = 1e38f, tv1 = 1e38f, tv2 = 1e38f, tv3 = 1e38f;
+          int tb0 = -1, tb1 = -1, tb2 = -1, tb3 = -1;
+          for (int b = tid; b < nb; b += {nt}) {{
+            int sl0 = b * w, ok = 1; float sc = 0.0f;
+            for (int k = 0; k < w; k++) {{
+              int u = sl0 + k;
+              if (mask[u] || ((sh_pin_bits[u >> 5] >> (u & 31)) & 1u)) {{ ok = 0; break; }}
+              int old = expert_in[u];
+              sc += (old >= 0) ? freq[old] : -1.0f;
+            }}
+            if (ok && (tb3 < 0 || sc < tv3 || (sc == tv3 && b < tb3))) {{
+              if (tb2 < 0 || sc < tv2 || (sc == tv2 && b < tb2)) {{
+                tv3 = tv2; tb3 = tb2;
+                if (tb1 < 0 || sc < tv1 || (sc == tv1 && b < tb1)) {{
+                  tv2 = tv1; tb2 = tb1;
+                  if (tb0 < 0 || sc < tv0 || (sc == tv0 && b < tb0)) {{
+                    tv1 = tv0; tb1 = tb0; tv0 = sc; tb0 = b;
+                  }} else {{ tv1 = sc; tb1 = b; }}
+                }} else {{ tv2 = sc; tb2 = b; }}
+              }} else {{ tv3 = sc; tb3 = b; }}
+            }}
+          }}
+          for (int j = 0; j < bsz; j++) {{
+            float best_s = 1e38f; int best_b = -1;
+            if (tb0 >= 0 && !((sh_pin_bits[(tb0 * w) >> 5] >> ((tb0 * w) & 31)) & 1u)) {{ best_s = tv0; best_b = tb0; }}
+            else if (tb1 >= 0 && !((sh_pin_bits[(tb1 * w) >> 5] >> ((tb1 * w) & 31)) & 1u)) {{ best_s = tv1; best_b = tb1; }}
+            else if (tb2 >= 0 && !((sh_pin_bits[(tb2 * w) >> 5] >> ((tb2 * w) & 31)) & 1u)) {{ best_s = tv2; best_b = tb2; }}
+            else if (tb3 >= 0 && !((sh_pin_bits[(tb3 * w) >> 5] >> ((tb3 * w) & 31)) & 1u)) {{ best_s = tv3; best_b = tb3; }}
+            {wave_red_min}
+            {sync}
+            if (tid == 0) {{
+              float gs = 1e38f; int gb = -1;
+              for (int l = 0; l < {n_waves}; l++) {{
+                if (sh_red_i[l] >= 0 && (sh_red_v[l] < gs || (sh_red_v[l] == gs && (gb < 0 || sh_red_i[l] < gb)))) {{
+                  gs = sh_red_v[l]; gb = sh_red_i[l];
+                }}
+              }}
+              {commit("m0 + j")}
+            }}
+            {sync}
+          }}
+        }}
+        m0 += bsz;
+      }}
+    """
+  if is_amd and E <= 1024:
+    par_pf_branch = f"""
+      else if (wid < {2 * T} && li + 1 < {L} && pf > 0) {{
         float *wkey = sh_key + wid * {E};
         int *wsel = sel + wid * {K};
         float *wsv = sv + wid * {K};
-        for (int t = wid; t < {T}; t += {nw}) {{
+        int t = wid - {T};
+        for (int e = lane; e < {E}; e += 32) {{
+          float s = 1.0f / (1.0f + __builtin_expf(-guess_logits[t * {E} + e]));
+          wkey[e] = s + next_bias[e] + (sh_pf_slot_pb[e] >= 0 ? beta : 0.0f);
+        }}
+        unsigned int used = 0u;
+        for (int r = 0; r < {K}; r++) {{
+          float bv = -1e38f; int bi = {E};
+          for (int k = 0, e = lane; e < {E}; k++, e += 32) {{
+            if (!((used >> k) & 1u)) {{
+              float v = wkey[e];
+              if (v > bv || (v == bv && e < bi)) {{ bv = v; bi = e; }}
+            }}
+          }}
+          {_wave_argmax("bv", "bi")}
+          if ((bi & 31) == lane) used |= (1u << (bi >> 5));
+          if (lane == 0) {{ wsel[r] = bi; wsv[r] = 1.0f / (1.0f + __builtin_expf(-guess_logits[t * {E} + bi])); }}
+        }}
+        if (lane == 0) {{
+          float sum = 0.0f;
+          for (int j = 0; j < {K}; j++) sum += wsv[j];
+          int c = 0;
+          int pt = (big >= {K} && pf_tail > 0 && pf_tail < pf) ? pf_tail : pf;
+          int p_lim = (t < 2) ? pf : ((t < full) ? pt : (kmin < pt ? kmin : pt));
+          if (p_lim > {K}) p_lim = {K};
+          for (int j = 0; j < {K} && c < p_lim; j++) {{
+            float wj = wsv[j] / (sum + 1e-20f);
+            if (j < kmin || (t < full && wj >= tauc && wj >= tau)) sh_pf_tj[t * {K} + c++] = wsel[j];
+          }}
+          sh_pf_tc[t] = c;
+        }}
+      }}
+    """ if par_pf else ""
+    d_nw = T if par_pf else nw
+    route_code = f"""
+      // Parallel per-wave routing across up to {d_nw} demand waves (+ {T if par_pf else 0} overlapped prefetch waves!)
+      if (wid < {d_nw}) {{
+        float *wkey = sh_key + wid * {E};
+        int *wsel = sel + wid * {K};
+        float *wsv = sv + wid * {K};
+        for (int t = wid; t < {T}; t += {d_nw}) {{
           for (int e = lane; e < {E}; e += 32) {{
             float s = 1.0f / (1.0f + __builtin_expf(-logits[t * {E} + e]));
-            wsig[e] = s;
             wkey[e] = s + bias[e] + (sh_slot_pb[e] >= 0 ? beta : 0.0f);
           }}
           unsigned int used = 0u;
@@ -224,7 +379,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
             }}
             {_wave_argmax("bv", "bi")}
             if ((bi & 31) == lane) used |= (1u << (bi >> 5));
-            if (lane == 0) {{ wsel[r] = bi; wsv[r] = wsig[bi]; }}
+            if (lane == 0) {{ wsel[r] = bi; wsv[r] = 1.0f / (1.0f + __builtin_expf(-logits[t * {E} + bi])); }}
           }}
           if (lane == 0) {{
             float sum = 0.0f;
@@ -249,7 +404,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
             sh_tc[t] = c;
           }}
         }}
-      }}
+      }} {par_pf_branch}
       {sync}
     """
   else:
@@ -259,7 +414,6 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
       for (int t = 0; t < {T}; t++) {{
         for (int e = tid; e < {E}; e += {nt}) {{
           float s = 1.0f / (1.0f + __builtin_expf(-logits[t * {E} + e]));
-          sh_sig[e] = s;
           sh_key[e] = s + bias[e] + (sh_slot_pb[e] >= 0 ? beta : 0.0f);
         }}
         {sync}
@@ -276,7 +430,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
             for (int l = 1; l < {n_waves}; l++) {{
               if (sh_red_v[l] > gv || (sh_red_v[l] == gv && sh_red_i[l] < gi)) {{ gv = sh_red_v[l]; gi = sh_red_i[l]; }}
             }}
-            sel[r] = gi; sv[r] = sh_sig[gi]; sh_key[gi] = -1e38f;
+            sel[r] = gi; sv[r] = 1.0f / (1.0f + __builtin_expf(-logits[t * {E} + gi])); sh_key[gi] = -1e38f;
           }}
           {sync}
         }}
@@ -306,17 +460,15 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
       }}
     """
   # Step G: GPU-side next-layer prefetch onto qid=2 (pf_sq) using guess_logits + next_bias!
-  if ND > 0 and is_amd and E <= 512:
+  if ND > 0 and is_amd and E <= 1024:
     pf_route = f"""
         if (wid < {nw}) {{
-          float *wsig = sh_sig + wid * {E};
           float *wkey = sh_key + wid * {E};
           int *wsel = sel + wid * {K};
           float *wsv = sv + wid * {K};
           for (int t = wid; t < {T}; t += {nw}) {{
             for (int e = lane; e < {E}; e += 32) {{
               float s = 1.0f / (1.0f + __builtin_expf(-guess_logits[t * {E} + e]));
-              wsig[e] = s;
               wkey[e] = s + next_bias[e] + (sh_slot_pb[e] >= 0 ? beta : 0.0f);
             }}
             unsigned int used = 0u;
@@ -330,7 +482,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
               }}
               {_wave_argmax("bv", "bi")}
               if ((bi & 31) == lane) used |= (1u << (bi >> 5));
-              if (lane == 0) {{ wsel[r] = bi; wsv[r] = wsig[bi]; }}
+              if (lane == 0) {{ wsel[r] = bi; wsv[r] = 1.0f / (1.0f + __builtin_expf(-guess_logits[t * {E} + bi])); }}
             }}
             if (lane == 0) {{
               float sum = 0.0f;
@@ -349,10 +501,10 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         }}
         {sync}
     """
-    pf_code = f"""
-      int pf = (int)params[8], pf_tail = (int)params[9];
-      if (li + 1 < {L} && pf > 0) {{
-        int lj = li + 1;
+    pf_prep_code = f"""
+        for (int e = tid; e < {E}; e += {nt}) sh_pos[e] = 0;
+        {sync}
+    """ if par_pf else f"""
         for (int e = tid; e < {E}; e += {nt}) {{
           sh_pos[e] = 0;
           int code0 = lj * {E} + e, code = code0;
@@ -366,13 +518,19 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         }}
         {sync}
         {pf_route}
+    """
+    pf_tj_name, pf_tc_name = ("sh_pf_tj", "sh_pf_tc") if par_pf else ("sh_tj", "sh_tc")
+    pf_code = f"""
+      if (li + 1 < {L} && pf > 0) {{
+        int lj = li + 1;
+        {pf_prep_code}
         if (tid == 0) {{
           int n_pf = 0;
-          int pf_cap = 12;
+          int pf_cap = {max(12, K)};
           if (pf_cap > {N}) pf_cap = {N};
           for (int t = 0; t < {T} && n_pf < pf_cap; t++) {{
-            for (int j = 0; j < sh_tc[t] && n_pf < pf_cap; j++) {{
-              int e = sh_tj[t * {K} + j];
+            for (int j = 0; j < {pf_tc_name}[t] && n_pf < pf_cap; j++) {{
+              int e = {pf_tj_name}[t * {K} + j];
               if (sh_pos[e]) continue;
               sh_pos[e] = 1;
               int code0 = lj * {E} + e, code = code0;
@@ -389,64 +547,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         }}
         {sync}
         int n_pf = sh_m[4];
-        for (int m = 0; m < n_pf; m++) {{
-          if (tid == 0) {{
-            int code = sh_miss_codes[m];
-            int c = code / ({L} * {E});
-            sh_m[3] = (int)(meta_cl[(c * {L} + lj) * 4 + 3] & 0xffffLL);
-          }}
-          {sync}
-          int w = sh_m[3];
-          int nb = {SLOTS} / w;
-          float best_s = 1e38f;
-          int best_b = -1;
-          for (int b = tid; b < nb; b += {nt}) {{
-            int sl0 = b * w;
-            int ok = 1;
-            float sc = 0.0f;
-            for (int k = 0; k < w; k++) {{
-              int u = sl0 + k;
-              if (mask[u] || ((sh_pin_bits[u >> 5] >> (u & 31)) & 1u)) {{ ok = 0; break; }}
-              int old = expert_in[u];
-              sc += (old >= 0) ? freq[old] : -1.0f;
-            }}
-            if (ok && (sc < best_s || (sc == best_s && (best_b < 0 || b < best_b)))) {{ best_s = sc; best_b = b; }}
-          }}
-          {wave_red_min}
-          {sync}
-          if (tid == 0) {{
-            float gs = 1e38f; int gb = -1;
-            for (int l = 0; l < {n_waves}; l++) {{
-              if (sh_red_i[l] >= 0 && (sh_red_v[l] < gs || (sh_red_v[l] == gs && (gb < 0 || sh_red_i[l] < gb)))) {{
-                gs = sh_red_v[l]; gb = sh_red_i[l];
-              }}
-            }}
-            if (gb >= 0) {{
-              int sl = gb * w;
-              for (int k = 0; k < w; k++) {{
-                int old = expert_in[sl + k];
-                if (old >= 0) {{
-                  int oc = old / ({L} * {E});
-                  int oli = (old % ({L} * {E})) / {E};
-                  int ow = (int)(meta_cl[(oc * {L} + oli) * 4 + 3] & 0xffffLL);
-                  int osl = slot_of[old];
-                  for (int q = 0; q < ow; q++) expert_in[osl + q] = -1;
-                  slot_of[old] = -1;
-                }}
-              }}
-              int code = sh_miss_codes[m];
-              for (int k = 0; k < w; k++) {{
-                expert_in[sl + k] = code;
-                sh_pin_bits[(sl + k) >> 5] |= (1u << ((sl + k) & 31));
-              }}
-              slot_of[code] = sl;
-              sh_miss_slots[m] = sl;
-            }} else {{
-              sh_miss_slots[m] = -1;
-            }}
-          }}
-          {sync}
-        }}
+        {_lfu_evict("lj", "n_pf", False)}
         if (tid == 0) {{
           for (int d = 0; d < {ND}; d++) pf_nv[d * {NV_STRIDE} + 4] = 0u, pf_nv[d * {NV_STRIDE} + 5] = 0u;
           int pf_sent = 0;
@@ -518,6 +619,21 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
               f"unsigned int *pf_nv = (unsigned int *)(@{15 + ND}@); unsigned int *pf_any_miss = (unsigned int *)(@{16 + ND}@);"
               if ND > 0 else "")
   sq_decl = f"volatile unsigned int *sq[{ND}]; {sq_init} volatile unsigned int *pf_sq[{ND}]; {pf_sq_init}" if ND > 0 else ""
+  par_pf_slot_init = f"""
+      if (li + 1 < {L} && pf > 0) {{
+        int lj = li + 1;
+        for (int e = tid; e < {E}; e += {nt}) {{
+          int code0 = lj * {E} + e, code = code0;
+          if (!(big >= 0 && slot_of[code0] >= 0)) {{
+            for (int c = 1; c < {C}; c++) {{
+              int other = c * {L} * {E} + code0;
+              if (meta_cl[(c * {L} + lj) * 4 + 2] > 0 && ({K} >= big || (big < {K} && slot_of[other] >= 0))) {{ code = other; break; }}
+            }}
+          }}
+          sh_pf_slot_pb[e] = slot_of[code];
+        }}
+      }}
+  """ if par_pf else ""
   p_off = 17 + 2 * ND if ND > 0 else 13
   return _fmt_c(f"""({{
     {tid_decl}
@@ -554,9 +670,10 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
     }} else {{
       float tau = params[0], tauc = params[1], beta = params[2], decay = params[3];
       int kmin = (int)params[4], big = (int)params[5], tail = (int)params[6];
+      int pf = (int)params[8], pf_tail = (int)params[9];
       int full = (tau > 0.0f && tail > 0) ? tail : {T};
       {lds_decls}
-      // Precompute slot_past_big, zero sh_need / sh_pos / sh_pin_bits in parallel across all threads
+      // Precompute slot_past_big (+ next-layer pf_slot_pb when par_pf), zero sh_need / sh_pos / sh_pin_bits in parallel
       for (int e = tid; e < {E}; e += {nt}) {{
         int code0 = li * {E} + e;
         int code = code0;
@@ -570,6 +687,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         sh_need[e] = 0;
         sh_pos[e] = -1;
       }}
+      {par_pf_slot_init}
       for (int i = tid; i < {pin_w}; i += {nt}) sh_pin_bits[i] = 0u;
       {sync}
       {route_code}
@@ -630,63 +748,9 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         sh_m[1] = nm;
       }}
       {sync}
-      // Parallel 256-thread exact global LFU victim eviction with O(1) bitset pin check (deterministic lowest-block tie-break!)
+      // Parallel 256-thread exact Batch-4 LFU victim eviction with O(1) bitset pin check (deterministic lowest-block tie-break!)
       int n_miss = sh_m[1];
-      for (int m = 0; m < n_miss; m++) {{
-        if (tid == 0) {{
-          int code = sh_miss_codes[m];
-          int c = code / ({L} * {E});
-          sh_m[3] = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
-        }}
-        {sync}
-        int w = sh_m[3];
-        int nb = {SLOTS} / w;
-        float best_s = 1e38f;
-        int best_b = -1;
-        for (int b = tid; b < nb; b += {nt}) {{
-          int sl0 = b * w;
-          int ok = 1;
-          float sc = 0.0f;
-          for (int k = 0; k < w; k++) {{
-            int u = sl0 + k;
-            if (mask[u] || ((sh_pin_bits[u >> 5] >> (u & 31)) & 1u)) {{ ok = 0; break; }}
-            int old = expert_in[u];
-            sc += (old >= 0) ? freq[old] : -1.0f;
-          }}
-          if (ok && (sc < best_s || (sc == best_s && (best_b < 0 || b < best_b)))) {{ best_s = sc; best_b = b; }}
-        }}
-        {wave_red_min}
-        {sync}
-        if (tid == 0) {{
-          float gs = 1e38f; int gb = -1;
-          for (int l = 0; l < {n_waves}; l++) {{
-            if (sh_red_i[l] >= 0 && (sh_red_v[l] < gs || (sh_red_v[l] == gs && (gb < 0 || sh_red_i[l] < gb)))) {{
-              gs = sh_red_v[l]; gb = sh_red_i[l];
-            }}
-          }}
-          if (gb < 0) gb = 0;
-          int sl = gb * w;
-          for (int k = 0; k < w; k++) {{
-            int old = expert_in[sl + k];
-            if (old >= 0) {{
-              int oc = old / ({L} * {E});
-              int oli = (old % ({L} * {E})) / {E};
-              int ow = (int)(meta_cl[(oc * {L} + oli) * 4 + 3] & 0xffffLL);
-              int osl = slot_of[old];
-              for (int q = 0; q < ow; q++) expert_in[osl + q] = -1;
-              slot_of[old] = -1;
-            }}
-          }}
-          int code = sh_miss_codes[m];
-          for (int k = 0; k < w; k++) {{
-            expert_in[sl + k] = code;
-            sh_pin_bits[(sl + k) >> 5] |= (1u << ((sl + k) & 31));
-          }}
-          slot_of[code] = sl;
-          sh_miss_slots[m] = sl;
-        }}
-        {sync}
-      }}
+      {_lfu_evict("li", "n_miss", True)}
       // Decay layer freq, update freq[ucode], and fill part1/part2/eids/w_all in parallel across all threads!
       for (int c = 0; c < {C}; c++) {{
         for (int e = tid; e < {E}; e += {nt}) freq[(c * {L} + li) * {E} + e] *= decay;
@@ -808,7 +872,7 @@ def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_
 @functools.cache
 def _make_plan_fxn(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, is_amd:bool, max_wave_sqes:int):
   code = _plan_code(L, E, K, T, C, SLOTS, ND, PART_PAGES, LBA_SHIFT, is_amd, max_wave_sqes)
-  lds_words, _ = _lds_layout(E, K, T, SLOTS, _plan_nw(E, T, is_amd))
+  lds_words, _ = _lds_layout(E, K, T, SLOTS, _plan_nw(E, T, is_amd, ND), _plan_par_pf(E, T, ND, is_amd))
   def fxn(*args:UOp) -> UOp:
     # Last arg is 1-element int32 layer_id slice
     bufs, li = args[:-1], args[-1]

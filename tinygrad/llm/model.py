@@ -212,8 +212,20 @@ def _prep_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) 
   return kern
 
 def _call_kernel(kern:UOp, outs:tuple[UOp, ...], *args:Tensor|UOp) -> tuple[Tensor, ...]:
-  used = {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  call = kern.call(*outs, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, len(outs))))
+  params = {p.arg.slot: p for p in kern.toposort() if p.op is Ops.PARAM}
+  subs, call_args = {}, []
+  for i, a in enumerate(args, len(outs)):
+    if i not in params: call_args.append(UOp.const(0))
+    elif isinstance(a, Tensor): call_args.append(a.uop)
+    else:
+      p = params[i]
+      if p.addrspace is AddrSpace.ALU and a.op not in (Ops.PARAM, Ops.CONST):
+        vs = [u for u in a.toposort() if u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU]
+        if len(vs) == 1:
+          subs[p], a = a.substitute({vs[0]: p.replace(arg=replace(p.arg, vmin_vmax=vs[0].arg.vmin_vmax))}), vs[0]
+      call_args.append(a)
+  if subs: kern = kern.substitute(subs)
+  call = kern.call(*outs, *call_args)
   return tuple(Tensor(o.after(call)) for o in outs)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
@@ -680,12 +692,19 @@ class Linear(nn.Linear):
                         raw_bytes=raw_bytes)
     else:
       x_tokens = int(prod(x_shard[:-1]))
-      x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
-      out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, self.packed, x_flat,
+      pad4 = self.groups == 1 and target[0] == 12 and isinstance(x.numel(), int) and x_tokens in (2, 3) and in_f % 256 == 0
+      n_tok = 4 if pad4 else x_tokens
+      if pad4:
+        x_flat = x_in.float().reshape(x_tokens, self.in_features).pad(((0, 4 - x_tokens), None)).contiguous()
+      else:
+        x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
+      out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * n_tok, out_f), out_axis, ndev), dev, self.packed, x_flat,
                         (lut := _iq_lut(self.ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=self.ggml_type,
-                        tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
+                        tokens=n_tok, x_rows=n_tok, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
                         group_rows=rows if self.groups > 1 else 0, use_sel=0, x_share=1, ndev=1,
                         arch=target[0] if isinstance(x.numel(), int) else 0, num_experts=0)
+      if out is not None and pad4:
+        out = out.reshape(splits, 4, out_f)[:, :x_tokens].reshape(splits * x_tokens, out_f) if splits > 1 else out[:x_tokens]
     if out is None: return None
     if splits > 1:
       out = out.reshape(splits, tokens, out_f)
