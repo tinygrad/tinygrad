@@ -7,7 +7,8 @@ from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
-from tinygrad.codegen import create_linear, canonical_alloc_slots
+from tinygrad.codegen import create_linear
+from tinygrad.codegen.memory import canonical_alloc_slots
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
