@@ -28,7 +28,7 @@ def all_devices_in(d:Any, c:frozenset[str]) -> bool: return {x.split(":")[0] for
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
-QUEUE_FUNCTIONS = {"encdec": "ENCDEC:0", "host_wait": "COMPUTE:0"}
+QUEUE_FUNCTIONS = {"encdec": "ENCDEC:0", "cond_begin": "COMPUTE:0", "cond_end": "COMPUTE:0", "copy_u32": "COMPUTE:0", "memory_barrier": "COMPUTE:0"}
 
 def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   ast = call.body
@@ -419,13 +419,15 @@ class HWQueue:
     (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
      lambda ctx, dst, src: ctx.copy(dst, src, src.max_numel() * src.dtype.itemsize)),
     (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
-    (UPat(Ops.CALL, src=(UPat.native("host_wait"), UPat(name="dst")), allow_any_len=True),
-     lambda ctx, dst: (ctx.wait(dst, UOp.const(1, dtypes.u32)), ctx.memory_barrier())),
+    (UPat(Ops.CALL, src=(UPat.native("cond_begin"), UPat(name="flag")), allow_any_len=True), lambda ctx, flag: ctx.cond_begin(flag)),
+    (UPat(Ops.CALL, src=(UPat.native("cond_end"),), allow_any_len=True), lambda ctx: ctx.cond_end()),
+    (UPat(Ops.CALL, src=(UPat.native("copy_u32"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
+     lambda ctx, dst, src: ctx.copy_u32(dst, src)),
 
     # ins
     (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
      lambda ctx, dst, src, n: ctx.copy(dst, src, n.val)),
-    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),)), lambda ctx: ctx.memory_barrier()),
+    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),), allow_any_len=True), lambda ctx: ctx.memory_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("exec_barrier"),)), lambda ctx: ctx.exec_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val)),
     (UPat(Ops.CALL, src=(UPat.native("wait_eq"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val, eq=True)),
@@ -466,6 +468,9 @@ class HWQueue:
 
   def memory_barrier(self): pass # a copy queue has nothing to flush
   def exec_barrier(self): pass
+  def cond_begin(self, flag:UOp): pass
+  def cond_end(self): pass
+  def copy_u32(self, dst:UOp, src:UOp): pass
   def submit(self, cmdbuf:UOp) -> UOp: raise NotImplementedError("queues need a submit")
   def encode(self) -> UOp: return self.submit(encode_cmdbuf(self, self.lin)) # submit(linear) becomes submit(cmdbuf)
 

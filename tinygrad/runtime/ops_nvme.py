@@ -112,8 +112,10 @@ class NVMEDevice(Compiled):
                            for n in ("sq", "cq", "seq", "sq_db", "cq_db")}
   def synchronize(self, timeout:int|None=None): pass
 
+  def prp_table(self, buf:Buffer) -> Buffer: return cast(NVMEAllocator, self.allocator).prp_tables[buf.get_buf(self.device)]
+
   @functools.cache
-  def gpu_queue(self, gpu:int) -> dict[str, Buffer]:
+  def gpu_queue(self, gpu:int, qid:int=0) -> dict[str, Buffer]:
     q, (seq, seq_addrs), bar0 = self.nvme.new_queue(), self.nvme.pci_dev.alloc_sysmem(0x1000), self.iface.pci_dev.bar_info(0)[0]
     regs = self.iface.buffer(self.nvme.regs, [bar0 + o for o in range(0, self.nvme.regs.nbytes, 0x1000)], snooped=False)
     return {"sq": self.iface.buffer(q.sq, [q.sq_addr]), "cq": self.iface.buffer(q.cq, [q.cq_addr]),

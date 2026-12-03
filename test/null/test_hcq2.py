@@ -77,8 +77,8 @@ def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None, mem:defau
     for q in (list(qs) if prio is None else prio):
       if not (cmds:=qs[q]): continue
       c = cmds[0]
-      if (name:=ins_name(c)) is not None and name.startswith(("wait", "host_wait")):
-        sig, target = mem[word(c.src[1])], 1 if name == "host_wait" else val(c.src[2])
+      if (name:=ins_name(c)) is not None and name.startswith("wait"):
+        sig, target = mem[word(c.src[1])], val(c.src[2])
         if sig != target if name == "wait_eq" else sig < target: continue
       elif name == "store":
         mem[w:=word(c.src[1])] = val(c.src[2])
@@ -207,20 +207,20 @@ class TestHCQ2Schedule(unittest.TestCase):
     copy, = calls(b)
     self.assertIn(copy, queues(b)[("NULL", "COMPUTE:0")])
 
-  def test_a_wait_after_a_result(self):
-    table = Tensor.empty(4, dtype=dtypes.uint32).realize()
+  def test_cond_exec_and_copy_u32(self):
+    flag, dst, src = (Tensor.empty(1, dtype=dtypes.uint32).realize() for _ in range(3))
     y = (self.x + 1).contiguous()
-    wait = UOp.native("host_wait").call(table.uop, y.uop)
-    b = unwrap(scheduled((y + Tensor(table.uop.after(wait)).float()).contiguous())[0])
-    (wait,) = [c for c in queues(b)[("NULL", "COMPUTE:0")] if ins_name(c) == "host_wait"]
-    for prio in rotations(b):
-      host = defaultdict(int)
-      self.assertEqual([x for x in run(b, prio=prio, mem=host)[0] if isinstance(x, int)], [0])
-      host[word(wait.src[1])] = 1
-      self.assertEqual([x for x in run(b, prio=prio, mem=host)[0] if isinstance(x, int)], [0, 1])
-    q = SimpleNamespace(log=[], wait=lambda d, v: q.log.append(("wait", d, v)), memory_barrier=lambda: q.log.append(("memory_barrier",)))
-    hcq2.HWQueue.q_rewrite.rewrite(wait, ctx=q)
-    self.assertEqual(q.log, [("wait", wait.src[1], UOp.const(1, dtypes.uint32)), ("memory_barrier",)])
+    b0 = flag.uop.after(UOp.native("cond_begin").call(flag.uop, y.uop))
+    c0 = dst.uop.after(UOp.native("copy_u32").call(dst.uop, src.uop, b0))
+    m0 = c0.after(UOp.native("memory_barrier").call(c0))
+    e0 = b0.after(UOp.native("cond_end").call(b0, m0))
+    b = self.batch(Tensor(e0))
+    ops = [c for c in queues(b)[("NULL", "COMPUTE:0")] if ins_name(c) in ("cond_begin", "copy_u32", "memory_barrier", "cond_end")][-4:]
+    self.assertEqual([ins_name(c) for c in ops], ["cond_begin", "copy_u32", "memory_barrier", "cond_end"])
+    q = SimpleNamespace(log=[], cond_begin=lambda f: q.log.append(("cond_begin", f)), cond_end=lambda: q.log.append(("cond_end",)),
+                        copy_u32=lambda d, s: q.log.append(("copy_u32", d, s)), memory_barrier=lambda: q.log.append(("memory_barrier",)))
+    for c in ops: hcq2.HWQueue.q_rewrite.rewrite(c, ctx=q)
+    self.assertEqual([x[0] for x in q.log], ["cond_begin", "copy_u32", "memory_barrier", "cond_end"])
 
   def test_a_host_kernel_splits_the_batch(self):
     self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)

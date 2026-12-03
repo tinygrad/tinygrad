@@ -33,9 +33,6 @@ def host_tensor(dev:str|tuple[str, ...], n:int, dtype:DType) -> tuple[Tensor, li
   for v in views: v[:] = 0
   return Tensor(UOp.from_buffer(buf, dtype)), views
 
-# the graph's side: wait holds a queue till the host sets the first word of buf ([ready | ...]) to 1, after deps are written
-def wait(buf:UOp, *deps:UOp) -> UOp: return UOp.native("host_wait").call(buf, *deps)
-
 # io_t: the host's state, the drives' queues and command tables, the counts (IO: name, c type, a pointer is an address). bufs: every layer's
 # buffers (BUFS) of each gpu: its tag, router scores (rows a token: the router's, the next layer's guess) and the two parts' tables, each
 # [ready | a copy's slots | its weights | the next copy's ..], k1*T then (k-k1)*T entries a copy: entry j*T+t token t's j-th expert and its

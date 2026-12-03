@@ -117,6 +117,7 @@ class AMDComputeQueue(HWQueue):
     self.pm4, self.gc, self.xccs = pm4_for(self.devs[0]), gc_for(self.devs[0]), xccs_for(self.devs[0])
     self.soc = import_soc(self.gc.version)
     self.profiled:list[UOp] = []
+    self._cond_stack:list[int] = []
     self.pmc, self.sqtt, self.slots = PROFILE > 0 and PMC > 0, PROFILE > 0 and SQTT > 0, getenv("PROF_SLOTS", 32)
     if self.sqtt: self.se_cnt = se_for(self.devs[0])
     self.pmc_sched = self.pmc_schedule(self.devs[0]) if self.pmc else []
@@ -156,17 +157,18 @@ class AMDComputeQueue(HWQueue):
                 | self.pm4.WAIT_REG_MEM_FUNCTION(op) | self.pm4.WAIT_REG_MEM_ENGINE(0)
     self.pkt3(self.pm4.PACKET3_WAIT_REG_MEM, wrm_info_dw, *((mem,) if mem is not None else (reg, reg_done)), value, mask, 4)
 
-  def acquire_mem(self, addr=0x0, sz=(1 << 64)-1, gli=1, glm=1, glk=1, glv=1, gl1=1, gl2=1):
+  def acquire_mem(self, addr=0x0, sz=(1 << 64)-1, gli=1, glm=1, glk=1, glv=1, gl1=1, gl2=1, gl2_inv:int|None=None):
     if self.gc.version[0] != 9:
       cache_flags_dw = self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLI_INV(gli) \
                      | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_INV(glm) | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_WB(glm) \
                      | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLK_INV(glk) | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLK_WB(glk) \
                      | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GLV_INV(glv) | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GL1_INV(gl1) \
-                     | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_INV(gl2) | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_WB(gl2)
+                     | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_INV(gl2 if gl2_inv is None else gl2_inv) \
+                     | self.pm4.PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_WB(gl2)
       return self.pkt3(self.pm4.PACKET3_ACQUIRE_MEM, 0, *data64_le(sz), *data64_le(addr), 0, cache_flags_dw)
     cp_coher_cntl = self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_SH_ICACHE_ACTION_ENA(gli) | \
                     self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_SH_KCACHE_ACTION_ENA(glk) | \
-                    self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TC_ACTION_ENA(gl2) | \
+                    self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TC_ACTION_ENA(gl2 if gl2_inv is None else gl2_inv) | \
                     self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TCL1_ACTION_ENA(gl1) | \
                     self.pm4.PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TC_WB_ACTION_ENA(gl2)
     return self.pkt3(self.pm4.PACKET3_ACQUIRE_MEM, cp_coher_cntl, *data64_le(sz), *data64_le(addr), 0x0000000A)
@@ -194,6 +196,19 @@ class AMDComputeQueue(HWQueue):
     req, done = hdp_flush_for(self.devs[0])
     self.wait_reg_mem(reg=req.addr[0], reg_done=done.addr[0], value=(m:=req.fields_mask('cp2')), mask=m, op=WAIT_REG_MEM_FUNCTION_EQ)
     self.acquire_mem()
+
+  def cond_begin(self, flag:UOp):
+    self.exec_barrier()
+    self.acquire_mem(gli=0, glk=0, glv=0, gl1=0, gl2=1, gl2_inv=0)
+    self.pkt3(self.pm4.PACKET3_COND_EXEC, flag.getaddr(self.devs), 0, 0)
+    self._cond_stack.append(len(self.blob))
+
+  def cond_end(self):
+    start = self._cond_stack.pop()
+    self.blob[start-4:start] = struct.pack("I", (len(self.blob) - start) // 4)
+
+  def copy_u32(self, dst:UOp, src:UOp):
+    self.pkt3(self.pm4.PACKET3_COPY_DATA, (1 << 20) | (2 << 8) | 2, src.getaddr(self.devs), dst.getaddr(self.devs))
 
   def spi_config(self, tracing:bool):
     self.wreg(self.gc.regSPI_CONFIG_CNTL, ps_pkr_priority_cntl=3, exp_priority_order=3, gpr_write_priority=0x2c688,

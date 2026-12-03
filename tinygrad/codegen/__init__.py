@@ -591,19 +591,31 @@ def create_schedule(sched_sink:UOp) -> UOp:
           children.setdefault(k, []).append(t)
           in_degree[t] += 1
 
+  def _cond_op(u:UOp) -> str|None:
+    return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.code in ("cond_begin", "cond_end") else None
+
   with cpu_profile(TracingKey("linearize schedule")):
-    queue: deque[UOp] = deque(k for k,v in in_degree.items() if v == 0)
+    # keep cond_begin..cond_end regions atomic: drain non-cond work before opening cond_begin, and run only its descendants until cond_end
+    stack: list[tuple[deque[UOp], deque[UOp]]] = [(deque(), deque())]
+    for k, v in in_degree.items():
+      if v == 0: stack[0][1 if _cond_op(k) == "cond_begin" else 0].append(k)
     linearized: list[UOp] = []
-    while len(queue):
-      rk = queue.popleft()
+    while any(q or cq for q, cq in stack):
+      q, cq = stack[-1]
+      if q: rk = q.popleft()
+      elif cq: rk = cq.popleft()
+      else: raise RuntimeError("cond_begin without matching reachable cond_end in schedule")
+      cop = _cond_op(rk)
       if rk.op is not Ops.AFTER:
         k = rk.src[0] if rk.op is Ops.END else rk
         assert k.op is Ops.CALL, f"unexpected op in queue: {k.op}"
         buf_uops = tuple(_unwrap_src(s).buf_uop for s in k.src[1:])
         linearized.append(k.replace(src=(k.body, *buf_uops)))
+      if cop == "cond_begin": stack.append((deque(), deque()))
+      elif cop == "cond_end": stack.pop()
       for x in children.get(rk, []):
         in_degree[x] -= 1
-        if in_degree[x] == 0: queue.append(x)
+        if in_degree[x] == 0: stack[-1][1 if _cond_op(x) == "cond_begin" else 0].append(x)
     if any(in_degree.values()): raise RuntimeError("cycle detected in assign graph")
   return UOp(Ops.LINEAR, src=tuple(linearized))
 

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-# K3 decode with the routed experts streamed from the nvme drives: master's model (a trunk gguf without the routed experts, sharded over the
-# gpus) in a jitted step graph of the engine's own forward. at a moe block every gpu writes its router scores and a tag to host memory, the
-# host routes, reads the missing experts from the drives into each gpu's pool of slots and gives the gpus the slots and weights in two parts
-# (host.py's step_io, in c alongside the graph), the gpus wait for each (host_wait) and run their units of the experts over the pool
+# K3/Ergo decode with GPU-driven MoE streaming directly from NVMe: each gpu routes replicated scores, picks exact LFU victims, writes NVMe
+# SQEs into ops_nvme.py's GPU-mapped queues, rings doorbells via AMD MEC COND_EXEC + COPY_DATA, overlaps cached experts (part1) with NVMe
+# P2P DMA, and conditionally executes miss wait + part2 GEMV only on miss layers (gpu_stream.py)
 # DEV=AMD:HIP PYTHONPATH=. python3 extra/k3/engine.py trunk.gguf "prompt"
 import collections, copy, ctypes, functools, gc, itertools, math, os, signal, sys, time
 import numpy as np
 from typing import Callable, Generator, Iterator, cast
 from tinygrad import Tensor, TinyJit, UOp, Device, dtypes, nn
 from tinygrad.dtype import DType
-from tinygrad.helpers import DEBUG, getenv, prod, round_up, unwrap
+from tinygrad.helpers import getenv, prod, round_up, unwrap
 from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.engine.jit import _TinyJit
 from tinygrad.uop.ops import Ops, AxisType
@@ -24,7 +23,8 @@ from extra.k3.kernels import (
   copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, mxfp4_quantize_linear, iq4_nl_quantize_linear,
   QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype,
 )
-from extra.k3.host import IoT, host_c, wait, reads, free_bytes, host_tensor, VICTIMS
+from extra.k3.host import IoT, host_c, reads, free_bytes, host_tensor, VICTIMS
+from extra.k3.gpu_stream import GPUStream
 from extra.k3.draft import Eagle3, DSpark, MTP, load
 from extra.k3 import persist
 
@@ -112,9 +112,6 @@ class Engine:
       if not (0 < short_window < window and 0 < short_chunk < chunk and short_window % short_chunk == short_chunk % len(self.devs) == 0):
         raise ValueError("a short window needs a smaller window and an evenly sharded smaller chunk")
     self.forecast_counts = host_tensor(self.devs, m["n_experts"], dtypes.uint32) if window else None
-    # (a window's experts graph waits on the gpus for the host's part 1 (a graph's host_wait: amd), launched with its post before the counts
-    # when none of the layer's reads are in flight: a wait polls host memory, the drives' reads slower)
-    self.waits = amd_custom_kernels_supported(self.devs)
     self.ms = [m, *copies]
     L, E, K, G, self.lat, self.units = len(blocks), m["n_experts"], model.config.num_experts_per_tok, len(self.devs), m["lat"], m["units"][0]
     assert all(len(set(c["part_bytes"])) == 1 and c["units"] == [self.units] * G and c["lat"] == self.lat for c in self.ms), \
@@ -166,7 +163,8 @@ class Engine:
     self.scorers = loaded or [scorer(Tensor.stack(router(li), guessed(min(li + 1, L - 1)))) for li in range(L)]
     Tensor.realize(*(biases:=[b.exp_probs_b["bias"] for b in blocks]), *[s.weight if isinstance(s, Linear) else s for s in self.scorers])
     if loaded is None: persist.save_scorers(self, guess, self.scorers)
-    self.bias = list(Tensor.stack(*[t.float() for t in biases]).numpy())
+    self.biases = [b.float().contiguous().realize() for b in biases]
+    self.bias = list(Tensor.stack(*self.biases).numpy())
     for b in model.blk:  # (a verify step's recurrent states after its first token kept: a rollback)
       if isinstance(b, GatedDeltaNetBlock): b.keep = tokens - 1
     for li, b in enumerate(blocks):
@@ -275,6 +273,10 @@ class Engine:
                   fill=fill, decay=0.5 ** (1 / 8), copies=len(self.ms), big=BIG, slot_groups=len(self.spans),
                   pf_tail=2, tail=1, eids=int(model.config.expert_output_norm))
     for name, a in self.state.items(): setattr(self.io, name, a.ctypes.data)
+    self.gpu_stream = GPUStream(self.devs, L, E, K, tokens, len(self.ms), slots, self.part, self.layer_spans, self.span_groups,
+                                self.expert_sizes, is_amd=amd_custom_kernels_supported(self.devs), lat=self.lat)
+    self.gpu_stream.sync_from_host(self.state)
+    self.gpu_stream.set_params(self.io, enabled=True)
     if window:
       self.stage(f"pool: {slots} slots ({slots * self.part / 1e9:.2f} GB, of it lent: the caches' {self.cache_bytes / 1e9:.2f} GB as they grow, "
                  f"the window's {(slots - self.tail) * self.part / 1e9:.2f} GB)")
@@ -286,9 +288,13 @@ class Engine:
     """step_io's reads from the store's drives (each copy's: each gpu's disk) into the pools"""
     def sizes(c:dict, lengths:list[int]) -> list[tuple[int, int]|None]:
       return [(c["layers"].index(b), n) if n else None for b, n in zip(self.m["layers"], lengths)]
-    self.tables, scalars = reads([(c, d, sizes(c, lengths)) for c, d, lengths in zip(self.ms, disks, self.expert_sizes)],
-                                self.pool.uop.buffer.bufs, self.part)
+    copies_arg = [(c, d, sizes(c, lengths)) for c, d, lengths in zip(self.ms, disks, self.expert_sizes)]
+    pool_buf = self.pool.uop.buffer
+    pool_bufs = pool_buf.bufs if isinstance(pool_buf, MultiBuffer) else [pool_buf]
+    self.tables, scalars = reads(copies_arg, pool_bufs, self.part)
     for name, v in {**scalars, **{k: a.ctypes.data for k, a in self.tables.items()}}.items(): setattr(self.io, name, v)
+    self.gpu_stream.bind_drives(copies_arg, pool_bufs)
+    self.__dict__.pop("graph_key", None)
 
   # *** the step's graph
 
@@ -303,6 +309,11 @@ class Engine:
   def forward(self, tokens:Tensor, pos:UOp) -> tuple[Tensor, Tensor|None]:
     """the logits (T, vocab) after each of the tokens (1, T) at positions pos.., the draft's taps (1, T, taps, dim): after a block its last
     stream (the block's sum so far) or (mixed) the streams as the next block's attention residual mixes them"""
+    if hasattr(self, "gpu_stream"):
+      if self.gpu_stream.nd == 0 and not getattr(self, "_dry", False):
+        self.gpu_stream.sync_from_host(self.state)
+        self.gpu_stream.set_params(self.io, enabled=True)
+      self.gpu_stream.begin_graph(self.pool.uop)
     m, hidden, taps, streams = self.model, {}, self.draft.taps if self.draft is not None else [], self.model.config.attn_res_block_size
     x = m.token_embd(tokens.to(m.token_embd.weight.device)).float()
     if streams: x = x.unsqueeze(2)  # (the attention residuals' streams: (1, T, 1, dim))
@@ -343,6 +354,7 @@ class Engine:
   def run_chain(self, pos:UOp, row:UOp) -> Tensor:
     """the draft's next guesses after the given one (a token at pos+1), a step each on its own hidden state of the step before (from its
     row of the verify step's) into host memory and their probabilities, then the done word"""
+    if hasattr(self, "gpu_stream"): self.gpu_stream.begin_graph(self.pool.uop)
     tok, hid, cache, out, probs = self.given[:1].to(self.devs), Tensor(self.dx.uop)[row:row + 1], None, [], []
     for k in range(self.links):
       logits, hid, cache = self.draft(tok.reshape(1, 1), None, pos + k, hid=hid.reshape(1, 1, -1), cache=cache)
@@ -353,84 +365,61 @@ class Engine:
     return Tensor(self.cres.uop.after(*outs))[:1].assign(Tensor.ones(1, dtype=dtypes.int32, device=self.devs[0])).realize()
 
   def feed_forward(self, li:int, b:FFNBlock, x:Tensor, *_) -> Tensor:
-    """moe block b's (layer li's) feed forward on the tokens x (1, T, dim): the gpus' scores to the host, then the experts' inputs and the shared
-    experts on the gpus while it routes"""
-    T, s = x.shape[1], w(x) if isinstance(w:=self.scorers[li], Linear) else x[0] @ w.T
-    scores = Tensor(self.scores[li])[:T].assign(s.float().reshape(-1, len(self.devs), 2, self.m["n_experts"] // len(self.devs))
-                                                .permute(0, 2, 1, 3).reshape(-1, 2, self.m["n_experts"]))
-    x = Tensor(x.contiguous().uop.after((tag:=self.routing_tag(li, scores)).uop))
-    h, shared = b._expert_input(x), b._shared(x)
+    """moe block b's (layer li's) feed forward on the tokens x (1, T, dim): GPU-driven routing, cache eviction & NVMe P2P reads overlapped with
+    part1 cached experts and shared experts"""
+    T, G, E = x.shape[1], len(self.devs), self.m["n_experts"]
+    s = w(x) if isinstance(w:=self.scorers[li], Linear) else x[0] @ w.T
+    s0 = s.float().reshape(T, G, 2, E // G)[:, :, 0].reshape(T, E)
+    logits = (allgather_last(s0, exact=True) if G > 1 else s0).contiguous()
+    p1, p2, eids, w_all, tok = self.gpu_stream.plan_layer(li, T, logits, self.biases[li])
+    x_after = Tensor(x.contiguous().uop.after(tok))
+    h, shared = b._expert_input(x_after), b._shared(x_after)
     if shared is not None: shared = shared.contiguous()
-    return b._expert_output(self.routed(li, b, h, self.host(li, 0, scores, tag, h, *([] if shared is None else [shared]))), shared)
+    return b._expert_output(self.routed(li, b, h, p1, p2, eids, w_all, shared), shared)
 
-  def routed(self, li:int, b:FFNBlock, h:Tensor, first:Tensor) -> Tensor:
-    """layer li's routed experts on the expert inputs h (1, T, lat): each gpu's units of the experts it gives in two parts (first: part 1's
-    table), summed over the gpus"""
-    T = h.shape[1]
-    n1, n2 = self.ks[0] * T, self.ks[1] * T
-    y1, w1 = self.experts(li, h[0], first, n1)
+  def routed(self, li:int, b:FFNBlock, h:Tensor, p1:Tensor, p2:Tensor, eids:Tensor, w_all:Tensor, shared:Tensor|None) -> Tensor:
+    """layer li's routed experts on h (1, T, lat): cached experts (part1) run overlapped with NVMe P2P DMA; misses (part2) run conditionally via
+    AMD MEC COND_EXEC and merge into y1 before a single reduce-scatter / weighted sum"""
+    T, N = h.shape[1], self.model.config.num_experts_per_tok * h.shape[1]
+    y1, _ = self.experts(li, h[0], p1, N)
+    y = self.gpu_stream.wait_and_run_part2(li, T, y1,
+                                           lambda tok: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok)[0],
+                                           *([] if shared is None else [shared]))
     if hasattr(b, "ffn_exp_norm"):
-      c, G, D = 2 * len(self.ms), len(self.devs), h.shape[-1]
+      G, D = len(self.devs), h.shape[-1]
       inv_s = 1.0 / EXP_NORM_SCALE if not self.gated else 1.0
-      e1 = first[1 + c * n1:1 + (c + 1) * n1].bitcast(dtypes.int32)
-      if G > 1 and n1 % (G * T) == 0 and n2 % (G * T) == 0:
-        r1 = partial_reduce_scatter(y1.reshape(G, G, -1, D), exact=self.gated)
-        e1m, w1m = self.kept(e1.reshape(1, G, -1))[0], self.kept(w1.reshape(1, G, -1))[0]
-        o1 = (((r1.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1m]).reshape(G, -1, T, D)
-              * w1m.reshape(G, -1, T, 1)).sum(1)
-        if n2 == 0: return (partial_sum(o1) * self.model.config.routed_scaling_factor).unsqueeze(0)
-        o1 = o1.contiguous()
-        second = self.host(li, 1, o1)
-        y2, w2 = self.experts(li, h[0], second, n2)
-        e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-        r2 = partial_reduce_scatter(y2.reshape(G, G, -1, D), exact=self.gated)
-        e2m, w2m = self.kept(e2.reshape(1, G, -1))[0], self.kept(w2.reshape(1, G, -1))[0]
-        o2 = (((r2.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e2m]).reshape(G, -1, T, D)
-              * w2m.reshape(G, -1, T, 1)).sum(1)
-        return (partial_sum(o1 + o2) * self.model.config.routed_scaling_factor).unsqueeze(0)
-      if n2 == 0:
-        y = partial_sum(y1.contiguous(), exact=self.gated)
-        y = (y.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1]
-        return ((y.reshape(-1, T, y.shape[-1]) * w1.reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
-      y1 = y1.contiguous()
-      second = self.host(li, 1, y1)
-      y2, w2 = self.experts(li, h[0], second, n2)
-      e2 = second[1 + c * n2:1 + (c + 1) * n2].bitcast(dtypes.int32)
-      y = partial_sum(y1.cat(y2, dim=1).contiguous(), exact=self.gated)
-      y = (y.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][e1.cat(e2, dim=0)]
-      return ((y.reshape(-1, T, y.shape[-1]) * w1.cat(w2, dim=0).reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
-    y1 = y1.contiguous()  # (a buffer: part 2 waited for after it)
-    second = self.host(li, 1, y1)
-    y2, w2 = self.experts(li, h[0], second, n2)
-    if self.m["layers"][li] < len(self.model.blk) and ordered_expert_sum_supported(y1.device):
-      y = ordered_expert_sum(y1, y2, w1, w2, T)
+      if G > 1 and N % (G * T) == 0:
+        r = partial_reduce_scatter(y.reshape(G, G, -1, D), exact=self.gated)
+        em, wm = self.kept(eids.reshape(1, G, -1))[0], self.kept(w_all.reshape(1, G, -1))[0]
+        o = (((r.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][em]).reshape(G, -1, T, D)
+             * wm.reshape(G, -1, T, 1)).sum(1)
+        return (partial_sum(o) * self.model.config.routed_scaling_factor).unsqueeze(0)
+      y = partial_sum(y.contiguous(), exact=self.gated)
+      y = (y.float() * inv_s).rmsnorm(eps=self.model.config.norm_eps) * b.ffn_exp_norm["weight"][eids]
+      return ((y.reshape(-1, T, y.shape[-1]) * w_all.reshape(-1, T, 1)).sum(0) * self.model.config.routed_scaling_factor).unsqueeze(0)
+    if self.m["layers"][li] < len(self.model.blk) and ordered_expert_sum_supported(y.device) and y.shape[-1] % 128 == 0:
+      n1 = (N // T // 2) * T
+      ys = ordered_expert_sum(y[:, :n1], y[:, n1:], w_all[:n1], w_all[n1:], T)
     else:
-      y = self.heaviest_first([y1, y2], [w1, w2], T)
-    return (partial_sum(y) * self.model.config.routed_scaling_factor).unsqueeze(0)
+      ys = self.heaviest_first([y], [w_all], T)
+    return (partial_sum(ys) * self.model.config.routed_scaling_factor).unsqueeze(0)
 
-  def routing_tag(self, li:int, scores:Tensor) -> Tensor:
-    s = scores[0, 0].reshape(len(self.devs), -1)[:, :1]
-    return Tensor(self.tags[li]).assign((s == s).where(1, 2).cast(dtypes.uint32))
-
-  def host(self, li:int, i:int, *deps:Tensor) -> Tensor:
-    """part i of layer li's slots and weights once the host releases it, waited for after deps (in their order: part 1's the scores, the
-    tag, then the experts' inputs and the shared experts the gpus run while the host routes)"""
-    return Tensor((t:=self.parts[i][li].uop).after(wait(t, *(d.uop for d in deps))))
-
-  def experts(self, li:int, h:Tensor, table:Tensor, n:int) -> tuple[Tensor, Tensor]:
+  def experts(self, li:int, h:Tensor, table:Tensor, n:int, pool_uop:UOp|None=None) -> tuple[Tensor, Tensor]:
     """each gpu's units of layer li's n experts of a table (a copy's n slots, padded with slot 0, their weights a token's: j*T + t, then the next
     copy's) on h (T, lat): (gpus, n, lat) and the weights (n,). entry j*T+t is token t's j-th expert, from the copy where its weight isn't 0,
     the act in the q8 of the down gemv's input"""
     u, up_f, sets = self.units, (2 if self.gated else 1) * self.units, []
     for c, types in enumerate(self.copies):
       if types[li] is None: continue
-      (gu_type, down_type), stride, at = types[li], self.layer_spans[c][li] * self.part, 1 + 2 * c * n
+      (gu_type, down_type), stride, at = types[li], self.layer_spans[c][li] * self.part, 2 * c * n
       off = self.nbytes(gu_type, up_f * self.lat)
       sets.append((gu_type, down_type, stride, off, table[at:at + n].bitcast(dtypes.int32), table[at + n:at + 2 * n].bitcast(dtypes.float32)))
     ws = functools.reduce(Tensor.add, [w for *_, w in sets])
+    def _pool(qt:int) -> Tensor:
+      return self.pools[qt] if pool_uop is None else Tensor(self.pools[qt].uop.after(pool_uop))
     if amd_custom_kernels_supported(h.device):
-      gu = copies_linear([(self.pools[g], slots, g, stride, 0, w) for g, _, stride, _, slots, w in sets], h, up_f, self.lat, split=True)
-      return copies_linear([(self.pools[d], slots, d, stride, off, w) for _, d, stride, off, slots, w in sets],
+      gu = copies_linear([(_pool(g), slots, g, stride, 0, w) for g, _, stride, _, slots, w in sets], h, up_f, self.lat, split=True)
+      return copies_linear([(_pool(d), slots, d, stride, off, w) for _, d, stride, off, slots, w in sets],
                            gu, self.lat, u, act=self.act, gated=self.gated), ws
     ys = []
     for gu_type, down_type, stride, off, slots, w in sets:
@@ -915,7 +904,6 @@ class Engine:
           Tensor.empty(len(self.devs) * R_t, u, dtype=dtypes.half, device=self.devs, axis=0))
     h2 = Tensor(self.win["down"].uop)
     tiles = Tensor(self.win["tiles"].uop)[:NT_t]
-    if self.waits: part1 = Tensor(part1.uop.after(wait(part1.uop)))
     slots = Tensor(part1.uop)[1:1 + E].bitcast(dtypes.int32)
     at, xrow = (tiles >= 0).where(slots[tiles.maximum(0)], -1), (entries >= 0).where(entries // K, -1)
     h, up_f = Tensor(self.win["h"].uop), (2 if self.gated else 1) * u
@@ -950,7 +938,7 @@ class Engine:
     if n and not self.ergo_fused_post:
       G, rows = len(self.devs), n * self.chunk // len(self.devs)
       shared = Tensor(self.win["shared_rows"].uop.after(h2.uop)).reshape(1, G, -1, self.model.config.dim)[:, :, :rows]
-      h2 = shared.assign(ring_sum(scatter(Tensor(self.win["shared"].uop), rows)).reshape(shared.shape))
+      h2 = shared.assign(ring_sum(scatter(Tensor(self.win["shared"].uop), rows)).reshape(shared.shape).cast(shared.dtype))
     if not deps: deps = [h2.uop]
     return Tensor(tag.uop.after(*deps)).assign(tag.const_like(3)).realize()
 
@@ -1086,7 +1074,8 @@ class Engine:
   def grow(self, n:int):
     """the caches' rows of the first n positions (in steps of a chunk) kept from the experts: their slots' experts dropped (once read,
     if in flight), the slots pinned (step_io's mask, read's keep), the rows zeroed (they were experts': a cache's keys past a context masked)"""
-    if n <= self.grown: return
+    if min(n, self.max_context) <= self.grown: return
+    if self.gpu_stream.nd > 0: self.gpu_stream.sync_to_host(self.state)
     new, st = min(round_up(n, self.grow_step), self.max_context), self.state
     for (a, first, row, blocks, size), (o, k) in zip(self.stripes, self.caches):
       starts = first + np.arange(blocks) * size
@@ -1095,6 +1084,7 @@ class Engine:
       st["mask"][sl] = 1
     for g in range(self.grown, new, self.grow_step): self.zero_jit(self.v_grown.bind(min(g, self.max_context - self.grow_step)))
     self.grown = new
+    self.gpu_stream.sync_from_host(self.state)
 
   def zero(self, g:UOp):  # (every cache's step of rows at g zeroed)
     rows = [getattr(o, k).shrink(tuple((g, g + self.grow_step) if j == a else None for j in range(getattr(o, k).ndim)))
@@ -1116,6 +1106,7 @@ class Engine:
     a layer's experts read once a read window. the caches and states as after steps of them, the draft's cache. on an error the gpus' waits
     for the host released (the graphs queued run out)"""
     T, C, W, t0 = len(toks), self.chunk, self.W, time.perf_counter()
+    if self.gpu_stream.nd > 0: self.gpu_stream.sync_to_host(self.state)
     arena = slice(*self.arena)
     self.drop(arena, wait=True)
     self.state["mask"][arena] = 1
@@ -1145,6 +1136,7 @@ class Engine:
     finally:
       self.win.update(banks[0])
       self.lent_from, self.state["mask"][arena] = self.tail, 0
+      self.gpu_stream.sync_from_host(self.state)
     self.window_s.append((T, time.perf_counter() - t0))
 
   def steps_faster(self, n:int) -> bool:
@@ -1183,8 +1175,6 @@ class Engine:
           args = (Tensor(self.tags[li]), self.parts[1][li])
           if forecast is None: self.graph(route, self.v_wlive.bind(T), b.exp_probs_b["bias"], *args)
           else: self.graph(forecast, self.v_wlive.bind(T), b.exp_probs_b["bias"], self.model.blk[self.m["layers"][li + 1]].exp_probs_b["bias"], *args)
-          early = self.waits and not self.state["flying"][self.window_codes(li, np.arange(E))].any()
-          if early: self.experts_post(experts, b, li, T, s)
           if li in ahead and len(ahead[li]) == E and li + 1 < moe and li + 1 not in ahead:
             if self.read(self.window_codes(li + 1, ahead[li]), self.window_codes(li, ahead[li]), wait=False): ahead[li + 1] = ahead[li]
           counts = self.counted(li, T)
@@ -1210,7 +1200,7 @@ class Engine:
           for p in self.bufs[li][2][1]:
             p[1:1 + E] = table.astype(np.int32).view(np.uint32)
             p[0] = 1
-          if not early: self.experts_post(experts, b, li, T, s)
+          self.experts_post(experts, b, li, T, s)
           self.ran(li)
         for j, (blk, mixed) in enumerate(self.taps):
           if blk != i: continue
@@ -1294,21 +1284,28 @@ class Engine:
   # *** the host's side
 
   def warm(self):
-    """every step's graph (and the rollback's, the saves') captured on dry steps (or the start's file's, checked by them): the host's flags
-    preset (its tables still zero: no experts). the graphs to the start's file, unless they're its. the start's objects then kept out of the
-    collector's passes (a full one would walk every graph)"""
-    host_c().flags(ctypes.byref(self.io), 1)
+    """every step's graph (and the rollback's, the saves') captured on dry steps (or the start's file's, checked by them): gpu_stream disabled
+    during dry capture so cache & NVMe aren't touched. the graphs to the start's file, unless they're its. the start's objects then kept out of
+    the collector's passes (a full one would walk every graph)"""
+    if self.gpu_stream.nd > 0: self.restore()
+    self._dry = True
+    self.gpu_stream.set_params(self.io, enabled=False)
     self.t_stage = time.perf_counter()
-    self.dry_steps()
-    if self.saved and self.saved["fps"] != self.fingerprints():
-      print("start: the graphs file's graphs don't run as they were saved: dropped, capturing", flush=True)
-      self.recapture()
-    if not self.saved and self.source:
-      persist.save(self, self.names, self.graphs(), self.fingerprints())
-      self.stage("graphs kept for the next start")
-    if self.short_window and self.short_engine is None:
-      self.capture_short_window()
-      self.stage("short continuation window")
+    try:
+      self.dry_steps()
+      if self.saved and self.saved["fps"] != self.fingerprints():
+        print("start: the graphs file's graphs don't run as they were saved: dropped, capturing", flush=True)
+        self.recapture()
+      if not self.saved and self.source:
+        persist.save(self, self.names, self.graphs(), self.fingerprints())
+        self.stage("graphs kept for the next start")
+      if self.short_window and self.short_engine is None:
+        self.capture_short_window()
+        self.stage("short continuation window")
+    finally:
+      self._dry = False
+      self.gpu_stream.sync_from_host(self.state)
+      self.gpu_stream.set_params(self.io, enabled=True)
     gc.freeze()
 
   def dry_steps(self):
@@ -1386,26 +1383,20 @@ class Engine:
     self.dry_steps()
 
   def step(self, toks:list[int], pos:int, given:list[int]|None=None) -> tuple[list[int], list[int], np.ndarray|None]:
-    """a step of the tokens at positions pos..: the gpus run its graph, the host every layer's routing and reads. the greedy token after each,
-    the draft's guesses after the one after the kept tokens and their scores (a scored draft's: each right if the ones before are) (their logits
-    kept)"""
-    assert DEBUG < 2, "DEBUG>=2 syncs in the step's launch, before the host's part runs: a hang"
-    io, T, t0 = self.io, len(toks), time.perf_counter()
+    """a step of the tokens at positions pos..: the gpus run routing, LFU cache eviction, NVMe P2P reads, and experts autonomously"""
+    T, t0 = len(toks), time.perf_counter()
     assert T in self.jits and pos + T <= self.max_context
     self.grow(max(pos + T, getattr(self.draft, "window", 0)) + self.tokens)
-    io.tokens, io.victims_n, self.res_np[0] = T, 32 * T, 0
+    if self.gpu_stream.nd == 0: self.gpu_stream.sync_from_host(self.state)
+    self.gpu_stream.set_params(self.io, enabled=True)
+    self.res_np[0] = 0
     self.tok_np[:T], self.given_np[:T], self.key_np[:] = toks, ((given or []) + [-1] * T)[:T], self.rng.integers(1 << 32, size=2)
-    host_c().flags(ctypes.byref(io), 0)
     _, self.logits = self.jits[T](self.v_pos.bind(pos))
     t1 = time.perf_counter()
-    err = host_c().step_io(ctypes.byref(io))
-    if err: host_c().flags(ctypes.byref(io), 1)  # (the gpus run the graph out: one killed waiting on a layer wedges)
-    t2 = time.perf_counter()
     while self.res_np[0] != 1:
-      if time.perf_counter() - t2 > 60: raise RuntimeError("the step's graph didn't finish")
-    if err: raise RuntimeError({-1: "a read failed", -2: "timeout", -3: "no victims left", -4: "NaN scores"}[err])
+      if time.perf_counter() - t1 > 60: raise RuntimeError("the step's graph didn't finish")
     ret, G = self.res_np[1:1 + T + 2 * self.width], self.width
-    self.times += (t1 - t0, time.perf_counter() - t2)
+    self.times += (t1 - t0, time.perf_counter() - t1)
     self.step_s[T].append(time.perf_counter() - t0 + self.chain_s)
     self.chain_s = 0.0
     scores = ret[T + G:].view(np.float32).copy() if self.draft is not None and self.draft.scored else None
@@ -1455,14 +1446,12 @@ class Engine:
     """the draft's guesses after g (at pos+1, guessed at the step's row) for a verify step and their probabilities, a chain step's at a time"""
     while self.chain_jit is not None:
       t0 = time.perf_counter()
-      self.given_np[0], self.cres_np[0], self.io.tokens, self.io.victims_n = g, 0, 1, 32
-      host_c().flags(ctypes.byref(self.io), 0)
+      self.given_np[0], self.cres_np[0] = g, 0
+      self.gpu_stream.set_params(self.io, enabled=True)
       self.chain_jit(self.v_pos.bind(pos), self.v_row.bind(row))
-      if (err:=host_c().layer(ctypes.byref(self.io), len(self.bias) - 1) if self.draft.blk else 0): host_c().flags(ctypes.byref(self.io), 1)
       st = time.perf_counter()
       while self.cres_np[0] != 1:
         if time.perf_counter() - st > 60: raise RuntimeError("the draft's chain didn't finish")
-      if err: raise RuntimeError(f"the draft's layer: {err}")
       self.chain_s += time.perf_counter() - t0
       guesses, pos = self.cres_np[1:1 + self.links].tolist(), pos + self.links
       yield from zip(guesses, self.cres_np[1 + self.links:].view(np.float32).tolist())
@@ -1531,6 +1520,7 @@ class Engine:
     total = freq.sum(axis=(0, 2))
     factor = np.minimum(1, (20 / (1 - self.io.decay)) / np.maximum(total, 1))
     freq *= factor[None, :, None]
+    if hasattr(self, "gpu_stream"): self.gpu_stream.sync_from_host(self.state)
 
   def steps(self, tokens:list[int], pos:int, end:int, *, cap_prior:bool=False) -> tuple[list[int], list[int], np.ndarray|None]:
     """the tokens from pos to end in steps of the most of them there's a graph of (each given the token after it), the last step's outputs"""
@@ -1596,6 +1586,7 @@ class Engine:
 
   def counters(self) -> np.ndarray:
     io = self.io
+    if hasattr(self, "gpu_stream"): self.gpu_stream.read_stats(io)
     return np.array([time.perf_counter(), io.bytes, io.refs, io.hits, io.late, io.misses, io.guesses, io.used, io.fills,
                      io.t_gpu, io.t_route, io.t_reads, io.t_after, *self.times])
 

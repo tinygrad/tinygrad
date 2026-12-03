@@ -134,30 +134,23 @@ class TestEngine(unittest.TestCase):
     return Engine.forward(SimpleNamespace(model=self.ref, draft=None), Tensor([[tok]], dtype=dtypes.int32), pos)[0].numpy()[0]
 
   def stub(self, copy:Callable[[int, int], int]=lambda li, j: 0, slot_of:list[np.ndarray]|None=None):
-    # the host's part stubbed: a token's top k by sigmoid + bias, the weights the sigmoids normalized, in the two parts (an entry j*T+t is token
-    # t's j-th expert and its weight, in copy(li, j) of layer li's: its slot in slot_of (default: the engine's), in that copy's section of an
-    # engine of copies)
+    # exact routing (tau=beta=0) via gpu_stream; when slot_of is passed (test_copies), override plan_layer with the custom copy policy
     eng = self.eng
-    tables:dict[int, list[Tensor]] = {}
-    n = len(eng.types) * E
-    slots_of = slot_of or [eng.state["slot_of"][c * n:(c + 1) * n] // w for c, w in enumerate(eng.spans)]
-    def host(li:int, i:int, dep:Tensor, *_) -> Tensor:  # (part 1's dep: the scores)
-      if i == 0:
-        sig = dep[:, 0].contiguous().to("CPU").sigmoid()
-        sel = (sig + Tensor(eng.bias[li], device="CPU")).topk(K)[1]
-        w = sig.gather(-1, sel) / sig.gather(-1, sel).sum(-1, keepdim=True)
-        def table(ks:slice) -> Tensor:  # (an entry a token's expert's slot and weight, j*T+t)
-          js = range(K)[ks]
-          slots = Tensor.stack(*[Tensor(slots_of[copy(li, j)], device="CPU")[sel[:, j] + li * E] for j in js])
-          out = [Tensor([1], dtype=dtypes.uint32, device="CPU")]
-          for c in range(len(eng.ms)):
-            on = Tensor([[len(eng.ms) == 1 or copy(li, j) == c] for j in js], device="CPU")
-            out += [on.where(slots, 0).flatten().bitcast(dtypes.uint32),
-                    on.where(w[:, ks].T, 0).flatten().cast(dtypes.float32).bitcast(dtypes.uint32)]
-          return out[0].cat(*out[1:]).shard(eng.devs)
-        tables[li] = [table(slice(0, eng.ks[0])), table(slice(eng.ks[0], K))]
-      return tables[li][i]
-    eng.host = host  # type: ignore[method-assign]
+    eng.io.tau = eng.io.tauc = eng.io.beta = 0.0
+    if slot_of is None: return
+    def plan_layer(li:int, T:int, logits:Tensor, bias:Tensor):
+      sig = logits.contiguous().to("CPU").sigmoid()
+      sel = (sig + Tensor(eng.bias[li], device="CPU")).topk(K)[1]
+      w = sig.gather(-1, sel) / sig.gather(-1, sel).sum(-1, keepdim=True)
+      slots = Tensor.stack(*[Tensor(slot_of[copy(li, j)], device="CPU")[sel[:, j] + li * E] for j in range(K)])
+      out = []
+      for c in range(len(eng.ms)):
+        on = Tensor([[len(eng.ms) == 1 or copy(li, j) == c] for j in range(K)], device="CPU")
+        out += [on.where(slots, 0).flatten().bitcast(dtypes.uint32),
+                on.where(w.T, 0).flatten().cast(dtypes.float32).bitcast(dtypes.uint32)]
+      p1 = out[0].cat(*out[1:]).shard(eng.devs)
+      return p1, p1.zeros_like(), sel.T.flatten().cast(dtypes.int32).shard(eng.devs), w.T.flatten().cast(dtypes.float32).shard(eng.devs), p1.uop
+    eng.gpu_stream.plan_layer = plan_layer  # type: ignore[method-assign]
 
   def test_forward(self):
     self.stub()
@@ -184,8 +177,10 @@ class TestEngine(unittest.TestCase):
     eng.model._copy(0, save=True)
     def draw() -> int:
       eng.model._copy(0, save=False)
+      eng.res_np[0] = 0
       eng.key_np[:] = eng.rng.integers(1 << 32, size=2)
       eng.jits[1](eng.v_pos.bind(0))
+      while eng.res_np[0] != 1: pass
       return int(eng.res_np[1])
     self.assertEqual(draw(), want.argmax())
     eng.temperature_np[:] = 2.0

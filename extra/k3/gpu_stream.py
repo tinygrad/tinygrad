@@ -1,0 +1,769 @@
+# GPU-driven MoE routing, LFU cache management, and direct NVMe P2P DMA submission.
+# Replaces host.py's per-layer CPU round-trip + host_wait during decode:
+#   1. 1-wave GPU kernel `plan_and_enqueue` routes replicated scores, picks exact LFU victims,
+#      writes NVMe SQEs directly into ops_nvme.py's GPU-mapped queues, and fills part1 (hits) / part2 (misses).
+#   2. AMD MEC PACKET3_COND_EXEC + PACKET3_COPY_DATA rings sq_db only on drives with misses.
+#   3. part1 GEMV + shared expert run overlapped with NVMe P2P DMA.
+#   4. Inside PACKET3_COND_EXEC(any_miss), GPU polls CQ, MEC rings cq_db + memory_barrier,
+#      runs part2 GEMV, and merges into y1. On all-hit layers, the entire miss block is skipped in <1 us.
+from __future__ import annotations
+import functools
+from dataclasses import replace
+from typing import cast
+import numpy as np
+from tinygrad import Device, Tensor, UOp, dtypes
+from tinygrad.device import Buffer, MultiBuffer
+from tinygrad.dtype import AddrSpace, DType
+from tinygrad.helpers import ceildiv
+from tinygrad.runtime.ops_nvme import NVMEDevice
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
+from extra.k3.store import STRIPE, part_off
+
+NV_STRIDE = 6  # per-drive state words: [tail, phase, wait_slot, wait_phase, has_miss, n_sqes]
+
+def cond_begin(state:UOp, flag:UOp, *deps:UOp) -> UOp: return state.after(UOp.native("cond_begin").call(flag, *deps))
+def cond_end(out:UOp, *deps:UOp) -> UOp: return out.after(UOp.native("cond_end").call(out, *deps))
+def copy_u32(dst:UOp, src:UOp, *deps:UOp) -> UOp: return dst.after(UOp.native("copy_u32").call(dst, src, *deps))
+
+def _mb_uop(bufs:list[Buffer], dtype:DType, devs:tuple[str, ...]) -> UOp:
+  if len(devs) == 1: return UOp.from_buffer(bufs[0].ensure_allocated(), dtype, devs[0])
+  mb = MultiBuffer.__new__(MultiBuffer)
+  mb.bufs = [b.ensure_allocated() for b in bufs]
+  return UOp.from_buffer(mb, dtype, devs)
+
+def _view_u32(t:Tensor, elem_off:int, devs:tuple[str, ...]) -> Tensor:
+  b = t.uop.base.buffer
+  bufs = [x.ensure_allocated().view(4, elem_off * 4) for x in (b.bufs if isinstance(b, MultiBuffer) else [b])]
+  return Tensor(_mb_uop(bufs, dtypes.uint32, devs))
+
+def _copyin(b:Buffer, arr:np.ndarray):
+  raw = np.ascontiguousarray(arr).view(np.uint8)
+  b.ensure_allocated().copy_from(Buffer("NPY", raw.nbytes, opaque=memoryview(raw)))
+
+def _replicated_tensor(arr:np.ndarray, devs:tuple[str, ...], dtype:DType) -> Tensor:
+  nbytes = arr.size * dtype.itemsize
+  buf:Buffer|MultiBuffer = MultiBuffer(devs, nbytes) if len(devs) > 1 else Buffer(devs[0], nbytes)
+  for b in (buf.bufs if isinstance(buf, MultiBuffer) else [buf]): _copyin(b, arr)
+  return Tensor(UOp.from_buffer(buf, dtype))
+
+def _upload(t:Tensor, arr:np.ndarray):
+  buf = t.uop.base.buffer
+  for b in (buf.bufs if isinstance(buf, MultiBuffer) else [buf]): _copyin(b, arr)
+
+def _download(t:Tensor, arr:np.ndarray):
+  buf = t.uop.base.buffer
+  b0 = buf.bufs[0] if isinstance(buf, MultiBuffer) else buf
+  arr[:] = np.frombuffer(b0.ensure_allocated().as_memoryview(), dtype=arr.dtype)
+
+def _fmt_c(code:str) -> str:
+  # Escape all C braces for cstyle.py's .format(), then unescape @N@ placeholders -> {N}.
+  import re
+  return re.sub(r"@(\w+)@", r"{\1}", code.replace("{", "{{").replace("}", "}}"))
+
+def _lds_layout(E:int, K:int, T:int) -> tuple[int, str]:
+  N, E4, N4 = K * T, ceildiv(E, 4), ceildiv(K * T, 4)
+  offs, cur = {}, 0
+  for name, sz in [("sig", E), ("key", E), ("slot_pb", E), ("red_v", 32), ("red_i", 32), ("tj", N), ("tw", N), ("tc", T),
+                   ("need", E4), ("sel", K), ("sv", K), ("usel", N), ("urank", N), ("ucode", N), ("hit", N4), ("miss_u", N),
+                   ("miss_codes", N), ("miss_slots", N), ("pin_slots", 2 * N), ("meta", 8)]:
+    offs[name], cur = cur, cur + sz
+  decls = f"""
+    float *sh_sig = (float *)(lds + {offs['sig']});
+    float *sh_key = (float *)(lds + {offs['key']});
+    int *sh_slot_pb = (int *)(lds + {offs['slot_pb']});
+    float *sh_red_v = (float *)(lds + {offs['red_v']});
+    int *sh_red_i = (int *)(lds + {offs['red_i']});
+    int *sh_tj = (int *)(lds + {offs['tj']});
+    float *sh_tw = (float *)(lds + {offs['tw']});
+    int *sh_tc = (int *)(lds + {offs['tc']});
+    unsigned char *sh_need = (unsigned char *)(lds + {offs['need']});
+    int *sel = (int *)(lds + {offs['sel']});
+    float *sv = (float *)(lds + {offs['sv']});
+    int *usel = (int *)(lds + {offs['usel']});
+    int *urank = (int *)(lds + {offs['urank']});
+    int *ucode = (int *)(lds + {offs['ucode']});
+    unsigned char *hit = (unsigned char *)(lds + {offs['hit']});
+    int *miss_u = (int *)(lds + {offs['miss_u']});
+    int *sh_miss_codes = (int *)(lds + {offs['miss_codes']});
+    int *sh_miss_slots = (int *)(lds + {offs['miss_slots']});
+    int *sh_pin_slots = (int *)(lds + {offs['pin_slots']});
+    int *sh_m = (int *)(lds + {offs['meta']});
+  """
+  return cur, decls
+
+def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, is_amd:bool, max_wave_sqes:int) -> str:
+  # C/HIP statement expression formatted with buffer pointers @0@..@p_off+3@, @li@, and (on AMD) @tid@, @lds@.
+  # Runs with 32 threads (1 wavefront) on AMD GPU, 1 thread on CPU.
+  N = K * T
+  lds_words, lds_decls = _lds_layout(E, K, T)
+  sync = "__builtin_amdgcn_s_barrier();" if is_amd else ""
+  tid_decl = ("int tid = @tid@; unsigned int *lds = (unsigned int *)(@lds@);" if is_amd
+              else f"int tid = 0; unsigned int lds_arr[{lds_words}]; unsigned int *lds = lds_arr;")
+  nt = 32 if is_amd else 1
+  sq_init = "".join(f"sq[{d}] = (volatile unsigned int *)(@{14 + d}@); " for d in range(ND))
+  nv_emit = f"""
+    for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
+    int w2_cnt = 0;
+    for (int m = 0; m < n_miss; m++) {{
+      int code = ucode[miss_u[m]];
+      int sl = slot_of[code];
+      int c = code / ({L} * {E});
+      int e = code % {E};
+      int cl = c * {L} + li;
+      long long off = meta_cl[cl * 4 + 0] + (long long)e * meta_cl[cl * 4 + 1];
+      long long rem = meta_cl[cl * 4 + 2];
+      // Check if this expert fits in wave 1 (<= {max_wave_sqes} SQEs/drive)
+      int fits = 1;
+      {{
+        int add_d[{max(ND, 1)}];
+        for (int d = 0; d < {ND}; d++) add_d[d] = 0;
+        long long o2 = off, r2 = rem;
+        while (r2 > 0) {{
+          long long s = o2 >> 20;
+          long long nb = (1LL << 20) - (o2 & ((1LL << 20) - 1));
+          if (nb > r2) nb = r2;
+          int d = drv_map[c * {ND} + (int)(s % {ND})];
+          add_d[d]++;
+          if ((int)nv[d * {NV_STRIDE} + 5] + add_d[d] > {max_wave_sqes}) {{ fits = 0; break; }}
+          o2 += nb; r2 -= nb;
+        }}
+      }}
+      if (!fits) {{
+        miss_q[2 * w2_cnt + 0] = code;
+        miss_q[2 * w2_cnt + 1] = sl;
+        w2_cnt++;
+        continue;
+      }}
+      long long done = 0;
+      while (rem > 0) {{
+        long long s = off >> 20;
+        long long in_s = off & ((1LL << 20) - 1);
+        long long nb = (1LL << 20) - in_s;
+        if (nb > rem) nb = rem;
+        int d = drv_map[c * {ND} + (int)(s % {ND})];
+        long long drv_off = (s / {ND}) * (1LL << 20) + in_s;
+        unsigned int qslot = nv[d * {NV_STRIDE} + 0];
+        unsigned int qph   = nv[d * {NV_STRIDE} + 1];
+        long long pidx = (long long)sl * {PART_PAGES} + (done >> 12);
+        long long npages = (nb + 4095LL) >> 12;
+        unsigned long long p1 = prp[2 * pidx];
+        unsigned long long p2 = (npages == 1) ? 0ULL : (npages == 2 ? prp[2 * (pidx + 1)] : prp[2 * pidx + 1]);
+        unsigned long long lba = (unsigned long long)drv_off >> {LBA_SHIFT};
+        volatile unsigned int *sqe = sq[d] + qslot * 16;
+        sqe[0] = ((qslot + 1u) << 16) | 2u;
+        sqe[1] = 1u;
+        sqe[2] = 0u; sqe[3] = 0u; sqe[4] = 0u; sqe[5] = 0u;
+        sqe[6] = (unsigned int)p1; sqe[7] = (unsigned int)(p1 >> 32);
+        sqe[8] = (unsigned int)p2; sqe[9] = (unsigned int)(p2 >> 32);
+        sqe[10] = (unsigned int)lba; sqe[11] = (unsigned int)(lba >> 32);
+        sqe[12] = (unsigned int)((nb >> {LBA_SHIFT}) - 1);
+        sqe[13] = 0u; sqe[14] = 0u; sqe[15] = 0u;
+        nv[d * {NV_STRIDE} + 2] = qslot;
+        nv[d * {NV_STRIDE} + 3] = qph;
+        nv[d * {NV_STRIDE} + 4] = 1u;
+        nv[d * {NV_STRIDE} + 5] += 1u;
+        unsigned int nt_slot = (qslot + 1u) & 63u;
+        nv[d * {NV_STRIDE} + 0] = nt_slot;
+        nv[d * {NV_STRIDE} + 1] = qph ^ (nt_slot == 0u ? 1u : 0u);
+        stats[3] += (unsigned long long)nb;
+        off += nb; rem -= nb; done += nb;
+      }}
+    }}
+    miss_q[{2 * N}] = w2_cnt;
+    any_miss[0] = (n_miss > 0) ? 1u : 0u;
+    any_miss[1] = (w2_cnt > 0) ? 1u : 0u;
+  """ if ND > 0 else """
+    any_miss[0] = 0u;
+    any_miss[1] = 0u;
+  """
+  prp_decl = "const unsigned long long *prp = (const unsigned long long *)(@12@); int *miss_q = (int *)(@13@);" if ND > 0 else ""
+  sq_decl = f"volatile unsigned int *sq[{ND}]; {sq_init}" if ND > 0 else ""
+  p_off = 14 + ND if ND > 0 else 12
+  return _fmt_c(f"""({{
+    {tid_decl}
+    const float *logits = (const float *)(@0@);
+    const float *bias = (const float *)(@1@);
+    int *slot_of = (int *)(@2@);
+    int *expert_in = (int *)(@3@);
+    float *freq = (float *)(@4@);
+    const unsigned char *mask = (const unsigned char *)(@5@);
+    const float *params = (const float *)(@6@);
+    unsigned long long *stats = (unsigned long long *)(@7@);
+    const long long *meta_cl = (const long long *)(@8@);
+    const int *drv_map = (const int *)(@9@);
+    unsigned int *nv = (unsigned int *)(@10@);
+    unsigned int *any_miss = (unsigned int *)(@11@);
+    {prp_decl}
+    {sq_decl}
+    unsigned int *part1 = (unsigned int *)(@{p_off}@);
+    unsigned int *part2 = (unsigned int *)(@{p_off + 1}@);
+    int *eids = (int *)(@{p_off + 2}@);
+    float *w_all = (float *)(@{p_off + 3}@);
+    int li = ((const int *)(@li@))[0];
+    int enabled = (params[7] > 0.5f);
+    for (int i = tid; i < {2 * C * N}; i += {nt}) {{ part1[i] = 0u; part2[i] = 0u; }}
+    for (int i = tid; i < {N}; i += {nt}) {{ eids[i] = 0; w_all[i] = 0.0f; }}
+    if (!enabled) {{
+      if (tid == 0) {{
+        any_miss[0] = 0u; any_miss[1] = 0u;
+        for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
+      }}
+    }} else {{
+      float tau = params[0], tauc = params[1], beta = params[2], decay = params[3];
+      int kmin = (int)params[4], big = (int)params[5], tail = (int)params[6];
+      int full = (tau > 0.0f && tail > 0) ? tail : {T};
+      {lds_decls}
+      // Precompute slot_past_big for every expert e in layer li
+      for (int e = tid; e < {E}; e += {nt}) {{
+        int code0 = li * {E} + e;
+        int code = code0;
+        if (!(big >= 0 && slot_of[code0] >= 0)) {{
+          for (int c = 1; c < {C}; c++) {{
+            int other = c * {L} * {E} + code0;
+            if (meta_cl[(c * {L} + li) * 4 + 2] > 0 && ({K} >= big || (big < {K} && slot_of[other] >= 0))) {{ code = other; break; }}
+          }}
+        }}
+        sh_slot_pb[e] = slot_of[code];
+      }}
+      {sync}
+      for (int e = tid; e < {E}; e += {nt}) sh_need[e] = 0;
+      {sync}
+      // Route each token t = 0..T-1
+      for (int t = 0; t < {T}; t++) {{
+        for (int e = tid; e < {E}; e += {nt}) {{
+          float s = 1.0f / (1.0f + __builtin_expf(-logits[t * {E} + e]));
+          sh_sig[e] = s;
+          sh_key[e] = s + bias[e] + (sh_slot_pb[e] >= 0 ? beta : 0.0f);
+        }}
+        {sync}
+        for (int r = 0; r < {K}; r++) {{
+          float bv = -1e38f; int bi = 0;
+          for (int e = tid; e < {E}; e += {nt}) {{
+            float v = sh_key[e];
+            if (v > bv || (v == bv && e < bi)) {{ bv = v; bi = e; }}
+          }}
+          sh_red_v[tid] = bv; sh_red_i[tid] = bi;
+          {sync}
+          if (tid == 0) {{
+            float gv = sh_red_v[0]; int gi = sh_red_i[0];
+            for (int l = 1; l < {nt}; l++) {{
+              if (sh_red_v[l] > gv || (sh_red_v[l] == gv && sh_red_i[l] < gi)) {{ gv = sh_red_v[l]; gi = sh_red_i[l]; }}
+            }}
+            sel[r] = gi; sv[r] = sh_sig[gi]; sh_key[gi] = -1e38f;
+          }}
+          {sync}
+        }}
+        if (tid == 0) {{
+          float sum = 0.0f;
+          for (int j = 0; j < {K}; j++) sum += sv[j];
+          for (int a = 1; a < {K}; a++) {{
+            for (int j = a; j > 0 && sv[j - 1] < sv[j]; j--) {{
+              float tf = sv[j]; sv[j] = sv[j - 1]; sv[j - 1] = tf;
+              int ti = sel[j]; sel[j] = sel[j - 1]; sel[j - 1] = ti;
+            }}
+          }}
+          int c = 0;
+          for (int j = 0; j < {K}; j++) {{
+            float wj = sv[j] / (sum + 1e-20f);
+            if (j < kmin || (wj >= tauc && (wj >= tau || sh_slot_pb[sel[j]] >= 0))) {{
+              int e = sel[j];
+              sh_tj[t * {K} + c] = e;
+              sh_tw[t * {K} + c] = wj;
+              if (t < full || c < kmin || sh_slot_pb[e] >= 0) sh_need[e] = 1;
+              c++;
+            }}
+          }}
+          sh_tc[t] = c;
+        }}
+        {sync}
+      }}
+      // Deduplicate union, resolve copy & hit/miss on lane 0
+      if (tid == 0) {{
+        int pos[{E}];
+        for (int e = 0; e < {E}; e++) pos[e] = -1;
+        int nu = 0;
+        for (int t = 0; t < {T}; t++) {{
+          int c = 0;
+          for (int j = 0; j < sh_tc[t]; j++) {{
+            int e = sh_tj[t * {K} + j];
+            if (!sh_need[e]) continue;
+            if (pos[e] < 0) {{ pos[e] = nu; usel[nu] = e; urank[nu] = j; nu++; }}
+            if (j < urank[pos[e]]) urank[pos[e]] = j;
+            sh_tw[t * {K} + c] = sh_tw[t * {K} + j];
+            sh_tj[t * {K} + c] = pos[e];
+            c++;
+          }}
+          sh_tc[t] = c;
+        }}
+        sh_m[0] = nu;
+        int nm = 0, npin = 0;
+        for (int u = 0; u < nu; u++) {{
+          int e = usel[u], r = urank[u];
+          int code0 = li * {E} + e, code = code0;
+          if (!(big >= 0 && slot_of[code0] >= 0)) {{
+            for (int c = 1; c < {C}; c++) {{
+              int other = c * {L} * {E} + code0;
+              if (meta_cl[(c * {L} + li) * 4 + 2] > 0 && (r >= big || (big < {K} && slot_of[other] >= 0))) {{ code = other; break; }}
+            }}
+          }}
+          ucode[u] = code;
+          int sl = slot_of[code];
+          if (sl >= 0) {{
+            hit[u] = 1;
+            sh_pin_slots[npin++] = sl;
+          }} else {{
+            hit[u] = 0;
+            miss_u[nm] = u;
+            sh_miss_codes[nm] = code;
+            nm++;
+          }}
+        }}
+        sh_m[1] = nm;
+        sh_m[2] = npin;
+      }}
+      {sync}
+      // Parallel exact global LFU victim eviction for each miss (deterministic lowest-block tie-break!)
+      int n_miss = sh_m[1];
+      for (int m = 0; m < n_miss; m++) {{
+        if (tid == 0) {{
+          int code = sh_miss_codes[m];
+          int c = code / ({L} * {E});
+          sh_m[3] = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
+        }}
+        {sync}
+        int w = sh_m[3];
+        int nb = {SLOTS} / w;
+        int npin = sh_m[2];
+        float best_s = 1e38f;
+        int best_b = -1;
+        for (int b = tid; b < nb; b += {nt}) {{
+          int sl0 = b * w;
+          int ok = 1;
+          float sc = 0.0f;
+          for (int k = 0; k < w; k++) {{
+            int u = sl0 + k;
+            if (mask[u]) {{ ok = 0; break; }}
+            int old = expert_in[u];
+            if (old >= 0) {{
+              int osl = slot_of[old];
+              for (int p = 0; p < npin; p++) if (sh_pin_slots[p] == osl) {{ ok = 0; break; }}
+              if (!ok) break;
+              sc += freq[old];
+            }} else {{
+              sc += -1.0f;
+            }}
+          }}
+          if (ok && (sc < best_s || (sc == best_s && (best_b < 0 || b < best_b)))) {{ best_s = sc; best_b = b; }}
+        }}
+        sh_red_v[tid] = best_s; sh_red_i[tid] = best_b;
+        {sync}
+        if (tid == 0) {{
+          float gs = 1e38f; int gb = -1;
+          for (int l = 0; l < {nt}; l++) {{
+            if (sh_red_i[l] >= 0 && (sh_red_v[l] < gs || (sh_red_v[l] == gs && (gb < 0 || sh_red_i[l] < gb)))) {{
+              gs = sh_red_v[l]; gb = sh_red_i[l];
+            }}
+          }}
+          if (gb < 0) gb = 0;
+          int sl = gb * w;
+          for (int k = 0; k < w; k++) {{
+            int old = expert_in[sl + k];
+            if (old >= 0) {{
+              int oc = old / ({L} * {E});
+              int oli = (old % ({L} * {E})) / {E};
+              int ow = (int)(meta_cl[(oc * {L} + oli) * 4 + 3] & 0xffffLL);
+              int osl = slot_of[old];
+              for (int q = 0; q < ow; q++) expert_in[osl + q] = -1;
+              slot_of[old] = -1;
+            }}
+          }}
+          int code = sh_miss_codes[m];
+          for (int k = 0; k < w; k++) expert_in[sl + k] = code;
+          slot_of[code] = sl;
+          sh_miss_slots[m] = sl;
+          sh_pin_slots[sh_m[2]++] = sl;
+        }}
+        {sync}
+      }}
+      // Decay layer freq in parallel across lanes
+      for (int c = 0; c < {C}; c++) {{
+        for (int e = tid; e < {E}; e += {nt}) freq[(c * {L} + li) * {E} + e] *= decay;
+      }}
+      {sync}
+      if (tid == 0) {{
+        int nu = sh_m[0];
+        for (int u = 0; u < nu; u++) freq[ucode[u]] += 1.0f;
+        stats[0] += (unsigned long long)nu;
+        stats[1] += (unsigned long long)(nu - n_miss);
+        stats[2] += (unsigned long long)n_miss;
+        // Fill part1 (hits), part2 (misses), eids, w_all
+        for (int t = 0; t < {T}; t++) {{
+          for (int j = 0; j < sh_tc[t]; j++) {{
+            int u = sh_tj[t * {K} + j];
+            int code = ucode[u];
+            int c = code / ({L} * {E});
+            int w = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
+            int p = j * {T} + t;
+            int sl_div = slot_of[code] / w;
+            float wt = sh_tw[t * {K} + j];
+            eids[p] = usel[u];
+            w_all[p] = wt;
+            unsigned int *dst_p = hit[u] ? part1 : part2;
+            ((int *)dst_p)[2 * {N} * c + p] = sl_div;
+            ((float *)dst_p)[2 * {N} * c + {N} + p] = wt;
+          }}
+        }}
+        {nv_emit}
+      }}
+    }}
+    0;
+  }})""")
+
+def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int) -> str:
+  sq_init = "".join(f"sq[{d}] = (volatile unsigned int *)(@{5 + d}@); " for d in range(ND))
+  return _fmt_c(f"""({{
+    const long long *meta_cl = (const long long *)(@0@);
+    const int *drv_map = (const int *)(@1@);
+    unsigned int *nv = (unsigned int *)(@2@);
+    const unsigned long long *prp = (const unsigned long long *)(@3@);
+    const int *miss_q = (const int *)(@4@);
+    volatile unsigned int *sq[{ND}]; {sq_init}
+    unsigned long long *stats = (unsigned long long *)(@{5 + ND}@);
+    int li = ((const int *)(@li@))[0];
+    for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
+    int cnt = miss_q[{2 * N}];
+    for (int m = 0; m < cnt; m++) {{
+      int code = miss_q[2 * m + 0];
+      int sl = miss_q[2 * m + 1];
+      int c = code / ({L} * {E});
+      int e = code % {E};
+      int cl = c * {L} + li;
+      long long off = meta_cl[cl * 4 + 0] + (long long)e * meta_cl[cl * 4 + 1];
+      long long rem = meta_cl[cl * 4 + 2];
+      long long done = 0;
+      while (rem > 0) {{
+        long long s = off >> 20;
+        long long in_s = off & ((1LL << 20) - 1);
+        long long nb = (1LL << 20) - in_s;
+        if (nb > rem) nb = rem;
+        int d = drv_map[c * {ND} + (int)(s % {ND})];
+        long long drv_off = (s / {ND}) * (1LL << 20) + in_s;
+        unsigned int qslot = nv[d * {NV_STRIDE} + 0];
+        unsigned int qph   = nv[d * {NV_STRIDE} + 1];
+        long long pidx = (long long)sl * {PART_PAGES} + (done >> 12);
+        long long npages = (nb + 4095LL) >> 12;
+        unsigned long long p1 = prp[2 * pidx];
+        unsigned long long p2 = (npages == 1) ? 0ULL : (npages == 2 ? prp[2 * (pidx + 1)] : prp[2 * pidx + 1]);
+        unsigned long long lba = (unsigned long long)drv_off >> {LBA_SHIFT};
+        volatile unsigned int *sqe = sq[d] + qslot * 16;
+        sqe[0] = ((qslot + 1u) << 16) | 2u;
+        sqe[1] = 1u;
+        sqe[2] = 0u; sqe[3] = 0u; sqe[4] = 0u; sqe[5] = 0u;
+        sqe[6] = (unsigned int)p1; sqe[7] = (unsigned int)(p1 >> 32);
+        sqe[8] = (unsigned int)p2; sqe[9] = (unsigned int)(p2 >> 32);
+        sqe[10] = (unsigned int)lba; sqe[11] = (unsigned int)(lba >> 32);
+        sqe[12] = (unsigned int)((nb >> {LBA_SHIFT}) - 1);
+        sqe[13] = 0u; sqe[14] = 0u; sqe[15] = 0u;
+        nv[d * {NV_STRIDE} + 2] = qslot;
+        nv[d * {NV_STRIDE} + 3] = qph;
+        nv[d * {NV_STRIDE} + 4] = 1u;
+        nv[d * {NV_STRIDE} + 5] += 1u;
+        unsigned int nt_slot = (qslot + 1u) & 63u;
+        nv[d * {NV_STRIDE} + 0] = nt_slot;
+        nv[d * {NV_STRIDE} + 1] = qph ^ (nt_slot == 0u ? 1u : 0u);
+        stats[3] += (unsigned long long)nb;
+        off += nb; rem -= nb; done += nb;
+      }}
+    }}
+    0;
+  }})""")
+
+@functools.cache
+def _make_plan_fxn(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, is_amd:bool, max_wave_sqes:int):
+  code = _plan_code(L, E, K, T, C, SLOTS, ND, PART_PAGES, LBA_SHIFT, is_amd, max_wave_sqes)
+  lds_words, _ = _lds_layout(E, K, T)
+  def fxn(*args:UOp) -> UOp:
+    # Last arg is 1-element int32 layer_id slice
+    bufs, li = args[:-1], args[-1]
+    tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    if is_amd:
+      tid = UOp.range(32, 0, AxisType.LOCAL)
+      lds = UOp.alloc((lds_words,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+      call_args = [b.index(0) for b in bufs] + [li.index(0), tid, lds.index(0)]
+      fmt_code = code.replace("{li}", f"{{{len(bufs)}}}").replace("{tid}", f"{{{len(bufs) + 1}}}").replace("{lds}", f"{{{len(bufs) + 2}}}")
+      r = UOp.native(fmt_code, shape=(), dtype=dtypes.int32, fmt=True).call(*call_args, inline=False)
+      return UOp.sink(tok.index(0).store(r).end(tid), arg=KernelInfo(name=f"gpu_plan_T{T}_N{ND}", opts_to_apply=()))
+    call_args = [b.index(0) for b in bufs] + [li.index(0)]
+    fmt_code = code.replace("{li}", f"{{{len(bufs)}}}")
+    r = UOp.native(fmt_code, shape=(), dtype=dtypes.int32, fmt=True).call(*call_args, inline=False)
+    return UOp.sink(tok.index(0).store(r), arg=KernelInfo(name=f"gpu_plan_cpu_T{T}", opts_to_apply=()))
+  return fxn
+
+@functools.cache
+def _make_wave2_fxn(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int):
+  code = _wave2_code(L, E, N, ND, PART_PAGES, LBA_SHIFT)
+  def fxn(*args:UOp) -> UOp:
+    bufs, li = args[:-1], args[-1]
+    tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    fmt_code = code.replace("{li}", f"{{{len(bufs)}}}")
+    r = UOp.native(fmt_code, shape=(), dtype=dtypes.int32, fmt=True).call(*[b.index(0) for b in bufs], li.index(0), inline=False)
+    return UOp.sink(tok.index(0).store(r), arg=KernelInfo(name=f"gpu_wave2_N{ND}", opts_to_apply=()))
+  return fxn
+
+@functools.cache
+def _make_wait_fxn(ND:int):
+  def fxn(nv:UOp, dep:UOp, *cqs:UOp) -> UOp:
+    cqs_v = [c.replace(arg=replace(c.arg, volatile=True)) for c in cqs]
+    d_r = UOp.range(ND, 0, AxisType.LOCAL)
+    it_r = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+    init = it_r.index(0).store(UOp.const(0, dtypes.uint32))
+    has_m = nv.index(d_r * NV_STRIDE + 4).load()
+    slot = nv.index(d_r * NV_STRIDE + 2).load()
+    ph = nv.index(d_r * NV_STRIDE + 3).load()
+    idx = slot * 4 + 3
+    loop = UOp.range(UOp(Ops.NOOP).after(init), 1, dtype=dtypes.void)
+    dw3 = cqs_v[0].after(loop).index(idx).load()
+    for k in range(1, ND): dw3 = d_r.eq(k).where(cqs_v[k].after(loop).index(idx).load(), dw3)
+    got_ph = (dw3 >> 16) & 1
+    it = it_r.after(loop).index(0).load() + 1
+    upd = it_r.index(0).store(it)
+    fin = upd.backedge(loop, has_m.ne(0) & got_ph.ne(ph) & (it < 50000000))
+    return UOp.sink(nv.after(fin).index(d_r * NV_STRIDE + 5).store(UOp.const(0, dtypes.uint32)).end(d_r),
+                    arg=KernelInfo(name=f"gpu_nvme_wait_N{ND}", opts_to_apply=()))
+  return fxn
+
+class GPUStream:
+  """GPU-resident MoE router, exact LFU cache, and direct NVMe P2P DMA issuer."""
+  def __init__(self, devs:tuple[str, ...], L:int, E:int, K:int, T_max:int, C:int, slots:int, part:int,
+               layer_spans:list[list[int]], span_groups:np.ndarray, expert_sizes:list[list[int]], is_amd:bool, lat:int=0):
+    self.devs, self.L, self.E, self.K, self.T_max, self.C, self.lat = devs, L, E, K, T_max, C, lat
+    self.layer_ids = _replicated_tensor(np.arange(max(L, 1), dtype=np.int32), devs, dtypes.int32)
+    self.slots, self.part, self.is_amd = slots, part, is_amd
+    self.nd, self.lba_shift = 0, 9
+    self.max_expert_bytes = max((sz for sizes in expert_sizes for sz in sizes), default=0)
+    codes = C * L * E
+    # Persistent replicated per-GPU state (kept bit-exact across GPUs via deterministic routing)
+    self.slot_of = _replicated_tensor(np.full(codes, -1, np.int32), devs, dtypes.int32)
+    self.expert_in = _replicated_tensor(np.full(slots, -1, np.int32), devs, dtypes.int32)
+    self.freq = _replicated_tensor(np.zeros(codes, np.float32), devs, dtypes.float32)
+    self.mask = _replicated_tensor(np.zeros(slots, np.uint8), devs, dtypes.uint8)
+    self.params = _replicated_tensor(np.zeros(8, np.float32), devs, dtypes.float32)
+    self._last_params:tuple|None = None
+    self.stats = _replicated_tensor(np.zeros(8, np.uint64), devs, dtypes.uint64)
+    # Per-(copy, layer) metadata: [disk_off_layer0, part_bytes, expert_bytes, (span_group<<16)|span]
+    meta = np.zeros((C * L, 4), np.int64)
+    for c in range(C):
+      for li in range(L):
+        meta[c * L + li, 2] = expert_sizes[c][li]
+        meta[c * L + li, 3] = (int(span_groups[c, li]) << 16) | int(layer_spans[c][li])
+    self.meta_cl_np = meta
+    self.meta_cl = _replicated_tensor(meta.ravel(), devs, dtypes.int64)
+    self.drv_map = _replicated_tensor(np.zeros(max(C * 4, 4), np.int32), devs, dtypes.int32)
+    # Per-layer scratch tables (reused sequentially across all L layers inside a step graph)
+    N = K * T_max
+    self.part1 = _replicated_tensor(np.zeros(2 * C * N, np.uint32), devs, dtypes.uint32)
+    self.part2 = _replicated_tensor(np.zeros(2 * C * N, np.uint32), devs, dtypes.uint32)
+    self.eids = _replicated_tensor(np.zeros(N, np.int32), devs, dtypes.int32)
+    self.w_all = _replicated_tensor(np.zeros(N, np.float32), devs, dtypes.float32)
+    self.any_miss = _replicated_tensor(np.zeros(2, np.uint32), devs, dtypes.uint32)
+    self.miss_w1 = _view_u32(self.any_miss, 0, devs)
+    self.miss_w2 = _view_u32(self.any_miss, 1, devs)
+    self.nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
+    self.nv_tail:list[Tensor] = []
+    self.nv_has_miss:list[Tensor] = []
+    self.miss_q = _replicated_tensor(np.zeros(2 * N + 1, np.int32), devs, dtypes.int32)
+    # Persistent per-layer routed-expert output buffer (UOp, not Tensor, so Tensor.assign never mutates the base across @function blocks).
+    # Real buffer identity ensures part2's `y_buf += y2` inside COND_EXEC updates y_buf in-place; skipped all-hit layers read y1 directly.
+    if lat > 0 and is_amd:
+      y_nbytes = N * lat * dtypes.float32.itemsize
+      y_b:Buffer|MultiBuffer = MultiBuffer(devs, y_nbytes) if len(devs) > 1 else Buffer(devs[0], y_nbytes)
+      for b in (y_b.bufs if isinstance(y_b, MultiBuffer) else [y_b]): b.ensure_allocated()
+      self.y_buf_uop:UOp|None = (UOp.from_buffer(y_b, dtypes.float32).unshard(0).reshape((len(devs), N, lat))
+                                 if len(devs) > 1 else UOp.from_buffer(y_b, dtypes.float32).reshape((N, lat)))
+    else:
+      self.y_buf_uop = None
+    # NVMe GPU-mapped buffers (populated by bind_drives; stored as Tensors so persist.buffers() tracks them automatically)
+    self.prp:Tensor|None = None
+    self.sqs:list[Tensor] = []
+    self.cqs:list[Tensor] = []
+    self.sq_dbs:list[Tensor] = []
+    self.cq_dbs:list[Tensor] = []
+    # Active UOp state chain during step graph construction (reset at start of each step capture)
+    self._chain:dict[str, UOp] = {}
+
+  def bind_drives(self, copies:list[tuple[dict, list[list[str]], list[tuple[int, int]|None]]], pool_bufs:list[Buffer]):
+    disks0 = copies[0][1]
+    G, nd = len(self.devs), len(disks0[0])
+    assert len(disks0) == G and all(len(d) == nd for d in disks0), "every gpu must own the same number of nvme drives"
+    nvs = [[cast(NVMEDevice, Device[d]) for d in disk] for disk in disks0]
+    shift = nvs[0][0].nvme.lba_shift
+    assert all(nv.nvme.lba_shift == shift and nv.nvme.max_xfer >= STRIPE for row in nvs for nv in row), \
+      "drives must support 1 MiB max_xfer and uniform lba_shift"
+    self.nd, self.lba_shift = nd, shift
+    # Allocate GPU-mapped demand queues (qid=1) on each drive for its owning GPU
+    qs = [[nvs[g][d].gpu_queue(g, qid=1) for d in range(nd)] for g in range(G)]
+    self.prp = Tensor(_mb_uop([nvs[g][0].prp_table(pool_bufs[g]) for g in range(G)], dtypes.uint64, self.devs))
+    self.sqs = [Tensor(_mb_uop([qs[g][d]["sq"] for g in range(G)], dtypes.uint32, self.devs)) for d in range(nd)]
+    self.cqs = [Tensor(_mb_uop([qs[g][d]["cq"] for g in range(G)], dtypes.uint32, self.devs)) for d in range(nd)]
+    self.sq_dbs = [Tensor(_mb_uop([qs[g][d]["sq_db"] for g in range(G)], dtypes.uint32, self.devs)) for d in range(nd)]
+    self.cq_dbs = [Tensor(_mb_uop([qs[g][d]["cq_db"] for g in range(G)], dtypes.uint32, self.devs)) for d in range(nd)]
+    # Initialize per-drive [tail=0, phase=1, wait_slot=0, wait_phase=1, has_miss=0, n_sqes=0]
+    nv_init = np.array([0, 1, 0, 1, 0, 0] * nd, dtype=np.uint32)
+    self.nv_state = _replicated_tensor(nv_init, self.devs, dtypes.uint32)
+    self.nv_tail = [_view_u32(self.nv_state, d * NV_STRIDE + 0, self.devs) for d in range(nd)]
+    self.nv_has_miss = [_view_u32(self.nv_state, d * NV_STRIDE + 4, self.devs) for d in range(nd)]
+    # Fill disk offsets in meta_cl and per-GPU drive maps across copies
+    for c, (m, dks, layers) in enumerate(copies):
+      for li, at in enumerate(layers):
+        if at is not None:
+          self.meta_cl_np[c * self.L + li, 0] = part_off(m, 0, at[0] * self.E)
+          self.meta_cl_np[c * self.L + li, 1] = m["part_bytes"][0]
+          self.meta_cl_np[c * self.L + li, 2] = at[1]
+        else:
+          self.meta_cl_np[c * self.L + li, 2] = 0
+    _upload(self.meta_cl, self.meta_cl_np.ravel())
+    # Per-GPU drive map: copy c's RAID-0 stripe drive index -> disks0[g] index
+    dmap_buf = MultiBuffer(self.devs, self.C * nd * 4) if G > 1 else Buffer(self.devs[0], self.C * nd * 4)
+    for g, b in enumerate(dmap_buf.bufs if isinstance(dmap_buf, MultiBuffer) else [dmap_buf]):
+      dm = np.zeros((self.C, nd), np.int32)
+      for c, (_, dks, _) in enumerate(copies):
+        for s_idx, dname in enumerate(dks[g]): dm[c, s_idx] = disks0[g].index(dname)
+      _copyin(b, dm.ravel())
+    self.drv_map = Tensor(UOp.from_buffer(dmap_buf, dtypes.int32))
+
+  def set_params(self, io, enabled:bool=True):
+    key = (float(io.tau), float(io.tauc), float(io.beta), float(io.decay), float(io.kmin), float(io.big), float(io.tail), bool(enabled))
+    if self._last_params == key: return
+    self._last_params = key
+    arr = np.array([*key[:7], 1.0 if enabled else 0.0], np.float32)
+    _upload(self.params, arr)
+
+  def sync_from_host(self, state:dict[str, np.ndarray]):
+    _upload(self.slot_of, state["slot_of"].astype(np.int32, copy=False))
+    _upload(self.expert_in, state["expert_in"].astype(np.int32, copy=False))
+    _upload(self.freq, state["freq"].astype(np.float32, copy=False))
+    _upload(self.mask, state["mask"].astype(np.uint8, copy=False))
+
+  def sync_to_host(self, state:dict[str, np.ndarray]):
+    _download(self.slot_of, state["slot_of"])
+    ex = np.empty(self.slots, np.int32)
+    _download(self.expert_in, ex)
+    state["expert_in"][:] = ex
+    _download(self.freq, state["freq"])
+
+  def read_stats(self, io):
+    st = np.empty(8, np.uint64)
+    _download(self.stats, st)
+    io.refs, io.hits, io.misses, io.bytes = int(st[0]), int(st[1]), int(st[2]), int(st[3])
+
+  def begin_graph(self, pool_uop:UOp):
+    self._pool_uop = pool_uop
+    self._chain = {
+      "slot_of": self.slot_of.uop, "expert_in": self.expert_in.uop, "freq": self.freq.uop,
+      "stats": self.stats.uop, "nv": self.nv_state.uop, "miss": self.any_miss.uop,
+      "p1": self.part1.uop, "p2": self.part2.uop, "eids": self.eids.uop, "w_all": self.w_all.uop,
+      "miss_q": self.miss_q.uop, "pool": pool_uop,
+      **{f"sq{d}": self.sqs[d].uop for d in range(self.nd)},
+      **{f"sq_db{d}": self.sq_dbs[d].uop for d in range(self.nd)},
+      **{f"cq_db{d}": self.cq_dbs[d].uop for d in range(self.nd)},
+    }
+
+  def plan_layer(self, li:int, T:int, logits:Tensor, bias:Tensor, pool_uop:UOp|None=None) -> tuple[Tensor, Tensor, Tensor, Tensor, UOp]:
+    """Run 1-wave plan_and_enqueue and conditionally ring sq_db on drives with misses.
+    Returns (part1, part2, eids, w_all, token_after_sqdb)."""
+    # Reset per-layer UOp chain to base buffers so UOps created inside one @function block never leak into the next block!
+    self.begin_graph(pool_uop if pool_uop is not None else self._pool_uop)
+    ch, ND = self._chain, self.nd
+    N = self.K * T
+    # Cap wave-1 SQEs/drive at 56 (< ENTRIES-1 = 63) so wave-2 handles extreme cold large-T steps safely
+    max_wave_sqes = 56
+    fxn = _make_plan_fxn(self.L, self.E, self.K, T, self.C, self.slots, ND, self.part >> 12, self.lba_shift, self.is_amd, max_wave_sqes)
+    li_u = self.layer_ids.uop[li:li + 1]
+    srcs:list[UOp] = [logits.reshape(-1).uop, bias.reshape(-1).uop, ch["slot_of"], ch["expert_in"], ch["freq"], self.mask.uop,
+                      self.params.uop, ch["stats"], self.meta_cl.uop, self.drv_map.uop, ch["nv"], ch["miss"]]
+    if ND > 0:
+      assert self.prp is not None
+      srcs += [self.prp.uop, ch["miss_q"]] + [ch[f"sq{d}"] for d in range(ND)]
+    srcs += [ch["p1"], ch["p2"], ch["eids"], ch["w_all"], li_u]
+    outs = UOp.custom_kernel(*srcs, fxn=fxn)
+    ch["slot_of"], ch["expert_in"], ch["freq"] = outs[2], outs[3], outs[4]
+    ch["stats"], ch["nv"], ch["miss"] = outs[7], outs[10], outs[11]
+    off = 14 + ND if ND > 0 else 12
+    if ND > 0:
+      ch["miss_q"] = outs[13]
+      for d in range(ND): ch[f"sq{d}"] = outs[14 + d]
+    ch["p1"], ch["p2"], ch["eids"], ch["w_all"] = outs[off], outs[off + 1], outs[off + 2], outs[off + 3]
+
+    if ND > 0 and self.is_amd:
+      # MEC COND_EXEC(any_miss[0]): ring sq_db only for drives with has_miss[d] != 0
+      ch["miss"] = cond_begin(ch["miss"], self.miss_w1.uop, ch["miss"], ch["nv"], *[ch[f"sq{d}"] for d in range(ND)])
+      u_cur = ch["miss"]
+      for d in range(ND):
+        # Nested COND_EXEC(nv_state[d*6 + 4]) guards each drive's doorbell (never ring an unmoved queue!)
+        ch["nv"] = cond_begin(ch["nv"], self.nv_has_miss[d].uop, ch["nv"], u_cur)
+        u_cp = copy_u32(ch[f"sq_db{d}"], self.nv_tail[d].uop, ch["nv"])
+        ch[f"sq_db{d}"] = cond_end(u_cp, ch["nv"])
+        u_cur = ch[f"sq_db{d}"]
+      # Close outer sq_db COND_EXEC onto ch["miss"] so BOTH part1 (p1) AND wait_and_run_part2 strictly follow it!
+      ch["miss"] = cond_end(ch["miss"], u_cur)
+      ch["p1"] = ch["p1"].after(ch["miss"])
+    return (Tensor(ch["p1"])[:2 * self.C * N], Tensor(ch["p2"])[:2 * self.C * N],
+            Tensor(ch["eids"])[:N], Tensor(ch["w_all"])[:N], ch["miss"])
+
+  def wait_and_run_part2(self, li:int, T:int, y1:Tensor, run_part2, *overlap_deps:Tensor) -> Tensor:
+    """Inside COND_EXEC(any_miss[0]): poll NVMe CQs, ring cq_db, invalidate GL2, run part2 GEMV, merge y1 += y2 in-place.
+    Skipped completely by AMD MEC on all-hit layers (<1 us)!"""
+    ch, ND = self._chain, self.nd
+    if ND == 0 or not self.is_amd: return y1
+    assert self.y_buf_uop is not None
+    N = self.K * T
+    # Store y1 into persistent y_buf so part2's assign inside COND_EXEC updates the exact same VRAM buffer in-place.
+    yb = Tensor(self.y_buf_uop)[:, :N] if len(self.devs) > 1 else Tensor(self.y_buf_uop)[:N]
+    if y1.shape != yb.shape: yb = yb.reshape(y1.shape)
+    y1_w = yb.assign(y1.cast(yb.dtype))
+    # Outer COND_EXEC(any_miss[0]) after y1_w + shared (maximizes NVMe DMA overlap with part1 + shared!)
+    ch["miss"] = cond_begin(ch["miss"], self.miss_w1.uop, ch["miss"], y1_w.uop, *(d.uop for d in overlap_deps))
+    # Wave 1 wait + cq_db
+    w_outs = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs), fxn=_make_wait_fxn(ND))
+    ch["nv"] = w_outs[0]
+    u_cur = ch["nv"]
+    for d in range(ND):
+      ch["nv"] = cond_begin(ch["nv"], self.nv_has_miss[d].uop, ch["nv"], u_cur)
+      u_cp = copy_u32(ch[f"cq_db{d}"], self.nv_tail[d].uop, ch["nv"])
+      ch[f"cq_db{d}"] = cond_end(u_cp, ch["nv"])
+      u_cur = ch[f"cq_db{d}"]
+    # Optional Wave 2 (only emitted if T*K could possibly exceed 56 SQEs/drive on a single cold layer)
+    max_sqes_per_exp = ceildiv(self.max_expert_bytes, STRIPE * ND) + 1
+    if N * max_sqes_per_exp > 56:
+      assert self.prp is not None
+      ch["miss"] = cond_begin(ch["miss"], self.miss_w2.uop, ch["miss"], u_cur)
+      w2_fxn = _make_wave2_fxn(self.L, self.E, N, ND, self.part >> 12, self.lba_shift)
+      w2_outs = UOp.custom_kernel(self.meta_cl.uop, self.drv_map.uop, ch["nv"], self.prp.uop, ch["miss_q"],
+                                  *[ch[f"sq{d}"] for d in range(ND)], ch["stats"], self.layer_ids.uop[li:li + 1], fxn=w2_fxn)
+      ch["nv"], ch["stats"] = w2_outs[2], w2_outs[5 + ND]
+      for d in range(ND): ch[f"sq{d}"] = w2_outs[5 + d]
+      u_cur = ch["nv"]
+      for d in range(ND):
+        ch["nv"] = cond_begin(ch["nv"], self.nv_has_miss[d].uop, ch["nv"], u_cur, ch[f"sq{d}"], ch["miss"])
+        u_cp = copy_u32(ch[f"sq_db{d}"], self.nv_tail[d].uop, ch["nv"])
+        ch[f"sq_db{d}"] = cond_end(u_cp, ch["nv"])
+        u_cur = ch[f"sq_db{d}"]
+      w2_wait = UOp.custom_kernel(ch["nv"], u_cur, *(c.uop for c in self.cqs), fxn=_make_wait_fxn(ND))
+      ch["nv"] = w2_wait[0]
+      u_cur = ch["nv"]
+      for d in range(ND):
+        ch["nv"] = cond_begin(ch["nv"], self.nv_has_miss[d].uop, ch["nv"], u_cur)
+        u_cp = copy_u32(ch[f"cq_db{d}"], self.nv_tail[d].uop, ch["nv"])
+        ch[f"cq_db{d}"] = cond_end(u_cp, ch["nv"])
+        u_cur = ch[f"cq_db{d}"]
+      ch["miss"] = cond_end(ch["miss"], u_cur)
+      u_cur = ch["miss"]
+    # HDP flush + GL2 invalidate so part2 GEMV sees fresh NVMe P2P DMA data in VRAM
+    mb = UOp.native("memory_barrier").call(ch["pool"], u_cur)
+    ch["pool"] = ch["pool"].after(mb)
+    # Run part2 GEMV (only missed experts have non-zero weights!) and add into y_buf in-place
+    y2 = run_part2(mb)
+    y1_m = Tensor(y1_w.uop).assign(Tensor(y1_w.uop) + y2.cast(yb.dtype))
+    # Close outer COND_EXEC targeting y1_m so all downstream consumers strictly follow cond_end!
+    y1_after = Tensor(cond_end(y1_m.uop, ch["miss"]))
+    return y1_after.cast(y1.dtype) if y1.dtype != y1_after.dtype else y1_after

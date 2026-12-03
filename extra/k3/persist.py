@@ -34,10 +34,12 @@ def buffers(eng) -> dict[int, tuple[str, Named]]:
     elif isinstance(x, UOp): walk(name, Tensor(x))
     elif hasattr(x, "__dict__") and not isinstance(x, (_TinyJit, types.MethodType, types.FunctionType)):  # (an object of tensors: a Linear's)
       for k, t in nn.state.get_state_dict(x).items(): walk(f"{name}.{k}", t)
+      for k, v in vars(x).items():
+        if not k.startswith("_") and isinstance(v, (UOp, Buffer, MultiBuffer)): walk(f"{name}.{k}", v)
   for k, t in nn.state.get_state_dict(eng.model).items(): walk(f"model.{k}", t)
   for k, t in nn.state.get_state_dict(eng.draft).items(): walk(f"draft.{k}", t)
   for k, v in vars(eng).items():
-    if k not in ("model", "draft"): walk(f"eng.{k}", v)
+    if k not in ("model", "draft", "names", "saved"): walk(f"eng.{k}", v)
   if amd_custom_kernels_supported(eng.devs): walk("allreduce", _mailboxes(eng.devs))  # (the small allreduces' mailboxes: every graph's)
   return out
 
@@ -57,7 +59,8 @@ def key(eng) -> str:
   h.update(repr((draft, trunk)).encode())
   h.update(json.dumps({k: str(v.value) for k, v in sorted(ContextVar._cache.items())}).encode())
   h.update(repr((eng.model.config, eng.ms, eng.devs, eng.tokens, sorted(eng.jits), eng.chunk, eng.W, eng.slots, eng.tail, eng.dump_taps,
-                   eng.keep_logits, eng.part, eng.layer_spans, eng.forecast_counts is not None)).encode())
+                   eng.keep_logits, eng.part, eng.layer_spans, eng.forecast_counts is not None,
+                   eng.gpu_stream.nd if hasattr(eng, "gpu_stream") else 0)).encode())
   return h.hexdigest()[:32]
 
 def path(eng) -> pathlib.Path: return pathlib.Path(cache_dir) / "k3" / f"{eng.graph_key}.pkl"
