@@ -302,13 +302,13 @@ def _xmm_sz(x: UOp) -> X86Ops:
   if bits >= 8: return X86Ops.VMOVSD
   return X86Ops.VMOVSS
 
-def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]|None:
+def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
-  if x.dtype is dtypes.void: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
-  constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in regs(x))
-  if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
-  elif vdef(x) is not None: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
-  else: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
+  defs = list(regs(x))
+  if x.dtype is not dtypes.void:
+    constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in defs)
+    if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
+    elif vdef(x) is None: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
@@ -495,8 +495,7 @@ def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
   idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
-  cmp = UOp.ins(X86Ops.CMP, (idx, bound), dtypes.void) if (i:=to_imm(bound)) is None else UOp.ins(X86Ops.CMPi, (idx, i), dtypes.void)
-  return idx.after(x), [idx, x, start:=label(x), cmp, UOp.ins(X86Ops.JGE, (start, cmp), dtypes.void)]
+  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx < bound), UOp.ins(X86Ops.JGE, (start, c), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
   inc = UOp.ins(X86Ops.ADDi, (c, unwrap(to_imm(UOp.cconst(1, c.dtype)))), c.dtype, *regs(c.src[0]))
