@@ -2,7 +2,7 @@ import ctypes, platform, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 from tinygrad.uop import Ops
-from test.device.cpu.emu import X86Machine, decode, attach_body, instruction_call
+from test.device.cpu.emu import X86Machine, decode, attach_body, instruction_call, cache_stats
 
 CLANG_FLAGS = ["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fcf-protection=none"]
 
@@ -26,6 +26,25 @@ class TestX86Emulator(unittest.TestCase):
     lowered = [instruction_call(call)[0] for call in calls]
     self.assertFalse(any(u.op is Ops.NATIVE for call in lowered for u in call.toposort()))
     self.assertEqual(X86Machine(bytes.fromhex("8d0437c3")).run_i32(20, 22), 42)
+
+  def test_instruction_cache_dynamic_fields(self):
+    first, second = decode(bytes.fromhex("4883c001"))[0], decode(bytes.fromhex("4883c002"))[0]
+    lowered_first, _ = instruction_call(first)
+    hits = cache_stats["instruction_hits"]
+    lowered_second, _ = instruction_call(second)
+    self.assertEqual(cache_stats["instruction_hits"], hits + 1)
+    self.assertEqual([u.arg for u in lowered_first.src[-1].toposort() if u.op is Ops.CONST], [1])
+    self.assertEqual([u.arg for u in lowered_second.src[-1].toposort() if u.op is Ops.CONST], [2])
+    self.assertIs(lowered_first.body, lowered_second.body)
+
+  def test_method_cache(self):
+    code = bytes.fromhex("8d0437c3")  # lea eax, [rdi+rsi]; ret
+    machine = X86Machine(code)
+    hits = cache_stats["method_hits"]
+    cached = X86Machine(code)
+    self.assertEqual(cache_stats["method_hits"], hits + 1)
+    self.assertIs(cached.prg, machine.prg)
+    self.assertEqual(cached.run_i32(20, 22), 42)
 
   def test_clang_integer_arithmetic(self):
     code, lib = compile_program("long entry(long a, long b, long c) { return (a*b+c) ^ (a >> 3); }")
