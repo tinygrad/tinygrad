@@ -4,7 +4,8 @@ from pathlib import Path
 from tinygrad.uop import Ops
 from test.device.cpu.emu import X86Machine, decode, attach_body, instruction_call, cache_stats
 
-CLANG_FLAGS = ["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fcf-protection=none"]
+CLANG_FLAGS = ["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fcf-protection=none",
+               "-fno-optimize-sibling-calls"]
 
 def compile_program(source:str, opt:str="-O1", language:str="c") -> tuple[bytes, ctypes.CDLL]:
   """Return raw .text and a native shared-library reference for one function named entry."""
