@@ -7,7 +7,7 @@ from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
-from tinygrad.codegen import create_linear, canonical_alloc_slots
+from tinygrad.codegen import create_linear
 from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
@@ -79,8 +79,14 @@ def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device})]
 
+# the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
+def canonical_alloc_slots(linear:UOp) -> UOp:
+  allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
+
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
+  if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
   key = (linear, beam, bool(validate), profile, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
          *[x.value for x in to_program_config+schedule_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
