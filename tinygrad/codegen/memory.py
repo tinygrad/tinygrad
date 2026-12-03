@@ -1,8 +1,7 @@
 from collections import defaultdict
-from dataclasses import replace
 from tinygrad.helpers import NO_MEMORY_PLANNER, DEBUG, round_up, to_tuple
 from tinygrad.uop.ops import UOp, Ops, GroupOp
-from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import TLSFAllocator
 
 def _collect_bufs(u:UOp) -> list[UOp]:
@@ -17,14 +16,8 @@ def _can_plan(b:UOp) -> bool:
 
 LaneKey = tuple[str, int]
 
-# the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
-def canonical_alloc_slots(linear:UOp) -> UOp:
-  allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
-  if any(b.device is None for b in allocs): raise RuntimeError("global storage needs a device, give the ALLOC one")
-  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
-
 def memory_plan_rewrite(linear:UOp) -> UOp:
-  if NO_MEMORY_PLANNER: return canonical_alloc_slots(linear)
+  if NO_MEMORY_PLANNER: return linear
 
   # compute lifetimes for all plannable internal buffers
   first_appearance:dict[UOp, int] = {}
@@ -36,7 +29,7 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
       if b not in first_appearance: first_appearance[b] = i
       last_appearance[b] = i
     if si.src[0].op is Ops.STORE: copy_bufs.update(si_bufs)
-  if not first_appearance: return canonical_alloc_slots(linear)
+  if not first_appearance: return linear
 
   # separate copy and compute buffers into different lanes to avoid introducing dependencies (copy->compute->copy)
   def _key(b:UOp): return (b.device, 1 if b in copy_bufs else 0)
@@ -64,4 +57,4 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
   if DEBUG >= 1 and (omem:=sum(nbytes.values()) / 1e6) != (nmem:=sum(arena_sizes.values()) / 1e6):
     print(f"memory reduced from {omem:.2f} MB -> {nmem:.2f} MB, {len(first_appearance)} -> {len(arenas)} bufs")
 
-  return canonical_alloc_slots(linear.substitute(replace_map, name="memory plan", walk=True))
+  return linear.substitute(replace_map, name="memory plan", walk=True)
