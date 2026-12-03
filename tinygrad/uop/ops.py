@@ -1369,6 +1369,11 @@ class ProgramInfo:
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
+      # a call can read and write any buffer passed to it, so each one is both an out and an in
+      if u.op is Ops.CALL:
+        call_bufs = [b.arg.slot for s in u.src[1:] if s.addrspace is not AddrSpace.ALU and (b:=s.buf_uop).op is Ops.PARAM]
+        outs += call_bufs
+        ins += call_bufs
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),

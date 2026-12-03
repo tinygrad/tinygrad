@@ -4,7 +4,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.codegen import to_program
 from tinygrad.helpers import Target
 from tinygrad.renderer.cstyle import ClangRenderer
-from tinygrad.uop.ops import KernelInfo, Ops
+from tinygrad.uop.ops import KernelInfo, Ops, uopfunc
 from tinygrad.codegen import resolve_linear_call
 
 def sched_key(t:Tensor): return t.export()[0].key
@@ -125,6 +125,39 @@ class TestCallCodegen(unittest.TestCase):
     call = UOp.native("callback").call(slot[0])
     prg = to_program(call.sink(arg=KernelInfo("call_stack")), ClangRenderer(Target("CPU", arch="x86_64,x86-64")))
     self.assertIn("(unsigned int*)((buf", prg.src[2].arg)
+
+# hcq orders kernels by outs/ins, so a buffer only touched through a call must be in both
+class TestCallOutsIns(unittest.TestCase):
+  def _outs_ins(self, fxn, *bufs:Tensor) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    ast = Tensor.custom_kernel(*bufs, fxn=fxn)[0].schedule_linear().src[-1].src[0]
+    info = to_program(ast, Device[Device.DEFAULT].renderer).arg
+    return info.outs, info.ins
+
+  def test_uopfunc_writes_arg(self):
+    @uopfunc
+    def update(S:UOp, A:UOp) -> UOp: return S[0].store(S[0]*10+A[0]).sink()
+    def kernel(O:UOp, S:UOp, A:UOp) -> UOp:
+      r = UOp.range(4, 0)
+      return O[0].store(A[r].after(update(S.after(r), A[r])).reduce(r, arg=Ops.ADD)).sink(arg=KernelInfo(opts_to_apply=()))
+    outs, ins = self._outs_ins(kernel, Tensor.empty(1, dtype=dtypes.int), Tensor.empty(1, dtype=dtypes.int), Tensor.empty(4, dtype=dtypes.int))
+    self.assertIn(1, outs)
+    self.assertIn(1, ins)
+
+  def test_native_writes_arg(self):
+    def kernel(C:UOp, D:UOp) -> UOp:
+      r = UOp.range(4, 0)
+      inc = UOp.native("{0}[0] += 1;", fmt=True).call(C.index(r))
+      return UOp.group(inc, D[r].store(1)).end(r).sink(arg=KernelInfo(opts_to_apply=()))
+    outs, ins = self._outs_ins(kernel, Tensor.empty(4, dtype=dtypes.int), Tensor.empty(4, dtype=dtypes.int))
+    self.assertEqual(outs, (0, 1))
+    self.assertEqual(ins, (0,))
+
+  def test_loaded_value_arg_is_not_an_out(self):
+    def kernel(C:UOp, A:UOp) -> UOp:
+      return UOp.native("{0}[0] = {1};", fmt=True).call(C.index(0), A[0].load()).sink(arg=KernelInfo(opts_to_apply=()))
+    outs, ins = self._outs_ins(kernel, Tensor.empty(1, dtype=dtypes.int), Tensor.empty(1, dtype=dtypes.int))
+    self.assertEqual(outs, (0,))
+    self.assertEqual(ins, (0, 1))
 
 if __name__ == '__main__':
   unittest.main()
