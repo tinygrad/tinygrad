@@ -469,6 +469,8 @@ jobs:
           - 'CPU:LVP'
           - 'CPU:X86'
           - 'MOCK+CPU:X86'
+          - 'MOCK+CPU:CLANG'
+          - 'MOCK+CPU:LLVM'
           - 'CL'
           - 'WEBGPU'
 
@@ -494,10 +496,11 @@ jobs:
       run: |
         python -c "from tinygrad import Device; from tinygrad.helpers import Target; assert Device.DEFAULT == Target.parse('${{ matrix.dev }}').device"
         DEBUG=4 python test/test_tiny.py TestTiny.test_plus
-    - name: Run tiny tests (emulated X86)
-      if: matrix.dev == 'MOCK+CPU:X86'
+    - name: Run tiny tests (emulated CPU)
+      if: contains(matrix.dev, 'MOCK+CPU:')
       run: python -m pytest -n=auto test/test_tiny.py --durations=20
     - name: Run runtime tests
+      if: matrix.dev != 'MOCK+CPU:CLANG' && matrix.dev != 'MOCK+CPU:LLVM'
       run: python -m pytest -n=auto test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
