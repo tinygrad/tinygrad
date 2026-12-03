@@ -21,8 +21,8 @@ from tinygrad.llm.model import (
 )
 from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed, MXFP4
 from extra.k3.kernels import (
-  copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS,
-  tiles_dtype,
+  copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, mxfp4_quantize_linear, iq4_nl_quantize_linear,
+  QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype,
 )
 from extra.k3.host import IoT, host_c, wait, reads, free_bytes, host_tensor, VICTIMS
 from extra.k3.draft import Eagle3, DSpark, MTP, load
@@ -1622,14 +1622,18 @@ if __name__ == "__main__":
     stores = [open_store(devs, int(at)) for at in getenv("STORE", str(512 << 30)).split(",")]
     reader = (lambda o, n: read_disk_tensor(stores[0][0][0], o, n, devs[0])) if os.path.exists(os.path.join(sys.argv[1], "trunk.json")) else None
     model, kv = Transformer.from_hf(sys.argv[1], max_context=getenv("CTX", 4096), shard=shard, trunk_reader=reader)
-    if getenv("Q8_TRUNK", 1) and amd_custom_kernels_supported(tuple(devs)):
+    tq = os.environ.get("TRUNK_QUANT", "q8_0" if getenv("Q8_TRUNK", 1) else "")
+    if tq and amd_custom_kernels_supported(tuple(devs)):
       if model.token_embd.weight.dtype == dtypes.float32:
         model.token_embd.weight = model.token_embd.weight.cast(dtypes.bfloat16).contiguous().realize()
       for m in [*model.blk, model]:
         if hasattr(m, "ffn_exp_norm") and m.ffn_exp_norm["weight"].dtype == dtypes.float32:
           m.ffn_exp_norm["weight"] = m.ffn_exp_norm["weight"].cast(dtypes.bfloat16).contiguous().realize()
         for k, v in vars(m).items():
-          if isinstance(v, Linear) and k != "ffn_gate_inp": q8_0_quantize_linear(v)
+          if isinstance(v, Linear) and k != "ffn_gate_inp":
+            if tq == "iq4_nl" and k != "output": iq4_nl_quantize_linear(v)
+            elif tq == "mxfp4" and k != "output": mxfp4_quantize_linear(v)
+            else: q8_0_quantize_linear(v)
     tok = SimpleTokenizer.from_hf(sys.argv[1])
     print(f"model in {time.perf_counter() - st:.0f} s", flush=True)
   else:

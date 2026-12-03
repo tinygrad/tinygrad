@@ -4,7 +4,7 @@
 import json, math
 from typing import Callable, cast
 from tinygrad import Tensor, UOp, dtypes, nn
-from tinygrad.uop.ops import smax
+from tinygrad.uop.ops import Ops, smax
 from tinygrad.helpers import getenv, prod, round_up
 from tinygrad.llm.model import (
   Transformer, FFNBlock, precompute_freqs_cis, apply_rope, YaRNConfig,
@@ -143,7 +143,7 @@ class DSpark:
     self.conf_b = st["confidence_head.proj.bias"].to(devs[0]).float().to(devs).realize()
     # exact power-of-2 scale keeps large bf16 v_proj outputs within fp16 range so flash_decode_ctx can read fp16 cache directly
     self.v_scale = 1.0 / 256.0 if cfg.get("dtype") == "bfloat16" else 1.0
-    self.cache = Tensor.zeros(self.L, 2, 1, self.KV, max_context, self.hd, dtype=dtypes.half).contiguous().shard(devs, 3).realize()
+    self.cache = Tensor.zeros(self.L, 2, 1, self.KV, max_context, self.hd, dtype=dtypes.half).shard(devs, 3).contiguous().realize()
 
   def norm(self, x:Tensor, name:str) -> Tensor: return x.float().rmsnorm(eps=self.eps) * self.w[name]
   def lin(self, x:Tensor, name:str) -> Tensor:
@@ -225,6 +225,9 @@ class DSpark:
         bulk0 = smax(pos_u + 1 - bulk_win, 0)
         m_l = ((lp.reshape(1, 1, 1, 1, tail_l) < bulk0) & (lp.reshape(1, 1, 1, 1, tail_l) > qpos.reshape(1, 1, 1, k, 1) - self.window)).where(
           0.0, -math.inf)
+        base_c = Tensor(cache.uop.src[0] if cache.uop.op is Ops.AFTER else cache.uop)
+        tk_l = base_c[:, 0, :, :, l0:l0 + tail_l].float().contiguous()
+        tv_l = (base_c[:, 1, :, :, l0:l0 + tail_l].float() * (1.0 / self.v_scale)).contiguous()
     x = self.embed(anchors.reshape(A, 1).pad(((0, 0), (0, k - 1)), value=self.mask_id)).float()  # (A, k, dim)
     G, inv_vs = self.H // self.KV, 1.0 / self.v_scale
     for l in range(self.L):
@@ -248,8 +251,8 @@ class DSpark:
             vs.append((cache[l, 1, :, :, r0:r0 + tail_r].float() * inv_vs).unsqueeze(2))
           ms.append(m_r)
         if tail_l > 0:
-          ks.append(cache[l, 0, :, :, l0:l0 + tail_l].float().unsqueeze(2))
-          vs.append((cache[l, 1, :, :, l0:l0 + tail_l].float() * inv_vs).unsqueeze(2))
+          ks.append(tk_l[l].unsqueeze(2))
+          vs.append(tv_l[l].unsqueeze(2))
           ms.append(m_l)
         kt, vt, mt = Tensor.cat(*ks, dim=-2), Tensor.cat(*vs, dim=-2), Tensor.cat(*ms, dim=-1)
         st = q_g @ kt.transpose(-1, -2) / math.sqrt(self.hd) + mt
