@@ -721,6 +721,7 @@ pm_contiguous_views = PatternMatcher([
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
 def canonical_alloc_slots(linear:UOp) -> UOp:
   allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+  if any(b.device is None for b in allocs): raise RuntimeError("global storage needs a device, give the ALLOC one")
   return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
 
 @rewrite_group(lambda fn,ret,**_: f"Schedule {len(fn.src)} -> {len(ret.src)}")
@@ -740,8 +741,4 @@ def create_linear(fn:UOp) -> UOp:
   linear = graph_rewrite(linear, pm_copy_from_store, name="lower copy kernels to STORE calls")
 
   # plan the storage the function allocates
-  linear = memory_plan_rewrite(linear)
-
-  if any(u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL and u.device is None for u in linear.toposort()):
-    raise RuntimeError("global storage needs a device, give the ALLOC one")
-  return canonical_alloc_slots(linear)
+  return canonical_alloc_slots(memory_plan_rewrite(linear))
