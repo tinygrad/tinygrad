@@ -369,9 +369,10 @@ class Engine:
     part1 cached experts and shared experts"""
     T, G, E = x.shape[1], len(self.devs), self.m["n_experts"]
     s = w(x) if isinstance(w:=self.scorers[li], Linear) else x[0] @ w.T
-    s0 = s.float().reshape(T, G, 2, E // G)[:, :, 0].reshape(T, E)
-    logits = (allgather_last(s0, exact=True) if G > 1 else s0).contiguous()
-    p1, p2, eids, w_all, tok = self.gpu_stream.plan_layer(li, T, logits, self.biases[li])
+    s_pair = s.float().reshape(T, G, 2, E // G).permute(2, 0, 1, 3).reshape(2 * T, E)
+    logits = (allgather_last(s_pair, exact=True) if G > 1 else s_pair).contiguous()
+    next_bias = self.biases[min(li + 1, len(self.biases) - 1)]
+    p1, p2, eids, w_all, tok = self.gpu_stream.plan_layer(li, T, logits, self.biases[li], next_bias=next_bias)
     x_after = Tensor(x.contiguous().uop.after(tok))
     h, shared = b._expert_input(x_after), b._shared(x_after)
     if shared is not None: shared = shared.contiguous()

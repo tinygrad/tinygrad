@@ -138,8 +138,8 @@ class TestEngine(unittest.TestCase):
     eng = self.eng
     eng.io.tau = eng.io.tauc = eng.io.beta = 0.0
     if slot_of is None: return
-    def plan_layer(li:int, T:int, logits:Tensor, bias:Tensor):
-      sig = logits.contiguous().to("CPU").sigmoid()
+    def plan_layer(li:int, T:int, logits:Tensor, bias:Tensor, next_bias:Tensor|None=None):
+      sig = logits[:T].contiguous().to("CPU").sigmoid()
       sel = (sig + Tensor(eng.bias[li], device="CPU")).topk(K)[1]
       w = sig.gather(-1, sel) / sig.gather(-1, sel).sum(-1, keepdim=True)
       slots = Tensor.stack(*[Tensor(slot_of[copy(li, j)], device="CPU")[sel[:, j] + li * E] for j in range(K)])
