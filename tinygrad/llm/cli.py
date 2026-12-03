@@ -133,7 +133,7 @@ def main():
                   tok.decode(toks[n_pp if i <= keep or n_tg <= 2*keep else max(n_pp, 1)+n_tg-keep+1:]).replace("\n", "\\n"),
                   prefix=f"prefill {max(n_pp, 1):5d}: " if i == 0 else f"decode {i-1:6d}: ", enabled=i <= keep or i > n_tg-keep) as t:
         next(gen)
-      if log: bench_log("decode" if i else "prefill", t.et * 1e-9)
+      if log: bench_log("decode" if i else "prefill", t.et * 1e-9 / (1 if i else max(n_pp, 1)))
     exit(0)
 
   # interactive chat
