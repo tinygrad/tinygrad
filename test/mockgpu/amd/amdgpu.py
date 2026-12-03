@@ -340,7 +340,7 @@ class AMDGPU(VirtGPU):
     self.regs = AMDGPURegisters()
     self.mapped_ranges = set()
     self.queues = []
-    self.arch = "cdna3" if MOCKGPU_ARCH == "cdna3" else "cdna" if MOCKGPU_ARCH == "cdna4" else MOCKGPU_ARCH
+    self.arch = MOCKGPU_ARCH
 
   def translate_addr(self, addr:int) -> int: return addr
   def map_range(self, vaddr, size): self.mapped_ranges.add((vaddr, size))
@@ -361,7 +361,7 @@ p2p_links_count 5
 cpu_core_id_base 0
 simd_id_base 2147488032
 max_waves_per_simd 16
-lds_size_in_kb 64
+lds_size_in_kb {lds_size_in_kb}
 gds_size_in_kb 0
 num_gws 64
 wave_front_size 32
