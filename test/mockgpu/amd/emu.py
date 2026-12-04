@@ -1794,7 +1794,8 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
     ret = call, ctx.branch_cond
     entries.append((base, mask, ret))
   call, cond = ret
-  words = {_Ctx.inst_word(i):_c((bits >> (32*i)) & 0xffffffff) for i in range(inst.size()//4)}
+  words = {_Ctx.inst_word(i):UOp.variable(f"inst_w{i}", 0, dtypes.u32.max, dtypes.u32).bind((bits >> (32*i)) & 0xffffffff)
+           for i in range(inst.size()//4)}
   call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
   return call, cond.substitute(words) if cond is not None else None
 
@@ -1885,14 +1886,15 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
     call = block_calls[block_pc]
     bufs = call.src_without_body
-    values = {_Ctx.scratch_stride:_c(scratch_size)}
+    values = {_Ctx.scratch_stride:_c(scratch_size), **{b:_c(b.arg.val, b.dtype) for b in bufs if b.is_bound_var}}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
     args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
-    params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
+    params = [UOp.param(i, a.dtype, a.shape, name=f"{b.arg.name}_{i}" if b.is_bound_var else b.arg.name, addrspace=b.addrspace)
+              for i,(a,b) in enumerate(zip(args, bufs))]
     params.append(UOp.param(len(bufs), dtypes.int, addrspace=AddrSpace.ALU))
     # add gates and wave range to the CALL
     w = UOp.range(n_waves, 0, dtype=dtypes.int)

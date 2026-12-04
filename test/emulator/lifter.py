@@ -5,7 +5,7 @@ from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
-def _param_like(u:UOp, slot:int) -> UOp: return u.param_like(slot, name=u.arg.name)
+def _param_like(u:UOp, slot:int, name:str|None=None) -> UOp: return u.param_like(slot, name=u.arg.name if name is None else name)
 
 def lower_body(sink:UOp, name:str) -> UOp:
   """Turn an instruction/body SINK into a CALL with its PARAMs collected and renumbered."""
@@ -16,7 +16,7 @@ def lower_body(sink:UOp, name:str) -> UOp:
 def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
   """Compose instruction CALLs into an explicitly ordered PROGRAM and return its external buffers."""
   bufs = list(dict.fromkeys(buf for call in instructions for b in call.src[1:] if (buf:=b.buf_uop).op is Ops.PARAM))
-  params = {b:_param_like(b, i) for i,b in enumerate(bufs)}
+  params = {b:_param_like(b, i, f"{b.arg.name}_{i}" if b.is_bound_var else None) for i,b in enumerate(bufs)}
   linear = list(UOp.sink(*params.values()).toposort())[:-1]
   seen:set[UOp] = set()
   for call in instructions:
