@@ -11,7 +11,7 @@ from capstone import x86 as cs_x86
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import Context, ContextVar, DEV
+from tinygrad.helpers import Context, ContextVar
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
 from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg, run_program
 
@@ -1625,8 +1625,7 @@ class X86Machine:
     self.code, self.base = code, base
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
-    emu_dev = "CPU:CLANG" if EMU_CLANG.value else DEV.target("CPU", renderer="LLVM")
-    if not EMU_CLANG.value and emu_dev.renderer == "X86": emu_dev = "CPU:LLVM"
+    emu_dev = "CPU:CLANG" if EMU_CLANG.value else "CPU:LLVM"
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
