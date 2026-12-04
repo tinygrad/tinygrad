@@ -588,6 +588,13 @@ class TestVizProfiler(unittest.TestCase):
     self.assertIn("reshape", [e.name.display_name for e in events])
     self.assertEqual(events[-1].name.display_name, "relu")
 
+  def test_tensor_backward(self):
+    a = Tensor.empty(2, device="NULL")
+    with save_viz(): a.sequential([Tensor.relu]).sum().backward()
+    names = [e.name.display_name for e in cpu_events if isinstance(e, ProfileRangeEvent) and e.device == "USER"]
+    for name in ["sequential", "backward", "gradient"]: self.assertIn(name, names)
+    self.assertNotIn("__hash__", names)
+
   def test_transfer_uses_copy_device(self):
     with save_viz():
       a = Tensor.ones(1, device="NULL").contiguous().realize()
