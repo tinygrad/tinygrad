@@ -1,11 +1,13 @@
 import unittest
 import numpy as np
 from tinygrad import Tensor, dtypes, Device
+from tinygrad.helpers import DEV
 from tinygrad.llm.model import TransformerConfig, apply_rope, MLATransformerBlock, precompute_freqs_cis
 from tinygrad.llm.hf import e4m3fn_to_fnuz
 from test.runtime.test_llm_quantized import fp8_reference
 
 class TestMLA(unittest.TestCase):
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_mla_attention_matches_naive(self):
     Tensor.manual_seed(0)
     self._test_mla_attention(False)
