@@ -21,7 +21,7 @@ from tinygrad.llm.model import (
 from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed, MXFP4
 from extra.k3.kernels import (
   copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, mxfp4_quantize_linear, iq4_nl_quantize_linear,
-  QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype, IQ3_XXS,
+  QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype, MULTI_UNIQUE_QUANTS,
 )
 from extra.k3.host import IoT, host_c, reads, free_bytes, host_tensor, VICTIMS
 from extra.k3.gpu_stream import GPUStream
@@ -188,7 +188,7 @@ class Engine:
     # Horizontally fuse same-qtype, same-input trunk projections (KDA Q+K+V+G(+F), MLA q_a+kv_a, dense/shared gate+up)
     if amd_custom_kernels_supported(self.devs) and getenv("FUSE_TRUNK", 1):
       fused_w:list[Tensor] = []
-      for b in model.blk:
+      for b in stack:
         if hasattr(b, "ffn_gate_shexp") and hasattr(b, "ffn_up_shexp") and not model.config.non_gated_ffn:
           if (f_gu := _fuse_packed_linears([b.ffn_gate_shexp, b.ffn_up_shexp])) is not None:
             b._fused_shexp_gu = f_gu
@@ -312,9 +312,11 @@ class Engine:
     fill = FILL if "FILL" in os.environ or not ergo else 0
     pf = PREFETCH if "PREFETCH" in os.environ or not ergo else 2
     big = BIG if "BIG" in os.environ or not ergo else K
+    tail = getenv("TAIL", 0 if len(self.ms) > 1 else 1)
     self.io = IoT(layers=L, E=E, ngpu=G, k=K, kmin=K // 4, k1=self.ks[0], rows=2, slots=slots, tau=tau, tauc=TAUC, beta=beta, pf=pf,
                   fill=fill, decay=0.5 ** (1 / 8), copies=len(self.ms), big=big, slot_groups=len(self.spans),
-                  pf_tail=2, tail=1, eids=int(model.config.expert_output_norm))
+                  pf_tail=2, tail=tail, eids=int(model.config.expert_output_norm))
+    self.io.renorm = getenv("RENORM", 0)
     for name, a in self.state.items(): setattr(self.io, name, a.ctypes.data)
     self.gpu_stream = GPUStream(self.devs, L, E, K, tokens, len(self.ms), slots, self.part, self.layer_spans, self.span_groups,
                                 self.expert_sizes, is_amd=amd_custom_kernels_supported(self.devs), lat=self.lat)
@@ -425,17 +427,20 @@ class Engine:
     """layer li's routed experts on h (1, T, lat): cached experts (part1) run overlapped with NVMe P2P DMA; misses (part2) run conditionally via
     AMD MEC COND_EXEC and merge into y1 before a single reduce-scatter / weighted sum"""
     T, N = h.shape[1], self.model.config.num_experts_per_tok * h.shape[1]
-    use_iq3_fast = (len(self.copies) == 1 and self.copies[0][li] == (IQ3_XXS, IQ3_XXS)
-                    and amd_custom_kernels_supported(h.device) and self.gpu_stream.nd > 0 and self.gpu_stream.is_amd
-                    and self.gpu_stream.y_buf_raw is not None and 1 <= N <= 128
-                    and self.units % 16 == 0 and self.lat % 256 == 0 and self.units % 256 == 0)
-    if use_iq3_fast:
+    layer_qts = [t for types in self.copies if (t := types[li]) is not None]
+    use_unique_fast = (1 <= len(layer_qts) <= 2 and self.copies[0][li] is not None
+                       and all(g in MULTI_UNIQUE_QUANTS and d in MULTI_UNIQUE_QUANTS for g, d in layer_qts)
+                       and amd_custom_kernels_supported(h.device) and self.gpu_stream.nd > 0 and self.gpu_stream.is_amd
+                       and self.gpu_stream.y_buf_raw is not None and 1 <= N <= 128
+                       and self.units % 16 == 0 and self.lat % 256 == 0 and self.units % 256 == 0)
+    if use_unique_fast:
       assert self.gpu_stream.y_buf_raw is not None
-      um1, um2 = self.gpu_stream.last_umaps(T)
+      um1, _ = self.gpu_stream.last_umaps(T)
       y1, _ = self.experts(li, h[0], p1, N, umap=um1, grid_u=min(N, 64), zero_inactive=True, out_buf=Tensor(self.gpu_stream.y_buf_raw))
       y = self.gpu_stream.wait_and_run_part2(
         li, T, y1,
-        lambda tok, yb: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok, umap=Tensor(um2.uop.after(tok)),
+        lambda tok, yb: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok,
+                                     umap=Tensor(self.gpu_stream.last_umaps(T)[1].uop.after(tok)),
                                      grid_u=min(N, 8), zero_inactive=False, out_buf=yb)[0],
         *([] if shared is None else [shared]), y1_inplace=True, inplace_part2=True)
     else:
@@ -476,10 +481,7 @@ class Engine:
       sets.append((gu_type, down_type, stride, off, table[at:at + n].bitcast(dtypes.int32), table[at + n:at + 2 * n].bitcast(dtypes.float32)))
     ws = functools.reduce(Tensor.add, [w for *_, w in sets])
     def _pool(qt:int) -> Tensor:
-      if pool_uop is None: return self.pools[qt]
-      dt = self.pools[qt].dtype
-      p = Tensor(self.pool.uop.after(pool_uop))
-      return p.bitcast(dt) if dt != self.pool.dtype else p
+      return self.pools[qt] if pool_uop is None else Tensor(self.pools[qt].uop.after(pool_uop))
     if amd_custom_kernels_supported(h.device):
       gu = copies_linear([(_pool(g), slots, g, stride, 0, w) for g, _, stride, _, slots, w in sets], h, up_f, self.lat, split=True,
                          umap=umap, grid_u=grid_u, zero_inactive=False)
@@ -1447,7 +1449,7 @@ class Engine:
     if self.W: self.window_lend()
     self.dry_steps()
 
-  def step(self, toks:list[int], pos:int, given:list[int]|None=None) -> tuple[list[int], list[int], np.ndarray|None]:
+  def step(self, toks:list[int], pos:int, given:list[int]|None=None, record:bool=True) -> tuple[list[int], list[int], np.ndarray|None]:
     """a step of the tokens at positions pos..: the gpus run routing, LFU cache eviction, NVMe P2P reads, and experts autonomously"""
     T, t0 = len(toks), time.perf_counter()
     assert T in self.jits and pos + T <= self.max_context
@@ -1462,7 +1464,7 @@ class Engine:
       if time.perf_counter() - t1 > 60: raise RuntimeError("the step's graph didn't finish")
     ret, G = self.res_np[1:1 + T + 2 * self.width], self.width
     self.times += (t1 - t0, time.perf_counter() - t1)
-    self.step_s[T].append(time.perf_counter() - t0 + self.chain_s)
+    if record: self.step_s[T].append(time.perf_counter() - t0 + self.chain_s)
     self.chain_s = 0.0
     scores = ret[T + G:].view(np.float32).copy() if self.draft is not None and self.draft.scored else None
     return ret[:T].tolist(), ret[T:T + G].tolist(), scores
@@ -1594,7 +1596,7 @@ class Engine:
     while pos < end:
       T = max(t for t in self.jits if t <= end - pos)
       if cap_prior and pos + T == end: self.cap_prefill_prior()
-      out = self.step(tokens[pos:pos + T], pos, tokens[pos + 1:pos + 1 + T])
+      out = self.step(tokens[pos:pos + T], pos, tokens[pos + 1:pos + 1 + T], record=False)
       pos += T
     self.io.tail = tail
     return out

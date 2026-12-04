@@ -219,7 +219,8 @@ def q8_quantize(x:Tensor, tokens:int, in_features:int, act:Callable|None=None, g
                 live:Tensor|None=None) -> tuple[Tensor, Tensor, Tensor]:
   if act is None: x = x.reshape(-1, x.shape[-1])
   use_live = live is not None and act is not None and int(live.shape[0]) == tokens
-  groups, slot = in_features//Q8_GROUP_SIZE, hash((x.uop.key, tokens, in_features, act, gated, use_live)) % (1 << 62)
+  lkey = live.uop.key if use_live and live is not None else None
+  groups, slot = in_features//Q8_GROUP_SIZE, hash((x.uop.key, tokens, in_features, act, gated, lkey)) % (1 << 62)
   q, scale, xsum = (Tensor(UOp.alloc(shape, dt, slot+i, device=x.device, bind_on_realize=True))
                     for i, (shape, dt) in enumerate((((tokens, groups, 8), dtypes.uint32), ((tokens, groups), dtypes.float32),
                                                      ((tokens, groups, 2), dtypes.float32))))
@@ -704,9 +705,437 @@ def iq3_xxs_unique_gemv(pool:Tensor, xq:Tensor, xd:Tensor, slots:Tensor, live:Te
   if split: return ret.reshape(ndev, n, out_features, chunks) if ndev > 1 else ret.reshape(n, out_features, chunks)
   return ret.reshape(ndev, n, out_features) if ndev > 1 else ret.reshape(n, out_features)
 
+MULTI_UNIQUE_QUANTS = (Q4_K, Q5_K, Q6_K, IQ3_XXS)
+
+@functools.cache
+def _multi_unique_gemv_kernel(out:UOp, xq:UOp, xd:UOp, xs:UOp, umap:UOp, *extra:UOp,
+                              n:int, x_rows:int, out_features:int, in_features:int,
+                              sets_cfg:tuple[tuple[int, int, int], ...],
+                              grid_u:int, chunks:int, zero_inactive:bool) -> UOp:
+  S = len(sets_cfg)
+  has_grid = any(qt == IQ3_XXS for qt, _, _ in sets_cfg)
+  groups, nblks, zoff = in_features // 32, in_features // 256, 2 + n * 6
+  span = 2 if (chunks == 1 and groups <= 16 and out_features % 32 == 0) else 1
+  n_iters = 1 if (chunks > 1 or span == 2) else (groups + 31) // 32
+  ob = UOp.range(out_features // (16 * span), 0, AxisType.GLOBAL)
+  cg = UOp.range(chunks, 1, AxisType.GLOBAL) if chunks > 1 else None
+  ug = UOp.range(grid_u, 2 if chunks > 1 else 1, AxisType.GLOBAL)
+  wave = UOp.range(4, 3 if chunks > 1 else 2, AxisType.LOCAL)
+  lane = UOp.range(32, -1, AxisType.WARP)
+  lds = UOp.alloc((256,), dtypes.uint32, addrspace=AddrSpace.LOCAL) if has_grid else None
+  tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  red_offs = (8, 4, 2, 1) if span == 2 else (16, 8, 4, 2, 1)
+  wred = "".join(f"val += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, val), {0x1f | (o << 10)})); "
+                 for o in red_offs)
+  lane0_cond = "(hl == 0)" if span == 2 else "(lane == 0)"
+  grp_expr = "hl" if span == 2 else ("cg * 32 + lane" if chunks > 1 else "lane")
+  def out_idx(e_expr:str, r_expr:str) -> str:
+    return f"(({e_expr}) * {out_features} + ({r_expr})) * {chunks} + cg" if chunks > 1 else f"({e_expr}) * {out_features} + ({r_expr})"
+  def _sw(g_expr:str, s_expr:str) -> str:
+    return (f"({{{{ unsigned int _l = ((({s_expr}) & 15u) * 0x00204081u) & 0x01010101u; "
+            f"(({g_expr}) ^ __builtin_amdgcn_perm(0u, 0u, _l | 0x0c0c0c0cu)) + _l; }}}})")
+  def _decode_block(qt:int, raw_name:str) -> str:
+    if qt in (Q4_K, Q5_K):
+      blk_w = 36 if qt == Q4_K else 44
+      if qt == Q4_K:
+        w_code = f"""
+          const unsigned int *qp = {raw_name} + base + 4 + (sub >> 1) * 8;
+          _u4a qv0 = *(const _u4a *)(qp + 0);
+          _u4a qv1 = *(const _u4a *)(qp + 4);
+          unsigned int sh = (sub & 1) * 4;
+          unsigned int w0 = (qv0[0] >> sh) & 0x0f0f0f0fu, w1 = (qv0[1] >> sh) & 0x0f0f0f0fu;
+          unsigned int w2 = (qv0[2] >> sh) & 0x0f0f0f0fu, w3 = (qv0[3] >> sh) & 0x0f0f0f0fu;
+          unsigned int w4 = (qv1[0] >> sh) & 0x0f0f0f0fu, w5 = (qv1[1] >> sh) & 0x0f0f0f0fu;
+          unsigned int w6 = (qv1[2] >> sh) & 0x0f0f0f0fu, w7 = (qv1[3] >> sh) & 0x0f0f0f0fu;
+        """
+      else:
+        w_code = f"""
+          const unsigned int *hp = {raw_name} + base + 4;
+          const unsigned int *qp = {raw_name} + base + 12 + (sub >> 1) * 8;
+          _u4a hv0 = *(const _u4a *)(hp + 0);
+          _u4a hv1 = *(const _u4a *)(hp + 4);
+          _u4a qv0 = *(const _u4a *)(qp + 0);
+          _u4a qv1 = *(const _u4a *)(qp + 4);
+          unsigned int sh = (sub & 1) * 4;
+          unsigned int w0 = ((qv0[0] >> sh) & 0x0f0f0f0fu) | (((hv0[0] >> sub) & 0x01010101u) << 4);
+          unsigned int w1 = ((qv0[1] >> sh) & 0x0f0f0f0fu) | (((hv0[1] >> sub) & 0x01010101u) << 4);
+          unsigned int w2 = ((qv0[2] >> sh) & 0x0f0f0f0fu) | (((hv0[2] >> sub) & 0x01010101u) << 4);
+          unsigned int w3 = ((qv0[3] >> sh) & 0x0f0f0f0fu) | (((hv0[3] >> sub) & 0x01010101u) << 4);
+          unsigned int w4 = ((qv1[0] >> sh) & 0x0f0f0f0fu) | (((hv1[0] >> sub) & 0x01010101u) << 4);
+          unsigned int w5 = ((qv1[1] >> sh) & 0x0f0f0f0fu) | (((hv1[1] >> sub) & 0x01010101u) << 4);
+          unsigned int w6 = ((qv1[2] >> sh) & 0x0f0f0f0fu) | (((hv1[2] >> sub) & 0x01010101u) << 4);
+          unsigned int w7 = ((qv1[3] >> sh) & 0x0f0f0f0fu) | (((hv1[3] >> sub) & 0x01010101u) << 4);
+        """
+      return f"""
+        long long base = sl_base + (long long)(row * {nblks} + blk) * {blk_w}LL;
+        _u4a hdr = *(const _u4a *)({raw_name} + base);
+        unsigned int hw0 = hdr[0], hw1 = hdr[1], hw2 = hdr[2], hw3 = hdr[3];
+        _h2 dd = __builtin_bit_cast(_h2, hw0);
+        float d_f = (float)dd[0], dmin_f = (float)dd[1];
+        int sb = (sub & 3) * 8;
+        unsigned int b1 = (hw1 >> sb) & 255u, b2 = (hw2 >> sb) & 255u, b3 = (hw3 >> sb) & 255u;
+        float sc = (float)((sub < 4) ? (b1 & 63u) : ((b3 & 15u) | ((b1 >> 6) << 4)));
+        float mn = (float)((sub < 4) ? (b2 & 63u) : ((b3 >> 4) | ((b2 >> 6) << 4)));
+        float d_sc = d_f * sc, dmin_mn = dmin_f * mn;
+        {w_code}
+      """
+    if qt == Q6_K:
+      return f"""
+        long long base = sl_base + (long long)(row * {nblks} + blk) * 105LL;
+        const unsigned char *bp = (const unsigned char *)({raw_name} + base);
+        float d_f = (float)(*(const _Float16 *)({raw_name} + base + 104));
+        float sc0 = (float)(*(const signed char *)(bp + 192 + sub * 2 + 0));
+        float sc1 = (float)(*(const signed char *)(bp + 192 + sub * 2 + 1));
+        int lo_off = (sub >> 2) * 64 + (sub & 1) * 32;
+        int hi_off = 128 + (sub >> 2) * 32;
+        unsigned int lo_sh = ((sub & 3) >> 1) * 4, hi_sh = (sub & 3) * 2;
+        _ua4 lv0 = *(const _ua4 *)(bp + lo_off);
+        _ua4 lv1 = *(const _ua4 *)(bp + lo_off + 16);
+        _ua4 hv0 = *(const _ua4 *)(bp + hi_off);
+        _ua4 hv1 = *(const _ua4 *)(bp + hi_off + 16);
+        unsigned int w0 = ((lv0[0] >> lo_sh) & 0x0f0f0f0fu) | (((hv0[0] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w1 = ((lv0[1] >> lo_sh) & 0x0f0f0f0fu) | (((hv0[1] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w2 = ((lv0[2] >> lo_sh) & 0x0f0f0f0fu) | (((hv0[2] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w3 = ((lv0[3] >> lo_sh) & 0x0f0f0f0fu) | (((hv0[3] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w4 = ((lv1[0] >> lo_sh) & 0x0f0f0f0fu) | (((hv1[0] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w5 = ((lv1[1] >> lo_sh) & 0x0f0f0f0fu) | (((hv1[1] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w6 = ((lv1[2] >> lo_sh) & 0x0f0f0f0fu) | (((hv1[2] >> hi_sh) & 0x03030303u) << 4);
+        unsigned int w7 = ((lv1[3] >> lo_sh) & 0x0f0f0f0fu) | (((hv1[3] >> hi_sh) & 0x03030303u) << 4);
+      """
+    assert qt == IQ3_XXS
+    return f"""
+      long long base = sl_base + (long long)(row * {nblks} + blk) * 49LL;
+      const unsigned char *bp = (const unsigned char *)({raw_name} + base);
+      float d_f = (float)(*(const _Float16 *)({raw_name} + base));
+      _ua2 qv = *(const _ua2 *)(bp + 2 + sub * 8);
+      unsigned int ss = *(const _ua1 *)(bp + 66 + sub * 4);
+      float sc_f = d_f * ((float)(ss >> 28) + 0.5f) * 0.5f;
+      unsigned int q0 = qv[0], q1 = qv[1];
+      unsigned int s0 = (ss & 127u); s0 |= ((unsigned int)(__builtin_popcount(s0) & 1) << 7);
+      unsigned int s1 = ((ss >> 7) & 127u); s1 |= ((unsigned int)(__builtin_popcount(s1) & 1) << 7);
+      unsigned int s2 = ((ss >> 14) & 127u); s2 |= ((unsigned int)(__builtin_popcount(s2) & 1) << 7);
+      unsigned int s3 = ((ss >> 21) & 127u); s3 |= ((unsigned int)(__builtin_popcount(s3) & 1) << 7);
+      unsigned int w0 = {_sw("grid_l[q0 & 255u]", "s0")};
+      unsigned int w1 = {_sw("grid_l[(q0 >> 8) & 255u]", "s0 >> 4")};
+      unsigned int w2 = {_sw("grid_l[(q0 >> 16) & 255u]", "s1")};
+      unsigned int w3 = {_sw("grid_l[q0 >> 24]", "s1 >> 4")};
+      unsigned int w4 = {_sw("grid_l[q1 & 255u]", "s2")};
+      unsigned int w5 = {_sw("grid_l[(q1 >> 8) & 255u]", "s2 >> 4")};
+      unsigned int w6 = {_sw("grid_l[(q1 >> 16) & 255u]", "s3")};
+      unsigned int w7 = {_sw("grid_l[q1 >> 24]", "s3 >> 4")};
+    """
+  def _dot_preloaded(qt:int) -> str:
+    if qt == Q6_K:
+      return """
+        int dot0 = 0, dot1 = 0;
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xw0, dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xw1, dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xw2, dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xw3, dot0, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xw4, dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xw5, dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xw6, dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xw7, dot1, false);
+        val = (((float)dot0 - 32.0f * xs0) * sc0 + ((float)dot1 - 32.0f * xs1) * sc1) * d_f * xdf;
+      """
+    tail = "val = ((float)dot * d_sc - (xs0 + xs1) * dmin_mn) * xdf;" if qt in (Q4_K, Q5_K) else "val = (float)dot * sc_f * xdf;"
+    return f"""
+      int dot = 0;
+      dot = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xw0, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xw1, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xw2, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xw3, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xw4, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xw5, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xw6, dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xw7, dot, false);
+      {tail}
+    """
+  def _dot_mem(qt:int, xt_var:str, acc_var:str) -> str:
+    if qt == Q6_K:
+      return f"""{{{{
+        const unsigned int *xp = xq + ({xt_var} * {groups} + group) * 8;
+        int dot0 = 0, dot1 = 0;
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xp[0], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xp[1], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xp[2], dot0, false);
+        dot0 = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xp[3], dot0, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xp[4], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xp[5], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xp[6], dot1, false);
+        dot1 = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xp[7], dot1, false);
+        float t0 = ((float)dot0 - 32.0f * xs[({xt_var} * {groups} + group) * 2 + 0]) * sc0;
+        float t1 = ((float)dot1 - 32.0f * xs[({xt_var} * {groups} + group) * 2 + 1]) * sc1;
+        {acc_var} += (t0 + t1) * d_f * xd[{xt_var} * {groups} + group];
+      }}}}"""
+    if qt in (Q4_K, Q5_K):
+      acc_expr = (f"float xsm = xs[({xt_var} * {groups} + group) * 2 + 0] + xs[({xt_var} * {groups} + group) * 2 + 1]; "
+                  f"{acc_var} += ((float)dot * d_sc - xsm * dmin_mn) * xd[{xt_var} * {groups} + group];")
+    else:
+      acc_expr = f"{acc_var} += (float)dot * sc_f * xd[{xt_var} * {groups} + group];"
+    return f"""{{{{
+      const unsigned int *xp = xq + ({xt_var} * {groups} + group) * 8;
+      int dot = 0;
+      dot = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xp[0], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xp[1], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xp[2], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xp[3], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xp[4], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xp[5], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xp[6], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xp[7], dot, false);
+      {acc_expr}
+    }}}}"""
+  def _set_body(ci:int, qt:int, stride_el:int, offset_el:int) -> str:
+    raw_name = f"raw_{ci}"
+    need_xs = qt in (Q4_K, Q5_K, Q6_K)
+    if n_iters == 1:
+      xs_decl = "float xs0 = 0.0f, xs1 = 0.0f;" if need_xs else ""
+      xs_load = (f"xs0 = xs[(xt0 * {groups} + group) * 2 + 0]; xs1 = xs[(xt0 * {groups} + group) * 2 + 1];"
+                 if need_xs else "")
+      cnt1 = f"""
+        int e0 = umap[base_u + 2];
+        int xt0 = e0 % {x_rows};
+        int group = {grp_expr};
+        int g_ok = (group < {groups});
+        unsigned int xw0 = 0u, xw1 = 0u, xw2 = 0u, xw3 = 0u, xw4 = 0u, xw5 = 0u, xw6 = 0u, xw7 = 0u;
+        float xdf = 0.0f;
+        {xs_decl}
+        if (g_ok) {{{{
+          const unsigned int *xp = xq + (xt0 * {groups} + group) * 8;
+          xw0 = xp[0]; xw1 = xp[1]; xw2 = xp[2]; xw3 = xp[3];
+          xw4 = xp[4]; xw5 = xp[5]; xw6 = xp[6]; xw7 = xp[7];
+          xdf = xd[xt0 * {groups} + group];
+          {xs_load}
+        }}}}
+        int blk = group >> 3, sub = group & 7;
+        float vals[4];
+        #pragma unroll
+        for (int o = 0; o < 4; o++) {{{{
+          float val = 0.0f;
+          int row = row0 + o;
+          if (g_ok) {{{{
+            {_decode_block(qt, raw_name)}
+            {_dot_preloaded(qt)}
+          }}}}
+          vals[o] = val;
+        }}}}
+        #pragma unroll
+        for (int o = 0; o < 4; o++) {{{{
+          float val = vals[o];
+          {wred}
+          if {lane0_cond} out[{out_idx("e0", "row0 + o")}] = val;
+        }}}}
+      """
+      cntm = f"""
+        int e0 = umap[base_u + 2], e1 = umap[base_u + 3];
+        int e2 = (cnt > 2) ? umap[base_u + 4] : 0;
+        int e3 = (cnt > 3) ? umap[base_u + 5] : 0;
+        int xt0 = e0 % {x_rows}, xt1 = e1 % {x_rows}, xt2 = e2 % {x_rows}, xt3 = e3 % {x_rows};
+        int group = {grp_expr};
+        int g_ok = (group < {groups});
+        int blk = group >> 3, sub = group & 7;
+        float a0[4], a1[4], a2[4], a3[4];
+        #pragma unroll
+        for (int o = 0; o < 4; o++) {{{{
+          float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+          int row = row0 + o;
+          if (g_ok) {{{{
+            {_decode_block(qt, raw_name)}
+            {_dot_mem(qt, "xt0", "v0")}
+            {_dot_mem(qt, "xt1", "v1")}
+            if (cnt > 2) {_dot_mem(qt, "xt2", "v2")}
+            if (cnt > 3) {_dot_mem(qt, "xt3", "v3")}
+          }}}}
+          a0[o] = v0; a1[o] = v1; a2[o] = v2; a3[o] = v3;
+        }}}}
+        #pragma unroll
+        for (int o = 0; o < 4; o++) {{{{
+          int row = row0 + o;
+          float val;
+          val = a0[o]; {wred} if {lane0_cond} out[{out_idx("e0", "row")}] = val;
+          val = a1[o]; {wred} if {lane0_cond} out[{out_idx("e1", "row")}] = val;
+          if (cnt > 2) {{{{ val = a2[o]; {wred} if {lane0_cond} out[{out_idx("e2", "row")}] = val; }}}}
+          if (cnt > 3) {{{{ val = a3[o]; {wred} if {lane0_cond} out[{out_idx("e3", "row")}] = val; }}}}
+        }}}}
+      """
+    else:
+      cnt1 = f"""
+        int e0 = umap[base_u + 2];
+        int xt0 = e0 % {x_rows};
+        for (int o = 0; o < 4; o++) {{{{
+          float val = 0.0f;
+          int row = row0 + o;
+          for (int it = 0; it < {n_iters}; it++) {{{{
+            int group = it * 32 + lane;
+            if (group < {groups}) {{{{
+              int blk = group >> 3, sub = group & 7;
+              {_decode_block(qt, raw_name)}
+              {_dot_mem(qt, "xt0", "val")}
+            }}}}
+          }}}}
+          {wred}
+          if {lane0_cond} out[{out_idx("e0", "row")}] = val;
+        }}}}
+      """
+      cntm = f"""
+        int e0 = umap[base_u + 2], e1 = umap[base_u + 3];
+        int e2 = (cnt > 2) ? umap[base_u + 4] : 0;
+        int e3 = (cnt > 3) ? umap[base_u + 5] : 0;
+        int xt0 = e0 % {x_rows}, xt1 = e1 % {x_rows}, xt2 = e2 % {x_rows}, xt3 = e3 % {x_rows};
+        for (int o = 0; o < 4; o++) {{{{
+          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+          int row = row0 + o;
+          for (int it = 0; it < {n_iters}; it++) {{{{
+            int group = it * 32 + lane;
+            if (group < {groups}) {{{{
+              int blk = group >> 3, sub = group & 7;
+              {_decode_block(qt, raw_name)}
+              {_dot_mem(qt, "xt0", "a0")}
+              {_dot_mem(qt, "xt1", "a1")}
+              if (cnt > 2) {_dot_mem(qt, "xt2", "a2")}
+              if (cnt > 3) {_dot_mem(qt, "xt3", "a3")}
+            }}}}
+          }}}}
+          float val;
+          val = a0; {wred} if {lane0_cond} out[{out_idx("e0", "row")}] = val;
+          val = a1; {wred} if {lane0_cond} out[{out_idx("e1", "row")}] = val;
+          if (cnt > 2) {{{{ val = a2; {wred} if {lane0_cond} out[{out_idx("e2", "row")}] = val; }}}}
+          if (cnt > 3) {{{{ val = a3; {wred} if {lane0_cond} out[{out_idx("e3", "row")}] = val; }}}}
+        }}}}
+      """
+    return f"""
+      long long sl_base = (long long)sl * {stride_el}LL + {offset_el}LL;
+      if (cnt == 1) {{{{
+        {cnt1}
+      }}}} else {{{{
+        {cntm}
+      }}}}
+    """
+  zero_loop = (f"""
+    int nz = umap[1];
+    if {lane0_cond} {{{{
+      for (int zi = ug; zi < nz; zi += {grid_u}) {{{{
+        int ze = umap[{zoff} + zi];
+        out[{out_idx("ze", "row0 + 0")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 1")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 2")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 3")}] = 0.0f;
+      }}}}
+    }}}}
+  """ if zero_inactive else "")
+  raw_decls = []
+  idx = 5
+  for ci, (qt, _, _) in enumerate(sets_cfg):
+    ctype = "const unsigned short *" if qt in HALFWORD_QUANTS else "const unsigned int *"
+    raw_decls.append(f"{ctype}raw_{ci} = ({ctype})({{{idx}}});")
+    idx += 1
+  if has_grid:
+    grid_decls = f"const unsigned int *grid_g = (const unsigned int *)({{{idx}}}); unsigned int *grid_l = (unsigned int *)({{{idx + 1}}});"
+    grid_load = """
+      int tid = wave * 32 + lane;
+      grid_l[tid] = grid_g[tid];
+      grid_l[tid + 128] = grid_g[tid + 128];
+      __builtin_amdgcn_s_barrier();
+    """
+    idx += 2
+  else:
+    grid_decls, grid_load = "", ""
+  ug_i, ob_i, wave_i, lane_i = idx, idx + 1, idx + 2, idx + 3
+  cg_decl = f"int cg = {{{idx + 4}}};" if chunks > 1 else "int cg = 0;"
+  row_decl = "int half = lane >> 4, hl = lane & 15; int row0 = (ob * 4 + wave) * 8 + half * 4;" if span == 2 else "int row0 = (ob * 4 + wave) * 4;"
+  if S == 1:
+    dispatch_body = _set_body(0, *sets_cfg[0])
+  else:
+    dispatch_body = f"""
+      if (ci == 0) {{{{
+        {_set_body(0, *sets_cfg[0])}
+      }}}} else {{{{
+        {_set_body(1, *sets_cfg[1])}
+      }}}}
+    """
+  code = f"""({{{{
+    float *out = (float *)({{0}});
+    const unsigned int *xq = (const unsigned int *)({{1}});
+    const float *xd = (const float *)({{2}});
+    const float *xs = (const float *)({{3}});
+    const int *umap = (const int *)({{4}});
+    {" ".join(raw_decls)}
+    {grid_decls}
+    int ug = {{{ug_i}}}, ob = {{{ob_i}}}, wave = {{{wave_i}}}, lane = {{{lane_i}}};
+    {cg_decl}
+    int nu = umap[0];
+    {row_decl}
+    {zero_loop}
+    if (ug >= nu) return;
+    {grid_load}
+    typedef unsigned int _u4a __attribute__((ext_vector_type(4), aligned(4)));
+    typedef unsigned int _ua4 __attribute__((ext_vector_type(4), aligned(1)));
+    typedef unsigned int _ua2 __attribute__((ext_vector_type(2), aligned(1)));
+    typedef unsigned int _ua1 __attribute__((aligned(1)));
+    typedef _Float16 _h2 __attribute__((ext_vector_type(2)));
+    for (int u = ug; u < nu; u += {grid_u}) {{{{
+      int base_u = 2 + u * 6;
+      int sl_pack = umap[base_u + 0];
+      int ci = sl_pack >> 24;
+      int sl = sl_pack & 0xffffff;
+      int cnt = umap[base_u + 1];
+      {dispatch_body}
+    }}}}
+    0;
+  }}}})"""
+  call_args = [out.flatten().index(0), xq.flatten().index(0), xd.flatten().index(0), xs.flatten().index(0), umap.flatten().index(0)]
+  call_args += [e.flatten().index(0) for e in extra[:S]]
+  if has_grid:
+    assert lds is not None
+    call_args += [extra[S].flatten().index(0), lds.index(0)]
+  call_args += [ug, ob, wave, lane]
+  end_axes = [ob, ug, wave, lane]
+  if cg is not None:
+    call_args.append(cg)
+    end_axes.insert(1, cg)
+  r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(*call_args, inline=False)
+  name = "multi_unique_" + "_".join(QUANT_NAMES[qt] for qt, _, _ in sets_cfg)
+  return UOp.sink(tok.index(0).store(r).end(*end_axes), arg=KernelInfo(name=name, opts_to_apply=()))
+
+def multi_unique_gemv(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], xq:Tensor, xd:Tensor, xs:Tensor,
+                      out_features:int, in_features:int, umap:Tensor, grid_u:int=0, zero_inactive:bool=True,
+                      out_buf:Tensor|None=None, split:bool=False) -> Tensor:
+  pool0, slots0 = sets[0][:2]
+  ndev = int(pool0.shape[0]) // int(pool0.uop.shard_shape[0]) if pool0.uop.axis == 0 else 1
+  n, x_rows = int(slots0.shape[0]), int(xq.uop.max_shard_shape[0])
+  gu = grid_u if grid_u > 0 else min(n, 64)
+  chunks = ((in_features // 32) + 31) // 32 if split else 1
+  out = out_buf if out_buf is not None else Tensor.empty(ndev * n, out_features, chunks, dtype=dtypes.float32,
+                                                         device=pool0.device, axis=0 if ndev > 1 else None)
+  raws:list[Tensor] = []
+  sets_cfg:list[tuple[int, int, int]] = []
+  for p_s, _, qt_s, st_s, off_s, _ in sets:
+    dt_s = dtypes.uint16 if qt_s in HALFWORD_QUANTS else dtypes.uint32
+    raws.append(p_s if p_s.dtype == dt_s else p_s.bitcast(dt_s))
+    sets_cfg.append((qt_s, st_s // dt_s.itemsize, off_s // dt_s.itemsize))
+  has_grid = any(qt == IQ3_XXS for qt, _, _ in sets_cfg)
+  extra = raws + ([_iq_grid(pool0.device, IQ3_XXS)] if has_grid else [])
+  fxn = functools.partial(_multi_unique_gemv_kernel, n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
+                          sets_cfg=tuple(sets_cfg), grid_u=gu, chunks=chunks, zero_inactive=zero_inactive)
+  ret = Tensor.custom_kernel(out, xq, xd, xs, umap, *extra, fxn=fxn)[0]
+  if out_buf is not None: return ret
+  if split: return ret.reshape(ndev, n, out_features, chunks) if ndev > 1 else ret.reshape(n, out_features, chunks)
+  return ret.reshape(ndev, n, out_features) if ndev > 1 else ret.reshape(n, out_features)
+
 def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], x:Tensor, out_features:int, in_features:int,
                   act:Callable|None=None, split:bool=False, weighted:bool=False, rows:int=1, per:int=1, gated:bool=True,
                   umap:Tensor|None=None, grid_u:int=0, zero_inactive:bool=True, out_buf:Tensor|None=None) -> Tensor:
+  xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
+  if (not weighted and per == 1 and umap is not None and 1 <= len(sets) <= 2 and not _is_cdna(x.device)
+      and not (len(sets) == 1 and sets[0][2] == IQ3_XXS)
+      and all(s[2] in MULTI_UNIQUE_QUANTS and s[5] is not None for s in sets)
+      and 1 <= int(sets[0][1].shape[0]) <= 128 and out_features % 16 == 0 and in_features % 256 == 0):
+    live_all = sets[0][5] if len(sets) == 1 else functools.reduce(operator.add, [cast(Tensor, s[5]) for s in sets])
+    xq, xd, xs = q8_quantize(x, xrows, in_features, act, gated=gated, live=live_all)
+    return multi_unique_gemv(sets, xq, xd, xs, out_features, in_features, umap=umap, grid_u=grid_u,
+                             zero_inactive=zero_inactive if not split else False,
+                             out_buf=out_buf if not split else None, split=split)
   sets = sorted(sets, key=lambda s: s[2] not in GRID_QUANTS)
   pool, slots = sets[0][:2]
   words = [dtypes.uint8 if ggml_type in BYTE_QUANTS else dtypes.uint16 if ggml_type in HALFWORD_QUANTS else dtypes.uint32
@@ -714,7 +1143,6 @@ def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], 
   for (_, _, ggml_type, stride, offset, _), word in zip(sets, words):
     assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
   ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0])
-  xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
   if not weighted and per == 1 and len(sets) == 1 and sets[0][2] == IQ3_XXS and sets[0][5] is not None and not _is_cdna(x.device) \
       and 1 <= int(slots.shape[0]) <= 128 and out_features % 16 == 0 and in_features % 256 == 0:
     p_s, sl_s, _, st_s, off_s, lv_s = sets[0]
@@ -755,7 +1183,7 @@ def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], 
                           sets=tuple((ggml_type, stride//word.itemsize, offset//word.itemsize) for (_, _, ggml_type, stride, offset, _), word
                                      in zip(sets, words)), per=per, live=not weighted and sets[0][5] is not None)
   srcs = [src for (pool, slots, ggml_type, _, _, live), word in zip(sets, words)
-          for src in (pool.bitcast(word), slots.cast(dtypes.int32), *([] if live is None else [live]),
+          for src in (pool if pool.dtype == word else pool.bitcast(word), slots.cast(dtypes.int32), *([] if live is None else [live]),
                       *([_iq_grid(x.device, ggml_type)] if ggml_type in GRID_QUANTS else []))]
   ret = Tensor.custom_kernel(out, *q8_quantize(x, xrows, in_features, act, gated=gated), *srcs, fxn=fxn)[0]
   ret = ret if split else ret[..., 0] if ret.shape[-1] == 1 else ret.sum(-1)
