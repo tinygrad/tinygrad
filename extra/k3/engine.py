@@ -21,7 +21,7 @@ from tinygrad.llm.model import (
 from tinygrad.llm.gguf import ggml_data_to_tensor, _GGML_QUANT, find_packed, MXFP4
 from extra.k3.kernels import (
   copies_linear, expert_tiles, moe_route, moe_counts, q8_0_linear, q8_0_quantize_linear, mxfp4_quantize_linear, iq4_nl_quantize_linear,
-  QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype,
+  QUANT_NAMES, BYTE_QUANTS, HALFWORD_QUANTS, TILE_QUANTS, tiles_dtype, IQ3_XXS,
 )
 from extra.k3.host import IoT, host_c, reads, free_bytes, host_tensor, VICTIMS
 from extra.k3.gpu_stream import GPUStream
@@ -61,6 +61,21 @@ class _WindowArenas(dict):
     if key == self.pool_key: raise MemoryError("short window needs more than the shared scratch")
     super().__setitem__(key, value)
 
+
+def _fuse_packed_linears(lins:list[Linear]) -> Linear|None:
+  for l in lins:
+    if l.ggml_type is None and l.weight.numel(): l.set_quantized(l.weight)
+  q0, in0, dev0 = lins[0].ggml_type, lins[0].in_features, lins[0].packed.device if lins[0].packed is not None else None
+  if q0 is None or dev0 is None: return None
+  nd = len(dev0) if isinstance(dev0, tuple) else 1
+  if not all(l.ggml_type == q0 and l.packed is not None and l.in_features == in0 and l.shard_axis == 0
+             and l.out_features % (nd * 16) == 0 and l.bias is None and l.scale is None and l.groups == 1
+             and l.packed.device == dev0 for l in lins): return None
+  packed = Tensor.cat(*[cast(Tensor, l.packed).reshape(nd, -1) for l in lins], dim=1).reshape(-1).contiguous()
+  fused = Linear(in0, sum(l.out_features for l in lins), bias=False)
+  fused.ggml_type, fused.shard_axis, fused.packed, fused.weight = q0, 0, packed, packed
+  for l in lins: l.weight, l.packed = Tensor.empty(0), None
+  return fused
 
 class Copies:
   """a request's context: where each run of COPY tokens before its last token last ended"""
@@ -170,6 +185,33 @@ class Engine:
     for li, b in enumerate(blocks):
       b._feed_forward = functools.partial(self.feed_forward, li, b)  # type: ignore[method-assign]
       b.ffn_gate_inp.weight = Tensor.empty(0)
+    # Horizontally fuse same-qtype, same-input trunk projections (KDA Q+K+V+G(+F), MLA q_a+kv_a, dense/shared gate+up)
+    if amd_custom_kernels_supported(self.devs) and getenv("FUSE_TRUNK", 1):
+      fused_w:list[Tensor] = []
+      for b in model.blk:
+        if hasattr(b, "ffn_gate_shexp") and hasattr(b, "ffn_up_shexp") and not model.config.non_gated_ffn:
+          if (f_gu := _fuse_packed_linears([b.ffn_gate_shexp, b.ffn_up_shexp])) is not None:
+            b._fused_shexp_gu = f_gu
+            fused_w.append(f_gu.weight)
+        if not hasattr(b, "ffn_gate_inp") and hasattr(b, "ffn_gate") and hasattr(b, "ffn_up") and not model.config.non_gated_ffn:
+          if (f_dgu := _fuse_packed_linears([b.ffn_gate, b.ffn_up])) is not None:
+            b._fused_ffn_gu = f_dgu
+            fused_w.append(f_dgu.weight)
+        if isinstance(b, MLATransformerBlock) and hasattr(b, "attn_q_a") and hasattr(b, "attn_kv_a_mqa"):
+          if (f_qkv_a := _fuse_packed_linears([b.attn_q_a, b.attn_kv_a_mqa])) is not None:
+            b._fused_qkv_a = f_qkv_a
+            fused_w.append(f_qkv_a.weight)
+        if isinstance(b, GatedDeltaNetBlock) and hasattr(b, "attn_q") and hasattr(b, "attn_k") and hasattr(b, "attn_v") and hasattr(b, "ssm_g"):
+          if hasattr(b, "ssm_f") and (f_qkvgf := _fuse_packed_linears([b.attn_q, b.attn_k, b.attn_v, b.ssm_g, b.ssm_f])) is not None:
+            b._fused_qkvgf = f_qkvgf
+            fused_w.append(f_qkvgf.weight)
+          elif (f_qkvg := _fuse_packed_linears([b.attn_q, b.attn_k, b.attn_v, b.ssm_g])) is not None:
+            b._fused_qkvg = f_qkvg
+            fused_w.append(f_qkvg.weight)
+          elif (f_qkg := _fuse_packed_linears([b.attn_q, b.attn_k, b.ssm_g])) is not None:
+            b._fused_qkg = f_qkg
+            fused_w.append(f_qkg.weight)
+      if fused_w: Tensor.realize(*fused_w)
     # (the weights a quantized kernel reads packed: not realized here, the step's graph decodes them for its kernels. the others decoded once)
     Tensor.realize(*[t.replace(t.contiguous()) for t in nn.state.get_parameters([model, draft]) if t.numel() and find_packed(t, t.shape[-1]) is None])
     weights = {id(t) for t in nn.state.get_parameters(stack)}
@@ -383,10 +425,25 @@ class Engine:
     """layer li's routed experts on h (1, T, lat): cached experts (part1) run overlapped with NVMe P2P DMA; misses (part2) run conditionally via
     AMD MEC COND_EXEC and merge into y1 before a single reduce-scatter / weighted sum"""
     T, N = h.shape[1], self.model.config.num_experts_per_tok * h.shape[1]
-    y1, _ = self.experts(li, h[0], p1, N)
-    y = self.gpu_stream.wait_and_run_part2(li, T, y1,
-                                           lambda tok: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok)[0],
-                                           *([] if shared is None else [shared]))
+    use_iq3_fast = (len(self.copies) == 1 and self.copies[0][li] == (IQ3_XXS, IQ3_XXS)
+                    and amd_custom_kernels_supported(h.device) and self.gpu_stream.nd > 0 and self.gpu_stream.is_amd
+                    and self.gpu_stream.y_buf_raw is not None and 1 <= N <= 128
+                    and self.units % 16 == 0 and self.lat % 256 == 0 and self.units % 256 == 0)
+    if use_iq3_fast:
+      assert self.gpu_stream.y_buf_raw is not None
+      um1, um2 = self.gpu_stream.last_umaps(T)
+      y1, _ = self.experts(li, h[0], p1, N, umap=um1, grid_u=min(N, 64), zero_inactive=True, out_buf=Tensor(self.gpu_stream.y_buf_raw))
+      y = self.gpu_stream.wait_and_run_part2(
+        li, T, y1,
+        lambda tok, yb: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok, umap=Tensor(um2.uop.after(tok)),
+                                     grid_u=min(N, 8), zero_inactive=False, out_buf=yb)[0],
+        *([] if shared is None else [shared]), y1_inplace=True, inplace_part2=True)
+    else:
+      y1, _ = self.experts(li, h[0], p1, N)
+      y = self.gpu_stream.wait_and_run_part2(li, T, y1,
+                                             lambda tok: self.experts(li, h[0], Tensor(p2.uop.after(tok)), N, pool_uop=tok)[0],
+                                             *([] if shared is None else [shared]))
+    w_all = self.gpu_stream.anchor_pf(w_all)
     if hasattr(b, "ffn_exp_norm"):
       G, D = len(self.devs), h.shape[-1]
       inv_s = 1.0 / EXP_NORM_SCALE if not self.gated else 1.0
@@ -406,7 +463,8 @@ class Engine:
       ys = self.heaviest_first([y], [w_all], T)
     return (partial_sum(ys) * self.model.config.routed_scaling_factor).unsqueeze(0)
 
-  def experts(self, li:int, h:Tensor, table:Tensor, n:int, pool_uop:UOp|None=None) -> tuple[Tensor, Tensor]:
+  def experts(self, li:int, h:Tensor, table:Tensor, n:int, pool_uop:UOp|None=None, umap:Tensor|None=None,
+              grid_u:int=0, zero_inactive:bool=True, out_buf:Tensor|None=None) -> tuple[Tensor, Tensor]:
     """each gpu's units of layer li's n experts of a table (a copy's n slots, padded with slot 0, their weights a token's: j*T + t, then the next
     copy's) on h (T, lat): (gpus, n, lat) and the weights (n,). entry j*T+t is token t's j-th expert, from the copy where its weight isn't 0,
     the act in the q8 of the down gemv's input"""
@@ -418,11 +476,16 @@ class Engine:
       sets.append((gu_type, down_type, stride, off, table[at:at + n].bitcast(dtypes.int32), table[at + n:at + 2 * n].bitcast(dtypes.float32)))
     ws = functools.reduce(Tensor.add, [w for *_, w in sets])
     def _pool(qt:int) -> Tensor:
-      return self.pools[qt] if pool_uop is None else Tensor(self.pools[qt].uop.after(pool_uop))
+      if pool_uop is None: return self.pools[qt]
+      dt = self.pools[qt].dtype
+      p = Tensor(self.pool.uop.after(pool_uop))
+      return p.bitcast(dt) if dt != self.pool.dtype else p
     if amd_custom_kernels_supported(h.device):
-      gu = copies_linear([(_pool(g), slots, g, stride, 0, w) for g, _, stride, _, slots, w in sets], h, up_f, self.lat, split=True)
+      gu = copies_linear([(_pool(g), slots, g, stride, 0, w) for g, _, stride, _, slots, w in sets], h, up_f, self.lat, split=True,
+                         umap=umap, grid_u=grid_u, zero_inactive=False)
       return copies_linear([(_pool(d), slots, d, stride, off, w) for _, d, stride, off, slots, w in sets],
-                           gu, self.lat, u, act=self.act, gated=self.gated), ws
+                           gu, self.lat, u, act=self.act, gated=self.gated,
+                           umap=umap, grid_u=grid_u, zero_inactive=zero_inactive, out_buf=out_buf), ws
     ys = []
     for gu_type, down_type, stride, off, slots, w in sets:
       gu = self.gemv(stride, slots, h, up_f, self.lat, gu_type, 0)

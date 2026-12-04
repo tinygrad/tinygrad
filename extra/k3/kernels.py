@@ -185,10 +185,14 @@ def _iq4_scale(raw:UOp, base:UOp, subgroup:UOp) -> UOp:
   return _half(header) * (scale.cast(dtypes.int32)-32).float()
 
 @functools.cache
-def _q8_quantize_kernel(q:UOp, scale:UOp, xsum:UOp, x:UOp, tokens:int, in_features:int, act:Callable|None=None, gated:bool=True) -> UOp:
+def _q8_quantize_kernel(q:UOp, scale:UOp, xsum:UOp, x:UOp, *rest:UOp, tokens:int, in_features:int, act:Callable|None=None,
+                        gated:bool=True) -> UOp:
   groups = in_features//Q8_GROUP_SIZE
   token_group, lane = UOp.range(tokens*groups, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
   token, group = token_group//groups, token_group%groups
+  if rest:
+    skip = UOp.native("({{ if ({0} == 0.0f) return; 0; }})", shape=(), dtype=dtypes.int32, fmt=True).call(rest[0][token].load())
+    x = x.after(skip)
   if act is None: value = x.reshape(tokens, groups, 32)[token, group, lane].load().float()
   elif not gated:
     x = x.reshape(tokens, in_features, x.shape[-1])
@@ -211,14 +215,17 @@ def _q8_quantize_kernel(q:UOp, scale:UOp, xsum:UOp, x:UOp, tokens:int, in_featur
             xsum[token, group, (lane//16).valid((lane%16).eq(0))].store(warp_reduce(quant.float())))
   return UOp.group(*stores).end(token_group, lane).sink(arg=KernelInfo(name="q8_quantize", opts_to_apply=()))
 
-def q8_quantize(x:Tensor, tokens:int, in_features:int, act:Callable|None=None, gated:bool=True) -> tuple[Tensor, Tensor, Tensor]:
+def q8_quantize(x:Tensor, tokens:int, in_features:int, act:Callable|None=None, gated:bool=True,
+                live:Tensor|None=None) -> tuple[Tensor, Tensor, Tensor]:
   if act is None: x = x.reshape(-1, x.shape[-1])
-  groups, slot = in_features//Q8_GROUP_SIZE, hash((x.uop.key, tokens, in_features, act, gated)) % (1 << 62)
+  use_live = live is not None and act is not None and int(live.shape[0]) == tokens
+  groups, slot = in_features//Q8_GROUP_SIZE, hash((x.uop.key, tokens, in_features, act, gated, use_live)) % (1 << 62)
   q, scale, xsum = (Tensor(UOp.alloc(shape, dt, slot+i, device=x.device, bind_on_realize=True))
                     for i, (shape, dt) in enumerate((((tokens, groups, 8), dtypes.uint32), ((tokens, groups), dtypes.float32),
                                                      ((tokens, groups, 2), dtypes.float32))))
   fxn = functools.partial(_q8_quantize_kernel, tokens=tokens, in_features=in_features, act=act, gated=gated)
-  q, scale, xsum = Tensor.custom_kernel(q, scale, xsum, x, fxn=fxn)[:3]
+  srcs = (x, live.float()) if use_live and live is not None else (x,)
+  q, scale, xsum = Tensor.custom_kernel(q, scale, xsum, *srcs, fxn=fxn)[:3]
   return q, scale, xsum
 
 def _decode_linear(out:UOp, out_features:int, group_count:int, sets:Sequence[tuple[Callable, tuple[UOp, ...], Callable|None]], name:str,
@@ -395,8 +402,311 @@ def expert_linear(pool:Tensor, slots:Tensor, x:Tensor, out_features:int, in_feat
   return copies_linear([(pool, slots, ggml_type, stride, offset, w if w is not None else live)], x, out_features, in_features, act, split,
                        w is not None, rows, per)
 
+@functools.cache
+def _iq3_umap_kernel(umap:UOp, slots:UOp, live:UOp, n:int) -> UOp:
+  tid = UOp.range(128, 0, AxisType.LOCAL)
+  lds = UOp.alloc((384,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  zoff = 2 + n * 6
+  code = f"""({{{{
+    int *umap = (int *)({{0}});
+    const int *slots = (const int *)({{1}});
+    const float *live = (const float *)({{2}});
+    int tid = {{3}};
+    int *sh_sl = (int *)({{4}});
+    int *sh_lv = sh_sl + 128;
+    int *sh_done = sh_sl + 256;
+    if (tid < {n}) {{{{
+      sh_sl[tid] = slots[tid];
+      sh_lv[tid] = (live[tid] != 0.0f) ? 1 : 0;
+      sh_done[tid] = 0;
+    }}}}
+    __builtin_amdgcn_s_barrier();
+    if (tid == 0) {{{{
+      int nu = 0, nz = 0;
+      for (int i = 0; i < {n}; i++) {{{{
+        if (!sh_lv[i]) {{{{
+          umap[{zoff} + nz++] = i;
+        }}}} else if (!sh_done[i]) {{{{
+          int sl = sh_sl[i], cnt = 0, base = 2 + nu * 6;
+          umap[base + 0] = sl;
+          for (int j = i; j < {n} && cnt < 4; j++) {{{{
+            if (sh_lv[j] && !sh_done[j] && sh_sl[j] == sl) {{{{ sh_done[j] = 1; umap[base + 2 + cnt++] = j; }}}}
+          }}}}
+          umap[base + 1] = cnt;
+          nu++;
+        }}}}
+      }}}}
+      umap[0] = nu;
+      umap[1] = nz;
+    }}}}
+    0;
+  }}}})"""
+  r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(
+    umap.flatten().index(0), slots.flatten().index(0), live.flatten().index(0), tid, lds.index(0), inline=False)
+  return UOp.sink(tok.index(0).store(r).end(tid), arg=KernelInfo(name="iq3_umap", opts_to_apply=()))
+
+@functools.cache
+def _iq3_xxs_unique_gemv_kernel(out:UOp, xq:UOp, xd:UOp, raw:UOp, umap:UOp, grid:UOp,
+                                n:int, x_rows:int, out_features:int, in_features:int, stride_u16:int, offset_u16:int,
+                                grid_u:int, chunks:int, zero_inactive:bool) -> UOp:
+  ug = UOp.range(grid_u, 0, AxisType.GLOBAL)
+  ob = UOp.range(out_features // 16, 1, AxisType.GLOBAL)
+  cg = UOp.range(chunks, 2, AxisType.GLOBAL) if chunks > 1 else None
+  wave = UOp.range(4, 3 if chunks > 1 else 2, AxisType.LOCAL)
+  lane = UOp.range(32, -1, AxisType.WARP)
+  lds = UOp.alloc((256,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  groups, nblks, zoff = in_features // 32, in_features // 256, 2 + n * 6
+  n_iters = 1 if chunks > 1 else (groups + 31) // 32
+  wred = "".join(f"val += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, val), {0x1f | (o << 10)})); "
+                 for o in (16, 8, 4, 2, 1))
+  def _sw(g_expr:str, s_expr:str) -> str:
+    return (f"({{{{ unsigned int _l = ((({s_expr}) & 15u) * 0x00204081u) & 0x01010101u; "
+            f"(({g_expr}) ^ __builtin_amdgcn_perm(0u, 0u, _l | 0x0c0c0c0cu)) + _l; }}}})")
+  decode_w = f"""
+    unsigned int q0 = qv[0], q1 = qv[1];
+    unsigned int s0 = (ss & 127u); s0 |= ((unsigned int)(__builtin_popcount(s0) & 1) << 7);
+    unsigned int s1 = ((ss >> 7) & 127u); s1 |= ((unsigned int)(__builtin_popcount(s1) & 1) << 7);
+    unsigned int s2 = ((ss >> 14) & 127u); s2 |= ((unsigned int)(__builtin_popcount(s2) & 1) << 7);
+    unsigned int s3 = ((ss >> 21) & 127u); s3 |= ((unsigned int)(__builtin_popcount(s3) & 1) << 7);
+    w0 = {_sw("grid_l[q0 & 255u]", "s0")};
+    w1 = {_sw("grid_l[(q0 >> 8) & 255u]", "s0 >> 4")};
+    w2 = {_sw("grid_l[(q0 >> 16) & 255u]", "s1")};
+    w3 = {_sw("grid_l[q0 >> 24]", "s1 >> 4")};
+    w4 = {_sw("grid_l[q1 & 255u]", "s2")};
+    w5 = {_sw("grid_l[(q1 >> 8) & 255u]", "s2 >> 4")};
+    w6 = {_sw("grid_l[(q1 >> 16) & 255u]", "s3")};
+    w7 = {_sw("grid_l[q1 >> 24]", "s3 >> 4")};
+  """
+  def _dot_acc(xt_var:str, acc_var:str) -> str:
+    return f"""{{{{
+      const unsigned int *xp = xq + ({xt_var} * {groups} + group) * 8;
+      int dot = 0;
+      dot = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xp[0], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xp[1], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xp[2], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xp[3], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xp[4], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xp[5], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xp[6], dot, false);
+      dot = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xp[7], dot, false);
+      {acc_var} += (float)dot * sc_f * xd[{xt_var} * {groups} + group];
+    }}}}"""
+  def out_idx(e_expr:str, r_expr:str) -> str:
+    return f"(({e_expr}) * {out_features} + ({r_expr})) * {chunks} + cg" if chunks > 1 else f"({e_expr}) * {out_features} + ({r_expr})"
+  zero_loop = (f"""
+    int nz = umap[1];
+    if (lane == 0) {{{{
+      for (int zi = ug; zi < nz; zi += {grid_u}) {{{{
+        int ze = umap[{zoff} + zi];
+        out[{out_idx("ze", "row0 + 0")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 1")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 2")}] = 0.0f;
+        out[{out_idx("ze", "row0 + 3")}] = 0.0f;
+      }}}}
+    }}}}
+  """ if zero_inactive else "")
+  cg_decl = "int cg = {11};" if chunks > 1 else "int cg = 0;"
+  grp_expr = "cg * 32 + lane" if chunks > 1 else "lane"
+  if chunks > 1 or n_iters == 1:
+    # Single-chunk low-VGPR path: each lane handles at most 1 group; load x once per u (cnt==1) and stream rows o=0..3 with 1 scalar acc!
+    cnt1_body = f"""
+        int e0 = umap[base_u + 2];
+        int xt0 = e0 % {x_rows};
+        int group = {grp_expr};
+        int g_ok = (group < {groups});
+        unsigned int xw0 = 0u, xw1 = 0u, xw2 = 0u, xw3 = 0u, xw4 = 0u, xw5 = 0u, xw6 = 0u, xw7 = 0u;
+        float xdf = 0.0f;
+        if (g_ok) {{{{
+          const unsigned int *xp = xq + (xt0 * {groups} + group) * 8;
+          xw0 = xp[0]; xw1 = xp[1]; xw2 = xp[2]; xw3 = xp[3];
+          xw4 = xp[4]; xw5 = xp[5]; xw6 = xp[6]; xw7 = xp[7];
+          xdf = xd[xt0 * {groups} + group];
+        }}}}
+        int blk = group >> 3, sub = group & 7;
+        for (int o = 0; o < 4; o++) {{{{
+          float val = 0.0f;
+          if (g_ok) {{{{
+            long long base = sl_base + (long long)((row0 + o) * {nblks} + blk) * 49LL;
+            const unsigned char *bp = (const unsigned char *)(raw + base);
+            float d_f = (float)(*(const _Float16 *)(raw + base));
+            _ua2 qv = __builtin_nontemporal_load((const _ua2 *)(bp + 2 + sub * 8));
+            unsigned int ss = __builtin_nontemporal_load((const _ua1 *)(bp + 66 + sub * 4));
+            unsigned int w0, w1, w2, w3, w4, w5, w6, w7;
+            {decode_w}
+            int dot = 0;
+            dot = __builtin_amdgcn_sudot4(true, (int)w0, true, (int)xw0, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w1, true, (int)xw1, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w2, true, (int)xw2, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w3, true, (int)xw3, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w4, true, (int)xw4, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w5, true, (int)xw5, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w6, true, (int)xw6, dot, false);
+            dot = __builtin_amdgcn_sudot4(true, (int)w7, true, (int)xw7, dot, false);
+            val = (float)dot * d_f * ((float)(ss >> 28) + 0.5f) * 0.5f * xdf;
+          }}}}
+          {wred}
+          if (lane == 0) out[{out_idx("e0", "row0 + o")}] = val;
+        }}}}
+    """
+    cntm_body = f"""
+        int e0 = umap[base_u + 2], e1 = umap[base_u + 3];
+        int e2 = (cnt > 2) ? umap[base_u + 4] : 0;
+        int e3 = (cnt > 3) ? umap[base_u + 5] : 0;
+        int xt0 = e0 % {x_rows}, xt1 = e1 % {x_rows}, xt2 = e2 % {x_rows}, xt3 = e3 % {x_rows};
+        int group = {grp_expr};
+        int g_ok = (group < {groups});
+        int blk = group >> 3, sub = group & 7;
+        for (int o = 0; o < 4; o++) {{{{
+          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+          int row = row0 + o;
+          if (g_ok) {{{{
+            long long base = sl_base + (long long)(row * {nblks} + blk) * 49LL;
+            const unsigned char *bp = (const unsigned char *)(raw + base);
+            float d_f = (float)(*(const _Float16 *)(raw + base));
+            _ua2 qv = __builtin_nontemporal_load((const _ua2 *)(bp + 2 + sub * 8));
+            unsigned int ss = __builtin_nontemporal_load((const _ua1 *)(bp + 66 + sub * 4));
+            float sc_f = d_f * ((float)(ss >> 28) + 0.5f) * 0.5f;
+            unsigned int w0, w1, w2, w3, w4, w5, w6, w7;
+            {decode_w}
+            {_dot_acc("xt0", "a0")}
+            {_dot_acc("xt1", "a1")}
+            if (cnt > 2) {_dot_acc("xt2", "a2")}
+            if (cnt > 3) {_dot_acc("xt3", "a3")}
+          }}}}
+          float val;
+          val = a0; {wred} if (lane == 0) out[{out_idx("e0", "row")}] = val;
+          val = a1; {wred} if (lane == 0) out[{out_idx("e1", "row")}] = val;
+          if (cnt > 2) {{{{ val = a2; {wred} if (lane == 0) out[{out_idx("e2", "row")}] = val; }}}}
+          if (cnt > 3) {{{{ val = a3; {wred} if (lane == 0) out[{out_idx("e3", "row")}] = val; }}}}
+        }}}}
+    """
+  else:
+    cnt1_body = f"""
+        int e0 = umap[base_u + 2];
+        int xt0 = e0 % {x_rows};
+        for (int o = 0; o < 4; o++) {{{{
+          float val = 0.0f;
+          int row = row0 + o;
+          for (int it = 0; it < {n_iters}; it++) {{{{
+            int group = it * 32 + lane;
+            if (group < {groups}) {{{{
+              int blk = group >> 3, sub = group & 7;
+              long long base = sl_base + (long long)(row * {nblks} + blk) * 49LL;
+              const unsigned char *bp = (const unsigned char *)(raw + base);
+              float d_f = (float)(*(const _Float16 *)(raw + base));
+              _ua2 qv = __builtin_nontemporal_load((const _ua2 *)(bp + 2 + sub * 8));
+              unsigned int ss = __builtin_nontemporal_load((const _ua1 *)(bp + 66 + sub * 4));
+              float sc_f = d_f * ((float)(ss >> 28) + 0.5f) * 0.5f;
+              unsigned int w0, w1, w2, w3, w4, w5, w6, w7;
+              {decode_w}
+              {_dot_acc("xt0", "val")}
+            }}}}
+          }}}}
+          {wred}
+          if (lane == 0) out[{out_idx("e0", "row")}] = val;
+        }}}}
+    """
+    cntm_body = f"""
+        int e0 = umap[base_u + 2], e1 = umap[base_u + 3];
+        int e2 = (cnt > 2) ? umap[base_u + 4] : 0;
+        int e3 = (cnt > 3) ? umap[base_u + 5] : 0;
+        int xt0 = e0 % {x_rows}, xt1 = e1 % {x_rows}, xt2 = e2 % {x_rows}, xt3 = e3 % {x_rows};
+        for (int o = 0; o < 4; o++) {{{{
+          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+          int row = row0 + o;
+          for (int it = 0; it < {n_iters}; it++) {{{{
+            int group = it * 32 + lane;
+            if (group < {groups}) {{{{
+              int blk = group >> 3, sub = group & 7;
+              long long base = sl_base + (long long)(row * {nblks} + blk) * 49LL;
+              const unsigned char *bp = (const unsigned char *)(raw + base);
+              float d_f = (float)(*(const _Float16 *)(raw + base));
+              _ua2 qv = __builtin_nontemporal_load((const _ua2 *)(bp + 2 + sub * 8));
+              unsigned int ss = __builtin_nontemporal_load((const _ua1 *)(bp + 66 + sub * 4));
+              float sc_f = d_f * ((float)(ss >> 28) + 0.5f) * 0.5f;
+              unsigned int w0, w1, w2, w3, w4, w5, w6, w7;
+              {decode_w}
+              {_dot_acc("xt0", "a0")}
+              {_dot_acc("xt1", "a1")}
+              if (cnt > 2) {_dot_acc("xt2", "a2")}
+              if (cnt > 3) {_dot_acc("xt3", "a3")}
+            }}}}
+          }}}}
+          float val;
+          val = a0; {wred} if (lane == 0) out[{out_idx("e0", "row")}] = val;
+          val = a1; {wred} if (lane == 0) out[{out_idx("e1", "row")}] = val;
+          if (cnt > 2) {{{{ val = a2; {wred} if (lane == 0) out[{out_idx("e2", "row")}] = val; }}}}
+          if (cnt > 3) {{{{ val = a3; {wred} if (lane == 0) out[{out_idx("e3", "row")}] = val; }}}}
+        }}}}
+    """
+  code = f"""({{{{
+    float *out = (float *)({{0}});
+    const unsigned int *xq = (const unsigned int *)({{1}});
+    const float *xd = (const float *)({{2}});
+    const unsigned short *raw = (const unsigned short *)({{3}});
+    const int *umap = (const int *)({{4}});
+    const unsigned int *grid_g = (const unsigned int *)({{5}});
+    unsigned int *grid_l = (unsigned int *)({{6}});
+    int ug = {{7}}, ob = {{8}}, wave = {{9}}, lane = {{10}};
+    {cg_decl}
+    int nu = umap[0];
+    int row0 = (ob * 4 + wave) * 4;
+    {zero_loop}
+    if (ug >= nu) return;
+    int tid = wave * 32 + lane;
+    grid_l[tid] = grid_g[tid];
+    grid_l[tid + 128] = grid_g[tid + 128];
+    __builtin_amdgcn_s_barrier();
+    typedef unsigned int _ua2 __attribute__((ext_vector_type(2), aligned(1)));
+    typedef unsigned int _ua1 __attribute__((aligned(1)));
+    for (int u = ug; u < nu; u += {grid_u}) {{{{
+      int base_u = 2 + u * 6;
+      int sl = umap[base_u + 0];
+      int cnt = umap[base_u + 1];
+      long long sl_base = (long long)sl * {stride_u16}LL + {offset_u16}LL;
+      if (cnt == 1) {{{{
+        {cnt1_body}
+      }}}} else {{{{
+        {cntm_body}
+      }}}}
+    }}}}
+    0;
+  }}}})"""
+  call_args = [out.flatten().index(0), xq.flatten().index(0), xd.flatten().index(0), raw.flatten().index(0),
+               umap.flatten().index(0), grid.flatten().index(0), lds.index(0), ug, ob, wave, lane]
+  end_axes = [ug, ob, wave, lane]
+  if cg is not None:
+    call_args.append(cg)
+    end_axes.insert(2, cg)
+  r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(*call_args, inline=False)
+  return UOp.sink(tok.index(0).store(r).end(*end_axes),
+                  arg=KernelInfo(name="iq3_xxs_unique_gemv", opts_to_apply=()))
+
+def iq3_xxs_unique_gemv(pool:Tensor, xq:Tensor, xd:Tensor, slots:Tensor, live:Tensor, out_features:int, in_features:int,
+                        stride:int, offset:int, umap:Tensor|None=None, grid_u:int=0, zero_inactive:bool=True,
+                        out_buf:Tensor|None=None, split:bool=False) -> Tensor:
+  ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0]) if pool.uop.axis == 0 else 1
+  n, x_rows = int(slots.shape[0]), int(xq.uop.max_shard_shape[0])
+  if umap is None:
+    umap = Tensor.empty(2 + 7 * n, dtype=dtypes.int32, device=slots.device)
+    umap = Tensor.custom_kernel(umap, slots.cast(dtypes.int32), live.float(), fxn=functools.partial(_iq3_umap_kernel, n=n))[0]
+  gu = grid_u if grid_u > 0 else min(n, 64)
+  chunks = ((in_features // 32) + 31) // 32 if split else 1
+  out = out_buf if out_buf is not None else Tensor.empty(ndev * n, out_features, chunks, dtype=dtypes.float32,
+                                                         device=pool.device, axis=0 if ndev > 1 else None)
+  p_u16 = pool if pool.dtype == dtypes.uint16 else pool.bitcast(dtypes.uint16)
+  fxn = functools.partial(_iq3_xxs_unique_gemv_kernel, n=n, x_rows=x_rows, out_features=out_features, in_features=in_features,
+                          stride_u16=stride // 2, offset_u16=offset // 2, grid_u=gu, chunks=chunks, zero_inactive=zero_inactive)
+  ret = Tensor.custom_kernel(out, xq, xd, p_u16, umap, _iq_grid(pool.device, IQ3_XXS), fxn=fxn)[0]
+  if out_buf is not None: return ret
+  if split: return ret.reshape(ndev, n, out_features, chunks) if ndev > 1 else ret.reshape(n, out_features, chunks)
+  return ret.reshape(ndev, n, out_features) if ndev > 1 else ret.reshape(n, out_features)
+
 def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], x:Tensor, out_features:int, in_features:int,
-                  act:Callable|None=None, split:bool=False, weighted:bool=False, rows:int=1, per:int=1, gated:bool=True) -> Tensor:
+                  act:Callable|None=None, split:bool=False, weighted:bool=False, rows:int=1, per:int=1, gated:bool=True,
+                  umap:Tensor|None=None, grid_u:int=0, zero_inactive:bool=True, out_buf:Tensor|None=None) -> Tensor:
   sets = sorted(sets, key=lambda s: s[2] not in GRID_QUANTS)
   pool, slots = sets[0][:2]
   words = [dtypes.uint8 if ggml_type in BYTE_QUANTS else dtypes.uint16 if ggml_type in HALFWORD_QUANTS else dtypes.uint32
@@ -405,6 +715,14 @@ def copies_linear(sets:list[tuple[Tensor, Tensor, int, int, int, Tensor|None]], 
     assert stride % word.itemsize == 0 and offset % word.itemsize == 0, f"{QUANT_NAMES[ggml_type]} slots must be {word.itemsize} byte aligned"
   ndev = int(pool.shape[0]) // int(pool.uop.shard_shape[0])
   xrows = int(x.uop.max_shard_shape[-3]) if act is not None else prod(x.uop.max_shard_shape) // in_features
+  if not weighted and per == 1 and len(sets) == 1 and sets[0][2] == IQ3_XXS and sets[0][5] is not None and not _is_cdna(x.device) \
+      and 1 <= int(slots.shape[0]) <= 128 and out_features % 16 == 0 and in_features % 256 == 0:
+    p_s, sl_s, _, st_s, off_s, lv_s = sets[0]
+    assert lv_s is not None
+    xq, xd, _ = q8_quantize(x, xrows, in_features, act, gated=gated, live=lv_s)
+    return iq3_xxs_unique_gemv(p_s, xq, xd, sl_s, lv_s, out_features, in_features, st_s, off_s,
+                               umap=umap, grid_u=grid_u, zero_inactive=zero_inactive if not split else False,
+                               out_buf=out_buf if not split else None, split=split)
   is_dual_mi = len(sets) == 2 and {s[2] for s in sets} == {MXFP4, IQ2_XS}
   if not weighted and per == 1 and 1 < int(slots.shape[0]) <= (128 if is_dual_mi else 64) and out_features % 16 == 0 and not _is_cdna(x.device) \
       and all(s[2] in (MXFP4, IQ2_XS) and s[5] is not None for s in sets) and (in_features % 256 == 0 or all(s[2] == MXFP4 for s in sets)):

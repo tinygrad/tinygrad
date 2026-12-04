@@ -1192,6 +1192,115 @@ class LoopCtrl:
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
+def _split_fused_out(y:Tensor, x_shape:tuple, spec:int|tuple[int, ...], nd_override:int|None=None) -> tuple[Tensor, ...]:
+  nd = nd_override if nd_override is not None else (len(y.device) if isinstance(y.device, tuple) and y.uop.axis == len(x_shape) - 1 else 1)
+  per_gpu = (int(y.shape[-1]) // (spec * nd),) * spec if isinstance(spec, int) else tuple(w // nd for w in spec)
+  tot = sum(per_gpu)
+  if nd == 1: return y.split(per_gpu, dim=-1)
+  if all(isinstance(d, int) for d in x_shape[:-1]):
+    return tuple(t.reshape(*x_shape[:-1], nd * w) for t, w in zip(y.reshape(*x_shape[:-1], nd, tot).split(per_gpu, dim=-1), per_gpu))
+  yp = y.pad_to(y.max_shape)
+  ms = tuple(int(d) for d in yp.shape[:-1])
+  parts = tuple(t.reshape(*ms, nd * w) for t, w in zip(yp.reshape(*ms, nd, tot).split(per_gpu, dim=-1), per_gpu))
+  return tuple(p.shrink(tuple((0, s) for s in (*x_shape[:-1], nd * w))) for p, w in zip(parts, per_gpu))
+
+@functools.cache
+def _make_amd_rmsnorm_fxn(rows:int, D:int, x_dt:DType, w_dt:DType, out_dt:DType, eps:float):
+  D4, per_t = D // 4, (D // 4 + 255) // 256
+  def _ld4(dt:DType, ptr:str, idx:str, var:str) -> str:
+    if dt == dtypes.float32: return f"_f4 {var} = ((const _f4 *)({ptr}))[{idx}];"
+    if dt == dtypes.half:
+      return (f"_h4 _h_{var} = ((const _h4 *)({ptr}))[{idx}]; "
+              f"_f4 {var} = (_f4){{(float)_h_{var}[0], (float)_h_{var}[1], (float)_h_{var}[2], (float)_h_{var}[3]}};")
+    return (f"_u16x4 _b_{var} = ((const _u16x4 *)({ptr}))[{idx}]; "
+            f"_f4 {var} = (_f4){{__builtin_bit_cast(float, ((unsigned int)_b_{var}[0]) << 16), "
+            f"__builtin_bit_cast(float, ((unsigned int)_b_{var}[1]) << 16), "
+            f"__builtin_bit_cast(float, ((unsigned int)_b_{var}[2]) << 16), "
+            f"__builtin_bit_cast(float, ((unsigned int)_b_{var}[3]) << 16)}};")
+  def _cast_x4(var:str) -> str:
+    if x_dt == dtypes.float32: return ""
+    if x_dt == dtypes.half:
+      return f"{var} = (_f4){{(float)((_Float16){var}[0]), (float)((_Float16){var}[1]), (float)((_Float16){var}[2]), (float)((_Float16){var}[3])}};"
+    return "".join(f"{{ float _f = {var}[{c}]; unsigned int _u = __builtin_bit_cast(unsigned int, _f); "
+                   f"{var}[{c}] = __builtin_bit_cast(float, (_u + 0x7fffu + ((_u >> 16) & 1u)) & 0xffff0000u); }} " for c in range(4))
+  def _st4(ptr:str, idx:str, var:str) -> str:
+    if out_dt == dtypes.float32: return f"((_f4 *)({ptr}))[{idx}] = {var};"
+    if out_dt == dtypes.half:
+      return f"((_h4 *)({ptr}))[{idx}] = (_h4){{(_Float16){var}[0], (_Float16){var}[1], (_Float16){var}[2], (_Float16){var}[3]}};"
+    return ("{ _u16x4 _o; " + "".join(
+      f"{{ float _f = {var}[{c}]; unsigned int _u = __builtin_bit_cast(unsigned int, _f); "
+      f"_o[{c}] = (unsigned short)((_u + 0x7fffu + ((_u >> 16) & 1u)) >> 16); }} "
+      for c in range(4)) + f"((_u16x4 *)({ptr}))[{idx}] = _o; }}")
+  sw = "".join(f"ss += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, ss), {0x1f | (off << 10)})); "
+               for off in (16, 8, 4, 2, 1))
+  raw_code = f"""({{
+    typedef float _f4 __attribute__((ext_vector_type(4)));
+    typedef _Float16 _h4 __attribute__((ext_vector_type(4)));
+    typedef unsigned short _u16x4 __attribute__((ext_vector_type(4)));
+    int r = @3@, tid = @4@;
+    float *sh = (float *)(@5@);
+    _f4 vals[{per_t}];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < {per_t}; k++) {{
+      int i = tid + k * 256;
+      if (i < {D4}) {{
+        {_ld4(x_dt, "@1@", f"r * {D4} + i", "v")}
+        vals[k] = v;
+        ss += v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3];
+      }}
+    }}
+    {sw}
+    if ((tid & 31) == 0) sh[tid >> 5] = ss;
+    __builtin_amdgcn_s_barrier();
+    if (tid == 0) {{
+      float tot = 0.0f;
+      for (int w = 0; w < 8; w++) tot += sh[w];
+      sh[0] = 1.0f / __builtin_sqrtf(tot * {1.0 / D:.10e}f + {float(eps):.10e}f);
+    }}
+    __builtin_amdgcn_s_barrier();
+    float inv = sh[0];
+    #pragma unroll
+    for (int k = 0; k < {per_t}; k++) {{
+      int i = tid + k * 256;
+      if (i < {D4}) {{
+        _f4 xn = vals[k] * inv;
+        {_cast_x4("xn")}
+        {_ld4(w_dt, "@2@", "i", "wv")}
+        _f4 ov = xn * wv;
+        {_st4("@0@", f"r * {D4} + i", "ov")}
+      }}
+    }}
+    0;
+  }})"""
+  code = re.sub(r"@(\w+)@", r"{\1}", raw_code.replace("{", "{{").replace("}", "}}"))
+  def fxn(out_u:UOp, x_u:UOp, w_u:UOp) -> UOp:
+    gid, lid = UOp.range(rows, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+    lds = UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(
+      out_u.index(0), x_u.index(0), w_u.index(0), gid, lid, lds.index(0), inline=False)
+    return UOp.sink(tok.index(0).store(r).end(lid).end(gid), arg=KernelInfo(name=f"amd_rmsnorm_{rows}x{D}", opts_to_apply=()))
+  return fxn
+
+def _amd_rmsnorm(norm:Callable[[Tensor], Tensor], x:Tensor) -> Tensor:
+  if (getenv("AMD_RMSNORM", 1) and isinstance(norm, nn.RMSNorm) and norm.weight is not None
+      and (t := _amd_target(x.device)) is not None and t[0] != 9
+      and x.uop.axis is None and norm.weight.uop.axis is None and all(isinstance(d, int) for d in x.shape)
+      and x.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16)
+      and norm.weight.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16)):
+    D, rows = int(x.shape[-1]), int(prod(x.shape[:-1]))
+    if 1 <= rows <= 64 and 64 <= D <= 8192 and D % 16 == 0:
+      out_dt = least_upper_dtype(x.dtype, norm.weight.dtype)
+      def _raw(t:Tensor) -> Tensor:
+        f = t.contiguous().reshape(-1)
+        return f.bitcast(dtypes.uint16) if t.dtype != dtypes.float32 else f
+      out = Tensor.empty(rows * D, dtype=dtypes.uint16 if out_dt != dtypes.float32 else dtypes.float32, device=x.device)
+      fxn = _make_amd_rmsnorm_fxn(rows, D, x.dtype, norm.weight.dtype, out_dt, float(norm.eps))
+      ret = Tensor.custom_kernel(out, _raw(x), _raw(norm.weight), fxn=fxn)[0]
+      return (ret.bitcast(out_dt) if out_dt != dtypes.float32 else ret).reshape(*x.shape)
+  return norm(x)
+
 class FFNBlock:
   def __init__(self, config:TransformerConfig):
     self.config = config
@@ -1282,20 +1391,27 @@ class FFNBlock:
         y = self.ffn_down((self.ffn_up(x).relu().square() * (1.0 / 256.0)).contiguous())
         return y if PARTIALS[0] else y * 256.0
       return self.ffn_down(self.ffn_up(x).relu().square())
+    if hasattr(self, '_fused_ffn_gu'):
+      g, u = _split_fused_out(self._fused_ffn_gu(x), x.shape, 2)
+      return self.ffn_down(gated_activation(g, u, self.config))
     return self.ffn_down(gated_activation(self.ffn_gate(x), self.ffn_up(x), self.config))
 
   def _expert_input(self, x:Tensor) -> Tensor: return allgather_last(self.ffn_routed_down(x)) if self.config.expert_latent_dim else x
   def _shared(self, x:Tensor) -> Tensor|None:
-    if not hasattr(self, 'ffn_up_shexp'): return None
-    act = self.ffn_up_shexp(x).relu().square() if self.config.non_gated_ffn else gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x),
-                                                                                                  self.config)
+    if not hasattr(self, 'ffn_up_shexp') and not hasattr(self, '_fused_shexp_gu'): return None
+    if hasattr(self, '_fused_shexp_gu'):
+      g, u = _split_fused_out(self._fused_shexp_gu(x), x.shape, 2)
+      act = gated_activation(g, u, self.config)
+    else:
+      act = self.ffn_up_shexp(x).relu().square() if self.config.non_gated_ffn else gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x),
+                                                                                                    self.config)
     scaled = self.config.non_gated_ffn and hasattr(self, 'ffn_shexp_norm')
     if scaled: act = act * (1.0 / 256.0)
     shexp = self.ffn_down_shexp(act.contiguous())
     if hasattr(self, 'ffn_shexp_norm') and not PARTIALS[0]: shexp = self.ffn_shexp_norm(shexp.float() * (256.0 if scaled else 1.0))
     return shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid() if hasattr(self, 'ffn_gate_inp_shexp') else shexp
   def _expert_output(self, out:Tensor, shexp:Tensor|None) -> Tensor:
-    if self.config.expert_latent_dim: out = allgather_last(self.ffn_routed_up(self.ffn_routed_norm(out)))
+    if self.config.expert_latent_dim: out = allgather_last(self.ffn_routed_up(_amd_rmsnorm(self.ffn_routed_norm, out)))
     return out if shexp is None else out + shexp
 
   # given the token-prefix match, return how much cached state this block can still reuse
@@ -1327,7 +1443,8 @@ class FFNBlock:
                                              res_gate=getattr(self, 'attn_res_gate', None))
       res_ffn: Callable = functools.partial(default_res, post_norm=getattr(self, 'post_ffn_norm', None),
                                             res_gate=getattr(self, 'ffn_res_gate', None))
-      attn_norm, ffn_norm = self.attn_norm, self.ffn_norm
+      attn_norm:Callable[[Tensor], Tensor] = functools.partial(_amd_rmsnorm, self.attn_norm)
+      ffn_norm:Callable[[Tensor], Tensor] = functools.partial(_amd_rmsnorm, self.ffn_norm)
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size:
         res_attn = functools.partial(self.attn_res_score, norm=attn_norm if prev_pass is None else None)
@@ -1737,13 +1854,19 @@ class MLATransformerBlock(FFNBlock):
 
   def _latents(self, x:Tensor) -> tuple[Tensor|None, Tensor]:
     if self.config.q_lora_rank == 0: return None, allgather_last(self.attn_kv_a_mqa(x), exact=True)
-    q_a, kv_a = allgather_lasts(self.attn_q_a(x), self.attn_kv_a_mqa(x), exact=True)
-    return self.attn_q_a_norm(q_a), kv_a
+    if hasattr(self, "_fused_qkv_a"):
+      y = self._fused_qkv_a(x)
+      nd = len(y.device) if isinstance(y.device, tuple) and y.uop.axis == len(x.shape) - 1 else 1
+      q_a, kv_a = _split_fused_out(allgather_last(y, exact=True), x.shape, (self.config.q_lora_rank, self.config.kv_lora_rank + self.config.rope_dim),
+                                   nd_override=nd)
+    else:
+      q_a, kv_a = allgather_lasts(self.attn_q_a(x), self.attn_kv_a_mqa(x), exact=True)
+    return _amd_rmsnorm(self.attn_q_a_norm, q_a), kv_a
 
   def store_latents(self, x:Tensor, start_pos:StartPos, freqs:Tensor|None, kv_a:Tensor|None=None) -> Tensor:
     B, T, _ = x.shape
     if kv_a is None: kv_a = allgather_last(self.attn_kv_a_mqa(x), exact=True)
-    c_kv = self.attn_kv_a_norm(kv_a[..., :self.config.kv_lora_rank])
+    c_kv = _amd_rmsnorm(self.attn_kv_a_norm, kv_a[..., :self.config.kv_lora_rank])
     k_rope = kv_a[..., self.config.kv_lora_rank:].reshape(B, T, 1, self.config.rope_dim).transpose(1, 2)
     if freqs is not None: k_rope = apply_rope(k_rope, freqs, self.config.rope_interleave)
     k_store = c_kv.reshape(B, 1, T, self.config.kv_lora_rank).cat(k_rope.reshape(B, 1, T, self.config.rope_dim), dim=-1)
@@ -1915,6 +2038,17 @@ class GatedDeltaNetBlock(FFNBlock):
   def _kept(self, T:int|UOp) -> int: return min(self.keep, T-1) if isinstance(T, int) else 0
   def _states(self) -> list[Tensor]: return [*(self.conv_states if unwrap(self.config.ssm).kda else [self.conv_state]), self.recurrent_state]
 
+  def _kda_qkvg(self, x:Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor|None]:
+    if hasattr(self, "_fused_qkvgf"):
+      p = _split_fused_out(self._fused_qkvgf(x), x.shape, 5)
+      return p[0], p[1], p[2], p[3], p[4]
+    lin:Linear|None = getattr(self, "_fused_qkvg", None) or getattr(self, "_fused_qkg", None)
+    if lin is not None:
+      k = 4 if hasattr(self, "_fused_qkvg") else 3
+      parts = _split_fused_out(lin(x), x.shape, k)
+      return (parts[0], parts[1], parts[2], parts[3], None) if k == 4 else (parts[0], parts[1], self.attn_v(x), parts[2], None)
+    return self.attn_q(x), self.attn_k(x), self.attn_v(x), self.ssm_g(x), None
+
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, live:UOp|None=None) -> Tensor:
     B, T, _ = x.shape
     assert len(start_pos) == 1, "independent positions are not supported for recurrent blocks"
@@ -1930,8 +2064,9 @@ class GatedDeltaNetBlock(FFNBlock):
        hasattr(self, "ssm_g") and self.head_k_dim == self.head_v_dim and self.head_k_dim % 32 == 0 and T - 1 <= len(self.kept) and \
        amd_custom_kernels_supported(x.device):
       xh = x.half()
-      q, k, v, g, b = (f(xh) for f in (self.attn_q, self.attn_k, self.attn_v, self.ssm_g, self.ssm_beta))
-      f = self.ssm_f(xh) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(xh))
+      q, k, v, g, f_fused = self._kda_qkvg(xh)
+      b = self.ssm_beta(xh)
+      f = f_fused if f_fused is not None else (self.ssm_f(xh) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(xh)))
       sts = [[self.recurrent_state, *self.conv_states], *[[self.kept_states, *s[:-1]] for s in self.kept[:T-1]]]
       conv_w = [w["weight"].flatten(1) for w in (self.ssm_conv1d_q, self.ssm_conv1d_k, self.ssm_conv1d_v)]
       zq:tuple[Tensor, ...] = ()
@@ -1942,17 +2077,24 @@ class GatedDeltaNetBlock(FFNBlock):
       return self.ssm_out(zq[0])
 
     # input processing
-    out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
+    fused_kda = is_kda and (hasattr(self, "_fused_qkvgf") or hasattr(self, "_fused_qkvg") or hasattr(self, "_fused_qkg"))
+    f_fused = None
+    if fused_kda:
+      q_in, k_in, v_in, out_gate, f_fused = self._kda_qkvg(x)
+      conv_ins:list[Tensor] = [q_in, k_in, v_in]
+    else:
+      out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
     out_gate = out_gate.reshape(B, T, self.num_v_heads, self.head_v_dim)
     beta = self.ssm_beta(x).float().sigmoid().reshape(B, T, self.num_v_heads)
-    alpha = (self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))) if is_kda else self.ssm_alpha(x)
+    alpha = f_fused if f_fused is not None else ((self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x)))
+                                                 if is_kda else self.ssm_alpha(x))
     g, a = (alpha.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
     log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
 
     projs = (self.attn_q, self.attn_k, self.attn_v) if is_kda else (self.attn_qkv,)
     convs = (self.ssm_conv1d_q, self.ssm_conv1d_k, self.ssm_conv1d_v) if is_kda else (self.ssm_conv1d,)
     states, kept = self._states()[:-1], self.kept[:self._kept(T)]
-    conv_ins = [proj(x) for proj in projs]
+    if not fused_kda: conv_ins = [proj(x) for proj in projs]
     conv_outs, conv_state_stores = zip(*(short_conv(s, p, w["weight"].flatten(1), initial, live=live) for s, p, w in zip(states, conv_ins, convs)))
     kept_stores = [ks.uop.store(initial.where(0, s).cat(p.cast(s.dtype), dim=1)[:, t+1:t+1+s.shape[1]].uop)
                    for t, kt in enumerate(kept) for ks, s, p in zip(kt, states, conv_ins)]
