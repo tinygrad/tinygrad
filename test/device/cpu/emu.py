@@ -12,8 +12,9 @@ from tinygrad.codegen import to_program, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, ContextVar
+from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
-from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg, run_program
+from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg
 
 EMU_CLANG = ContextVar("EMU_CLANG", 0)
 
@@ -1690,5 +1691,5 @@ class X86Machine:
     with Context(DEV="CPU", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       args = [self._state[3]] * (max(p.arg.slot for p in self.prg.kernel_params) + 1)
       for p in self.prg.kernel_params: args[p.arg.slot] = self._state[p.arg.slot]
-      run_program(self.prg, args)
+      run_linear(UOp(Ops.LINEAR, src=(self.prg.call(*args),)), input_uops=args, update_stats=False)
     return self._regs[0]
