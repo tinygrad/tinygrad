@@ -303,7 +303,7 @@ exit: %packed = phi i32 [%packed_bf8, %do_bf8], [%packed_fp8, %do_fp8]\n  %trunc
         lambda a,b: a.float().cast(b.dtype) if a.dtype != b.dtype else None),
     ])
     if self.is_cdna: self.extra_matcher += tc.pm_validate_wmma_cdna
-    if target.arch in {"gfx1100", "gfx1151"}: self.extra_matcher += tc.pm_validate_wmma_rdna3
+    if target.arch in {"gfx1100", "gfx1150", "gfx1151"}: self.extra_matcher += tc.pm_validate_wmma_rdna3
     if target.arch in {"gfx1200", "gfx1201"}: self.extra_matcher += tc.pm_validate_wmma_rdna4
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s or d in amd_fp8s(self.target.arch)}

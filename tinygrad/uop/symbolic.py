@@ -80,9 +80,9 @@ def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
   op, horizontal = red.arg
   if horizontal != 0: return None
   keep, lift = partition(cond.split_uop(Ops.AND), lambda c: any(rr in c.ranges for r in red.src[1:] for rr in r.ranges))
-  inner = keep[0].uprod(*keep[1:]).where(x, x.const_like(identity_element(op, red.dtype))) if keep else x
+  inner = UOp.uprod(*keep).where(x, x.const_like(identity_element(op, red.dtype))) if keep else x
   ret = red.replace(src=(inner,)+red.src[1:])
-  return lift[0].uprod(*lift[1:]).where(ret, i) if lift else ret
+  return UOp.uprod(*lift).where(ret, i) if lift else ret
 
 pm_data_invalid = PatternMatcher([
   # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)

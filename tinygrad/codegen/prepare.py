@@ -78,7 +78,7 @@ def _mop_index(r:UOp, idx:UOp):
   dropped = dedup(c for i in idxs for c in _valid(i).split_uop(Ops.AND) if c not in kept)
   if (ret := r.src[0].index(*new_idxs, arg=idx.arg)).shape != idx.shape and partial: return None
   # the gates the movement op dropped from the indexes still gate the value
-  return dropped[0].uprod(*dropped[1:]).where(ret, ret.dtype.const(0)) if dropped else ret
+  return UOp.uprod(*dropped).where(ret, ret.dtype.const(0)) if dropped else ret
 
 pm_mops = PatternMatcher([
   # handle movement ops on INDEX
@@ -156,9 +156,9 @@ def expand_bitcast(bc:UOp) -> UOp|None:
   if ns > os:
     tmp = tmp.reshape(x.shape[:-1] + (x.shape[-1]//(rate := ns//os), rate))
     parts = [tmp.shrink((None,)*(len(tmp.shape)-1) + ((i, i+1),)).cast(new_uint)<<8*i*os for i in range(rate)]
-    return parts[0].usum(*parts[1:]).squeeze(-1).bitcast(bc.dtype)
+    return UOp.usum(*parts).squeeze(-1).bitcast(bc.dtype)
   parts = [tmp>>8*i*ns for i in range(os//ns)]
-  return parts[0].stack(*parts[1:], dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
+  return UOp.stack(*parts, dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
 
 def copy_to_anon_store(x:UOp, copy:UOp):
   # copies are always cross device: pad to the max shape so the copy reads a whole buffer (SDMA can't do offset copies)
