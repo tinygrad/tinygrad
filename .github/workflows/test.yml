@@ -501,7 +501,7 @@ jobs:
       run: python -m pytest -n=auto test/test_tiny.py --durations=20
     - name: Run runtime tests
       if: matrix.dev != 'MOCK+CPU:CLANG' && matrix.dev != 'MOCK+CPU:LLVM'
-      run: python -m pytest -n=auto test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
+      run: python -m pytest -n=${{ matrix.dev == 'MOCK+CPU:X86' && '4' || 'auto' }} test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
