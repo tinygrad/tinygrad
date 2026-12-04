@@ -791,11 +791,11 @@ class RelAttentionBlock(TransformerBlock):
     N, Hkv, D, sp, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], rel.max_shape[2], None
     if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 \
        and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv)):
-      def pad(t:Tensor) -> Tensor: return t.pad_to((*t.shape[:2], T_pad, *t.shape[3:]))
-      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, pad(q.transpose(1, 2)).half(), ckv.transpose(0, 1), pad(rel),
-                         pad(sink.reshape(B, H, T)), sp if isinstance(sp, UOp) else UOp.const(sp), B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64,
+      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), ckv.transpose(0, 1),
+                         rel.pad_to((B, H, T_pad, rel.shape[-1])), sink.reshape(B, H, T).pad_to((B, H, T_pad)),
+                         sp if isinstance(sp, UOp) else UOp.const(sp), B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
                          C=max(1, min(max(8, 64 // (B * Hkv)), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)) // T_pad),
-                         n_blks=N // 64, valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), arch=target[0], T=T_pad)
+                         valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad)
     attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn[:, :, :T]).transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
