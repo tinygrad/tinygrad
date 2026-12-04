@@ -1,10 +1,15 @@
+# ruff: noqa: F403, F405
 import unittest
 from tinygrad.runtime.autogen.amd.rdna3.ins import *
 from tinygrad.helpers import dedup, DEBUG, Context
 from tinygrad import UOp, Device
 from tinygrad.uop.ops import Ops
 from tinygrad.codegen import to_program
+from tinygrad.runtime.support.compiler_llvm import LLVMCompiler
+from tinygrad.runtime.support.elf import elf_loader
 from test.mockgpu.amd.emu import lift, instruction_cache as amd_instruction_cache
+from test.device.cpu.emu import decode as x86_decode, lift as x86_lift, instruction_call as x86_instruction_call
+from test.device.cpu.emu import instruction_cache as cpu_instruction_cache
 
 def dedup_body(lst:list[UOp]) -> list[UOp]: return dedup([u.body for u in lst])
 
@@ -282,6 +287,86 @@ class TestAMDReuse(unittest.TestCase):
       v_wmma_f32_16x16x16_f16(v[48:55], v[56:63], v[64:71], v[72:79]),
       s_endpgm()])
     self.assertEqual(self.icache_size(), n)
+
+# ** X86 CPU emulator reuse spec
+
+def x86_asm(instructions:list[str]) -> bytes:
+  src = "\n".join([".intel_syntax noprefix", ".text", *instructions, ""])
+  escaped = src.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\0A")
+  obj = LLVMCompiler("x86_64", "x86-64", "").compile(f'module asm "{escaped}"')
+  return next(section.content for section in elf_loader(obj)[1] if section.name == ".text")
+
+def get_cpu_prg(instructions:list[str]) -> UOp:
+  return to_program(x86_lift(x86_decode(x86_asm(instructions)), 0, "test_cpu_emu"), Device["NULL"].renderer)
+
+class TestCPUReuse(unittest.TestCase):
+  def setUp(self): cpu_instruction_cache.clear()
+
+  def test_reuse_reg(self):
+    prg = get_cpu_prg([
+      "mov rbx, rax",
+      "mov rdx, rcx",
+      "ret"])
+    calls = get_calls(prg, "x86_mov")
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(dedup_body(calls)), 1)
+    lowered = [x86_instruction_call(call)[0] for call in x86_decode(x86_asm(["mov rbx, rax", "mov rdx, rcx"]))]
+    self.assertEqual([[u.arg.val for u in call.src[1:] if u.is_bound_var] for call in lowered], [[3,0], [2,1]])
+
+  def test_reuse_load_regs_and_disp(self):
+    prg = get_cpu_prg([
+      "mov rax, qword ptr [rdi]",
+      "mov rdx, qword ptr [rdi + 0x10]",
+      "ret"])
+    calls = get_calls(prg, "x86_mov")
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(dedup_body(calls)), 1)
+
+  def test_reuse_imm(self):
+    prg = get_cpu_prg([
+      "mov eax, 1",
+      "mov eax, 2",
+      "ret"])
+    calls = get_calls(prg, "x86_mov")
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(dedup_body(calls)), 1)
+
+  def test_reuse_address_registers(self):
+    prg = get_cpu_prg([
+      "mov rax, qword ptr [rdi + rsi*4 + 0x10]",
+      "mov rdx, qword ptr [rdi + rdx*4 + 0x20]",
+      "ret"])
+    calls = get_calls(prg, "x86_mov")
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(dedup_body(calls)), 1)
+
+  def test_instruction_cache_hit(self):
+    instructions = ["mov rbx, rax", "ret"]
+    p1 = get_cpu_prg(instructions)
+    n = len(cpu_instruction_cache)
+    _ = get_cpu_prg(instructions)
+    self.assertEqual(len(cpu_instruction_cache), n)
+    p2 = get_cpu_prg(["mov rdx, rcx", "ret"])
+    self.assertEqual(len(cpu_instruction_cache), n)
+    self.assertEqual(len(dedup_body(get_calls(p1, "x86_mov") + get_calls(p2, "x86_mov"))), 1)
+
+  def test_different_widths_do_not_share(self):
+    prg = get_cpu_prg([
+      "mov eax, ebx",
+      "mov rax, rbx",
+      "ret"])
+    self.assertEqual(len(dedup_body(get_calls(prg, "x86_mov"))), 2)
+
+  def test_reuse_order_independent(self):
+    p1 = get_cpu_prg(["mov rbx, rax", "mov rdx, rcx", "ret"])
+    cpu_instruction_cache.clear()
+    p2 = get_cpu_prg(["mov rdx, rcx", "mov rbx, rax", "ret"])
+    self.assertEqual(len(dedup_body(get_calls(p1, "x86_mov") + get_calls(p2, "x86_mov"))), 1)
+
+  def test_register_rename_block_reuse(self):
+    p1 = get_cpu_prg(["mov rbx, rax", "add rax, rbx", "ret"])
+    p2 = get_cpu_prg(["mov rdx, rcx", "add rcx, rdx", "ret"])
+    self.assertEqual(len(dedup_body(get_calls(p1, "x86_block") + get_calls(p2, "x86_block"))), 1)
 
 if __name__ == "__main__":
   unittest.main()

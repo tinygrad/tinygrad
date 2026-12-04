@@ -4,6 +4,7 @@ This is a functional emulator for leaf functions, not a system emulator. Instruc
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
 import collections, copy, ctypes, functools, itertools, re
+from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
 
@@ -130,44 +131,92 @@ def attach_body(call:UOp) -> UOp:
   body = compiler.compile()
   return call.replace(src=(call.body.replace(src=(body,)),)+call.src[1:])
 
-instruction_cache:dict[tuple[int, int, int], tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
+instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
 method_cache:dict[tuple, UOp] = {}
+method_dynamic:dict[tuple, list[int]] = {}
 cache_stats = collections.Counter()
 DYNAMIC_IMM = {"mov", "movabs", "add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb", "imul", "push",
                "shl", "sal", "shr", "sar", "rol", "ror", "rorx", "bt", "bts", "btr", "btc"}
 
-def _canonical_encoding(insn:CsInsn) -> tuple[int, int, int]:
-  """Mask encoded fields that are supplied as ALU arguments to the cached body."""
-  base, mask = int.from_bytes(insn.bytes, "little"), (1 << (len(insn.bytes) * 8)) - 1
-  dynamic_imm = insn.mnemonic in DYNAMIC_IMM or insn.mnemonic.startswith("j")
-  for offset,size,enabled in ((insn.disp_offset, insn.disp_size, True), (insn.imm_offset, insn.imm_size, dynamic_imm)):
-    if size and enabled:
-      field = ((1 << (size * 8)) - 1) << (offset * 8)
-      base, mask = base & ~field, mask & ~field
-  return base, mask, len(insn.bytes)
+def _mem_token(mem) -> tuple: return mem.base, mem.index, mem.scale, mem.disp, mem.segment
+
+def _operand_token(op) -> tuple:
+  if op.type == cs_x86.X86_OP_REG: return op.type, op.reg, op.size
+  if op.type == cs_x86.X86_OP_IMM: return op.type, op.imm, op.size
+  if op.type == cs_x86.X86_OP_MEM: return op.type, op.size, _mem_token(op.mem)
+  return op.type, op.size
+
+def _operand_index(insn:CsInsn, op) -> int:
+  operands = insn.operands
+  for i,candidate in enumerate(operands):
+    if candidate is op: return i
+  token = _operand_token(op)
+  return next(i for i,candidate in enumerate(operands) if _operand_token(candidate) == token)
+
+def _register_shape(insn:CsInsn, reg:int) -> tuple:
+  if reg in REG_INFO:
+    _, width, high = REG_INFO[reg]
+    return "gpr", width, high
+  return "reg", insn.reg_name(reg)
+
+def _operand_shape(insn:CsInsn, op) -> tuple:
+  if op.type == cs_x86.X86_OP_REG: return ("reg", *_register_shape(insn, op.reg))
+  if op.type == cs_x86.X86_OP_IMM:
+    dynamic = insn.mnemonic in DYNAMIC_IMM or insn.mnemonic.startswith("j")
+    return "imm", op.size, None if dynamic else op.imm & _mask(op.size)
+  if op.type == cs_x86.X86_OP_MEM:
+    base = None if not op.mem.base else "rip" if op.mem.base == cs_x86.X86_REG_RIP else _register_shape(insn, op.mem.base)
+    index = None if not op.mem.index else _register_shape(insn, op.mem.index)
+    return "mem", op.size, base, index, op.mem.scale if op.mem.index else 0, op.mem.segment
+  return op.type, op.size
+
+def _shape_name(shape) -> str:
+  kind = shape[0]
+  if kind == "reg": return f"r{shape[2]}" + ("h" if shape[3] else "") if shape[1] == "gpr" else str(shape[2])
+  if kind == "imm": return f"i{shape[1]}" + ("" if shape[2] is None else f"_{shape[2]:x}")
+  if kind == "mem":
+    def reg_name(reg) -> str:
+      if reg is None: return "0"
+      if isinstance(reg, str): return reg
+      return "b" if reg[0] == "gpr" else str(reg[1])
+    return f"m{shape[1]}_{reg_name(shape[2])}_{reg_name(shape[3])}_{shape[4]}_{shape[5]}"
+  return "_".join(map(str, shape))
+
+def _semantic_encoding(insn:CsInsn) -> tuple[tuple, str]:
+  shapes = tuple(_operand_shape(insn, op) for op in insn.operands)
+  decorators = tuple(re.findall(r"\{[^}]+\}", insn.op_str))
+  key = (insn.mnemonic, shapes, decorators)
+  suffix = "_".join([*map(_shape_name, shapes), *(re.sub(r"[^a-zA-Z0-9_]", "", x) for x in decorators)])
+  return key, f"x86_{insn.mnemonic}" + (f"_{suffix}" if suffix else "")
 
 def _dynamic_value(insn:CsInsn, kind:tuple) -> int:
   if kind[0] == "imm": return next(op.imm for op in insn.operands if op.type == cs_x86.X86_OP_IMM) & _mask(8)
-  mem = next(op.mem for op in insn.operands if op.type == cs_x86.X86_OP_MEM)
+  mem_idx = kind[1] if len(kind) > 1 else next(i for i,op in enumerate(insn.operands) if op.type == cs_x86.X86_OP_MEM)
+  op = insn.operands[mem_idx]
+  if kind[0] == "reg": return REG_INFO[op.reg][0]
+  if kind[0] in ("base", "index"): return REG_INFO[getattr(op.mem, kind[0])][0]
+  mem = op.mem
   if kind[0] == "rip": return insn.address + insn.size + mem.disp
-  if kind[0] == "disp": return mem.disp & _mask(8)
+  if kind[0] == "disp": return (mem.disp if insn.disp_size else 0) & _mask(8)
   raise RuntimeError(f"unknown dynamic x86 field {kind}")
 
-def instruction_call(call:UOp) -> tuple[UOp, UOp|None]:
-  """Lower a decoded CALL(NATIVE), reusing bodies that differ only in encoded displacement bits."""
+def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
+  """Lower a decoded CALL(NATIVE), reusing bodies across register renames and dynamic encoded fields."""
   insn = call.body.arg.code
-  key = _canonical_encoding(insn)
+  key, name = _semantic_encoding(insn)
   if (cached:=instruction_cache.get(key)) is None:
     cache_stats["instruction_misses"] += 1
     compiler = _Instruction(insn)
     body = compiler.compile()
-    base, mask, size = key
-    name = f"x86_{insn.mnemonic}_{base.to_bytes(size, 'little').hex()}_{mask:x}"
     cached = lower_body(UOp.sink(body), name), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
   else: cache_stats["instruction_hits"] += 1
   lowered, branch_cond, dynamic = cached
-  values = {param:_c(_dynamic_value(insn, kind)) for param,kind in dynamic.items()}
+  values = {}
+  for param,kind in dynamic.items():
+    value = param.bind(_dynamic_value(insn, kind))
+    if inst_idx is not None: value = value.replace(arg=replace(value.arg, name=f"{value.arg.name}_i{inst_idx}"))
+    values[param] = value
   return lowered.replace(src=(lowered.body, *(values.get(b, b) for b in lowered.src[1:]))), \
     branch_cond.substitute(values) if branch_cond is not None else None
 
@@ -179,7 +228,7 @@ class _Instruction:
   def _dynamic(self, kind:tuple) -> UOp:
     for param,existing in self.dynamic.items():
       if existing == kind: return param
-    param = UOp.param(100 + len(self.dynamic), dtypes.uint64, name=kind[0], addrspace=AddrSpace.ALU)
+    param = UOp.variable(f"{kind[0]}_{len(self.dynamic)}", 0, dtypes.uint64.max, dtypes.uint64)
     self.dynamic[param] = kind
     return param
 
@@ -287,16 +336,16 @@ class _Instruction:
     else: raise NotImplementedError(f"{self.insn.address:#x}: {self.insn.mnemonic} {self.insn.op_str}")
     return UOp.sink(*self.stores)
 
-  def _read_gpr(self, reg:int, size:int|None=None) -> UOp:
+  def _read_gpr(self, reg:int, size:int|None=None, kind:tuple|None=None) -> UOp:
     slot, width, high = REG_INFO[reg]
-    value = REGS.index(_c(slot)).load()
+    value = REGS.index(self._dynamic(kind) if kind is not None else _c(slot)).load()
     if high: value = value >> _c(8)
     dt = UINT_DT[width if size is None else size]
     return value.cast(dt)
 
-  def _write_gpr(self, reg:int, value:UOp) -> None:
+  def _write_gpr(self, reg:int, value:UOp, kind:tuple|None=None) -> None:
     slot, width, high = REG_INFO[reg]
-    index = REGS.index(_c(slot))
+    index = REGS.index(self._dynamic(kind) if kind is not None else _c(slot))
     if high:
       old = index.load()
       value = (old & _c(~0xff00 & _mask(8))) | ((value.cast(dtypes.uint64) & _c(0xff)) << _c(8))
@@ -307,10 +356,11 @@ class _Instruction:
     self.stores.append(index.store(value.cast(dtypes.uint64)))
 
   def _address(self, mem) -> UOp:
-    if mem.base == cs_x86.X86_REG_RIP: return self._dynamic(("rip",))
-    address = self._read_gpr(mem.base, 8).cast(dtypes.uint64) if mem.base else _c(0)
-    if mem.index: address = address + self._read_gpr(mem.index, 8).cast(dtypes.uint64) * _c(mem.scale)
-    return address + (self._dynamic(("disp",)) if self.insn.disp_size else _c(0))
+    idx = next(i for i,op in enumerate(self.insn.operands) if op.type == cs_x86.X86_OP_MEM and _mem_token(op.mem) == _mem_token(mem))
+    if mem.base == cs_x86.X86_REG_RIP: return self._dynamic(("rip", idx))
+    address = self._read_gpr(mem.base, 8, ("base", idx)).cast(dtypes.uint64) if mem.base else _c(0)
+    if mem.index: address = address + self._read_gpr(mem.index, 8, ("index", idx)).cast(dtypes.uint64) * _c(mem.scale)
+    return address + self._dynamic(("disp", idx))
 
   def _load(self, address:UOp, size:int) -> UOp:
     dt = UINT_DT[size]
@@ -328,7 +378,7 @@ class _Instruction:
 
   def _read_operand(self, op, size:int|None=None) -> UOp:
     size = op.size if size is None else size
-    if op.type == cs_x86.X86_OP_REG: return self._read_gpr(op.reg, size)
+    if op.type == cs_x86.X86_OP_REG: return self._read_gpr(op.reg, size, ("reg", _operand_index(self.insn, op)))
     if op.type == cs_x86.X86_OP_IMM:
       if self.insn.mnemonic in DYNAMIC_IMM: return self._dynamic(("imm",)).cast(UINT_DT[size])
       return _c(op.imm & _mask(size), UINT_DT[size])
@@ -336,7 +386,7 @@ class _Instruction:
     raise NotImplementedError(f"operand type {op.type} in {self.insn.mnemonic} {self.insn.op_str}")
 
   def _write_operand(self, op, value:UOp) -> None:
-    if op.type == cs_x86.X86_OP_REG: self._write_gpr(op.reg, value)
+    if op.type == cs_x86.X86_OP_REG: self._write_gpr(op.reg, value, ("reg", _operand_index(self.insn, op)))
     elif op.type == cs_x86.X86_OP_MEM: self._store(self._address(op.mem), value, op.size)
     else: raise NotImplementedError(f"destination type {op.type} in {self.insn.mnemonic} {self.insn.op_str}")
 
@@ -1485,7 +1535,7 @@ class _Instruction:
 
 COND_TAKEN, COND_NOT_TAKEN, UNCOND = range(3)
 
-def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
+def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|None=None) -> UOp:
   """Lift decoded x86 CALLs into the routed CFG structure shared with the AMD emulator."""
   insts = {call.body.arg.code.address:call.body.arg.code for call in calls}
   leaders = {base}
@@ -1512,19 +1562,22 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
   routes = UOp.alloc((1,), dtypes.uint64, 6, AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, 7, AddrSpace.REG)
+  dynamic_values = [] if dynamic_values is None else dynamic_values
+  dynamic = UOp.param(5, dtypes.uint64, (1,), name="dynamic")
   route = UOp.param(6, dtypes.uint64, (1,), name="route")
   taken = UOp.param(7, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
   fallthrough = UOp.param(8, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
-  buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, route:routes}
+  buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, dynamic:dynamic, route:routes}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base))
   axes = itertools.count(10)
 
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
     cond = UOp.const(True)
     instructions = []
-    by_address = {call.body.arg.code.address:call for call in calls}
+    by_address = {call.body.arg.code.address:(i, call) for i,call in enumerate(calls)}
     for pc in blocks[block_pc]:
-      call, branch_cond = instruction_call(by_address[pc])
+      inst_idx, native_call = by_address[pc]
+      call, branch_cond = instruction_call(native_call, inst_idx)
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
     values:dict[UOp, UOp] = {}
@@ -1533,7 +1586,27 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
     values.update({taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2
                   else {taken:_c(next(iter(dsts.values()), -1))})
     instructions.append(lower_body(route[0].store(target).sink(), "x86_branch"))
-    body, bufs = instruction_block(instructions, STATE)
+    # Load dynamic fields inside the chunks instead of promoting thousands of scalar arguments through every CFG helper.
+    loaded = []
+    for call in instructions:
+      args = []
+      for b in call.src[1:]:
+        if b.is_bound_var:
+          slot = len(dynamic_values)
+          dynamic_values.append(b.arg.val)
+          args.append(dynamic.index(_c(slot, dtypes.int)).load())
+        else: args.append(b)
+      loaded.append(call.replace(src=(call.body, *args)))
+    # Unlike GPU code, x86 kernels often contain one enormous straight-line block. Keep each lowered helper a manageable size.
+    chunks = []
+    for i in range(0, len(loaded), 128):
+      chunk, chunk_bufs = instruction_block(loaded[i:i+128], STATE)
+      if dynamic in chunk_bufs:
+        dynamic_param = next(p for p in chunk.src[1].toposort() if p.op is Ops.PARAM and p.arg.slot == chunk_bufs.index(dynamic))
+        chunk = chunk.substitute({dynamic:dynamic_param})
+      chunk = chunk.substitute({chunk.src[0]:chunk.src[0].replace(arg=KernelInfo("x86_chunk"))})
+      chunks.append(chunk.call(*chunk_bufs))
+    body, bufs = instruction_block(chunks, STATE)
     args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b] for b in bufs]
     args += [_c(block_pc).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, addrspace=AddrSpace.ALU if i >= len(bufs) or bufs[i].addrspace is AddrSpace.ALU
@@ -1559,9 +1632,13 @@ class X86Machine:
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
         cache_stats["method_misses"] += 1
-        cached = method_cache[key] = to_program(lift(self.calls, base, "x86_function"), renderer)
+        dynamic_values:list[int] = []
+        cached = method_cache[key] = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
+        method_dynamic[key] = dynamic_values
       else: cache_stats["method_hits"] += 1
       self.prg = cached
+      values = method_dynamic[key]
+      self._dynamic = (ctypes.c_uint64 * max(1, len(values)))(*values)
 
   @staticmethod
   def _is_branch(insn:CsInsn) -> bool:
@@ -1582,6 +1659,7 @@ class X86Machine:
       2:self._buffer(ctypes.addressof(self._flags), 6, dtypes.uint64),
       3:self._buffer(0, 1 << 48, dtypes.uint8),
       4:self._buffer(ctypes.addressof(self._masks), 8, dtypes.uint64),
+      5:self._buffer(ctypes.addressof(self._dynamic), len(self._dynamic), dtypes.uint64),
     }
 
   def run(self, *args:int) -> int:

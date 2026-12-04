@@ -42,8 +42,8 @@ class TestX86Emulator(unittest.TestCase):
     hits = cache_stats["instruction_hits"]
     lowered_second, _ = instruction_call(second)
     self.assertEqual(cache_stats["instruction_hits"], hits + 1)
-    self.assertEqual([u.arg for u in lowered_first.src[-1].toposort() if u.op is Ops.CONST], [1])
-    self.assertEqual([u.arg for u in lowered_second.src[-1].toposort() if u.op is Ops.CONST], [2])
+    self.assertEqual([u.arg.val for u in lowered_first.src[1:] if u.is_bound_var and u.arg.name.startswith("imm")], [1])
+    self.assertEqual([u.arg.val for u in lowered_second.src[1:] if u.is_bound_var and u.arg.name.startswith("imm")], [2])
     self.assertIs(lowered_first.body, lowered_second.body)
 
   def test_method_cache(self):
