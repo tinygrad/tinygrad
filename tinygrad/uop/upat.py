@@ -39,10 +39,12 @@ def conjunction(clauses:list[Clause]) -> Clause:
 def one_of(clauses:list[Clause]) -> Clause:
   # one of the clauses holds. if none binds a name they are one predicate, tested in place: the callback cannot tell them apart
   if any(c.binds or c.alternatives for c in clauses): return Clause([], {}, clauses)
-  return Clause(["("+(" or ".join(all_of(c.predicates) for c in clauses) or "False")+")"], {}, [])
+  return Clause(["("+" or ".join(all_of(c.predicates) for c in clauses)+")"], {}, [])
 
 def _get_clause(self:UPat, base:str, literals:dict[tuple[type, Any], str], depth=0) -> Clause:
   # the clause for this UPat matching the UOp at path `base`
+  # an any with no alternatives never matches, and binds nothing
+  if self.is_any and not self.src[0]: return Clause(["False"], {}, [])
   # a predicate refers to a Python object through a global name, equal objects share one
   def literal(x) -> str: return literals.setdefault((type(x), x), f"a{len(literals)}")
   # `is` for one value, `in` for several

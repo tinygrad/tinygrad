@@ -216,6 +216,8 @@ class TestPatternMatcher(unittest.TestCase):
       pm = PatternMatcher([(UPat.any().sink(name="x"), lambda x: True)], compiled=compiled)
       self.assertIsNone(pm.rewrite(UOp.const(1).sink()))
       self.assertTrue(PatternMatcher([(UPat(Ops.SINK, src=UPat.any()), lambda: True)], compiled=compiled).rewrite(UOp.sink()))
+      pm = PatternMatcher([(UPat(Ops.SINK, src=UPat.any(UPat.any().named("x"), UPat())), lambda **kw: True)], compiled=compiled)
+      self.assertTrue(pm.rewrite(UOp.const(1).sink()))
 
   def test_global_defined_after_matcher(self):
     for pm in late_pms: self.assertEqual(pm.rewrite(UOp.const(1)), UOp.const(1).sink())
