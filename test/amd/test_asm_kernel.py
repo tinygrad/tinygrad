@@ -3,7 +3,8 @@ import functools
 import numpy as np
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
-from tinygrad.engine.realize import estimate_uop, lower_and_compile
+from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen.hcq2 import estimate_uop
 from tinygrad.renderer import Estimates
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import getenv, Context
@@ -339,7 +340,6 @@ class TestAsmKernel(unittest.TestCase):
       out = Tensor(np.full(t, 0xFFFFFFFF, dtype=np.uint32)).realize().custom_kernel(fxn=functools.partial(readlane_kernel, threads=t))[0]
       self.assertListEqual(out.tolist(), [i//32*32 for i in range(t)])
 
-  @Context(RENDER=1)
   def test_plus_tensor(self):
     out = Tensor.arange(1, 4).clone() + Tensor.arange(4, 7).clone()
     self.assertListEqual(out.tolist(), [5, 7, 9])

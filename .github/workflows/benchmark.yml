@@ -117,7 +117,7 @@ jobs:
     - name: Run ${{ matrix.model }}
       run: |
         MODEL=${{ matrix.model }}
-        BENCHMARK_LOG=${MODEL//./} JITBEAM=2 IGNORE_BEAM_CACHE=1 python3 -m tinygrad.llm -m $MODEL --benchmark --warmup
+        BENCHMARK_LOG=${MODEL//./} JITBEAM=2 IGNORE_BEAM_CACHE=1 python3 -m tinygrad.llm -m $MODEL --benchmark 512,20 --warmup
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
@@ -517,7 +517,7 @@ jobs:
 
   drivertests:
     name: PCI Driver Tests (DEV=${{ matrix.dev }})
-    runs-on: ${{ matrix.dev == 'AMD' && '9060xt' || '5060' }}
+    runs-on: ${{ matrix.dev == 'AMD' && '9070xt' || '5060' }}
     strategy:
       fail-fast: false
       matrix:

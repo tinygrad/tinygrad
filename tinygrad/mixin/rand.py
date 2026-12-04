@@ -24,7 +24,7 @@ class RandMixin(OpMixin):
       counts0 = cls.arange(ceildiv(chunk_num, 2), dtype=dtypes.uint32)
       counts1 = counts0 + ceildiv(chunk_num, 2)
       bits.append(cls._threefry_random_bits(new_key, counts0, counts1)[:chunk_num])
-    return bits[0].cat(*bits[1:]) if bits else counter[0:0]
+    return cls.cat(*bits) if bits else counter[0:0]
 
   @staticmethod
   def _bits_to_rand(bits, shape:tuple[int, ...], dtype:DType):
@@ -79,9 +79,13 @@ class RandMixin(OpMixin):
     """
     if isinstance(self.device, tuple):
       if kwargs.pop("device", None) is not None: raise RuntimeError("cannot specify `device` on `*_like` of a multi device tensor")
+      from tinygrad.uop.ops import UOp
       dtype = kwargs.pop("dtype", self.dtype)
-      return self._multi_like(lambda shape, dev: type(self).rand(*shape, dtype=dtype, device=dev, **kwargs))
-    return type(self).rand(*self.shape, device=kwargs.pop("device", self.device), dtype=kwargs.pop("dtype", self.dtype), **kwargs)
+      # replicas share one draw, each shard draws its own
+      if self._uop.axis is None: return self._wrap_uop(self.rand(*self.shape, dtype=dtype, **kwargs)._uop.shard(self.device, None))
+      return self._wrap_uop(UOp.mstack(*[self.rand(*self._uop.shard_shape, dtype=dtype, device=d, **kwargs)._uop
+                                         for d in self.device]).unshard(self._uop.axis))
+    return self.rand(*self.shape, device=kwargs.pop("device", self.device), dtype=kwargs.pop("dtype", self.dtype), **kwargs)
 
   def randn_like(self, dtype:DTypeLike|None=None, **kwargs) -> Self:
     """
@@ -266,7 +270,7 @@ class RandMixin(OpMixin):
     assert replacement or num_samples <= weight.shape[1], "no replacement samples must not exceed population size"
     if replacement or num_samples == 1:
       cdf = (cw := weight.cumsum(1).float()) / cw[:, -1].unsqueeze(1)
-      unif_samples = type(self).rand(num_samples, cdf.shape[0], 1).to(self.device)  # type: ignore[attr-defined]
+      unif_samples = self.rand(num_samples, cdf.shape[0], 1).to(self.device)  # type: ignore[attr-defined]
       indices = (unif_samples >= cdf).sum(2).permute((1, 0))
     else:
       # Efraimidis-Spirakis

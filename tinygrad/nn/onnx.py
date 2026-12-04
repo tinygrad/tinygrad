@@ -1050,7 +1050,7 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
       ret_shape = x.shape[:axis] + indices_shape + x.shape[axis+1:]
       index_consts = [x.shape[axis]+i if i<0 else i for i in indices_list]
       args = [[(0,s) if j != axis else (i,i+1) for j, s in enumerate(x.shape)] for i in index_consts]
-      return x.shrink(arg=tuple(args[0])).cat(*[x.shrink(arg=tuple(arg)) for arg in args[1:]], dim=axis).reshape(ret_shape)
+      return Tensor.cat(*[x.shrink(arg=tuple(arg)) for arg in args], dim=axis).reshape(ret_shape)
     return x[tuple([slice(None) if i != axis else indices for i in range(x.ndim)])]
   def Scatter(*args, **kwargs): return ScatterElements(*args, **kwargs) # deprecated
 

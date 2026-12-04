@@ -13,7 +13,7 @@ from tinygrad.helpers import colored, ansilen, printable, Target, is_image_shape
 if TYPE_CHECKING:
   from tinygrad.device import Buffer, BufferSpec, MultiBuffer
   from tinygrad.renderer import Estimates
-  from tinygrad.runtime.support.hcq2 import HCQInfo
+  from tinygrad.codegen.hcq2 import HCQInfo
 
 class AxisType(Enum):
   def __repr__(self): return str(self)
@@ -48,6 +48,13 @@ class ParamArg:
     if self.buffer is not None:
       args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
     return f"ParamArg({', '.join(args)})"
+
+@dataclass(frozen=True)
+class StageOpts:
+  device: str|tuple[str, ...]|None
+  addrspace: AddrSpace = AddrSpace.GLOBAL
+  removable: bool = True
+
 axis_letters = {AxisType.DEVICE: "d", AxisType.GLOBAL: "g", AxisType.LOCAL: "l", AxisType.WARP: "w", AxisType.WEAK: "L",
                 AxisType.LOOP: "L", AxisType.UPCAST: "u"}
 axis_colors = {AxisType.DEVICE: "green", AxisType.GLOBAL: "blue", AxisType.LOCAL: "cyan", AxisType.WARP: "CYAN",
@@ -134,7 +141,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
       # always void
       return dtypes.void
     case Ops.CALL:
-      # a call has the dtype of its body, void for opaque bodies
+      # a call has the dtype of its body
       return src[0].dtype
     case Ops.NATIVE:
       return src[0].dtype if src else dtypes.void
@@ -322,7 +329,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       assert len(self.src) == 1, "unary ops must have 1 src"
       return self.src[0]._shape
 
-    # elementwise ops keep the shape the same. all inputs with shape must match
     if self.op in GroupOp.Broadcastable:
       input_shapes = [x._shape for x in self.src]
       assert len(self.src) > 0 and all(x is not None for x in input_shapes), f"None input shape not supported for {self.op}"
@@ -360,10 +366,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return self.src[0].as_shape
       case Ops.PYLITERAL: return None
       case Ops.STAGE:
-        # STAGE adds the existing shape to the front, opposite of INDEX
+        # STAGE adds its range extents to the front, opposite of INDEX
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
-      # wmma output shape = accumulator shape (src[2])
       case Ops.WMMA:
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
@@ -440,7 +445,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in range_start: return self.src[range_start[self.op]:]
     if self.op is Ops.AFTER: return tuple(flatten([x.ended_ranges for x in self.src[1:]]))
     if self.op is Ops.BARRIER: return tuple(flatten([x.ended_ranges for x in self.src]))
-    # UNSHARD ends the DEVICE range: its src is per-device index math, the device axis is carried by the axis metadata
+    # UNSHARD ends its sharding ranges
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
@@ -635,7 +640,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def reduce(self, *src:UOp, arg=None, **kwargs):
     return UOp(Ops.REDUCE, src=(self,)+src, arg=(arg, 0) if isinstance(arg, Ops) else arg, **kwargs)
 
-  def bufferize(self, *args, **kwargs): return UOp(Ops.STAGE, src=(self,)+args, **kwargs)
+  def stage(self, *args, **kwargs): return UOp(Ops.STAGE, src=(self,)+args, **kwargs)
   def allreduce(self, op, device:str|tuple[str, ...]):
     assert isinstance(self.device, tuple), f"allreduce must be on tuple {self.device} isn't"
     return UOp(Ops.ALLREDUCE, src=(self,), arg=(op, device))
@@ -675,7 +680,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD:
       if len(self.arg) != 1: raise RuntimeError(f"UOp is sharded on multiple axes {self.arg}, use .sharding")
       return self.arg[0]
-    # NOTE: they all have to share an axis, we always choose [-1]. src axes are right-aligned into the output shape
+    # NOTE: we always choose [-1]. src axes are right-aligned into the output shape
     if self.op in GroupOp.ALU.union({Ops.STACK}):
       return axes[-1] if (axes := dedup([x.axis+len(self.shape)-len(x.shape) for x in self.src if x.axis is not None])) else None
     if len(self.src) == 0 or (src_axis := self.src[0].axis) is None: return None
@@ -856,7 +861,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def is_virtual(self) -> bool:
     # NOTE: no device means no place to store, weak means no width to store. neither can back a buffer as-is
-    # TODO: unify with has_buffer_identity
     return self.device is None or self.dtype in dtypes.weaks
   @recursive_property
   def addrspace(self) -> AddrSpace|None:
@@ -908,10 +912,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   def has_buffer_identity(self, after_ok=False):
     """Check if this UOp has a storage identity in the graph, whether or not its buffer is bound."""
-    # TODO: this is confusing because UOp.variable('v', 0, 1, dtypes.weakfloat) is True for jit to work, but it doesn't have a buffer
     if self.op in {Ops.RESHAPE, Ops.UNSHARD, Ops.MSELECT}: return self.src[0].has_buffer_identity(after_ok)
     if after_ok and self.op == Ops.AFTER: return self.src[0].has_buffer_identity(after_ok)
-    return self.op in GroupOp.Defines
+    return self.op in GroupOp.Defines and self.addrspace is not AddrSpace.ALU
 
   @functools.cached_property
   def _buffer_view(self) -> tuple[UOp, int]:
@@ -976,7 +979,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def expr(self) -> str:
     assert self.op in {Ops.PARAM, Ops.BUFFER, Ops.EXTERN}
-    # EXTERNs have no name, they are identified by their unique slot
     return f"e{self.arg.slot}" if self.op is Ops.EXTERN else (self.arg.name or f"p{self.arg.slot}")
   def bind(self, val:int|UOp):
     # EXTERNs have no runtime state, their values are bound at the call site
@@ -1016,9 +1018,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       v = values[u.arg.name]
       assert not isinstance(v, bool) and (u.arg.vmin_vmax is None or u.arg.vmin_vmax[0] <= v <= u.arg.vmin_vmax[1])
       subs[u] = UOp.const(v if dtypes.is_int(u.dtype) else float(v), u.dtype)
-    from tinygrad.uop.symbolic import symbolic_simple
+    from tinygrad.uop.symbolic import sym_simple, symbolic_simple
     with Context(TRACK_MATCH_STATS=0, SPEC=min(SPEC.value, 1)):
-      return graph_rewrite(self.substitute(subs, enter_calls=True), symbolic_simple, enter_calls=True, name="specialize") if subs else self
+      if not subs: return self
+      u = graph_rewrite(self.substitute(subs, enter_calls=True), sym_simple, enter_calls=True)
+      return graph_rewrite(u, symbolic_simple, enter_calls=True, name="specialize")
 
   # *** uop symbolic stuff ***
 
@@ -1110,7 +1114,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       if dtypes.is_int(self.dtype) and self.src[0].op is Ops.CMPLT and self.src[0].src == self.src[1:]:
         return min(self.src[1].vmin, self.src[2].vmin), min(self.src[1].vmax, self.src[2].vmax)
       return rounded(self.dtype, min(self.src[1].vmin, self.src[2].vmin), max(self.src[1].vmax, self.src[2].vmax))
-    # NOTE: returned UOp is assumed to be CONST
     if self.op in GroupOp.Defines and self.arg.vmin_vmax is not None: return self.arg.vmin_vmax
     if self.op in (Ops.RANGE, Ops.SPECIAL) and self.dtype is not dtypes.void: return 0, (self.src[0]-1).vmax
     if self.op is Ops.STACK: return min(x.vmin for x in self.src), max(x.vmax for x in self.src)
@@ -1196,7 +1199,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def set(self:UOp, val:UOp|ConstType, end:UOp|tuple[UOp, ...]|list[UOp]=()) -> UOp:
     return self.src[0].after(self.store(val).end(*argfix(end)))
 
-  # TODO: this should replace placeholder
   @staticmethod
   def param(slot:int, dtype:DType, shape:tuple[sint, ...]|sint|None=None, device=None, vmin_vmax:tuple[PyConst, PyConst]|None=None,
             name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False):
@@ -1320,7 +1322,8 @@ def uopfunc(fn:Callable[..., UOp]) -> Callable[..., UOp]: # sugar for body.call(
   def outlined(*args, name:str|None=None, **kwargs) -> UOp:
     bound = inspect.signature(fn).bind(*args, **kwargs).arguments
     ins = {n: a for n, a in bound.items() if isinstance(a, UOp)}
-    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots, init_ctx=CountCtx, walk=True)
+    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots,
+                      init_ctx=itertools.count, walk=True)
     assert f.op is Ops.SINK, f"expected a sink, got {f.op}"
     if f.arg is None: f = f.replace(arg=KernelInfo(name or fn.__name__))
     with Context(TRACK_MATCH_STATS=0): return f.call(*ins.values())
@@ -1361,9 +1364,7 @@ class ProgramInfo:
     for u in sink.toposort():
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
-      if u.op in (Ops.STORE, Ops.LOAD):
-        if (idx:=u.src[0]).op in (Ops.INDEX, Ops.SHRINK) or (u.src[0].op is Ops.CAST and (idx:=u.src[0].src[0]).op is Ops.INDEX):
-          if (buf:=idx.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
+      if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),
@@ -1421,7 +1422,7 @@ def exec_alu(op:Ops, dtype:DType, operands):
     return tuple([exec_alu(op, dtype, [x[i] if isinstance(x, tuple) else x for x in operands]) for i in range(count)])
   if op in GroupOp.Binary and Invalid in operands: return Invalid
   alu = python_alu[op](*operands)
-  return truncate_fxn(alu) if (truncate_fxn:=truncate.get(dtype)) is not None else alu
+  return alu if alu is Invalid or (truncate_fxn:=truncate.get(dtype)) is None else truncate_fxn(alu)
 
 # ***** pattern matcher *****
 
@@ -1756,12 +1757,6 @@ if TRACK_MATCH_STATS or PROFILE:
 # A pure Python sentinel, but *typed* as UOp so it fits all the dict annotations
 SENTINEL: Final[UOp] = cast(UOp, object())
 class BottomUpGate(Exception): pass
-
-# common graph rewrite ctx constructors
-
-class CountCtx(itertools.count): pass
-
-class MapCtx(dict): pass
 
 class RewriteContext:
   def __init__(self, pm, bpm, ctx=None, enter_calls=False):

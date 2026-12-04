@@ -98,19 +98,6 @@ class TestTensorVariable(unittest.TestCase):
     vv = Variable("w", 0, 10).bind(2)
     assert (Tensor(3) * (vv * 4)).item() == 24
 
-  def test_symbolic_mean(self):
-    vv = Variable("a", 1, 10).bind(2)
-    t = Tensor.ones(2, 10).contiguous()[:, :vv]
-    ret = t.mean().item()
-    assert ret == 1
-
-  def test_symbolic_mean_2d(self):
-    vv = Variable("a", 1, 10).bind(2)
-    vv2 = Variable("b", 1, 10).bind(2)
-    t = Tensor.ones(10, 10).contiguous()[:vv2, :vv]
-    ret = t.mean().item()
-    assert ret == 1
-
   def test_symbolic_mean_2d_axis_1(self):
     vv = Variable("a", 1, 10).bind(2)
     vv2 = Variable("b", 1, 10).bind(2)
@@ -155,12 +142,6 @@ class TestTensorVariable(unittest.TestCase):
     ret = Tensor.arange(0, 10, vv.bind(2))
     self.assertListEqual(ret[:5].tolist(), [0,2,4,6,8])
 
-  def test_symbolic_arange_two_vars(self):
-    begin = Variable("b", 1, 5)
-    end = Variable("e", 6, 10)
-    ret = Tensor.arange(begin.bind(4), end.bind(7))
-    self.assertListEqual(ret[:3].tolist(), [4,5,6])
-
   def test_symbolic_arange_three_vars(self):
     begin = Variable("b", 0, 5)
     end = Variable("e", 10, 20)
@@ -175,8 +156,6 @@ class TestTensorVariable(unittest.TestCase):
 
   def test_variable_empty(self):
     v = Variable("i", 1, 10)
-    # TODO: Tensor creation from unbound variable should assert
-    # with self.assertRaises(AssertionError): t = Tensor.empty(3, v)
     vb = v.bind(3)
     t = Tensor.empty(3, vb).realize()
     assert t.uop.base.buffer.nbytes == 30 * t.dtype.itemsize

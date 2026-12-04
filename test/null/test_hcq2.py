@@ -7,9 +7,10 @@ from tinygrad.device import Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
-from tinygrad.engine.realize import compile_linear, get_call_arg_uops, lower_and_compile, run_linear
-import tinygrad.runtime.support.hcq2 as hcq2
-from tinygrad.runtime.support.hcq2 import HCQInfo
+from tinygrad.engine.realize import run_linear, hcq_link
+from tinygrad.codegen.compile import compile_linear, lower_and_compile
+import tinygrad.codegen.hcq2 as hcq2
+from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
 
 def lower_hcq(*body:UOp) -> UOp: # body through lower_call, as a linear
   return UOp(Ops.LINEAR, src=(unwrap(hcq2.lower_call(UOp.sink(*body, arg=KernelInfo("test", optimized=True)).call(hcq=HCQInfo(("CPU",))))),))
@@ -42,7 +43,7 @@ def scheduled(*ts:Tensor, **kwargs) -> list[UOp]:
     lin = orig(l, profile)
     batches.extend(c for c in lin.src if c.op is Ops.CALL and c.arg.hcq is not None)
     return lin
-  with patch.object(hcq2, "sched_batches", track): compile_linear(ts[0].linear_with_externs(*ts[1:])[0], **kwargs)
+  with patch("tinygrad.codegen.compile.sched_batches", track): compile_linear(ts[0].linear_with_externs(*ts[1:])[0], **kwargs)
   return batches
 
 def submits(batch:UOp) -> list[UOp]: # the submit calls of a batch sink in order
@@ -239,7 +240,7 @@ class TestHCQ2Link(unittest.TestCase):
     hq = SimpleNamespace(blob=bytearray(offs[-1] + 4), patches=[(o, var.index(0).load()) for o in offs], devs=("CPU",), queue="COPY:0", deps=())
     lowered = lower_hcq(var.after(hcq2.encode_cmdbuf(hq, device="CPU")).index(0).store(var.index(0).load() + 1))
     self.assertEqual(len([u for u in lowered.src[0].without_after.src[0].toposort() if u.op is Ops.RANGE]), 1)
-    linked = hcq2.hcq_link(lower_and_compile(lowered))
+    linked = hcq_link(lower_and_compile(lowered))
     args = zip(lowered.src[0].without_after.src[1:], linked.src[0].without_after.src[1:])
     cmdbuf = next(b.buffer for p, b in args if p.without_after.arg.name == "cmdbuf_copy_0")
     for step in range(3):

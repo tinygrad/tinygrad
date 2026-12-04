@@ -1,5 +1,6 @@
 import unittest
-from tinygrad import Tensor, Variable, Context
+from unittest.mock import patch
+from tinygrad import Tensor, Variable, Context, Device
 from tinygrad.helpers import cpu_events
 from tinygrad.codegen import schedule_cache
 
@@ -33,7 +34,7 @@ class TestScheduleCache(unittest.TestCase):
     with Context(SCACHE=1):
       schedule_one()
       schedule_one()
-    self.assertEqual(len(schedule_cache), 2)  # one body schedule and one final LINEAR
+    self.assertEqual(len(schedule_cache), 1)  # one body schedule
 
     # test read
     with Context(PROFILE=1):
@@ -45,6 +46,19 @@ class TestScheduleCache(unittest.TestCase):
       with Context(SCACHE=1): schedule_one()
       num_events_cache = len(cpu_events)
     self.assertLess(num_events_cache, num_events_no_cache)
+
+class TestMethodCache(unittest.TestCase):
+  def test_nested_methodcache(self):
+    a,b,c,d = Tensor([1]), Tensor([2]), Tensor([3]), Tensor([4])
+    ((a+b)+(a+b)).realize()
+    with patch.object(Device[Device.DEFAULT].compiler, "compile_cached", None):
+      ((c+d)+(c+d)).realize()
+
+  def test_nested_methodcache_swap(self):
+    a,b,c,d = Tensor([1]), Tensor([2]), Tensor([3]), Tensor([4])
+    ((a+b)+(c+d)).realize()
+    with patch.object(Device[Device.DEFAULT].compiler, "compile_cached", None):
+      ((c+d)+(a+b)).realize()
 
 if __name__ == "__main__":
   unittest.main()

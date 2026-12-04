@@ -6,13 +6,14 @@ from typing import Callable, cast, ParamSpec, TypeVar, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 from tinygrad.dtype import DType, DTypeLike, dtypes, ConstType, least_upper_dtype, to_dtype, _from_np_dtype, _to_np_dtype, PyConst, AddrSpace
 from tinygrad.helpers import all_int, getenv, fetch, PROFILE, TracingKey, is_numpy_ndarray, prod, canonicalize_device_name, VALIDATE_WITH_CPU
-from tinygrad.helpers import Context, cpu_profile, suppress_finalizing, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device, to_tuple
+from tinygrad.helpers import Context, cpu_profile, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device
 from tinygrad.uop.ops import UOp, Ops, Variable, ConstLike, PatternMatcher, UPat, GroupOp, graph_rewrite, rewrite_group, pm_drop_after
 from tinygrad.uop.ops import KernelInfo, AxisType
 from tinygrad.mixin import Mixin
 from tinygrad.codegen import create_linear, contiguous_mops_to_view
-from tinygrad.engine.realize import run_linear, capturing, compile_linear, link_linear
-from tinygrad.device import Buffer, Device, HCQ_RUNTIME_DEV, host_of
+from tinygrad.engine.realize import run_linear, capturing, link_linear
+from tinygrad.codegen.compile import compile_linear, get_targets
+from tinygrad.device import Buffer
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
 
@@ -52,8 +53,8 @@ all_tensors: dict[weakref.ref[Tensor], None] = {}
 def _apply_map_to_tensors(applied_map:dict[UOp, UOp], name:str) -> None:
   with cpu_profile(TracingKey(name), "TINY"):
     # get tensors in scope
-    in_scope: dict[UOp, bool] = {}
-    def visitor(node: UOp) -> bool: return True if node in applied_map else any(in_scope.get(s, False) for s in node.src)
+    in_scope: dict[UOp, bool] = dict.fromkeys(applied_map, True)
+    def visitor(node: UOp) -> bool: return any(map(in_scope.get, node.src))
     scope_tensors: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and t.uop.topovisit(visitor, in_scope)]
 
     # get all Tensors and apply the map. always walk: replace exactly the nodes the map names, values are final
@@ -129,10 +130,7 @@ class Tensor(Mixin):
     if _dtype is not None: self.uop = self.uop.cast(_dtype)
 
     # add to all_tensors after construction succeeds
-    all_tensors[weakref.ref(self)] = None
-
-  @suppress_finalizing
-  def __del__(self): all_tensors.pop(weakref.ref(self), None)
+    all_tensors[weakref.ref(self, all_tensors.pop)] = None
 
   def _apply_uop(self, new_uop:UOp) -> Tensor:
     if new_uop is self.uop: return self
@@ -140,7 +138,7 @@ class Tensor(Mixin):
     ret = Tensor.__new__(Tensor)
     ret.uop, ret.grad, ret.is_param = new_uop, None, True
     # add to all_tensors after construction succeeds
-    all_tensors[weakref.ref(ret)] = None
+    all_tensors[weakref.ref(ret, all_tensors.pop)] = None
     return ret
 
   # alu, _uop, _wrap_uop and const are used by the mixins
@@ -253,10 +251,9 @@ class Tensor(Mixin):
     """Compile a function from `Tensor.export` to a LINEAR of compiled calls without binding its externs. It reads the targets in DEV."""
 
     # validate all targets are set
-    devs = {d for u in fn.toposort(enter_calls=True) for d in to_tuple(u.device) if d is not None}
-    for d in sorted({*devs, *map(host_of, devs), HCQ_RUNTIME_DEV.device}): Device.target_for(d)
+    get_targets(fn)
 
-    with Context(ALLOW_DEVICE_USAGE=0): return compile_linear(create_linear(fn), validate=VALIDATE_WITH_CPU, cache=True)
+    with Context(ALLOW_DEVICE_USAGE=0): return compile_linear(fn, validate=VALIDATE_WITH_CPU, cache=True)
 
   @staticmethod
   def link(linear:UOp, externs:tuple[UOp, ...]) -> UOp:
@@ -313,6 +310,10 @@ class Tensor(Mixin):
     if not assigned_to.has_buffer_identity() and not any(_tensor_holds(u) for u in views[1:]):
       self.uop = (x.uop.src[0] if x.uop.op is Ops.STAGE else x.uop).clone()
       return self
+    # TODO: this is a proxy for one to one mapping
+    # an EXPAND with more elements than its source repeats storage cells, so a write through it has many sources for one cell
+    if any(u.op is Ops.EXPAND and u.max_numel() > u.src[0].max_numel() for u in views):
+      raise RuntimeError("cannot assign through an expanded view; assign to the tensor before expand")
     # STORE+AFTER: STORE is the write effect (void), AFTER wraps the view for correct shape/ranging
     ib = next((u for u in reversed(views) if u.has_buffer_identity() and (u is self.uop or _tensor_holds(u))), views[-1])
     if ib is not self.uop:
@@ -512,10 +513,9 @@ class Tensor(Mixin):
     ```
     """
     all_uops = self.uop.toposort()
-    # backward fills .grad for every in-scope float tensor with a device
+    # backward fills .grad for every in-scope float tensor on a device that can hold it (DISK cannot)
     tensors_need_grad: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and \
-                                       t.uop in all_uops and t.is_floating_point() and t.device is not None]
-    # clear contexts
+                                       t.uop in all_uops and t.is_floating_point() and t.device is not None and not t.uop.on_disk()]
     for t,g in zip(tensors_need_grad, self.gradient(*tensors_need_grad, gradient=gradient)):
       assert g.shape == t.shape, f"grad shape must match tensor shape, {g.shape!r} != {t.shape!r}"
       if g.device is None: g = g.clone(device=t.device)
@@ -602,5 +602,6 @@ def _profile_wrapper(fn: Callable[P, T]) -> Callable[P, T]:
   return _wrapper
 
 for name, fn in inspect.getmembers(Tensor, inspect.isfunction):
-  if name in ["__class__", "__del__", "__init__", "__new__", "__repr__", "backward", "sequential", "gradient"]: continue
-  setattr(Tensor, name, _profile_wrapper(fn))
+  if name in ["__init__", "__repr__", "__hash__"]: continue
+  wrapped = _profile_wrapper(fn)
+  setattr(Tensor, name, staticmethod(wrapped) if isinstance(inspect.getattr_static(Tensor, name), staticmethod) else wrapped)
