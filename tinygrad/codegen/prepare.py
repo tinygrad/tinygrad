@@ -16,8 +16,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
     if st.op is not Ops.STORE or (item is not st and item.src[0] is not st.src[0]):
       items.append(item)
       continue
-    target, src = st.src
-    while src.op is Ops.AFTER: src = src.src[0]
+    target, src = st.src[0], st.src[1].without_after
     base = src.storage_base
     if item is not st and base.op is not Ops.ALLOC:
       items.append(item)
