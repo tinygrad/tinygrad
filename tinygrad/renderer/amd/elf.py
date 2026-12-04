@@ -39,7 +39,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()
   param_sizes = {p.arg.slot:p.dtype.itemsize if p.addrspace is AddrSpace.ALU else 8 for p in prg.arg.params}
   lds_size, scratch_size, gids = 0, 0, set(workgroup_ids)
   arch = next(v for k, v in _arch_map.items() if arch.startswith(k))
-  is_cdna, is_rdna4, is_rdna3 = arch == "cdna", arch == "rdna4", arch == "rdna3"
+  is_cdna, is_rdna4 = arch == "cdna", arch == "rdna4"
   wave32 = not is_cdna
   for u in sink.toposort():
     if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize

@@ -56,3 +56,6 @@ class ISARenderer(Renderer):
   def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
+
+# x86 registers are module level uops: build them at import like the rest of codegen, not on first use of the CPU device
+import tinygrad.renderer.isa.x86  # noqa: E402,F401 # pylint: disable=wrong-import-position,unused-import
