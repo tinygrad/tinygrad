@@ -1504,8 +1504,8 @@ class Transformer:
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
 
-  def warmup(self):
-    for _ in range(2): list(zip(range(2), self.generate([0])))
+  def warmup(self, prefill:int=1):
+    for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix
