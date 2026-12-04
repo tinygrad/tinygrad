@@ -1552,7 +1552,6 @@ class X86Machine:
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
     with Context(DEV="CPU:CLANG", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
-      renderer.inline_prefix = "__attribute__((always_inline))"  # compile helpers in the same translation unit as the lifted function
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
         cache_stats["method_misses"] += 1
