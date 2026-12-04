@@ -462,6 +462,7 @@ class TransformerConfig:
   logit_softcap: float = 0.0
   rel_attn: RelAttnConfig|None = None
   loop: LoopConfig|None = None
+  fused: frozenset[str] = frozenset()
 
 class AttentionResidual:
   def __init__(self, config:TransformerConfig, new_block:bool=False, queries:int|None=None):
@@ -528,19 +529,24 @@ class GroupedRMSNorm:  # x: (B, T, count, dim), w: (count*dim,)
 
 class GatedResidual(HyperConnection):
   def __init__(self, config:TransformerConfig, inject:bool=True):
-    self.count, self.dim, low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
+    self.count, self.dim, self.low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
     self.norm = GroupedRMSNorm(self.count, self.dim, config.norm_eps)
-    self.down, self.up = Linear(self.count*self.dim, low_rank, bias=False), Linear(low_rank, self.count*self.dim, bias=False)
-    if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
+    self.up = Linear(self.low_rank, self.count*self.dim, bias=False)
+    if inject and "down_inject" in config.fused: self.down_inject = Linear(self.count*self.dim, self.low_rank + self.count, bias=False)
+    else:
+      self.down = Linear(self.count*self.dim, self.low_rank, bias=False)
+      if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
 
   def mix(self, xs:Tensor) -> tuple[Tensor, Tensor]:
     xn = self.norm(xs).flatten(2)
-    return (self.up((self.down(xn) / self.count).silu()).sigmoid() * xn).reshape(xs.shape).mean(2), xn
+    if hasattr(self, "down_inject"): down, inject = (self.down_inject(xn) / self.count).split([self.low_rank, self.count], dim=-1)
+    else: down, inject = self.down(xn) / self.count, self.inject(xn) / self.count if hasattr(self, "inject") else xn
+    return (self.up(down.silu()).sigmoid() * xn).reshape(xs.shape).mean(2), inject
 
   def __call__(self, xs:Tensor, sublayer:Sublayer, pre:Tensor|None=None) -> tuple[Tensor, Tensor|None, Tensor|None]:
-    mixed, xn = self.mix(xs)
+    mixed, inject = self.mix(xs)
     out, aux = sublayer(mixed)
-    return xs + out.unsqueeze(2) * (self.inject(xn) / self.count).sigmoid().unsqueeze(-1) * 2, aux, pre
+    return xs + out.unsqueeze(2) * inject.sigmoid().unsqueeze(-1) * 2, aux, pre
 
 class LoopCtrl:
   def __init__(self, config:TransformerConfig):
@@ -1079,12 +1085,13 @@ class GatedDeltaNetBlock(FFNBlock):
       else: self.ssm_g_a, self.ssm_g_b = Linear(config.dim, self.head_v_dim, bias=False), Linear(self.head_v_dim, ssm.inner_size, bias=False)
       if ssm.full_rank[1]: self.ssm_f = Linear(config.dim, ssm.inner_size, bias=False)
       else: self.ssm_f_a, self.ssm_f_b = Linear(config.dim, self.head_k_dim, bias=False), Linear(self.head_k_dim, ssm.inner_size, bias=False)
+      self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
     else:
-      self.attn_qkv = Linear(config.dim, self.conv_channels, bias=False)
       self.ssm_conv1d = {"weight": Tensor.zeros(self.conv_channels, self.ssm_conv_kernel)}
-      self.attn_gate = Linear(config.dim, ssm.inner_size, bias=False)
-      self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False)
-    self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
+      if "attn_qkv_gate" in config.fused: self.attn_qkv_gate = Linear(config.dim, self.conv_channels + ssm.inner_size, bias=False)
+      else: self.attn_qkv, self.attn_gate = Linear(config.dim, self.conv_channels, bias=False), Linear(config.dim, ssm.inner_size, bias=False)
+      if "ssm_beta_alpha" in config.fused: self.ssm_beta_alpha = Linear(config.dim, 2 * self.num_v_heads, bias=False)
+      else: self.ssm_beta, self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False), Linear(config.dim, self.num_v_heads, bias=False)
     self.ssm_dt = {"bias": Tensor.zeros(ssm.inner_size if ssm.kda else self.num_v_heads)}
     self.ssm_a = Tensor.zeros(self.num_v_heads, 1) if ssm.kda else Tensor.zeros(self.num_v_heads)
     self.ssm_norm, self.ssm_out = nn.RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
@@ -1101,19 +1108,25 @@ class GatedDeltaNetBlock(FFNBlock):
     T_pad = x.max_shape[1]  # symbolic chunks are padded to their max size: one graph serves every size
 
     # input processing
-    out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
+    if is_kda:
+      out_gate = self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))
+      beta, alpha = self.ssm_beta(x), self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))
+      conv_ins: tuple[Tensor, ...] = (self.attn_q(x), self.attn_k(x), self.attn_v(x))
+    else:
+      if hasattr(self, "attn_qkv_gate"): qkv, out_gate = self.attn_qkv_gate(x).split([self.conv_channels, self.num_v_heads * self.head_v_dim], dim=-1)
+      else: qkv, out_gate = self.attn_qkv(x), self.attn_gate(x)
+      beta, alpha = self.ssm_beta_alpha(x).chunk(2, dim=-1) if hasattr(self, "ssm_beta_alpha") else (self.ssm_beta(x), self.ssm_alpha(x))
+      conv_ins = (qkv,)
     out_gate = out_gate.reshape(B, T, self.num_v_heads, self.head_v_dim)
-    beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
-    alpha = (self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))) if is_kda else self.ssm_alpha(x)
+    beta = beta.sigmoid().reshape(B, T, self.num_v_heads)
     g, a = (alpha.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
     # the decay: log_alpha = softplus(g) * A, or bounded by gate_lower_bound: sigmoid(g * |A|) * lb
     log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
 
     # qkv conv, conv_state is reset when starting from position 0
-    projs = (self.attn_q, self.attn_k, self.attn_v) if is_kda else (self.attn_qkv,)
     convs = (self.ssm_conv1d_q, self.ssm_conv1d_k, self.ssm_conv1d_v) if is_kda else (self.ssm_conv1d,)
     states = self.conv_states if is_kda else [self.conv_state]
-    conv_outs, conv_state_stores = zip(*(short_conv(s, proj(x), w["weight"].flatten(1), initial) for s, proj, w in zip(states, projs, convs)))
+    conv_outs, conv_state_stores = zip(*(short_conv(s, inp, w["weight"].flatten(1), initial) for s, inp, w in zip(states, conv_ins, convs)))
     # padded steps are exact no-ops: beta=0 (delta rule off), log_alpha=0 (decay 1 after exp)
     if symbolic:
       out_gate = out_gate.pad_to((B, T_pad, self.num_v_heads, self.head_v_dim))
@@ -1319,7 +1332,8 @@ class Transformer:
     if arch in ('qwen35', 'qwen35moe', 'qwen4exp'):
       ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')},
                       silu_gate=arch != 'qwen4exp')
-      ssm_layers = tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(num_blocks))
+      ssm_layers = (tuple(kv[f'{arch}.attention.recurrent_layers'][:num_blocks]) if f'{arch}.attention.recurrent_layers' in kv else
+                    tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(num_blocks)))
     elif kda:
       ssm_layers = tuple(x == 0 for x in n_kv_heads)[:num_blocks]
       n_kv_heads = max(n_kv_heads)
@@ -1412,7 +1426,8 @@ class Transformer:
       rel_attn=RelAttnConfig(*(kv[f'{arch}.{k}'] for k in ('attention.relative_length', 'attention.relative_extent', 'attention.qk_clip',
         'attention.relative_clip', 'attention.log_scale_floor', 'attention.log_scale_alpha', 'shortconv.l_cache')))
         if f'{arch}.attention.relative_length' in kv else None, attn_res_normed=arch == 'inkling2_loop',
-      loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None)
+      loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None,
+      fused=frozenset(w for w in ("down_inject", "attn_qkv_gate", "ssm_beta_alpha") if any(k.endswith(f".{w}.weight") for k in state_dict)))
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
