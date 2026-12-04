@@ -204,6 +204,9 @@ class TestTensorConstLike(unittest.TestCase):
     self.assertEqual(out.device, t.device)
     self.assertEqual(out.uop.axis, 0)
 
+  def test_const_from_instance(self):
+    self.assertIs(Tensor.ones(3).const(4).uop, Tensor.const(4).uop)
+
   def test_full_like_device_on_multi_raises(self):
     t = Tensor.ones(8, 4).shard(("NULL:0", "NULL:1"), axis=0)
     with self.assertRaises(RuntimeError): t.full_like(5, device="NULL")
