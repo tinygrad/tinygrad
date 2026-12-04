@@ -3,12 +3,12 @@
 This is a functional emulator for leaf functions, not a system emulator. Instructions and control flow are lifted to
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
-import collections, copy, ctypes, functools, itertools, re
+import collections, copy, ctypes, functools, gc, itertools, re
 from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
 
-from tinygrad.codegen import to_program, to_program_config
+from tinygrad.codegen import to_program, to_program_cache, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, ContextVar
@@ -136,6 +136,15 @@ instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
 method_cache:dict[tuple, UOp] = {}
 method_dynamic:dict[tuple, list[int]] = {}
 cache_stats = collections.Counter()
+METHOD_CACHE_LIMIT = 2
+
+def clear_method_cache() -> None:
+  method_cache.clear()
+  method_dynamic.clear()
+  # Keep reusable instruction bodies, but release linked outer/helper graphs from old methods.
+  for key, prg in list(to_program_cache.items()):
+    if prg.src[0].arg.function_name.startswith(("x86_", "emu_")): to_program_cache.pop(key, None)
+  gc.collect()
 DYNAMIC_IMM = {"mov", "movabs", "add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb", "imul", "push",
                "shl", "sal", "shr", "sar", "rol", "ror", "rorx", "bt", "bts", "btr", "btc"}
 
@@ -1632,6 +1641,7 @@ class X86Machine:
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
+        if len(method_cache) >= METHOD_CACHE_LIMIT: clear_method_cache()
         cache_stats["method_misses"] += 1
         dynamic_values:list[int] = []
         cached = method_cache[key] = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
