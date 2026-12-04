@@ -13,8 +13,8 @@ from tinygrad.uop.movement import mop_cleanup
 from dataclasses import dataclass, field
 
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
-  linear = link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()},
-                                                                      walk=True).src for l,externs in exports))))
+  linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
+  linear = link_linear(UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears))))
   kept, onetime = [], []
   for si in linear.src:
     si_bufs = {b for src in si.src[1:] for b in _collect_bufs(src)}
@@ -154,8 +154,8 @@ class _TinyJit(Generic[ReturnType]):
       table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
       table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
       table |= {u: u.as_extern(len(input_buf_uops)+i) for i,u in enumerate(held)}
-      linear = UOp(Ops.LINEAR, src=tuple(flatten(l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()},
-                                                              walk=True).src for l,externs in exports)))
+      linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
+      linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))
       linear = compile_linear(memory_plan_rewrite(linear), beam=getenv("JITBEAM", BEAM.value), cache=SCACHE >= 2)
       self.captured = CapturedJit(ret, linear, held, names, expected_input_info, capture_var_vals)
       ret = self.captured(input_buf_uops, var_vals)
