@@ -103,10 +103,8 @@ class Tensor(Mixin):
     self.is_param:bool = True
 
     # create a UOp from the different types of inputs
-    if data is None:
-      data = UOp.const(0.0, _dtype)
-    elif isinstance(data, ConstType):
-      data = UOp.const(data, _dtype)
+    if data is None: data = UOp.const(0.0, _dtype)
+    elif isinstance(data, ConstType): data = UOp.const(data, _dtype)
     elif is_numpy_ndarray(data) and data.shape == ():
       data = UOp.const(data.item(), _dtype or _from_np_dtype(data.dtype))
     elif not isinstance(data, UOp):
