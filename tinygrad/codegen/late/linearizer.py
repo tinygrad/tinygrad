@@ -7,13 +7,11 @@ from tinygrad.helpers import getenv, dedup, TUPLE_ORDER
 
 def linearize(sink:UOp) -> list[UOp]:
   # this is a toposort with priority
-  lst = list(sink.toposort())
   out_degree:defaultdict[UOp, int] = defaultdict(int)
   priorities:dict[UOp, tuple[int, int, Any]] = {}
 
-  # get consumers and assign priorities
-  # NOTE: this requires the lst be locally toposorted
-  for u in reversed(lst):
+  # record priorities in toposort order to break ties in the stable sort
+  for u in sink.toposort():
     for s in u.src_without_body: out_degree[s] += 1
 
     # simple priority override. this is all bottom up now, smaller numbers will be closer to the top
@@ -30,7 +28,7 @@ def linearize(sink:UOp) -> list[UOp]:
     priorities[u] = (len(u.ranges), priority, extra)
 
   # number the uops in "ideal" order
-  nkey = {u:i for i,u in enumerate(sorted(lst, key=lambda x: priorities[x]+(x.tuplize if TUPLE_ORDER else ())))}
+  nkey = {u:i for i,u in enumerate(sorted(priorities, key=lambda x: priorities[x]+(x.tuplize if TUPLE_ORDER else ())))}
 
   # then force them to be toposorted in as close to the ideal order as possible
   heap = [(-nkey[sink], sink)]
