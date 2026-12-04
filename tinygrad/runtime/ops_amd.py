@@ -395,6 +395,8 @@ class AMDComputeQueue(HWQueue):
 
     self.set_grbm()
     if self.gc.version[0] != 9: self.spi_config(tracing=False)
+    if SQTT_LIMIT_SE: # the cu masks stick, turn every cu back on
+      for i in range(8 if self.gc.version[0] != 9 else 4): self.wreg(getattr(self.gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{i}'), 0xffffffff)
     self.memory_barrier()
 
   ### exec
