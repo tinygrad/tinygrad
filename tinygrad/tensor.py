@@ -603,5 +603,6 @@ def _profile_wrapper(fn: Callable[P, T]) -> Callable[P, T]:
   return _wrapper
 
 for name, fn in inspect.getmembers(Tensor, inspect.isfunction):
-  if name in ["__class__", "__del__", "__init__", "__new__", "__repr__", "backward", "sequential", "gradient"]: continue
-  setattr(Tensor, name, _profile_wrapper(fn))
+  if name in ["__init__", "__repr__", "backward", "sequential", "gradient"]: continue
+  wrapped = _profile_wrapper(fn)
+  setattr(Tensor, name, staticmethod(wrapped) if isinstance(inspect.getattr_static(Tensor, name), staticmethod) else wrapped)
