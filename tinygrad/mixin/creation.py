@@ -100,8 +100,8 @@ class CreationMixin(MovementMixin):
     """
     if isinstance(self.device, tuple) and buffer:
       if device is not None: raise RuntimeError("cannot specify `device` on `*_like` of a multi device tensor")
-      return type(self).full(self.shape, fill_value, dtype=dtype or self.dtype, device=self.device, axis=self._uop.axis)
-    return type(self).full(self.shape, fill_value, dtype=dtype or self.dtype, device=self.device if device is None else device, buffer=buffer)
+      return self.full(self.shape, fill_value, dtype=dtype or self.dtype, device=self.device, axis=self._uop.axis)
+    return self.full(self.shape, fill_value, dtype=dtype or self.dtype, device=self.device if device is None else device, buffer=buffer)
 
   @classmethod
   def zeros(cls, *shape, **kwargs) -> Self:
