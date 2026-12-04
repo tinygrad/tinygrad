@@ -1553,6 +1553,7 @@ class X86Machine:
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
     emu_dev = "CPU:CLANG" if EMU_CLANG.value else DEV.target("CPU", renderer="LLVM")
+    if not EMU_CLANG.value and emu_dev.renderer == "X86": emu_dev = "CPU:LLVM"
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
