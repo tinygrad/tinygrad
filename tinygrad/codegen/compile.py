@@ -97,6 +97,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
-  ret = canonical_alloc_slots(hcq_compile(lower_and_compile(ret), profile))
+  ret = canonical_alloc_slots(hcq_compile(ret, profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else diskcache_put("schedule_cache", disk_key, ret)
   return ret
