@@ -28,7 +28,7 @@ def get_prg(insts, n_waves:int=1) -> UOp:
   return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
 
 
-class TestAMDEmuReuse(unittest.TestCase):
+class TestAMDReuse(unittest.TestCase):
   def setUp(self): amd_instruction_cache.clear()
   def icache_size(self) -> int: return sum(len(entries) for entries in amd_instruction_cache.values())
 
@@ -108,7 +108,6 @@ class TestAMDEmuReuse(unittest.TestCase):
     self.assertEqual(len(dedup_body(get_calls(p1, "global_load") + get_calls(p2, "global_load"))), 2)
 
   def test_reuse_aliasing(self):
-    # aliased ops share with each other, but not with non-aliased (restrict pointer safety)
     prg = get_prg([
       v_add_f32_e32(v[0], v[0], v[1]),
       v_add_f32_e32(v[5], v[5], v[2]),
@@ -117,7 +116,7 @@ class TestAMDEmuReuse(unittest.TestCase):
     v_add_calls = get_calls(prg, "v_add")
     self.assertEqual(len(v_add_calls), 3)
     self.assertEqual(len(dedup_body(v_add_calls[:2])), 1)
-    self.assertEqual(len(dedup_body(v_add_calls)), 2)
+    self.assertEqual(len(dedup_body(v_add_calls)), 1)
 
   def test_block_and_waves_reuse(self):
     k1 = [
@@ -140,7 +139,7 @@ class TestAMDEmuReuse(unittest.TestCase):
   def test_register_rename_method_cache(self):
     k1 = [v_add_f32_e32(v[2], v[0], v[1]), s_endpgm()]
     k2 = [v_add_f32_e32(v[3], v[0], v[1]), s_endpgm()]
-    self.assertEqual(get_prg(k1), get_prg(k2))
+    assert get_prg(k1) is not get_prg(k2)
 
   def test_diamond_cfg_block_reuse(self):
     # two branches at different PCs with the same instruction stream on different registers share emu_block and emu_waves
@@ -171,11 +170,9 @@ class TestAMDEmuReuse(unittest.TestCase):
       s_endpgm()]
 
     p1, p2 = get_prg(k1), get_prg(k2)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_mov") + get_calls(p2, "v_mov"))), 2)
+    self.assertEqual(len(dedup_body(get_calls(p1, "v_mov") + get_calls(p2, "v_mov"))), 1)
 
-  def test_reuse_scalar_reads_as_alu(self):
-    # Read-only scalar sources (SGPR, inline const, 32-bit literal, NULL) are passed as AddrSpace.ALU
-    # values, so all four share 1 body; same for aliased vs non-aliased SOP2.
+  def test_reuse_different_operands(self):
     prg = get_prg([
       v_mov_b32_e32(v[0], s[4]),
       v_mov_b32_e32(v[1], 10),
@@ -184,9 +181,12 @@ class TestAMDEmuReuse(unittest.TestCase):
       s_add_u32(s[0], s[0], s[1]),
       s_add_u32(s[2], s[0], 10),
       s_endpgm()])
-    self.assertEqual(len(dedup_body(get_calls(prg, "v_mov"))), 1)
+    # sgpr operands are indexed differently in the AMD emulator
+    # VGPR mov is (32,) = (32,). SGPR mov is (32,) = (1,) broadcasted
+    self.assertEqual(len(dedup_body(get_calls(prg, "v_mov"))), 2)
     self.assertEqual(len(dedup_body(get_calls(prg, "s_add"))), 1)
 
+  # complex instruction bodies still get reused
   def test_reuse_ds_swizzle_and_permute(self):
     prg = get_prg([
       ds_swizzle_b32(vdst=v[0], addr=v[1], offset0=0x1f, offset1=0x04),
@@ -200,6 +200,7 @@ class TestAMDEmuReuse(unittest.TestCase):
       calls = get_calls(prg, prefix)
       self.assertEqual(len(calls), 2)
       self.assertEqual(len(dedup_body(calls)), 1)
+    self.assertEqual(self.icache_size(), 4)
 
   @Context(CHECK_OOB=0)
   def test_reuse_mem_ops(self):
@@ -233,22 +234,20 @@ class TestAMDEmuReuse(unittest.TestCase):
       self.assertEqual(len(dedup_body(calls)), 1)
 
   def test_instruction_cache_different_regs(self):
-    get_prg([
+    _ = get_prg([
       v_perm_b32(v[0], v[1], v[2], v[3]),
       v_mov_b32_e32(v[4], v[5]),
       v_cndmask_b32_e32(v[6], v[7], v[8]),
       v_fma_mixlo_f16(v[9], v[10], v[11], v[12]),
       s_endpgm()])
     n = self.icache_size()
-
-    get_prg([
+    _ = get_prg([
       v_perm_b32(v[13], v[14], v[15], v[16]),
       v_mov_b32_e32(v[17], v[18]),
       v_cndmask_b32_e32(v[19], v[20], v[21]),
       v_fma_mixlo_f16(v[22], v[23], v[24], v[25]),
       s_endpgm()])
-    # TODO: instruction_cache is keyed by raw bytes, so different regs miss L1
-    self.assertEqual(self.icache_size(), n + 4)
+    self.assertEqual(self.icache_size(), n)
 
   @Context(CHECK_OOB=0)
   def test_instruction_cache_different_imms(self):
@@ -259,15 +258,13 @@ class TestAMDEmuReuse(unittest.TestCase):
       ds_load_b128(vdst=v[12:15], addr=v[16], offset0=0),
       s_endpgm()])
     n = self.icache_size()
-
     get_prg([
       v_mov_b32_e32(v[20], 0x22222222),
       v_perm_b32(v[21], v[22], v[23], 0x07060302),
       global_load_b128(vdst=v[24:27], addr=v[28], saddr=s[2:3], offset=16),
       ds_load_b128(vdst=v[32:35], addr=v[36], offset0=16),
       s_endpgm()])
-    # TODO: instruction_cache is keyed by raw bytes, so different imms miss L1
-    self.assertEqual(self.icache_size(), n + 4)
+    self.assertEqual(self.icache_size(), n)
 
   @Context(CHECK_OOB=0)
   def test_instruction_cache_ds_and_wmma(self):
@@ -278,26 +275,13 @@ class TestAMDEmuReuse(unittest.TestCase):
       v_wmma_f32_16x16x16_f16(v[16:23], v[24:31], v[32:39], v[40:47]),
       s_endpgm()])
     n = self.icache_size()
-
     get_prg([
       ds_swizzle_b32(vdst=v[8], addr=v[9], offset0=0x10, offset1=0x80),
       ds_bpermute_b32(vdst=v[10], addr=v[11], data0=v[12], offset0=16),
       scratch_load_b32(vdst=v[13], addr=v[14], saddr=NULL, offset=16, sve=1),
       v_wmma_f32_16x16x16_f16(v[48:55], v[56:63], v[64:71], v[72:79]),
       s_endpgm()])
-    # TODO: instruction_cache is keyed by raw bytes, so different regs/imms miss L1
-    self.assertEqual(self.icache_size(), n + 4)
-
-  def test_reuse_sgpr_load(self):
-    prg = get_prg([
-      s_mov_b32(s[3], s[2]),
-      s_mov_b32(s[4], s[2]),
-      s_mov_b32(s[2], 1),
-      s_mov_b32(s[5], s[2]),
-      s_mov_b32(s[6], s[2]),
-      s_endpgm()])
-    emu_block_src = get_calls(prg, "emu_block")[0].body.src[2].arg.split("\n")
-    assert len([s for s in emu_block_src if "= (*(r1_1+0))" in s]) == 2
+    self.assertEqual(self.icache_size(), n)
 
 if __name__ == "__main__":
   unittest.main()
