@@ -523,13 +523,13 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm import model as llm_model
     from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
     ra = RelAttnConfig(length=4, extent=16, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
-    cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=6, n_kv_heads=2, norm_eps=1e-5, vocab_size=32, head_dim=64,
-                            rope_theta=10000.0, rope_dim=0, v_head_dim=64, max_context=256, rel_attn=ra, sliding_window=100)
     rng = np.random.default_rng(0)
-    ws = [rng.standard_normal(w.shape).astype(np.float32) * 0.3 for w in nn.state.get_parameters(RelAttentionBlock(cfg))]
     cache = rng.standard_normal((2, 1, 2, 256, 64)).astype(np.float16)
-    for sp, t_max, t_val in ((250, 1, None), (100, 16, None), (100, 32, 7)):
-      with self.subTest(sp=sp, t_max=t_max, t_val=t_val):
+    for window, sp, t_max, t_val in ((100, 250, 1, None), (100, 100, 16, None), (100, 100, 32, 7), (0, 240, 32, 7)):
+      with self.subTest(window=window, sp=sp, t_max=t_max, t_val=t_val):
+        cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=6, n_kv_heads=2, norm_eps=1e-5, vocab_size=32, head_dim=64,
+                                rope_theta=10000.0, rope_dim=0, v_head_dim=64, max_context=256, rel_attn=ra, sliding_window=window)
+        ws = [rng.standard_normal(w.shape).astype(np.float32) * 0.3 for w in nn.state.get_parameters(RelAttentionBlock(cfg))]
         x_buf, outs = _rt(rng.standard_normal((1, t_max, 64)).astype(np.float32)), []
         x = x_buf if t_val is None else x_buf[:, :UOp.variable("toks", 1, t_max).bind(t_val)]
         with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
