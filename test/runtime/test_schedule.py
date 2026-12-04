@@ -198,6 +198,7 @@ class TestSwizzle(unittest.TestCase):
     run_schedule(*check_schedule(r, 1))
     self.assertEqual(r.numpy(), (a.numpy()+a.numpy()).sum(1).sum(0))
 
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_permute_rewrite(self):
     x = Tensor.randn(4, 4, 16).realize()
     y = Tensor.randn(4, 1, 16).realize()

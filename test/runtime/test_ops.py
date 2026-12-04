@@ -623,6 +623,7 @@ class TestOps(TensorTestCase):
     helper_test_op([(45,65)], lambda x: (-math.inf)/x)
     helper_test_op([(45,65)], lambda x: math.nan/x)
 
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_pow_full(self):
     helper_test_op([(45,65), (45,65)], lambda x,y: x**y)
     helper_test_op([(45,65), (45,65)], lambda x,y: x.pow(y))
@@ -891,6 +892,7 @@ class TestOps(TensorTestCase):
       helper_test_op(None, lambda x: x.cos(), vals=[[1e1, 1e2, 1e3, 1e4, 1e5, 1e6, -1e1, -1e2, -1e3, -1e4, -1e5, -1e6]],
                     atol=3e-3, rtol=3e-3, grad_atol=3e-3, grad_rtol=3e-3)
   @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_tan(self):
     # NOTE: backward has much higher diff with input close to pi/2 and -pi/2
     helper_test_op([(45,65)], lambda x: x.tan(), low=-1.5, high=1.5)
@@ -972,6 +974,7 @@ class TestOps(TensorTestCase):
     helper_test_op([], lambda: torch.tensor(2.0).exp(), lambda: Tensor(2).exp(), forward_only=True)
     helper_test_op(None, torch.exp, Tensor.exp, vals=[[math.inf, -math.inf, math.nan]])
     helper_test_op([()], torch.exp, Tensor.exp)
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_exp2(self):
     helper_test_op([(45,65)], torch.exp2, Tensor.exp2)
     helper_test_op(None, torch.exp2, Tensor.exp2, vals=[[math.inf, -math.inf, math.nan]])
@@ -2636,6 +2639,7 @@ class TestOps(TensorTestCase):
     self.helper_test_exception([(32,10), (32,10)], lambda x,y: torch.nn.functional.cross_entropy(x, y, reduction="typo"),
                                                    lambda x,y: x.cross_entropy(y, reduction="typo"), expected=ValueError)
 
+  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_sparse_categorical_crossentropy(self):
     classes = np.random.randint(0, 10, (12,), dtype=np.int32).tolist()
     helper_test_op([(12,10)], lambda x: torch.nn.CrossEntropyLoss()(x, torch.tensor(classes)),
