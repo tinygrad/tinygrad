@@ -43,9 +43,7 @@ class KernelCountException(Exception):
     self.expected, self.got = expected, got
     super().__init__(f"expected {expected}, got {got}")
 
-def bound_schedule(*ts:Tensor) -> UOp:
-  linear, externs = Tensor.linear_with_externs(*ts)
-  return hcq_link(linear, [x.unbound() if x.is_variable else x for x in externs])
+def bound_schedule(*ts:Tensor) -> UOp: return hcq_link(*Tensor.linear_with_externs(*ts))
 
 def run_schedule(linear:UOp, externs:tuple[UOp, ...]=(), var_vals:dict[str, int]|None=None, update_stats=True, wait=False) -> None:
   var_vals = {**{f"e{i}": x.arg.val for i,x in enumerate(externs) if x.is_bound_var}, **(var_vals or {})}
