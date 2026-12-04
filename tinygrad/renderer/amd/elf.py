@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen.amd.rdna3.ins import s_code_end # same encoding as
 from tinygrad.runtime.autogen.amd.cdna.ins import s_nop as s_nop_cdna
 
 _arch_map = {"gfx9": "cdna", "gfx10": "rdna3", "gfx11": "rdna3", "gfx12": "rdna4"}
-def assemble_linear(prg:UOp, lin:UOp, arch:str) -> bytes:
+def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()) -> bytes:
   insts = [u.body.arg.code for u in lin.src]
 
   # ** scan for max vgpr/sgpr/accvgpr
@@ -35,13 +35,14 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str) -> bytes:
       elif val.offset < 106: max_sgpr = max(max_sgpr, val.offset + val.sz)
 
   # ** scan sink for metadata
-  sink, param_sizes, lds_size, scratch_size, gids = prg.src[0], {}, 0, 0, set()
+  sink = prg.src[0]
+  param_sizes = {p.arg.slot:p.dtype.itemsize if p.addrspace is AddrSpace.ALU else 8 for p in prg.arg.params}
+  lds_size, scratch_size, gids = 0, 0, set(workgroup_ids)
   arch = next(v for k, v in _arch_map.items() if arch.startswith(k))
   is_cdna, is_rdna4 = arch == "cdna", arch == "rdna4"
   wave32 = not is_cdna
   for u in sink.toposort():
-    if u.op is Ops.PARAM: param_sizes[u.arg.slot] = u.dtype.itemsize if u.addrspace is AddrSpace.ALU else 8
-    elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize
+    if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize
     elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL: lds_size += u.max_numel() * u.dtype.itemsize
     elif u.op is Ops.SPECIAL and u.arg.startswith("gidx"): gids.add(int(u.arg[-1]))
     elif u.op is Ops.RANGE and u.axis_type is AxisType.WARP and u.src[0].arg == 64: wave32 = True
@@ -76,6 +77,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str) -> bytes:
                             (0 if is_cdna else 1) << amdgpu_kd.COMPUTE_PGM_RSRC1_GFX10_PLUS_MEM_ORDERED_SHIFT)
   desc.compute_pgm_rsrc2 = (int(scratch_size > 0) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_PRIVATE_SEGMENT_SHIFT |
                             2 << amdgpu_kd.COMPUTE_PGM_RSRC2_USER_SGPR_COUNT_SHIFT |
+                            2 << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_VGPR_WORKITEM_ID_SHIFT |
                             int(0 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_X_SHIFT |
                             int(1 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_Y_SHIFT |
                             int(2 in gids) << amdgpu_kd.COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_Z_SHIFT)

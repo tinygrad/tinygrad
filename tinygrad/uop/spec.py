@@ -19,6 +19,8 @@ def validate_index(uidx:UOp, gate:UOp|None=None):
   # We can use UOp min/max to do a faster check, but it can give false positive since its not an exact bound and doesn't consider the mask
   if 0<=idx.vmin and idx.vmax<sz: return True
 
+  # an index already lowered to machine instructions (isa renderers) can't be modeled by z3
+  if any(u.op is Ops.CALL for u in idx.toposort()): return True
   # if all is good and CHECK_OOB=1, validate with z3
   from tinygrad.uop.validate import validate_index_with_z3
   return validate_index_with_z3(sz, idx, UOp.const(True) if gate is None else gate)

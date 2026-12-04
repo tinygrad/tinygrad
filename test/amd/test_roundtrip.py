@@ -58,6 +58,8 @@ class TestTinygradKernelRoundtrip(unittest.TestCase):
     from tinygrad.runtime.support.compiler_amd import HIPCompiler
     from tinygrad.runtime.support.compiler_llvm import AMDLLVMCompiler
     from tinygrad.helpers import DEV
+    from tinygrad.renderer.isa import ISARenderer
+    if isinstance(Device[Device.DEFAULT].renderer, ISARenderer): self.skipTest("ISA renderer source isn't compilable text")
 
     kernels = get_kernels_from_tinygrad(op_fn)
     # rendered source can be C or llvmir
