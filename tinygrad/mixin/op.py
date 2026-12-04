@@ -1548,7 +1548,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       x, w = pad_align(x.reshape(bs, iy, ix, groups, cin // 4, 4), 2, at=4, force=True), pad_align(w, 1, at=2, force=True)
     else: x, w = pad_align(x, 2), pad_align(w, 1)
 
-    # contiguous creates the image, and early realize static weights (TODO: test for the static weight)
+    # contiguous creates the image
     if FLOAT16: x, w = x.cast(dtypes.half).contiguous().cast(dtypes.float), w.cast(dtypes.half).contiguous().cast(dtypes.float)
     else: x, w = x.contiguous(), w.contiguous()
 
