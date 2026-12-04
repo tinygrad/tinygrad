@@ -1,6 +1,10 @@
-# ruff: noqa: F403, F405
 import unittest
-from tinygrad.runtime.autogen.amd.rdna3.ins import *
+from tinygrad.runtime.autogen.amd.rdna3.ins import (
+  NULL, VOPD, VOPDOp, ds_bpermute_b32, ds_load_b128, ds_permute_b32, ds_swizzle_b32, global_load_b128, global_load_b32,
+  global_store_b32, s, s_add_u32, s_branch, s_cbranch_scc0, s_cmp_eq_u32, s_endpgm, scratch_load_b32, scratch_store_b32, v,
+  v_add_f32_e32, v_add_f32_e64, v_cndmask_b32_e32, v_fma_mixlo_f16, v_mov_b32_e32, v_mul_f32_e32, v_perm_b32,
+  v_wmma_f32_16x16x16_f16,
+)
 from tinygrad.helpers import dedup, DEBUG, Context
 from tinygrad import UOp, Device
 from tinygrad.uop.ops import Ops
