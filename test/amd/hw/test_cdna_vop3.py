@@ -23,7 +23,11 @@ def _code(instructions: list, out_reg: int = 2) -> list:
     cdna.s_endpgm(),
   ]
 
-HW_ARCH = {"cdna3": "gfx942", "cdna4": "gfx950"}
+def _hw_dev(arch: str = "cdna4"):
+  from tinygrad.device import Device
+  dev = Device["AMD"]
+  if dev.arch != (hw_arch := {"cdna3": "gfx942", "cdna4": "gfx950"}[arch]): raise unittest.SkipTest(f"requires {hw_arch} hardware")
+  return dev
 
 def _run_emu(instructions: list, out_reg: int = 2, lanes: int = 1, arch: str = "cdna4") -> list[int]:
   out_buf = (ctypes.c_uint32 * lanes)(*([0] * lanes))
@@ -36,12 +40,11 @@ def _run_emu(instructions: list, out_reg: int = 2, lanes: int = 1, arch: str = "
   return list(out_buf)
 
 def _run_hw(instructions: list, out_reg: int = 2, lanes: int = 1, arch: str = "cdna4") -> list[int]:
-  from tinygrad.device import Device, Buffer
+  from tinygrad.device import Buffer
   from tinygrad.dtype import dtypes, AddrSpace
   from tinygrad.uop.ops import UOp, Ops, KernelInfo
 
-  dev = Device["AMD"]
-  if dev.arch != HW_ARCH[arch]: raise unittest.SkipTest(f"requires {HW_ARCH[arch]} hardware")
+  dev = _hw_dev(arch)
   out_gpu = Buffer(dev.device, lanes * 4, preallocate=True)
   lds = UOp.placeholder((65536,), dtypes.uint8, 0, AddrSpace.LOCAL)
   sink = UOp.sink(UOp.param(0, dtypes.uint32, (lanes,)), UOp.special(lanes, "lidx0"), lds, arg=KernelInfo("test"))
@@ -52,6 +55,7 @@ def _run_hw(instructions: list, out_reg: int = 2, lanes: int = 1, arch: str = "c
   return list(struct.unpack(f"<{lanes}I", out))
 
 def run_cdna_lanes(instructions: list, out_reg: int = 2, lanes: int = 64, arch: str = "cdna4") -> list[int]:
+  if USE_HW: _hw_dev(arch)
   emu = _run_emu(instructions, out_reg, lanes, arch)
   if not USE_HW: return emu
   hw = _run_hw(instructions, out_reg, lanes, arch)
@@ -62,6 +66,8 @@ def run_cdna(instructions: list, out_reg: int = 2, arch: str = "cdna4") -> int: 
 
 class TestCDNAVOP3(unittest.TestCase):
   arch = "cdna4"
+  def setUp(self):
+    if USE_HW: _hw_dev(self.arch)
   def test_cvt_pk_fp8_f32_preserves_upper_half(self):
     """V_CVT_PK_FP8_F32 with OPSEL[3]=0 writes only D[15:0]."""
     out = run_cdna([
