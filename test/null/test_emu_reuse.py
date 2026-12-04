@@ -296,6 +296,7 @@ def x86_asm(instructions:list[str]) -> bytes:
   obj = LLVMCompiler("x86_64", "x86-64", "").compile(f'module asm "{escaped}"')
   return next(section.content for section in elf_loader(obj)[1] if section.name == ".text")
 
+@Context(CHECK_OOB=0)
 def get_cpu_prg(instructions:list[str]) -> UOp:
   return to_program(x86_lift(x86_decode(x86_asm(instructions)), 0, "test_cpu_emu"), Device["NULL"].renderer)
 

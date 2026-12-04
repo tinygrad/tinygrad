@@ -228,7 +228,8 @@ class _Instruction:
   def _dynamic(self, kind:tuple) -> UOp:
     for param,existing in self.dynamic.items():
       if existing == kind: return param
-    param = UOp.variable(f"{kind[0]}_{len(self.dynamic)}", 0, dtypes.uint64.max, dtypes.uint64)
+    vmax = len(GPR_NAMES)-1 if kind[0] in ("reg", "base", "index") else dtypes.uint64.max
+    param = UOp.variable(f"{kind[0]}_{len(self.dynamic)}", 0, vmax, dtypes.uint64)
     self.dynamic[param] = kind
     return param
 
