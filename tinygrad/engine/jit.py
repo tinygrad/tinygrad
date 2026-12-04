@@ -96,7 +96,7 @@ def _prepare_jit_inputs(args, kwargs):
   if len(unrealized_tensors := [x for x in tensors if not x.uop.is_realized]): Tensor.realize(*unrealized_tensors)
   input_uops = get_input_uops()
   # collect buffer UOps (including MultiBuffer)
-  input_buf_uops: list[UOp] = [u.base for u in input_uops if u.base.realized is not None]
+  input_buf_uops: list[UOp] = [b for u in input_uops if u.base.realized is not None for b in _collect_bufs(u.base)]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
   inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u in input_uops]
   _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
