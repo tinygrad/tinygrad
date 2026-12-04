@@ -2,7 +2,7 @@ from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc, SCACHE
-from tinygrad.dtype import DType, AddrSpace
+from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
@@ -21,12 +21,6 @@ def prune_linear(linear:UOp, needed:set[UOp]) -> tuple[UOp, UOp]:
       needed |= si_bufs
     else: onetime.append(si)
   return linear.replace(src=tuple(kept)), linear.replace(src=tuple(onetime))
-
-# a captured export is scheduled on its storage: the EXTERNs are its externs, the ALLOCs get fresh storage
-def bind_export(linear:UOp, externs:tuple[UOp, ...]) -> UOp:
-  storage = {x.as_extern(i): x.unbound() if x.is_variable else x for i,x in enumerate(externs)}
-  allocs = {b: UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in linear.toposort() if b.op is Ops.ALLOC and b.addrspace is AddrSpace.GLOBAL}
-  return linear.substitute(storage | allocs, walk=True)
 
 @rewrite_group(lambda linear,held_bufs,input_uops,ret=(): f"JIT {pluralize('call', len(linear.src))}")
 def jit_lower(linear:UOp, held_bufs:set[UOp], input_uops:list[UOp]) -> tuple[UOp, tuple[UOp, ...]]:
@@ -118,9 +112,10 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  # schedule the captured export on its storage. the prune needs unplanned storage
+  # schedule the captured export on its externs. the prune needs unplanned storage
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
-    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
+    with Context(NO_MEMORY_PLANNER=1): linear = create_linear(fn)
+    self._exports.append((linear.substitute({x.as_extern(i): x.unbound() if x.is_variable else x for i,x in enumerate(externs)}, walk=True), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
@@ -164,7 +159,7 @@ class _TinyJit(Generic[ReturnType]):
       del self._exports
 
       if self.prune:
-        big_linear, onetime_linear = prune_linear(big_linear, {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
+        big_linear, onetime_linear = prune_linear(link_linear(big_linear), {b for u in input_buf_uops for b in _collect_bufs(u)} | input_vars)
         if DEBUG >= 1: print(f"pruned from {len(big_linear.src) + len(onetime_linear.src)} -> {len(big_linear.src)} kernels")
         run_linear(link_linear(compile_linear(onetime_linear)), capture_var_vals)
         del onetime_linear
