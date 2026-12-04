@@ -6,7 +6,7 @@ from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 WARP_SIZE, WMMA_M, WMMA_N, WMMA_K, DECODE_C_CAP = 32, 16, 16, 16, 64
 WMMA_ARG, LOG2E = ((WMMA_N, WMMA_M, WMMA_K), 32), math.log2(math.e)
-_H2T = "decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f))"
+_H2T = "_Float16 __attribute__((ext_vector_type(2)))"
 
 def _unbind(v:UOp) -> UOp: return v.unbind_all()[0]
 def _nat(s:str, dt:DType, *args:UOp, inline:bool=True) -> UOp:

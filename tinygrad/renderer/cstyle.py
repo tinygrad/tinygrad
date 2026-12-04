@@ -526,7 +526,7 @@ class HIPRenderer(CStyleLanguage):
         (UPat(Ops.WMMA, name="x"), lambda ctx,x: f"__{_wmma_name(x)}({ctx[x.src[0]]}, {ctx[x.src[1]]}, {ctx[x.src[2]]}, 0, 0, 0)"),
       ]) + self.string_rewrite
     if amd_fp8s(target.arch):
-      self.extra_matcher += tc.pm_wmma_fp8(dtypes.uint64 if self.is_cdna(target.arch) else dtypes.uint32)
+      self.extra_matcher += tc.pm_wmma_fp8(dtypes.uint64 if self.is_cdna(target.arch) else dtypes.int32)
       self.string_rewrite = PatternMatcher([
         (UPat.cvar("c").cast(dtypes.fp8s, name="x"), lambda ctx,x,c:
           f"f32_to_fp8({ctx.nan if math.isnan(v:=c.val) else ctx.infinity if v == math.inf else f'-{ctx.infinity}' if v == -math.inf else f'{v}f'},"
@@ -563,6 +563,16 @@ class HIPRenderer(CStyleLanguage):
     return f"typedef {scal} {vec} __attribute__((ext_vector_type({count})));\nstatic inline __attribute__((device)) "+ \
            f"{vec} make_{vec}({', '.join([f'{scal} {x}' for x in _nms[:count]])}) {{ return {{ {', '.join(_nms[:count])} }}; }}"
 
+  @staticmethod
+  def render_wmma_define(name:str, fn:str, scal:str|None, count:int, cast_acc=False, extra_args=False) -> str:
+    # scal: the builtin takes A and B (and, if cast_acc, C and D) as vectors of scal (bf16 as short, fp8 as int)
+    if scal is None: return f"#define __{name} {fn}"
+    t = f"__{name}_t"
+    acc = f"__builtin_bit_cast({t}, c)" if cast_acc else "c"
+    call = f"{fn}(__builtin_bit_cast({t}, a), __builtin_bit_cast({t}, b), {acc}{', __VA_ARGS__' if extra_args else ''})"
+    return f"typedef {scal} {t} __attribute__((ext_vector_type({count})));\n#define __{name}(a, b, c{', ...' if extra_args else ''}) " + \
+           (f"__builtin_bit_cast(__typeof__(c), {call})" if cast_acc else call)
+
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     defines, ockl = [], []
     type_map = {dtypes.bf16: "bf16", dtypes.f32: "f32", dtypes.f16: "f16",
@@ -588,12 +598,14 @@ class HIPRenderer(CStyleLanguage):
     defines += [f'extern "C" __attribute__((device{f", {atr}" if atr else ""})) {dto} {meth}({dti});' for meth,dti,dto,atr in ockl+ocml]
     defines += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if count > 1]
 
-    for name, (N, M, K), dtype_in, dtype_out, _ in wmma_args(uops): # TODO: handle TCs f32_bf16 and bf16_bf16 w/ wrapper
+    for name, (N, M, K), dtype_in, dtype_out, sz in wmma_args(uops):
       if self.is_cdna(self.target.arch):
         if (N, M, K) == (16, 16, 16): type_map[dtypes.bf16] = 'bf16_1k'
         elif (N, M, K) == (16, 16, 32): type_map = {**type_map, dtypes.bf16: "_bf16", dtypes.f16: "_f16"}
         elif (N, M, K) == (16, 16, 128): type_map = {**type_map, dtypes.fp8e4m3: "_f8f6f4", dtypes.fp8e5m2: "_f8f6f4"}
-        defines.append(f"#define __{name} __builtin_amdgcn_mfma_{'scale_' if K == 128 else ''}f32_{N}x{M}x{K}{type_map[dtype_in]}")
+        fn = f"__builtin_amdgcn_mfma_{'scale_' if K == 128 else ''}f32_{N}x{M}x{K}{type_map[dtype_in]}"
+        scal = "int" if K == 128 else "short" if dtype_in == dtypes.bf16 and K == 16 else None
+        defines.append(self.render_wmma_define(name, fn, scal, sz[0] // 4 if K == 128 else sz[0], extra_args=True))
       elif dtype_out == dtypes.int32:
         # RDNA4 uses 8 int8 values per lane in 2 VGPRs, RDNA3 uses 16 in 4 VGPRs
         num_regs = 2 if (is_rdna4:=self.tensor_cores == tc.amd_rdna4) else 4
@@ -603,9 +615,11 @@ class HIPRenderer(CStyleLanguage):
     true, __builtin_bit_cast(wmma_int{num_regs}, b), c, false);\n}}""")
       # #define __WMMA_16_16_16_f16_f16 __builtin_amdgcn_wmma_f16_16x16x16_f16_w32_gfx12
       elif self.tensor_cores == tc.amd_rdna4:
-        defines.append(f"#define __{name} __builtin_amdgcn_wmma_{type_map[dtype_out]}_16x16x16_{type_map[dtype_in]}_w32_gfx12")
+        fn = f"__builtin_amdgcn_wmma_{type_map[dtype_out]}_16x16x16_{type_map[dtype_in]}_w32_gfx12"
+        defines.append(self.render_wmma_define(name, fn, "short" if dtype_in == dtypes.bf16 else None, sz[0], dtype_out == dtypes.bf16))
       elif dtype_out == dtypes.float:
-        defines.append(f"#define __{name} __builtin_amdgcn_wmma_f32_16x16x16_{'f16' if dtype_in == dtypes.half else 'bf16'}_w32")
+        fn = f"__builtin_amdgcn_wmma_f32_16x16x16_{'f16' if dtype_in == dtypes.half else 'bf16'}_w32"
+        defines.append(self.render_wmma_define(name, fn, "short" if dtype_in == dtypes.bf16 else None, sz[0]))
       else: defines.append(f"static inline __attribute__((device)) half8 __{name}"+"""(half16 a, half16 b, half8 c) {
   half16 c_frag = {}; half8 d; for (int n = 0; n < 8; n++) { c_frag[n*2] = c[n]; }
   c_frag = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a, b, c_frag, false);
