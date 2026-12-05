@@ -62,5 +62,15 @@ class TestIselX86(unittest.TestCase):
     lin = to_program(sink, X86Renderer(Target(device="CPU", arch="x86_64"))).src[1]
     self.assertIn(X86Ops.MOVABS, [u.body.arg.code for u in lin.src if u.op is Ops.CALL])
 
+  def test_spill_slot_reuse(self):
+    x = Tensor.empty(16)
+    y = x
+    for i in range(6): y = (y * 0.9 + i).sin()
+    lin = to_program(y.schedule_linear().src[-1].src[0], X86Renderer(Target(device="CPU", arch="x86_64"))).src[1]
+    spills = [u for u in lin.src if u.op is Ops.CALL and u.body.arg.code in (X86Ops.MOVm, X86Ops.VMOVUPSm) and u.src[1].arg.name == "rsp"]
+    sub = next(u for u in lin.src if u.op is Ops.CALL and u.body.arg.code is X86Ops.SUBi)
+    self.assertGreater(len(spills), 10)
+    self.assertLess(sub.src[1].src[0].val, len(spills) * 8)
+
 if __name__ == "__main__":
   unittest.main()
