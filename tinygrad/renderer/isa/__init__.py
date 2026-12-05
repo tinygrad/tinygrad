@@ -3,13 +3,11 @@ from tinygrad.dtype import DType, AddrSpace
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher
 from tinygrad.renderer import Renderer
 
-def physical_reg(u:UOp) -> UOp|None:
-  from tinygrad.renderer.isa.rdna3 import physical_reg as rdna3_reg
-  from tinygrad.renderer.isa.x86 import physical_reg as x86_reg
-  return r if (r:=rdna3_reg(u)) is not None else x86_reg(u)
+PHYSICAL_REGS: dict[str, UOp] = {}
+def physical_reg(u:UOp) -> UOp|None: return PHYSICAL_REGS.get(u.arg.name)
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...], name:str="vreg", shape=()) -> tuple[UOp, ...]:
-  return UOp.param(slot, dtype, shape, name=name, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]|UOp, name:str="vreg", shape=()) -> tuple[UOp, ...]:
+  return UOp.param(slot, dtype, shape, name=name, addrspace=AddrSpace.REG), choices if isinstance(choices, UOp) else UOp(Ops.STACK, src=choices)
 
 class IselContext:
   def __init__(self, sink:UOp|None=None):
@@ -17,7 +15,7 @@ class IselContext:
     # register buffers indexed at runtime can't be split into one register per element
     self.indexed_regs = {u.src[0].without_after for u in sink.toposort() if u.op is Ops.INDEX and u.addrspace is AddrSpace.REG
                          and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST} if sink is not None else set()
-  def vreg(self, dtype:DType, choices:tuple[UOp, ...], shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
+  def vreg(self, dtype:DType, choices:tuple[UOp, ...]|UOp, shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:

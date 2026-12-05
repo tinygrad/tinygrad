@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.helpers import unwrap, Target, flatten
-from tinygrad.renderer.isa import LinearContext, ISARenderer, regs, vreg, vdef, rdef
+from tinygrad.renderer.isa import LinearContext, ISARenderer, PHYSICAL_REGS, regs, vreg, vdef, rdef
 
 # ***** X86 Ops *****
 
@@ -159,10 +159,8 @@ GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=n) for i
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
 XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=f"xmm{i}") for i in range(16))
 physical_regs = frozenset(GPR+XMM)
-def physical_reg(u:UOp) -> UOp|None:
-  # NOTE: this is not the architectural dtype, it's the widest dtype we use
-  r = UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG, name=u.arg.name)
-  return r if r in physical_regs else None
+PHYSICAL_REGS.update({r.arg.name: r for r in physical_regs})
+def physical_reg(u:UOp) -> UOp|None: return PHYSICAL_REGS.get(u.arg.name)
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
 
