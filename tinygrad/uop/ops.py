@@ -201,7 +201,7 @@ class UOpMetaClass(type):
       if SPEC > 2:
         # SPEC=3 checks the shape
         _ = created._shape
-      with Context(CHECK_OOB=0): fret = spec_full.rewrite(created)
+      fret = spec_full.rewrite(created)
       if fret is not True: raise RuntimeError(f"SPEC ISSUE {fret}: {created}")
     return created
 
@@ -456,7 +456,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def _ranges(self) -> dict[UOp, None]:
     ret: dict[UOp, None] = {}
     for s in self.src: ret.update(s.ranges)
-    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre pm_add_control_flow)
+    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre add_control_flow)
     for er in self.ended_ranges:
       for r in ((er,) if er.op is Ops.RANGE else er.ranges): ret.pop(r, None)
     return ret

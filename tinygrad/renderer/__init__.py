@@ -115,7 +115,7 @@ class Renderer:
   global_prod_max: tuple[int, ...]|None = None
   shared_max: int = 32768
   tensor_cores: list[TensorCore] = []
-  extra_matcher: PatternMatcher|None = None
+  extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False
   code_for_op: dict[Ops, Callable] = {}
 
