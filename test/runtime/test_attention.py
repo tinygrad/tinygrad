@@ -266,9 +266,23 @@ class TestAttention(unittest.TestCase):
     # each head adds its taps to the conv weight, out = (x + conv) / sqrt(5)
     ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
     block, conv = RelAttentionBlock(self._make_config(n_kv_heads=2, rel_attn=ra)), {"weight": Tensor([[1., 0.], [0., 1.], [1., 1.], [0., 0.]])}
-    block.conv_states, block.initial = {conv["weight"]: Tensor([[[1., 2., 3., 4.]]]).contiguous().realize()}, Tensor(False)
+    block.conv_states, block.start_pos = {conv["weight"]: Tensor([[[1., 2., 3., 4.], [0.]*4, [0.]*4]]).contiguous().realize()}, 1
     out = block._conv(conv, Tensor([[[1., 0., 2., 1.], [0., 3., 1., 2.]]]), Tensor([[[1., 0., 0., 2.], [0., 3., 1., 0.]]]))
     np.testing.assert_allclose((out * 5 ** 0.5).numpy(), [[[3., 0., 13., 9.], [4., 6., 5., 4.]]], rtol=1e-6)
+
+  def test_rel_conv_rollback(self):
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=4)
+    rng, block = np.random.default_rng(7), RelAttentionBlock(self._make_config(max_context=16, rel_attn=ra))
+    w_np, seq = rng.standard_normal((4, 4)).astype(np.float32), rng.standard_normal((1, 8, 4)).astype(np.float32)
+    conv = {"weight": Tensor(w_np)}
+    block.conv_states, vp = {conv["weight"]: Tensor.zeros(1, 7, 4).contiguous().realize()}, UOp.variable("start_pos", 0, 12)
+    dirty = np.concatenate([seq[:, :3], rng.standard_normal((1, 1, 4)).astype(np.float32)], 1)
+    ref = np.stack([(seq[:, t] + sum(seq[:, t-3+i] * w_np[:, i] for i in range(4) if t-3+i >= 0)) / 5**0.5 for t in range(8)], 1)
+    block.start_pos = vp.bind(0)
+    block._conv(conv, Tensor(dirty)).realize()
+    for p in (2, 4):  # roll back over garbage at pos 3, then wrap across ring size 7
+      block.start_pos = vp.bind(p)
+      np.testing.assert_allclose(block._conv(conv, Tensor(seq[:, p:p+4])).numpy(), ref[:, p:p+4], 1e-5, 1e-5)
 
 class TestGatedDeltaNetBlock(unittest.TestCase):
   def _tensor_linspace(self, start:float, stop:float, shape:tuple[int, ...]) -> Tensor:
