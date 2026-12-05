@@ -1,4 +1,4 @@
-import itertools
+import bisect, itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
 from tinygrad.renderer.isa import ISARenderer, vdef, LinearContext, register_choices
@@ -25,13 +25,15 @@ class LinearScanRegallocContext:
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
       for v in defs + tuple(vdef(s) for s in dedup(u.src)):
-        if v is not None: lr.setdefault(v, []).insert(0, idx)
+        if v is not None: lr.setdefault(v, []).append(idx)
       for v in defs:
-        if (n:=max((e for s,e in loops.items() if s <= lr[v][-1] < e), default=None)): lr[v].append(n)
+        if (n:=max((e for s,e in loops.items() if s <= lr[v][0] < e), default=None)): lr[v].insert(0, n)
       if u.op is Ops.RANGE: loops[idx] = max(j for j,x in enumerate(uops) if u in x.src)
+    for l in lr.values(): l.reverse()
 
     # allocate registers
     self.spills: dict[UOp, int] = {} # mapping from virtual to stack offset
+    spilled: dict[UOp, UOp] = {} # spilled virtuals -> sample physical reg
     self.reals: dict[int, dict[UOp, UOp]] = {} # mapping from virtual to real at each program point
     self.insert_before: dict[int, list[tuple[UOp, UOp]]] = {} # fills to be inserted at each program point
     live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
@@ -39,17 +41,17 @@ class LinearScanRegallocContext:
 
     def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
       owners = {lane:v for v,r in live.items() for lane in lanes(r)}
-      next_use = {v:next((j for j in lr[v] if j >= i), len(uops)) for v in live}
-      def available_until(r:UOp): return min((next_use[owners[lane]] for lane in lanes(r) if lane in owners), default=len(uops))
-      reg = max(cons, key=available_until)
+      if (reg:=next((r for r in cons if all(lane not in owners or lr[owners[lane]][-1] < i for lane in lanes(r))), None)) is None:
+        next_use = {v:lr[v][p] if (p:=bisect.bisect_left(lr[v], i)) < len(lr[v]) else len(uops) for v in live}
+        reg = max(cons, key=lambda r: min((next_use[owners[lane]] for lane in lanes(r) if lane in owners), default=len(uops)))
       for lane in lanes(reg):
         if lane in owners: live.pop(owners[lane], None)
       return reg
 
-    # assign register to spilled virtual and record load to be emitted before current uop, also assign it a stack slot
+    # assign register to spilled virtual and record load to be emitted before current uop, also mark it for a stack slot
     def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
       r = alloc(cons if cons is not None else choices[v], i)
-      if v not in self.spills: self.spills[v] = ctx.assign_spill_slot(r)
+      if v not in spilled: spilled[v] = r
       self.insert_before.setdefault(i, []).append((v, r))
       return r
 
@@ -76,7 +78,7 @@ class LinearScanRegallocContext:
       # loop prologue, avoid loading inside the loop
       if u.op is Ops.RANGE:
         # we move to registers vars used in the loop sorted by next use, vars not used in the loop will not be reloaded in the epilogue
-        used_in_loop = [v for v in live.keys() | self.spills.keys() if any(i <= l < loops[i] for l in lr[v])]
+        used_in_loop = [v for v in live.keys() | spilled.keys() if any(i <= l < loops[i] for l in lr[v])]
         sorted_uses = sorted(used_in_loop, key=lambda k: (next(l-i for l in lr[k] if l >= i), lr[k][0], k.key))
         live_in: dict[UOp, UOp] = {}
         for v in sorted_uses:
@@ -97,7 +99,13 @@ class LinearScanRegallocContext:
           if live.get(v) is not r: live[v] = fill(v, i, (r,))
         # a spilled var that only got a register inside the loop must be forced to reload from spill slot
         for v in list(live.keys()):
-          if v in self.spills and v not in live_in: live.pop(v)
+          if v in spilled and v not in live_in: live.pop(v)
+
+    slot_end: dict[tuple[int, int], int] = {}
+    for v in sorted(spilled, key=lambda v: lr[v][0]):
+      sz = ctx.spill_size(spilled[v])
+      if (slot:=next((s for (s,z),e in slot_end.items() if z == sz and e < lr[v][0]), None)) is None: slot = ctx.assign_spill_slot(spilled[v])
+      self.spills[v], slot_end[(slot, sz)] = slot, lr[v][-1]
 
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)

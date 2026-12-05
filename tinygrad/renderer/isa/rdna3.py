@@ -45,8 +45,8 @@ VGPR = tuple(UOp.placeholder((1,), dtypes.uint32, 256+i, AddrSpace.REG, name=f"v
 KERNARG_PTR, WGIDS  = SGPR[:2], SGPR[2:5]
 # s105 saves exec around gated stores
 SREGS, SAVE_EXEC = SGPR[5:105], SGPR[105]
-# v0 holds the workitem ids, v255 moves spilled sgprs to scratch
-VREGS, SPILL_TMP = VGPR[1:255], VGPR[255]
+# v0 holds the workitem ids, v254 holds >=4KB scratch offsets, v255 moves spilled sgprs to scratch
+VREGS, SPILL_ADDR, SPILL_TMP = VGPR[1:254], VGPR[254], VGPR[255]
 NULL_REG = UOp.placeholder((1,), dtypes.uint32, 124, AddrSpace.REG, name="null")
 EXEC_REG = UOp.placeholder((1,), dtypes.uint32, 126, AddrSpace.REG, name="exec_lo")
 PHYSICAL = {r.arg.name:r for r in SGPR+VGPR+(NULL_REG, EXEC_REG)}
@@ -292,7 +292,8 @@ isel_matcher = PatternMatcher([
     lambda x: UOp.ins(S_CMP[x.op], x.src[::-1] if x.op is Ops.CMPLT else x.src, dtypes.bool)),
   # **** 64 bit non-native alu ****
   (UPat(Ops.MUL, dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), mul64),
-  (UPat((Ops.ADD, Ops.SUB), dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"), lambda a,b,x: arith64_ops(x.op.name.lower(), x.dtype, a, b)[-1]),
+  (UPat((Ops.ADD, Ops.SUB), dtypes.int64s, (UPat.var("a"), UPat.var("b")), name="x"),
+    lambda a,b,x: arith64_ops(x.op.name.lower(), x.dtype, a, b)[-1]),
   # **** general alu ****
   (UPat(GroupOp.Comparison, name="x"), lambda x: UOp.ins(alu_ins(x.op, x.src[0].dtype), x.src, dtypes.bool)),
   (UPat(Ops.SHR, dtypes.sints, name="x"), lambda x: UOp.ins(vins("ashrrev", x.dtype), x.src[::-1], x.dtype)),
@@ -383,7 +384,9 @@ pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
 ])
 
-def spill_addr(off:int) -> tuple[UOp, ...]: return (VGPR[0], const(off), const(0))
+def spill_addr(off:int) -> tuple[list[UOp], tuple[UOp, ...]]:
+  if off < 4096: return [], (VGPR[0], const(off), const(0))
+  return [UOp.ins(RDNA3Ops.v_mov_b32_e32, (const(off),), dtypes.uint32, SPILL_ADDR)], (SPILL_ADDR, const(0), const(off))
 def wide(rs:tuple[UOp, ...]) -> UOp:
   return rs[0] if len(rs) == 1 else UOp.param(rs[0].arg.slot, dtypes.uint32, (len(rs),), name=rs[0].arg.name, addrspace=AddrSpace.REG)
 
@@ -394,24 +397,28 @@ def spill_regs(x:UOp) -> tuple[UOp, list[UOp]]:
   rs, ops = tuple(reg_at(val, i) for i in range(dwords(val))), []
   if is_sgpr(rs[0]):
     for i,r in enumerate(rs):
-      ops.append(UOp.ins(RDNA3Ops.v_mov_b32_e32, (r,), dtypes.uint32, SPILL_TMP))
-      ops.append(UOp.ins(RDNA3Ops.scratch_store_b32, (*spill_addr(slot+4*i), SPILL_TMP), dtypes.void))
+      pre, addr = spill_addr(slot+4*i)
+      ops += [*pre, UOp.ins(RDNA3Ops.v_mov_b32_e32, (r,), dtypes.uint32, SPILL_TMP),
+              UOp.ins(RDNA3Ops.scratch_store_b32, (*addr, SPILL_TMP), dtypes.void)]
   else:
     for i in range(0, len(rs), 4):
+      pre, addr = spill_addr(slot+4*i)
       op = getattr(RDNA3Ops, f"scratch_store_b{32*len(rs[i:i+4])}")
-      ops.append(UOp.ins(op, (*spill_addr(slot+4*i), wide(rs[i:i+4])), dtypes.void))
+      ops += [*pre, UOp.ins(op, (*addr, wide(rs[i:i+4])), dtypes.void)]
   return x, ops
 
 def fill_regs(x:UOp) -> tuple[UOp, list[UOp]]:
   slot, rs, ops = const_val(x.src[-1]), lanes(regs(x)[0]), []
   if is_sgpr(rs[0]):
     for i,r in enumerate(rs):
-      ops.append(UOp.ins(RDNA3Ops.scratch_load_b32, spill_addr(slot+4*i), dtypes.uint32, SPILL_TMP))
-      ops.append(UOp.ins(RDNA3Ops.v_readfirstlane_b32_e32, (SPILL_TMP,), dtypes.uint32, r))
+      pre, addr = spill_addr(slot+4*i)
+      ops += [*pre, UOp.ins(RDNA3Ops.scratch_load_b32, addr, dtypes.uint32, SPILL_TMP),
+              UOp.ins(RDNA3Ops.v_readfirstlane_b32_e32, (SPILL_TMP,), dtypes.uint32, r)]
   else:
     for i in range(0, len(rs), 4):
+      pre, addr = spill_addr(slot+4*i)
       op = getattr(RDNA3Ops, f"scratch_load_b{32*len(rs[i:i+4])}")
-      ops.append(UOp.ins(op, spill_addr(slot+4*i), dtypes.uint32, wide(rs[i:i+4])))
+      ops += [*pre, UOp.ins(op, addr, dtypes.uint32, wide(rs[i:i+4]))]
   return x, ops
 
 # a store with a gate src runs with exec masked by the gate
@@ -463,16 +470,20 @@ def encode(x:UOp):
   fields = {n:encfield(s) for n,s in zip(names, src) if n} | ENC_FIXED.get(op.func, {})
   if op in (RDNA3Ops.v_add_co_ci_u32, RDNA3Ops.v_sub_co_ci_u32): fields["src2"] = dsl.VCC_LO
   if op is RDNA3Ops.v_wmma_i32_16x16x16_iu8: fields["neg"] = 3
-  if op.func is RDNA3Ops.SCRATCH: fields["sve"] = int(not is_const(src[2]))
+  if op.func is RDNA3Ops.SCRATCH: fields["sve"] = int(src[0] is SPILL_ADDR or not is_const(src[2]))
   if op.func is RDNA3Ops.DS: fields["offset0"], fields["offset1"] = fields["offset0"] & 0xff, fields["offset0"] >> 8
   if x.dtype is not dtypes.void: fields[dst] = encfield(x)
   return op(**fields)
 
 class RDNA3LinearContext(LinearContext):
+  def __init__(self, ren:'ISARenderer', uops:list[UOp]):
+    super().__init__(ren, uops)
+    self.stack_size = sum(nbytes(u) for u in uops if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch")
   # spilled registers get per workitem scratch bytes
+  def spill_size(self, r:UOp) -> int: return 4*len(lanes(r))
   def assign_spill_slot(self, r:UOp) -> int:
-    if (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
-    self.stack_size += 4*len(lanes(r))
+    slot = self.stack_size
+    self.stack_size += self.spill_size(r)
     return slot
 
 class RDNA3Renderer(ISARenderer):
@@ -520,8 +531,8 @@ class RDNA3Renderer(ISARenderer):
       if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT)); pending.clear()
       if op.func in (RDNA3Ops.DS, RDNA3Ops.SCRATCH):
         addr, off, buf, *data = u.src_without_body
-        if is_const(buf): scratch = max(scratch, const_val(off) + 16)
-        base = lds[buf.without_after] if op.func is RDNA3Ops.DS else scr.get(buf.without_after, spills)
+        if is_const(buf): scratch = max(scratch, max(const_val(off), const_val(buf)) + 16 - spills)
+        base = lds[buf.without_after] if op.func is RDNA3Ops.DS else scr.get(buf.without_after, 0)
         u = u.replace(src=(u.body, addr, const(const_val(off) + base), buf, *data))
       inst = encode(u)
       if pending and (op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) or pending & regs(inst)):
