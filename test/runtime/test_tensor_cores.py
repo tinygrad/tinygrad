@@ -13,6 +13,7 @@ from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.renderer.tc import amd_cdna_1616128
 from tinygrad.renderer.llvmir import LLVMRenderer, AMDLLVMRenderer
+from tinygrad.renderer.isa import ISARenderer
 
 # TODO: write a clean version of this
 from test.runtime.test_linearizer import helper_realized_ast, helper_linearizer_opt
@@ -22,6 +23,10 @@ from test.runtime.test_linearizer import helper_realized_ast, helper_linearizer_
 def _tc_rand(*shape, dtype:DType, signed:bool=False) -> Tensor:
   if signed and dtypes.is_float(dtype): return Tensor.randn(*shape).cast(dtype).realize()
   return Tensor.randint(*shape, low=dtype.min, high=dtype.max+1, dtype=dtype) if dtypes.is_int(dtype) else Tensor.rand(*shape, dtype=dtype)
+
+# a WMMA uop, or the wmma instruction an ISA renderer lowered it to
+def wmmas_of(prg:UOp) -> list[UOp]:
+  return [u for u in prg.src[1].src if u.op is Ops.WMMA or (u.op is Ops.CALL and "wmma" in str(u.body.arg.code))]
 
 def run_program(prg:UOp, bufs:list[Buffer]):
   buf_uops = buffer_uops(prg, bufs)
@@ -48,7 +53,7 @@ def helper_tc_ensure_uops_and_opts_count(N: int, M:int, K:int, dtype_in:DType, d
 
   if ensure_triggered:
     program = to_program(replace_opts(realized_ast, opts_to_apply), Device[Device.DEFAULT].renderer)
-    wmmas = len([uop for uop in tuple(program.src[1].src) if uop.op is Ops.WMMA])
+    wmmas = len(wmmas_of(program))
     tcs = len([x for x in program.src[0].arg.applied_opts if x.op is OptOps.TC])
     assert wmmas > 0, "tensor core not triggered"
     assert tcs == 1, "tensor core opt not included"
@@ -69,7 +74,7 @@ def helper_tc_allclose(N:int, M:int, K:int, dtype_in:DType, dtype_out:DType, axi
   opts = [Opt(op=OptOps.TC, axis=axis, arg=(tc_select, tc_opt, use_tensor_cores))] + extra_opts
   ast = replace_opts(realized_ast, opts)
   pu = to_program(ast, Device[Device.DEFAULT].renderer)
-  if use_tensor_cores == 1: assert len([uop for uop in pu.src[1].src if uop.op is Ops.WMMA]) > 0, "wmma not triggered"
+  if use_tensor_cores == 1: assert len(wmmas_of(pu)) > 0, "wmma not triggered"
   assert len([x for x in pu.src[0].arg.applied_opts if x.op is OptOps.TC]) == 1, "tensor core opt not included"
   run_program(ast, bufs)
   if dtype_in == dtypes.half: tc_atol, tc_rtol = 1e-2, 1e-3
@@ -121,9 +126,9 @@ class TestTensorCores(unittest.TestCase):
           a = _tc_rand(tc.dims[1]*8, tc.dims[2]*8, dtype=tc.dtype_in)
           b = _tc_rand(tc.dims[2]*8, tc.dims[0]*8, dtype=tc.dtype_in)
           ast = a.matmul(b, dtype=tc.dtype_out).schedule_linear().src[-1].src[0]
-          wmmas = [u for u in to_program(ast, Device[Device.DEFAULT].renderer).src[1].src if u.op is Ops.WMMA]
+          wmmas = wmmas_of(to_program(ast, Device[Device.DEFAULT].renderer))
         self.assertGreater(len(wmmas), 0)
-        for u in wmmas: self.assertTrue(any(x.op is Ops.LOAD for x in u.src[2].toposort()), f"accumulator is {u.src[2]}")
+        for u in wmmas: self.assertTrue(u.op is not Ops.WMMA or any(x.op is Ops.LOAD for x in u.src[2].toposort()), f"accumulator is {u.src[2]}")
 
   @Context(ALLOW_TF32=1)
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
@@ -215,6 +220,8 @@ class TestTensorCores(unittest.TestCase):
         assert "0x201000" in prg.src[2].arg
       elif Device[Device.DEFAULT].renderer.suffix == "PTX":
         assert "mma.sync.aligned" in prg.src[2].arg
+      elif isinstance(Device[Device.DEFAULT].renderer, ISARenderer):
+        assert len(wmmas_of(prg)) > 0
       else:
         assert "__WMMA_" in prg.src[2].arg
 
@@ -288,7 +295,7 @@ class TestTensorCores(unittest.TestCase):
 
       ast = replace_opts(realized_ast, [Opt(OptOps.TC, axis, (-1, 2, 1))])
       program = to_program(ast, Device[Device.DEFAULT].renderer)
-      assert len([uop for uop in tuple(program.src[1].src) if uop.op is Ops.WMMA]) > 0, "tensor core not triggered"
+      assert len(wmmas_of(program)) > 0, "tensor core not triggered"
       assert len([x for x in program.src[0].arg.applied_opts if x.op is OptOps.TC]) == 1, "tensor core opt not included"
 
       # Zero to check that all values are filled
@@ -311,9 +318,9 @@ class TestTensorCores(unittest.TestCase):
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out)), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out)
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
-    wmmas = [u for u in tuple(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer).src[1].src) if u.op is Ops.WMMA]
+    wmmas = wmmas_of(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer))
     self.assertGreater(len(wmmas), 0)
-    for u in wmmas: assert u.src[-1].src[0].op != Ops.STORE
+    for u in wmmas: assert u.op is not Ops.WMMA or u.src[-1].src[0].op != Ops.STORE
 
   @Context(ALLOW_TF32=1)
   @unittest.skipIf(Device.DEFAULT == "PYTHON", "slow on EMULATED device")
@@ -326,9 +333,9 @@ class TestTensorCores(unittest.TestCase):
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out).relu()), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out).relu()
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
-    wmmas = [u for u in tuple(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer).src[1].src) if u.op is Ops.WMMA]
+    wmmas = wmmas_of(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer))
     self.assertGreater(len(wmmas), 0)
-    for u in wmmas: assert u.src[-1].src[0].op != Ops.STORE
+    for u in wmmas: assert u.op is not Ops.WMMA or u.src[-1].src[0].op != Ops.STORE
 
   @unittest.skipUnless(any(tc.dtype_in in (dtypes.half, dtypes.float) for tc in Device[Device.DEFAULT].renderer.tensor_cores),
                        "test requires half or float tensor cores")
