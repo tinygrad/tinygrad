@@ -188,6 +188,12 @@ class TestUOpGraph(unittest.TestCase):
     out = vc.where(c1, c1)
     self.assertIs(out.simplify(), c1)
 
+  def test_where_same_fold_broadcast(self):
+    gate = UOp.param(0, dtypes.bool, 2)
+    val = UOp.param(1, dtypes.float, 2).index(0).load()
+    self.assertIs(gate.where(val, val).simplify(), val.expand(2))
+    self.assertEqual([(gate & False).simplify().shape, (gate | True).simplify().shape], [(2,), (2,)])
+
   def test_where_const_fold(self):
     bf = UOp.const(False)
     c1 = UOp.const(1.0, dtypes.float)

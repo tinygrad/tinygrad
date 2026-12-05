@@ -93,13 +93,13 @@ pm_data_invalid = PatternMatcher([
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
+  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()], name="alu"), lambda i,alu: i._broadcast_to(alu.shape)),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
-  (invalid_pat.where(UPat(), UPat()), lambda i: i),
+  (invalid_pat.where(UPat(), UPat()).named("w"), lambda i,w: i._broadcast_to(w.shape)),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),
   # normalize where(cond, Invalid, val) -> where(~cond, val, Invalid)
-  (UPat.var("cond").where(invalid_pat, UPat.var("val")), lambda cond, i, val: cond.logical_not().where(val, i) if not val.is_invalid else i),
+  (UPat.var("c").where(invalid_pat, UPat.var("v")), lambda c,i,v: i._broadcast_to(c.shape) if v.is_invalid else c.logical_not().where(v, i)),
   # lift Invalid out: a.where(cond.where(x, Invalid), c) -> (~a|cond).where(a.where(x, c), Invalid)
   (UPat.var("a").where(invalid_gate, UPat.var("c")), lambda cond,i,x,a,c:
    (a.logical_not()|cond).where(a.where(x,c), i) if not c.is_invalid else None),
@@ -108,13 +108,13 @@ pm_data_invalid = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(Ops.INDEX, src=(UPat(), invalid_pat), allow_any_len=True).or_casted(), UPat()), name="x"),
     lambda i,x: UOp(Ops.NOOP).after(*x.src)),
   (UPat(Ops.LOAD, src=(UPat(Ops.INDEX, src=(UPat(), invalid_pat), allow_any_len=True).or_casted(),), allow_any_len=True, name="x"),
-    lambda x,i: x.src[1] if len(x.src) > 1 else x.const_like(0)),
+    lambda x,i: x.src[1]._broadcast_to(x.shape) if len(x.src) > 1 else x.const_like(0)),
 ])
 
 def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp:
   # folding a strong dtype WHERE to a weak const branch keeps the strong dtype
   ret = c0 if gate.val else c1
-  return ret.ccast(w.dtype) if ret.op is Ops.CONST and ret.dtype in dtypes.weaks and w.dtype not in dtypes.weaks else ret
+  return (ret.ccast(w.dtype) if ret.op is Ops.CONST and ret.dtype in dtypes.weaks and w.dtype not in dtypes.weaks else ret)._broadcast_to(w.shape)
 
 sym_simple = pm_data_invalid + PatternMatcher([
   # ** self folding **
@@ -124,12 +124,12 @@ sym_simple = pm_data_invalid + PatternMatcher([
   (UPat.var("x") // UPat.var("x"), lambda x: x.const_like(1)), # x//x -> 1
   (UPat.var("x") // 1, lambda x: x),   # x//1 -> x
   (UPat.var("x", dtypes.sints+(dtypes.weakint,)) // -1, lambda x: -x), # x//-1 -> -x
-  ((UPat.var("x") ^ UPat.var("y", dtypes.weakint)) ^ UPat.var("y"), lambda x,y: x), # (x^y)^y -> x
+  (((UPat.var("x") ^ UPat.var("y", dtypes.weakint)) ^ UPat.var("y")).named("a"), lambda x,y,a: x._broadcast_to(a.shape)), # (x^y)^y -> x
   ((UPat.var() % UPat.var("y")).named("base") % UPat.var("y"), lambda base,y: base),  # (x%y)%y = -> x%y (rewritten with base for speed)
   # variations of (x%c)+(x//c)*c = x
   (UPat(Ops.ADD, dtype=dtypes.weakint, name="x"), fold_add_divmod_recombine),
-  (UPat.var("x", dtype=dtypes.bool) & UPat.cvar("c"), lambda x,c: x if c.val else c),
-  (UPat.var("x", dtype=dtypes.bool) | UPat.cvar("c"), lambda x,c: c if c.val else x),
+  (UPat.var("x", dtype=dtypes.bool) & UPat.cvar("c"), lambda x,c: x if c.val else c._broadcast_to(x.shape)),
+  (UPat.var("x", dtype=dtypes.bool) | UPat.cvar("c"), lambda x,c: c._broadcast_to(x.shape) if c.val else x),
   (UPat.var("x", dtype=dtypes.bool).eq(UPat.const(True, dtypes.bool)), lambda x: x),  # x == True -> x
   (UPat(GroupOp.Idempotent, src=(UPat.var("x"), UPat.var("x"))), lambda x: x),
   (UPat.var("x", dtype=dtypes.bool).logical_not().logical_not(), lambda x: x),
@@ -196,7 +196,7 @@ sym_simple = pm_data_invalid + PatternMatcher([
    lambda x: x.cast(dtypes.uint32).cast(dtypes.uint64)),
   # ** simple where folding **
   # a conditional with the same results either way is a noop, also fold const conditionals
-  (UPat.var().where(UPat.var("val"), UPat.var("val")), lambda val: val),
+  (UPat.var().where(UPat.var("val"), UPat.var("val")).named("w"), lambda val,w: val._broadcast_to(w.shape)),
   (UPat.cvar("gate").where(UPat.var("c0"), UPat.var("c1")).named("w"), fold_const_where),
 ])
 symbolic_simple = sym_simple+mop_cleanup
@@ -207,7 +207,7 @@ def lt_folding(x:UOp, c:int) -> UOp|None:
   p, np = partition([u.pop_const(Ops.MUL) for u in x.split_uop(Ops.ADD)], lambda uf: uf[1] == 1)
   # d*y+p < c <=> y < ceildiv(c-p, d), so it folds when that bound is the same for p.vmin and p.vmax
   if np and (d:=math.gcd(*[int(f) for _,f in np])) > 1 and (t:=ceildiv(c-sum(u.vmin for u,_ in p), d)) == ceildiv(c-sum(u.vmax for u,_ in p), d):
-    return UOp.usum(*[u*(f//d) for u,f in np])<t
+    return (UOp.usum(*[u*(f//d) for u,f in np])<t)._broadcast_to(x.shape)
   return None
 
 def canonicalize_simplex(X:UOp) -> UOp|None:
@@ -287,7 +287,7 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   ((UPat.var("a") < UPat.cvar("b")).where(UPat.cvar("c"), UPat.var("y")), lambda a,b,c,y: UOp.maximum(y,c) if (y is a and b.val == c.val) or
    (dtypes.is_int(a.dtype) and not dtypes.is_unsigned(a.dtype) and y is a+(c.val-b.val)) else None),
   # max(x, y) is x, read at the dtype of the max, when x is never below y
-  (UPat.maximum(UPat.var("x"), UPat.var("y")).named("m"), lambda m,x,y: x.ccast(m.dtype) if x.vmin >= y.vmax else None),
+  (UPat.maximum(UPat.var("x"), UPat.var("y")).named("m"), lambda m,x,y: x.ccast(m.dtype)._broadcast_to(m.shape) if x.vmin >= y.vmax else None),
   # TODO: why does this rule break beautiful_mnist?
   #((UPat.var("x")+UPat.var("z")).maximum(UPat.var("y")+UPat.var("z")), lambda x,y,z: x.maximum(y) + z),
   # (x//c1)//c2 -> x//(c1*c2) for c2>0 when c1*c2 fits
@@ -412,7 +412,7 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
 
 def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
   keep, drop = partition(cond.split_uop(Ops.AND), lambda c: any(r in x.ranges for r in c.ranges))
-  return UOp.const(True).uprod(*keep).where(x, i) if drop else None
+  return cond.const_like(True).uprod(*keep).where(x, i) if drop else None
 pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where to load's valid, drop clauses already in load
