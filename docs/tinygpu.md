@@ -1,5 +1,12 @@
 # TinyGPU
 
+> **Currently unavailable.** Local macOS eGPU support was removed from tinygrad in
+> [226556ddf](https://github.com/tinygrad/tinygrad/commit/226556ddf344a914b4d7b9e780304bc6f7f9eedb)
+> ("remove hcq1 remote for now"), which deleted `APLRemotePCIDevice` without a replacement.
+> The steps below no longer work: `extra/setup_tinygpu_osx.sh` cannot succeed on any tinygrad version,
+> since the Python class it depends on no longer exists. They're kept here for reference until local
+> macOS eGPU support returns.
+
 TinyGPU app lets you use AMD and NVIDIA GPUs on macOS over USB4/Thunderbolt with tinygrad.
 
 ## Requirements

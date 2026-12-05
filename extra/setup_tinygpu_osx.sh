@@ -1,10 +1,4 @@
 #!/bin/sh
-python3 -c "
-try:
-    from tinygrad.runtime.support.system import APLRemotePCIDevice
-    APLRemotePCIDevice.ensure_app()
-except Exception as e:
-    print('Your tinygrad is too old. Please clone the latest tinygrad: git clone https://github.com/tinygrad/tinygrad.git && cd tinygrad && python3 -m pip install -e .')
-    print(e)
-    exit(1)
-"
+echo "TinyGPU local macOS eGPU support was removed from tinygrad (see commit 226556ddf344a914b4d7b9e780304bc6f7f9eedb, 'remove hcq1 remote for now')."
+echo "There is currently no way to use a Thunderbolt/USB4-attached GPU locally on macOS with tinygrad."
+exit 1
