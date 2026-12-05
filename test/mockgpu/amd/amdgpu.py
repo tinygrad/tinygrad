@@ -9,6 +9,7 @@ assert (ma:=getenv("MOCKGPU_ARCH", "")) == "", "MOCKGPU_ARCH is deprecated, use 
   str(replace(DEV.value, arch={"cdna4":"gfx950", "rdna4":"gfx1201"}.get(ma, "gfx1100"))) # type: ignore
 GFX_TARGET_VERSION = {"rdna3": 110000, "rdna4": 120000, "cdna4": 90500}[MOCKGPU_ARCH]
 import tinygrad.runtime.autogen.amd_gpu as amd_gpu, tinygrad.runtime.autogen.am.pm4_nv as pm4, tinygrad.runtime.autogen.am.sdma_6_0_0 as sdma
+from tinygrad.runtime.autogen.am.soc_11 import SQ_TT_TOKEN_EXCLUDE_INST_SHIFT
 
 SDMA_MAX_COPY_SIZE = 0x400000
 
@@ -17,10 +18,12 @@ regCOMPUTE_PGM_RSRC2 = 0x1bb3 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_TMPRING_SIZE = 0x1bb8 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_USER_DATA_0 = 0x1be0 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_NUM_THREAD_X = 0x1ba7 + amd_gpu.GC_BASE__INST0_SEG0
+regCOMPUTE_THREAD_TRACE_ENABLE = 0x1bbe + amd_gpu.GC_BASE__INST0_SEG0
 regGRBM_GFX_INDEX = 0x2200 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_BASE = 0x39e8 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna4": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_WPTR = 0x39ef + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_TOKEN_MASK = 0x39ee + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
 regCPG_PERFCOUNTER1_LO = 0x3000 + amd_gpu.GC_BASE__INST0_SEG1
@@ -208,10 +211,19 @@ class PM4Executor(AMDQueue):
     scratch_size = wavesize * (16 if self.gpu.arch == "cdna" else 4)  # per-thread scratch size in bytes
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
+    tracing = MOCKGPU_ARCH == "rdna3" and self.gpu.regs.get(regCOMPUTE_THREAD_TRACE_ENABLE)
+    ses = [se for se in range(self.gpu.regs.n_se) if tracing and self.gpu.sqtt_itrace(se)]
+    steps: list|None = [] if ses else None
     from test.mockgpu.amd.emu import run_asm
+    trace_every = 1
+    if steps is not None:
+      from test.mockgpu.amd.sqtt import trace_dispatch, CUS
+      trace_every = CUS
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, trace=steps, trace_every=trace_every, trace_ses=len(ses))
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
+    if steps is not None:
+      for se, blob in zip(ses, trace_dispatch(steps, lc, rsrc2, len(ses))): self.gpu.sqtt_record(se, blob)
 
   def _exec_indirect_buffer(self, n):
     addr_lo = self._next_dword()
@@ -234,12 +246,13 @@ class PM4Executor(AMDQueue):
           self.gpu.regs.grbm_index = 0b011 << 29 | se << 16 # select se, broadcast sa and instance
           self.gpu.regs[regSQ_THREAD_TRACE_STATUS] = 1 << 12 # FINISH_PENDING==0 FINISH_DONE==1 BUSY==0
           if MOCKGPU_ARCH == "rdna3":
-            buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
+            buf_addr = self.gpu.sqtt_buf(se)[0]
           else:
             buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
+          wptr_val = (((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) + self.gpu.sqtt_size.get(se, 0)) // 32) & 0x1FFFFFFF
           self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
         self.gpu.regs.grbm_index = old_idx
+        self.gpu.sqtt_size = {}
       case _: pass # NOTE: for now most events aren't emulated
 
 class SDMAExecutor(AMDQueue):
@@ -333,6 +346,7 @@ class AMDGPURegisters:
       for se in range(self.n_se): self.regs[(addr, se)] = val
     else:
       self.regs[(addr, getbits(self.grbm_index, 16, 23))] = val
+  def get(self, addr:int, se:int=0) -> int: return self.regs.get((addr, se), 0)
 
 class AMDGPU(VirtGPU):
   def __init__(self, gpuid):
@@ -341,6 +355,7 @@ class AMDGPU(VirtGPU):
     self.mapped_ranges = set()
     self.queues = []
     self.arch = "cdna" if MOCKGPU_ARCH == "cdna4" else MOCKGPU_ARCH
+    self.sqtt_size: dict[int, int] = {}
 
   def translate_addr(self, addr:int) -> int: return addr
   def map_range(self, vaddr, size): self.mapped_ranges.add((vaddr, size))
@@ -351,6 +366,16 @@ class AMDGPU(VirtGPU):
   def add_sdma_queue(self, base, size, rptr, wptr):
     self.queues.append(SDMAExecutor(self, base, size, rptr, wptr))
     return len(self.queues) - 1
+  def sqtt_buf(self, se:int) -> tuple[int, int]:
+    base, size = self.regs.get(regSQ_THREAD_TRACE_BUF0_BASE, se), self.regs.get(regSQ_THREAD_TRACE_BUF0_SIZE, se)
+    return ((size & 0xf) << 32 | base) << 12, getbits(size, 8, 29) << 12
+  def sqtt_itrace(self, se:int) -> bool: return not self.regs.get(regSQ_THREAD_TRACE_TOKEN_MASK, se) >> SQ_TT_TOKEN_EXCLUDE_INST_SHIFT & 1
+  def sqtt_record(self, se:int, blob:bytes):
+    addr, size = self.sqtt_buf(se)
+    assert se not in self.sqtt_size, "one dispatch per trace window: a second trace would follow the first's header"
+    blob = blob[:max(0, size - 32)]  # on overflow the write pointer stops 32 bytes short of the window
+    to_mv(self.translate_addr(addr), len(blob))[:] = blob
+    self.sqtt_size[se] = len(blob)
 
 _gpu_props_rdna = """cpu_cores_count 0
 simd_count 192
