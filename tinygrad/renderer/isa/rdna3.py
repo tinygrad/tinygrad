@@ -47,9 +47,10 @@ KERNARG_PTR, WGIDS  = SGPR[:2], SGPR[2:5]
 SREGS, SAVE_EXEC = SGPR[5:105], SGPR[105]
 # v0 holds the workitem ids, v254 holds >=4KB scratch offsets, v255 moves spilled sgprs to scratch
 VREGS, SPILL_ADDR, SPILL_TMP = VGPR[1:254], VGPR[254], VGPR[255]
+VCC_REG = UOp.placeholder((1,), dtypes.uint32, 106, AddrSpace.REG, name="vcc_lo")
 NULL_REG = UOp.placeholder((1,), dtypes.uint32, 124, AddrSpace.REG, name="null")
 EXEC_REG = UOp.placeholder((1,), dtypes.uint32, 126, AddrSpace.REG, name="exec_lo")
-PHYSICAL = {r.arg.name:r for r in SGPR+VGPR+(NULL_REG, EXEC_REG)}
+PHYSICAL = {r.arg.name:r for r in SGPR+VGPR+(VCC_REG, NULL_REG, EXEC_REG)}
 PHYSICAL_REGS.update(PHYSICAL)
 
 PERM_LO16_HI16 = 0x05040100 # v_perm_b32 byte select: lo half of src1 into [15:0], lo half of src0 into [31:16]
@@ -126,6 +127,9 @@ def mem_op(idx:UOp) -> str: return {AddrSpace.GLOBAL:"global", AddrSpace.LOCAL:"
 def in_regs(ctx:IselContext, idx:UOp) -> bool:
   return idx.addrspace is AddrSpace.REG and (idx.src[0] if idx.op is Ops.INDEX else idx).without_after not in ctx.indexed_regs
 
+def is_volatile(ctx:IselContext, idx:UOp) -> bool:
+  return idx.addrspace is AddrSpace.GLOBAL and (b:=idx.src[0].without_after).op is Ops.CALL and len(b.src) == 3 and b.src[2] in ctx.volatile
+
 def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   if in_regs(ctx, idx):
     buf, reg = regbuf(idx)
@@ -133,6 +137,7 @@ def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   width = dwords(x)
   if (sz:=nbytes(x)) < 4: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
   else: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_b{width*32}")
+  if is_volatile(ctx, idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
   dst = ctx.vreg(x.dtype, reg_choices(width), x.shape) if width > 1 else ()
   return UOp.ins(op, mem_src(idx, x.dtype.itemsize), x.dtype, *dst)
 
@@ -147,6 +152,7 @@ def store(ctx:IselContext, x:UOp, idx:UOp, val:UOp) -> UOp:
     buf, reg = regbuf(idx)
     return UOp(Ops.STACK).after(vcopy(val.after(buf), buf.dtype, *reg))
   op = getattr(RDNA3Ops, f"{mem_op(idx)}_store_b{8 * val.dtype.itemsize * val.max_numel()}")
+  if is_volatile(ctx, idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
   # a gate stays the last src, the store is masked by it after regalloc
   return UOp.ins(op, (*mem_src(idx, x.src[0].dtype.itemsize), val, *x.src[2:3]), dtypes.void)
 
@@ -334,9 +340,14 @@ isel_matcher = PatternMatcher([
 ])
 
 def lower_range(x:UOp) -> tuple[UOp, list[UOp]]:
+  if x.dtype is dtypes.void: return x, [x]
   idx = vcopy(const(0, x.dtype), x.dtype, *vreg(0, x.dtype, vgprs(x.dtype), name=x.key.hex()))
   rng = x.replace(src=x.src+(idx,))
   return idx.after(rng), [idx, rng]
+
+def lower_backedge(x:UOp) -> tuple[UOp, list[UOp]]:
+  msk = UOp.ins(RDNA3Ops.s_and_b32, (x.src[2], EXEC_REG), dtypes.uint32, VCC_REG)
+  return (br:=UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1], x.src[0], msk), dtypes.void)), [EXEC_REG, msk, br]
 
 # the exit compare goes before the END, regalloc can reload loop registers right before it
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
@@ -382,6 +393,7 @@ pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.CALL, name="x"), realize_operands),
   (UPat(Ops.RANGE, name="x"), lower_range),
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
+  (UPat(Ops.BACKEDGE, name="x"), lower_backedge),
 ])
 
 def spill_addr(off:int) -> tuple[list[UOp], tuple[UOp, ...]]:
@@ -442,8 +454,9 @@ post_regalloc_matcher = PatternMatcher([
   (UPat(Ops.CALL, name="x"), lambda x: fill_regs(x) if x.body.arg.code is PseudoOps.FILL else None),
   # ***** control flow *****
   (UPat(Ops.RANGE, name="x"),
-    lambda x: (x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u64_e32 if x.dtype.itemsize == 8 else RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void),
-                      UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)])),
+    lambda x: (x, [x]) if x.dtype is dtypes.void else
+      (x, [x, UOp.ins(RDNA3Ops.v_cmp_gt_u64_e32 if x.dtype.itemsize == 8 else RDNA3Ops.v_cmp_gt_u32_e32, (x.src[0], x.src[-1]), dtypes.void),
+           UOp.ins(RDNA3Ops.s_cbranch_vccz, (x,), dtypes.void)])),
   (UPat(Ops.END, name="x"), lambda x: (x, [x, UOp.ins(RDNA3Ops.s_cbranch_vccnz, (x.src[1],), dtypes.void)])),
   (UPat(Ops.CALL, dtypes.void, name="x"), masked_store),
   # ***** other *****
