@@ -194,7 +194,7 @@ def stage_to_store(ctx:itertools.count, x:UOp, idx:UOp):
 
   # AFTER: add END to the existing STORE, return buffer with kernel dependency
   if (after:=x.src[0]).op is Ops.AFTER:
-    buf = after.src[0].buf_uop.base
+    buf = after.src[0].buf_uop
     if not (stores := [s for s in after.src[1:] if s.op is Ops.STORE and s.src[0].op is Ops.INDEX]): return buf
     # STAGE(INDEX(...)); store through the underlying global index instead.
     ended_stores = []

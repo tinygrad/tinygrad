@@ -377,6 +377,10 @@ class TestAssign(unittest.TestCase):
     a[1:] += a[:-1].contiguous()
     self.assertEqual(a.tolist(), [0, 1, 3, 5, 7, 9])
 
+  def test_overlapping_unfold_assignment(self):
+    v = Tensor([0, 1, 2]).realize().unfold(0, 2, 1)
+    with self.assertRaises(RuntimeError): v.assign(v + 1)
+
   @needs_devices(2)
   def test_copy_then_assign(self):
     a = Tensor([0, 1, 2, 3, 4, 5]).realize()

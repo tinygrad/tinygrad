@@ -68,16 +68,17 @@ class TestExport(unittest.TestCase):
     self.assertEqual({x.expr: x.arg.val for x in externs if x.is_bound_var}, {"v": 3})
     self.assertTrue({c.uop.buf_uop, d.uop.buf_uop} <= set(externs))
 
-  def test_create_linear_deterministic(self):
+  def test_compile_linear_deterministic(self):
     # the linear only depends on the export, the storage it allocates gets canonical slots
-    from tinygrad.codegen import create_linear, schedule_cache
+    from tinygrad.codegen import schedule_cache
+    from tinygrad.codegen.compile import compile_linear
     fn, _ = Tensor.export((((buf()+1).contiguous()*2).to("NULL:1")+3).contiguous())
-    linear = create_linear(fn)
+    linear = compile_linear(create_linear(fn))
     self.assertTrue(any(u.op is Ops.ALLOC for u in linear.toposort()))
     Tensor.empty(4, device="NULL").realize()  # other work takes slots from the global counter
-    self.assertIs(create_linear(fn), linear)
+    self.assertIs(compile_linear(create_linear(fn)), linear)
     schedule_cache.clear()
-    self.assertIs(create_linear(fn), linear)
+    self.assertIs(compile_linear(create_linear(fn)), linear)
 
   def test_linear_cache_isolation(self):
     from tinygrad import Context

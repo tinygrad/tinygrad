@@ -7,13 +7,11 @@ from tinygrad.helpers import getenv, dedup, TUPLE_ORDER
 
 def linearize(sink:UOp) -> list[UOp]:
   # this is a toposort with priority
-  lst = list(sink.toposort())
   out_degree:defaultdict[UOp, int] = defaultdict(int)
   priorities:dict[UOp, tuple[int, int, Any]] = {}
 
-  # get consumers and assign priorities
-  # NOTE: this requires the lst be locally toposorted
-  for u in reversed(lst):
+  # record priorities in toposort order to break ties in the stable sort
+  for u in sink.toposort():
     for s in u.src_without_body: out_degree[s] += 1
 
     # simple priority override. this is all bottom up now, smaller numbers will be closer to the top
@@ -30,7 +28,7 @@ def linearize(sink:UOp) -> list[UOp]:
     priorities[u] = (len(u.ranges), priority, extra)
 
   # number the uops in "ideal" order
-  nkey = {u:i for i,u in enumerate(sorted(lst, key=lambda x: priorities[x]+(x.tuplize if TUPLE_ORDER else ())))}
+  nkey = {u:i for i,u in enumerate(sorted(priorities, key=lambda x: priorities[x]+(x.tuplize if TUPLE_ORDER else ())))}
 
   # then force them to be toposorted in as close to the ideal order as possible
   heap = [(-nkey[sink], sink)]
@@ -47,40 +45,37 @@ def linearize(sink:UOp) -> list[UOp]:
       print(f"{i:4d} {str(u.op):20s} {multirange_str(u.ranges, color=True, pad=10)} {priorities[u]}")
   return newlst
 
-class CFGContext:
-  def __init__(self, sink:UOp):
-    # there are 3 relationships between ranges:
-    # nested, meaning endrange y is a dependency of endrange x and range x is a dependency of endrange y
-    # dependent, meaning endrange y is a dependency of endrange x and range x is not a dependency of endrange y
-    # independent, endrange y is not a dependency of endrange x
-    # everything is nested inside the sink
-    deps: dict[UOp, dict[UOp, None]] = {}
-    nesting: dict[UOp, UOp] = {}
-    for u in sink.toposort():
-      # get the deps from the src
-      deps[u] = {}
-      for s in u.src_without_body: deps[u] |= deps[s]
+def add_control_flow(sink:UOp) -> UOp:
+  # there are 3 relationships between ranges:
+  # nested, meaning endrange y is a dependency of endrange x and range x is a dependency of endrange y
+  # dependent, meaning endrange y is a dependency of endrange x and range x is not a dependency of endrange y
+  # independent, endrange y is not a dependency of endrange x
+  # everything is nested inside the sink
+  deps: dict[UOp, dict[UOp, None]] = {}
+  nesting: dict[UOp, UOp] = {}
+  for u in sink.toposort():
+    # get the deps from the src
+    deps[u] = {}
+    for s in u.src_without_body: deps[u] |= deps[s]
 
-      if u.op in (Ops.END, Ops.BACKEDGE, Ops.SINK):
-        nesting |= {x:u for x in deps[u] if x.op in (Ops.END, Ops.BACKEDGE) and (u.op is Ops.SINK or u.src[1] in deps[x]) and x not in nesting}
-      if u.op in (Ops.RANGE, Ops.END, Ops.BACKEDGE): deps[u][u] = None
+    if u.op in (Ops.END, Ops.BACKEDGE, Ops.SINK):
+      nesting |= {x:u for x in deps[u] if x.op in (Ops.END, Ops.BACKEDGE) and (u.op is Ops.SINK or u.src[1] in deps[x]) and x not in nesting}
+    if u.op in (Ops.RANGE, Ops.END, Ops.BACKEDGE): deps[u][u] = None
 
-    self.edges: dict[UOp, UOp] = {}
-    siblings: dict[UOp, list[UOp]] = {}
-    for k,vv in nesting.items(): siblings.setdefault(vv, []).append(k)
-    for k,v in siblings.items():
-      # ranges that have dependencies on other siblings need to be scheduled after them
-      order = sorted(v, key=lambda x: len([u for u in v if u in deps[x]]))
-      zipped = zip(order, order[1:]) if k.op is Ops.SINK else zip([k.src[1]] + order, order)
-      for x,y in zipped:
-        # TODO: this can happen! it causes infinite loop in shufflenet
-        assert y.src[1] not in x.backward_slice_with_self
-        self.edges[y.src[1]] = x
-
-pm_add_control_flow = PatternMatcher([
-  # the ordering dep goes on the bound wrapped in AFTER, so a RANGE always has exactly one src
-  (UPat(Ops.RANGE, name="x"), lambda ctx,x: x.replace(src=(x.src[0].after(y),)) if (y:=ctx.edges.get(x)) is not None else None),
-])
+  edges: dict[UOp, UOp] = {}
+  siblings: dict[UOp, list[UOp]] = {}
+  for k,vv in nesting.items(): siblings.setdefault(vv, []).append(k)
+  for k,v in siblings.items():
+    # ranges that have dependencies on other siblings need to be scheduled after them
+    order = sorted(v, key=lambda x: len([u for u in v if u in deps[x]]))
+    zipped = zip(order, order[1:]) if k.op is Ops.SINK else zip([k.src[1]] + order, order)
+    for x,y in zipped:
+      # TODO: this can happen! it causes infinite loop in shufflenet
+      r = y.src[1]
+      assert r not in deps[x]
+      # the ordering dep goes on the bound wrapped in AFTER, so a RANGE always has exactly one src
+      edges[r] = r.replace(src=(r.src[0].after(x),))
+  return sink.substitute(edges, name="add control flow")
 
 def do_split_ends(e:UOp):
   ret = e.src[0]

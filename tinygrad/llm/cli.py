@@ -114,7 +114,7 @@ def main():
 
   # warmup the JIT
   if args.warmup or args.serve:
-    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup()
+    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark else 1)
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
@@ -133,7 +133,7 @@ def main():
                   tok.decode(toks[n_pp if i <= keep or n_tg <= 2*keep else max(n_pp, 1)+n_tg-keep+1:]).replace("\n", "\\n"),
                   prefix=f"prefill {max(n_pp, 1):5d}: " if i == 0 else f"decode {i-1:6d}: ", enabled=i <= keep or i > n_tg-keep) as t:
         next(gen)
-      if log: bench_log("step_wall", t.et * 1e-9)
+      if log: bench_log("tg" if i else f"pp{max(n_pp, 1)}", t.et * 1e-9 / (1 if i else max(n_pp, 1)))
     exit(0)
 
   # interactive chat

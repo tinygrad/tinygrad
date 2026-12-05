@@ -194,19 +194,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
     got_hc = _krun("amd_hc_coeffs", (2, 24), dev, *hc_args, tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=tgt[0]).numpy()
     np.testing.assert_allclose(got_hc[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
 
-  def test_flash_decode_rel(self):
+  def _check_flash_decode_rel(self, sp:int, window:int, E:int, D:int, G:int, C:int, Hkv:int, N:int, T:int):
     dev, tgt = self._require_amd()
-    rng = np.random.default_rng(29)
-    for sp, window, E, D, G, C, Hkv, N in ((250, 100, 100, 64, 3, 4, 2, 256), (4000, 0, 24, 128, 4, 8, 8, 4096)):
-      with self.subTest(sp=sp, window=window, E=E, D=D, G=G, C=C, H_KV=Hkv, N=N):
-        kv = Tensor(rng.standard_normal((2, 1, Hkv, N, D)).astype(np.float16)).realize()
-        q = Tensor(rng.standard_normal((1, Hkv * G, 1, D)).astype(np.float16)).realize()
-        rel = Tensor(rng.standard_normal((1, Hkv * G, 1, E)).astype(np.float32)).realize()
-        sink = Tensor(rng.standard_normal((1, Hkv * G, 1)).astype(np.float32)).realize()
-        got = _krun("amd_flash_decode_rel", (1, Hkv * G, 1, D), dev, q, kv, rel, sink, UOp.const(sp), B=1, H_KV=Hkv, G=G, d_blks=D // 64,
-                    n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E, arch=tgt[0]).numpy()
-        ref = _rel_attn_ref(q.numpy(), kv.numpy(), rel.numpy(), sink.numpy(), sp, window)
-        np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+    rng = np.random.default_rng(29 + T)
+    kv = Tensor(rng.standard_normal((2, 1, Hkv, N, D)).astype(np.float16)).realize()
+    q = Tensor(rng.standard_normal((1, Hkv * G, T, D)).astype(np.float16)).realize()
+    rel = Tensor(rng.standard_normal((1, Hkv * G, T, E)).astype(np.float32)).realize()
+    sink = Tensor(rng.standard_normal((1, Hkv * G, T)).astype(np.float32)).realize()
+    got = _krun("amd_flash_decode_rel", (1, Hkv * G, T, D), dev, q, kv, rel, sink, UOp.const(sp), B=1, H_KV=Hkv, G=G, d_blks=D // 64,
+                n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E, arch=tgt[0], T=T).numpy()
+    np.testing.assert_allclose(got, _rel_attn_ref(q.numpy(), kv.numpy(), rel.numpy(), sink.numpy(), sp, window), rtol=5e-3, atol=5e-3)
+
+  def test_flash_decode_rel(self): self._check_flash_decode_rel(250, 0, 24, 128, 4, 4, 2, 256, 1)
+
+  def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
@@ -522,17 +523,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
     ra = RelAttnConfig(length=4, extent=16, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
     cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=6, n_kv_heads=2, norm_eps=1e-5, vocab_size=32, head_dim=64,
-                            rope_theta=10000.0, rope_dim=0, v_head_dim=64, max_context=256, rel_attn=ra, sliding_window=100)
-    rng, outs = np.random.default_rng(0), []
-    ws = [rng.standard_normal(w.shape).astype(np.float32) * 0.3 for w in nn.state.get_parameters(RelAttentionBlock(cfg))]
-    x, cache = _rt(rng.standard_normal((1, 1, 64)).astype(np.float32)), rng.standard_normal((2, 1, 2, 256, 64)).astype(np.float16)
+                            rope_theta=10000.0, rope_dim=0, v_head_dim=64, max_context=512, rel_attn=ra, sliding_window=300)
+    rng, blk = np.random.default_rng(0), RelAttentionBlock(cfg)
+    Tensor.realize(*(w.assign(Tensor(rng.standard_normal(w.shape).astype(np.float32) * 0.3)) for w in nn.state.get_parameters(blk)))
+    cache = rng.standard_normal((2, 1, 2, 512, 64)).astype(np.float16)
+    x = _rt(rng.standard_normal((1, 16, 64)).astype(np.float32))[:, :UOp.variable("toks", 1, 16).bind(7)]
+    blk._init_state(x)
+    outs = []
     with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
       for slop in (1, 0):
-        blk = RelAttentionBlock(cfg)
-        for w, a in zip(nn.state.get_parameters(blk), ws): w.assign(_rt(a))
-        blk._init_state(x)
-        blk.cache_kv.assign(_rt(cache))
-        with Context(SLOP=slop): outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 255).bind(250),)).clone().numpy())
+        blk.cache_kv = Tensor(cache)
+        blk.conv_states = {w: Tensor.zeros(s.shape, dtype=s.dtype).contiguous() for w, s in blk.conv_states.items()}
+        Tensor.realize(blk.cache_kv, *blk.conv_states.values())
+        with Context(SLOP=slop):
+          outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 511).bind(504),)).pad_to((1, 16, 64)).clone().numpy()[:, :7])
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
