@@ -186,7 +186,7 @@ class TestViz(unittest.TestCase):
     @dataclass(frozen=True)
     class TestStruct:
       colored_field: str
-    a = UOp(Ops.PYLITERAL, arg=TestStruct(colored("xyz", "magenta")+colored("12345", "blue")))
+    a = UOp(Ops.NOOP, arg=TestStruct(colored("xyz", "magenta")+colored("12345", "blue")))
     a2 = uop_to_json(VizData(), a)[id(a)]
     self.assertIn("colored_field='xyz12345'", ansistrip(a2["label"]).replace("\n", ""))
 
@@ -210,10 +210,10 @@ class TestViz(unittest.TestCase):
       arg = colored("x", "green")+"\n"+colored("y", "red")+colored("z", "yellow")+colored("ww\nw", "magenta")
       # NOTE: can't use BUFFER uops as srcs here, reconstructed traces don't retain their Buffers so identity with the live uops is lost
       src = [UOp.const(i, dtypes.int) for i in range(10)]
-      a = UOp(Ops.PYLITERAL, src=tuple(src), arg=arg)
+      a = UOp(Ops.NOOP, src=tuple(src), arg=arg)
       exec_rewrite(a, [PatternMatcher([])])
     a2 = next(viz.get_details(0, 0))["graph"][id(a)]
-    assert ansistrip(a2["label"]).startswith("PYLITERAL\nx\nyzww\nw")
+    assert ansistrip(a2["label"]).startswith("NOOP\nx\nyzww\nw")
 
   def test_inf_loop(self):
     a = UOp.const(3)

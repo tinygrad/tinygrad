@@ -111,9 +111,8 @@ class TestSSARender(unittest.TestCase):
       assert_roundtrip(self, g)
 
   def test_nan_pattern(self):
-    # the pattern compiler puts a UPat's float arg in a PYLITERAL, any nan is the same one
-    from tinygrad.uop.upat import _get_clause
-    assert_roundtrip(self, _get_clause(UPat(Ops.CONST, arg=-math.nan), UOp.native("x", fmt=True).call(inline=True)))
+    # a Python object holding nan (a UPat's float arg) round-trips: any nan is the same one
+    assert_roundtrip(self, UOp(Ops.NOOP, arg=UPat(Ops.CONST, arg=-math.nan).arg))
 
   def test_amd_instructions(self):
     # rdna3 and rdna4 instructions have the same names, a python object is evaluated in its own module

@@ -1,179 +1,100 @@
 from typing import Any, Callable
+from dataclasses import dataclass
 import itertools, inspect, functools, types
-from tinygrad.helpers import partition, dedup, Context
-from tinygrad.uop.ops import UPat, UOp, Ops, PatternMatcher, graph_rewrite, deconstruct_function
+from tinygrad.helpers import dedup
+from tinygrad.uop.ops import UPat, deconstruct_function
 
 class UPatCompileError(Exception): pass
 
 # **** UPat compiled ****
-# This file builds an IR of match predicates and compiles them to Python source.
-# Ops used: NATIVE (format-string predicates and inline fragments), STORE (bind a matched UOp to a name),
-#           PYLITERAL (Python literal for NATIVE operands), AND/OR (clause combininers).
+# A rule compiles to a Python function. (UPat(Ops.ADD, src=[UPat.var("x"), UPat.const(0)]), lambda x: x) becomes
+#   def compiled_match(uop, ctx):
+#     if uop.op is a0 and len(uop.src) == 2 and (
+#       uop.src[1].op is a1 and uop.src[1].arg == 0 and (_ret:=_fxn(x=uop.src[0])) is not None or
+#       uop.src[0].op is a1 and uop.src[0].arg == 0 and (_ret:=_fxn(x=uop.src[1])) is not None): return _ret
+#     return None
+# a0, a1 are the literals Ops.ADD, Ops.CONST and _fxn is the callback: both are globals of the function.
 
-def _get_clause(self:UPat, base:UOp, depth=0) -> UOp:
-  # an any with no alternatives never matches
-  if self.is_any and not self.src[0]: return UOp(Ops.AND, src=(UOp.native("False", fmt=True).call(inline=True),))
-  # build the and_clause for acceptance
-  and_clause:list[UOp] = []
-  if self.op is not None:
-    if len(self.op) != 1:
-      and_clause.append(UOp.native("{0}.op in {1}", fmt=True).call(base, UOp(Ops.PYLITERAL, arg=frozenset(self.op))))
-    else: and_clause.append(UOp.native("{0}.op is {1}", fmt=True).call(base, UOp(Ops.PYLITERAL, arg=self.op[0])))
-  if self.arg is not None:
-    if isinstance(self.arg, int): and_clause.append(UOp.native("{0}.arg == "+str(int(self.arg)), fmt=True).call(base))
-    else: and_clause.append(UOp.native("{0}.arg == {1}", fmt=True).call(base, UOp(Ops.PYLITERAL, arg=self.arg)))
-  if self.strict_length or self.required_len > 0:
-    and_clause.append(UOp.native("len({0}.src)"+(" == " if self.strict_length else " >= ")+str(self.required_len), fmt=True).call(base))
-  if self.name is not None: and_clause.append(UOp(Ops.STORE, src=(UOp.native(self.name, fmt=True).call(inline=True), base)))
-  if self.match_dtype is not None:
-    if len(self.match_dtype) != 1:
-      and_clause.append(UOp.native("{0}.dtype in {1}", fmt=True).call(base, UOp(Ops.PYLITERAL, arg=frozenset(self.match_dtype))))
-    else:
-      and_clause.append(UOp.native("{0}.dtype is {1}", fmt=True).call(base, UOp(Ops.PYLITERAL, arg=self.match_dtype[0])))
-  if self.is_any:
-    and_clause.append(UOp(Ops.OR, src=tuple(_get_clause(s, base, depth) for s in self.src[0])))
-  elif self.src is not None:
-    # single match
-    if len(self.src) == 1 and isinstance(self.src[0], tuple):
-      and_clause += [_get_clause(s, base.index(i), depth) for i,s in enumerate(self.src[0])]
-    # repeat match
-    elif len(self.src) == 1 and isinstance(self.src[0], itertools.repeat):
-      it = UOp.native(f"ituop{depth}", fmt=True).call(inline=True)
-      match = _get_clause(next(self.src[0]), it, depth+1)
-      # lift named binds out of the repeat: they bind the first src, and every element must be identical to it
-      stores, pred = partition(match.split_uop(Ops.AND), lambda x: x.op is Ops.STORE)
-      for st in stores:
-        first = st.src[1].substitute({it: base.index(0)})
-        pred.append(UOp.native("{0} is {1}", fmt=True).call(st.src[1], first))
-        and_clause.append(UOp(Ops.STORE, src=(st.src[0], first)))
-      if len(stores): and_clause.append(UOp.native("len({0}.src) != 0", fmt=True).call(base))
-      # Short-circuit before a later source can reference a capture from a mismatched first source.
-      and_clause.append(UOp.native("all({0} for {1} in {2}.src)", fmt=True).call(UOp(Ops.AND, src=tuple(pred)), it, base))
-    # multi match (fork)
-    elif len(self.src) > 1 and all(isinstance(x, tuple) for x in self.src):
-      fork_cond = [UOp(Ops.AND, src=tuple([_get_clause(s, base.index(i), depth) for i,s in enumerate(ss)])) for ss in self.src]
-      and_clause.append(UOp(Ops.OR, src=tuple(fork_cond)))
-    else: raise RuntimeError("broken")
-  return UOp(Ops.AND, src=tuple(and_clause) or (UOp.native("True", fmt=True).call(inline=True),))
+@dataclass(frozen=True)
+class Clause:
+  predicates: list[str]          # all of these hold
+  binds: dict[str, str]          # name -> path: the callback gets the UOp at this path under this name
+  alternatives: list["Clause"]   # if any, one of these holds too, tried in order. a clause with alternatives binds only in them
 
-# *** pattern matcher ***
+def all_of(predicates:list[str]) -> str: return " and ".join(predicates) or "True"
 
-def do_process_and(a:UOp) -> UOp|None:
-  found = False
-  new_src:list[UOp] = []
-  or_clause:list[UOp] = []
+def conjunction(clauses:list[Clause]) -> Clause:
+  # every clause holds
+  predicates = dedup([p for c in clauses for p in c.predicates])
+  # the first occurrence of a name binds, every later one must be the identical UOp
+  binds:dict[str, str] = {}
+  for name,path in [b for c in clauses for b in c.binds.items()]:
+    if binds.setdefault(name, path) != path: predicates.append(f"{binds[name]} is {path}")
+  if not (alternatives:=[c.alternatives for c in clauses if c.alternatives]): return Clause(predicates, binds, [])
+  # alternatives multiply: choosing one from each clause is one alternative of the result, and it takes the binds made here
+  # the product grows fast: 4 or more clauses with alternatives is too big to compile
+  if len(alternatives) >= 4: raise UPatCompileError("too big to compile")
+  return Clause(predicates, {}, [conjunction([*choice, Clause([], binds, [])]) for choice in itertools.product(*alternatives)])
 
-  # remove any nested ANDs, extract or clauses
-  for x in a.src:
-    if x.op is Ops.AND:
-      new_src.extend(x.src)
-      found = True
-    elif x.op is Ops.OR: or_clause.append(x)
-    else: new_src.append(x)
+def one_of(clauses:list[Clause]) -> Clause:
+  # one of the clauses holds. if none binds a name they are one predicate, tested in place: the callback cannot tell them apart
+  if any(c.binds or c.alternatives for c in clauses): return Clause([], {}, clauses)
+  return Clause(["("+" or ".join(all_of(c.predicates) for c in clauses)+")"], {}, [])
 
-  # too big to compile
-  if len(or_clause) >= 4: raise UPatCompileError("too big to compile")
+def _get_clause(self:UPat, base:str, literals:dict[tuple[type, Any], str], depth=0) -> Clause:
+  # the clause for this UPat matching the UOp at path `base`
+  # an any with no alternatives never matches, and binds nothing
+  if self.is_any and not self.src[0]: return Clause(["False"], {}, [])
+  # a predicate refers to a Python object through a global name, equal objects share one
+  def literal(x) -> str: return literals.setdefault((type(x), x), f"a{len(literals)}")
+  # `is` for one value, `in` for several
+  def among(attr:str, values:tuple) -> str:
+    return f"{base}.{attr} is {literal(values[0])}" if len(values) == 1 else f"{base}.{attr} in {literal(frozenset(values))}"
+  predicates:list[str] = []
+  if self.op is not None: predicates.append(among("op", self.op))
+  if self.arg is not None: predicates.append(f"{base}.arg == {int(self.arg) if isinstance(self.arg, int) else literal(self.arg)}")
+  if self.strict_length or self.required_len > 0: predicates.append(f"len({base}.src) {'==' if self.strict_length else '>='} {self.required_len}")
+  if self.match_dtype is not None: predicates.append(among("dtype", self.match_dtype))
+  own = Clause(predicates, {self.name: base} if self.name is not None else {}, [])
+  # one of the patterns matches this UOp
+  if self.is_any: return conjunction([own, one_of([_get_clause(s, base, literals, depth) for s in self.src[0]])])
+  if self.src is None: return own
+  # a tuple: the srcs match in order
+  if len(self.src) == 1 and isinstance(self.src[0], tuple):
+    return conjunction([own] + [_get_clause(s, f"{base}.src[{i}]", literals, depth) for i,s in enumerate(self.src[0])])
+  # one repeated pattern: every src matches it
+  if len(self.src) == 1 and isinstance(self.src[0], itertools.repeat):
+    each = _get_clause(next(self.src[0]), it:=f"ituop{depth}", literals, depth+1)
+    if each.alternatives: raise UPatCompileError("alternative bindings in repeat")
+    # a name in the repeated pattern binds in the first src, and every src must hold the identical UOp there
+    binds = {name: f"{base}.src[0]"+path.removeprefix(it) for name,path in each.binds.items()}
+    identical = [f"{each.binds[name]} is {first}" for name,first in binds.items()]
+    # all() stops at the first src that fails, before a later src can be compared against a bind from a mismatched first src
+    every = f"all({all_of(each.predicates + identical)} for {it} in {base}.src)"
+    return conjunction([own, Clause(([f"len({base}.src) != 0"] if binds else []) + [every], binds, [])])
+  # a list: the srcs match in some order
+  assert len(self.src) > 1 and all(isinstance(x, tuple) for x in self.src), "broken"
+  orders = [conjunction([_get_clause(s, f"{base}.src[{i}]", literals, depth) for i,s in enumerate(order)]) for order in self.src]
+  return conjunction([own, one_of(orders)])
 
-  # one or clause max
-  if len(or_clause) > 1:
-    # need the product of the or clauses
-    or_clause = [UOp(Ops.OR, src=tuple([UOp(Ops.AND, src=x) for x in itertools.product(*[x.src for x in or_clause])]))]
-    found = True
+def render(c:Clause, has_ctx:bool) -> str:
+  # the clause as one boolean expression that ends in the callback
+  # each alternative calls the callback with its own binds: when the callback declines (returns None), the next alternative is tried
+  if c.alternatives: return " and ".join(c.predicates + ["(\n    "+" or\n    ".join(render(a, has_ctx) for a in c.alternatives)+")"])
+  args = (["ctx=ctx"] if has_ctx else []) + [f"{name}={path}" for name,path in c.binds.items()]
+  return " and ".join(c.predicates + [f"(_ret:=_fxn({', '.join(args)})) is not None"])
 
-  # handle stores
-  stores, new_src = partition(new_src, lambda x: x.op is Ops.STORE)
-  if len(stores):
-    if len(or_clause):
-      # push stores to the top if we have an or_clause
-      assert len(or_clause) == 1 and all(x.op is Ops.AND for x in or_clause[0].src)
-      or_clause = [UOp(Ops.OR, src=tuple([x.replace(src=x.src+tuple(stores)) for x in or_clause[0].src]))]
-      found = True
-    else:
-      # check for duplicate stores
-      dict_stores: dict[UOp, UOp] = {}
-      for store in stores:
-        if store.src[0] in dict_stores:
-          # duplicate store is an identity compare
-          new_src.append(UOp.native("{0} is {1}", fmt=True).call(dict_stores[store.src[0]], store.src[1]))
-          found = True
-        else:
-          dict_stores[store.src[0]] = store.src[1]
-      # put the stores back
-      for k,v in dict_stores.items(): new_src.append(UOp(Ops.STORE, src=(k,v)))
-
-  # reassemble, if there's any deduping to do, do it
-  if len(dretand:=dedup(new_src+or_clause)) != len(new_src)+len(or_clause): found = True
-  return UOp(Ops.AND, src=tuple(dretand)) if found else None
-
-# processor
-pm_proc = PatternMatcher([(UPat(Ops.AND, name="a"), do_process_and)], compiled=False)
-
-# renderer
-def wrap(ctx, x) -> UOp:
-  ctx[ret:=f"a{len(ctx)}"] = x.arg
-  return UOp.native(ret, fmt=True).call(inline=True)
-
-pm_renderer = PatternMatcher([
-  (UPat(Ops.PYLITERAL, name="x"), wrap),
-
-  # AND/OR of inline NATIVE fragments becomes a single NATIVE
-  (UPat((Ops.AND, Ops.OR), src=UPat(Ops.CALL), name="x"), lambda x:
-   UOp.native("(" + f" {x.op.name.lower()} ".join(y.body.arg.code for y in x.src) + ")", fmt=True).call(inline=True)
-   if all(y.arg.inline for y in x.src) else None),
-
-  (UPat(Ops.CALL, name="x"), lambda x: UOp.native(x.body.arg.code.format(*[y.body.arg.code for y in x.src[1:]]), fmt=True).call(inline=True)
-   if not x.arg.inline and all(y.op is Ops.CALL and y.arg.inline for y in x.src[1:]) else None),
-  (UPat(Ops.INDEX, src=(UPat(Ops.CALL, name="x"), UPat(Ops.CONST, name="c"))),
-   lambda x,c: UOp.native(x.body.arg.code + f".src[{c.val}]", fmt=True).call(inline=True) if x.arg.inline else None)
-], compiled=False)
-
-def _final_render(x:UOp, has_ctx:bool, depth=1) -> list[str]:
-  # if the whole clause collapsed to a single predicate (no binds), rewrap it
-  if x.op is Ops.CALL and x.arg.inline: x = UOp(Ops.AND, (x,))
-  assert x.op is Ops.AND
-  and_pieces, store_pieces = [], []
-  or_pieces: list[str] = []
-  for s in x.src:
-    if s.op is Ops.OR:
-      assert len(or_pieces) == 0 and len(s.src) >= 1
-      for ss in s.src: or_pieces.extend(_final_render(ss, has_ctx, depth+1))
-    elif s.op is Ops.STORE:
-      assert all(y.op is Ops.CALL and y.arg.inline for y in s.src)
-      store_pieces.append(f"{s.src[0].body.arg.code}={s.src[1].body.arg.code}")
-    elif s.op is Ops.CALL and s.arg.inline: and_pieces.append(s.body.arg.code)
-    else: raise UPatCompileError(f"can't compile this {s}")
-  # if we have an or, render it
-  if len(or_pieces):
-    assert len(store_pieces) == 0
-    and_clause = ' and '.join(and_pieces)
-    return [f"{'  '*depth}if {and_clause if len(and_clause) else 'True'}:"] + or_pieces
-  # if we don't, this is a final return
-  store_clause = ', '.join((["ctx=ctx"] if has_ctx else [])+store_pieces)
-  and_clause = ' and '.join(and_pieces + [f"(_ret:=_fxn({store_clause})) is not None"])
-  return [f"{'  '*depth}if {and_clause}: return _ret"]
-
-def _get_code(self:UPat, has_ctx:bool):
-  ret = _get_clause(self, UOp.native("uop", fmt=True).call(inline=True))
-  try:
-    # TODO: this should be tracked in a "system" rewrite, not untracked or tracked with kernel
-    with Context(TRACK_MATCH_STATS=0):
-      ret = graph_rewrite(ret, pm_proc, name="process UPat")
-      dyn_lookup: dict[str, Any] = {}
-      out = graph_rewrite(ret, pm_renderer, ctx=dyn_lookup, name="compile UPat")
-      rendered = _final_render(out, has_ctx)
-  except UPatCompileError:
-    #print("FAILED", self, self.location)
-    return None
-  return '\n'.join([f"# match for {self.location}", "def compiled_match(uop, ctx):"] + rendered + ["  return None"]), dyn_lookup
+def _get_code(self:UPat, has_ctx:bool) -> tuple[str, dict[str, Any]]:
+  literals:dict[tuple[type, Any], str] = {}
+  expr = render(_get_clause(self, "uop", literals), has_ctx)
+  code = f"# match for {self.location}\ndef compiled_match(uop, ctx):\n  if {expr}: return _ret\n  return None"
+  return code, {name:value for (_,value),name in literals.items()}
 
 @functools.cache
 def upat_compile(self:UPat, fxn) -> Callable:
   real_fxn = types.FunctionType(*deconstruct_function(fxn))
-  code = _get_code(self, 'ctx' in inspect.signature(real_fxn).parameters)
-  if code is None: raise UPatCompileError(f"can't compile pattern defined at {self.location[0]}:{self.location[1]}")
-  code_str, dyn_lookup = code
-  globs = dyn_lookup.copy()
+  try: code, globs = _get_code(self, 'ctx' in inspect.signature(real_fxn).parameters)
+  except UPatCompileError as e: raise UPatCompileError(f"can't compile pattern defined at {self.location[0]}:{self.location[1]}: {e}") from e
   globs["_fxn"] = real_fxn
-  namespace: dict = {}
-  exec(code_str, globs, namespace)  # pylint: disable=W0122
-  return namespace["compiled_match"]
+  exec(code, globs)  # pylint: disable=W0122
+  return globs["compiled_match"]
