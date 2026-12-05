@@ -58,6 +58,7 @@ def partial_store_gradient(ctx:UOp, dest:UOp, view:UOp):
   if base is not dest: return None
   grad = ctx
   for mop in reversed(path): grad = mop.replace(src=(grad,)+mop.src[1:])
+  if not any(mop.op is Ops.SHRINK for mop in path): return None, grad
   mask = compute_gradient(view, grad.const_like(1), {dest})[dest]
   return mask.cast(dtypes.bool).where(0, ctx), grad
 
