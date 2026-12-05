@@ -127,8 +127,7 @@ def mem_op(idx:UOp) -> str: return {AddrSpace.GLOBAL:"global", AddrSpace.LOCAL:"
 def in_regs(ctx:IselContext, idx:UOp) -> bool:
   return idx.addrspace is AddrSpace.REG and (idx.src[0] if idx.op is Ops.INDEX else idx).without_after not in ctx.indexed_regs
 
-def is_volatile(ctx:IselContext, idx:UOp) -> bool:
-  return idx.addrspace is AddrSpace.GLOBAL and (b:=idx.src[0].without_after).op is Ops.CALL and len(b.src) == 3 and b.src[2] in ctx.volatile
+def is_volatile(idx:UOp) -> bool: return (b:=idx.src[0].without_after).op in (Ops.PARAM, Ops.REFPARAM) and b.arg.volatile
 
 def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   if in_regs(ctx, idx):
@@ -137,7 +136,7 @@ def load(ctx:IselContext, x:UOp, idx:UOp) -> UOp:
   width = dwords(x)
   if (sz:=nbytes(x)) < 4: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_{'iu'[dtypes.is_unsigned(x.dtype)]}{sz*8}")
   else: op = getattr(RDNA3Ops, f"{mem_op(idx)}_load_b{width*32}")
-  if is_volatile(ctx, idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
+  if is_volatile(idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
   dst = ctx.vreg(x.dtype, reg_choices(width), x.shape) if width > 1 else ()
   return UOp.ins(op, mem_src(idx, x.dtype.itemsize), x.dtype, *dst)
 
@@ -152,7 +151,7 @@ def store(ctx:IselContext, x:UOp, idx:UOp, val:UOp) -> UOp:
     buf, reg = regbuf(idx)
     return UOp(Ops.STACK).after(vcopy(val.after(buf), buf.dtype, *reg))
   op = getattr(RDNA3Ops, f"{mem_op(idx)}_store_b{8 * val.dtype.itemsize * val.max_numel()}")
-  if is_volatile(ctx, idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
+  if is_volatile(idx): op = RDNA3Op(op.func, *op.args, glc=1, dlc=1, slc=1)
   # a gate stays the last src, the store is masked by it after regalloc
   return UOp.ins(op, (*mem_src(idx, x.src[0].dtype.itemsize), val, *x.src[2:3]), dtypes.void)
 

@@ -12,11 +12,9 @@ def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]|UOp, name:str="vreg", sh
 class IselContext:
   def __init__(self, sink:UOp|None=None):
     self.reg_n = itertools.count()
-    topo = sink.toposort() if sink is not None else ()
     # register buffers indexed at runtime can't be split into one register per element
-    self.indexed_regs = {u.src[0].without_after for u in topo if u.op is Ops.INDEX and u.addrspace is AddrSpace.REG
-                         and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST}
-    self.volatile = {u.src[1].src[2] for u in topo if u.op is Ops.REFPARAM and u.arg.volatile and u.src[1].op is Ops.CALL}
+    self.indexed_regs = {u.src[0].without_after for u in sink.toposort() if u.op is Ops.INDEX and u.addrspace is AddrSpace.REG
+                         and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST} if sink is not None else set()
   def vreg(self, dtype:DType, choices:tuple[UOp, ...]|UOp, shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
