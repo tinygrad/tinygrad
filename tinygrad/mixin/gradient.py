@@ -106,22 +106,19 @@ pm_gradient = PatternMatcher([
 # an int or bool value has no gradient
 def _no_gradient(u:UOp) -> bool: return dtypes.is_int(u.dtype) or dtypes.is_bool(u.dtype)
 
-def _deepwalk(root:UOp, targets:set[UOp]) -> tuple[list[UOp], dict[UOp, bool]]:
-  # compute the target path (top down), it stops at DETACH and at a value with no gradient
-  in_target_path: dict[UOp, bool] = {}
-  def on_path(u:UOp) -> bool:
-    if u.op is Ops.DETACH or _no_gradient(u): return False
-    return any(in_target_path[x] or x in targets for x in u.src)
-  root.topovisit(on_path, in_target_path)
-  return [node for node in in_target_path if in_target_path[node]], in_target_path
-
 def compute_gradient(root:UOp, root_grad:UOp, targets:set[UOp]) -> dict[UOp, UOp]:
-  walk, in_target_path = _deepwalk(root, targets)
+  # compute the target path (top down), it stops at DETACH and at a value with no gradient
+  needed_grads = {u for u in targets if not _no_gradient(u)}
+  walk: list[UOp] = []
+  for u in root.toposort(enter_calls=True):
+    if u.op is not Ops.DETACH and not needed_grads.isdisjoint(u.src) and not _no_gradient(u):
+      needed_grads.add(u)
+      walk.append(u)
   grads: dict[UOp, UOp] = {root: root_grad}
   for t0 in reversed(walk):
     # CALL: pass needed param set so backward only computes required gradients
     if t0.op is Ops.CALL:
-      needed = {i for i, arg in enumerate(t0.src[1:]) if arg in targets or in_target_path.get(arg, False)}
+      needed = {i for i, arg in enumerate(t0.src[1:]) if arg in needed_grads}
       lgrads:tuple[UOp|None, ...]|None = call_gradient(grads, t0, needed)
     elif t0 not in grads: continue
     else:
@@ -129,7 +126,7 @@ def compute_gradient(root:UOp, root_grad:UOp, targets:set[UOp]) -> dict[UOp, UOp
     if lgrads is None: raise RuntimeError(f"failed to compute gradient for {t0.op}\n\nin {str(t0)[0:1000]}...")
     assert len(lgrads) == len(t0.src), f"got {len(lgrads)} gradient, expected {len(t0.src)}"
     for k,v in zip(t0.src, lgrads):
-      if v is None or _no_gradient(k): continue
+      if v is None or k not in needed_grads: continue
       # a shaped edge's gradient is summed to its source's shape
       if k._shape is not None and v._shape is not None and k._shape != v._shape:
         v = v.cast(sum_acc_dtype(v.dtype))._rop(Ops.ADD, broadcast_axes(k.shape, v.shape)).reshape(k.shape).cast(v.dtype)
