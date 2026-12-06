@@ -11,7 +11,7 @@ if not int(os.getenv("ASSERT_PROCESS_REPLAY", "1")): ASSERT_DIFF = 0
 try:
   from tinygrad.renderer import Renderer
   from tinygrad.renderer.x86 import X86Renderer
-  from tinygrad.codegen import to_program
+  from tinygrad.codegen import to_program, create_linear
   from tinygrad.uop.ops import UOp, Ops
   from tinygrad.helpers import VERSION, Context, ContextVar, colored, db_connection, getenv, tqdm
 except ImportError as e:
@@ -68,8 +68,12 @@ def replay_to_program(p:UOp, ast:UOp, renderer:Renderer) -> tuple[str, str, tupl
   ast_repr = codecs.decode(str(input_ast), "unicode_escape")
   return to_str(p2), to_str(p), (ast_repr, renderer)
 
+def replay_create_linear(linear:UOp, fn:UOp) -> tuple[str, str, tuple[Any, ...]]:
+  with Context(SCACHE=0): return str(create_linear(fn)), str(linear), (fn,)
+
 replayers: dict[str, Callable[..., tuple[str, str, tuple[Any, ...]]]] = {}
 replayers["do_to_program"] = replay_to_program
+replayers["create_linear"] = replay_create_linear
 
 # *** run replayers on captured rows and print diffs
 
