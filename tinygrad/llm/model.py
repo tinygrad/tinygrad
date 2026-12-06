@@ -213,19 +213,27 @@ def _prep_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) 
 
 def _call_kernel(kern:UOp, outs:tuple[UOp, ...], *args:Tensor|UOp) -> tuple[Tensor, ...]:
   params = {p.arg.slot: p for p in kern.toposort() if p.op is Ops.PARAM}
-  subs, call_args = {}, []
+  subs, call_args, extra_args = {}, [], []
+  next_slot = max(len(outs) + len(args), max(params, default=-1) + 1)
   for i, a in enumerate(args, len(outs)):
     if i not in params: call_args.append(UOp.const(0))
     elif isinstance(a, Tensor): call_args.append(a.uop)
     else:
       p = params[i]
       if p.addrspace is AddrSpace.ALU and a.op not in (Ops.PARAM, Ops.CONST):
-        vs = [u for u in a.toposort() if u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU]
-        if len(vs) == 1:
-          subs[p], a = a.substitute({vs[0]: p.replace(arg=replace(p.arg, vmin_vmax=vs[0].arg.vmin_vmax))}), vs[0]
+        vs = dedup(u for u in a.toposort() if u.op is Ops.PARAM and u.addrspace is AddrSpace.ALU)
+        if vs:
+          # an expression of variables (e.g. start_pos + live) folded into the kernel: the first variable in p's slot, the others in new
+          # slots after the args (else it's materialized into a buffer the kernel graph can't take as a scalar)
+          m = {vs[0]: p.replace(arg=replace(p.arg, vmin_vmax=vs[0].arg.vmin_vmax))}
+          for v in vs[1:]:
+            m[v] = p.replace(arg=replace(p.arg, slot=next_slot, vmin_vmax=v.arg.vmin_vmax, name=f"{p.arg.name or 'arg'}{next_slot}"))
+            extra_args.append(v)
+            next_slot += 1
+          subs[p], a = a.substitute(m), vs[0]
       call_args.append(a)
   if subs: kern = kern.substitute(subs)
-  call = kern.call(*outs, *call_args)
+  call = kern.call(*outs, *call_args, *extra_args)
   return tuple(Tensor(o.after(call)) for o in outs)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
