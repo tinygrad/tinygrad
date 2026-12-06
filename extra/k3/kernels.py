@@ -1267,10 +1267,12 @@ def _expert_wmma_kernel(out:UOp, raw:UOp, x:UOp, tiles:UOp, *extra:UOp, out_feat
   else: src, bases = raw, [row(o, col) for o in range(2)]
   def xr(r:UOp) -> UOp: return r if xrow is None else xrow[r].cast(dtypes.int32).maximum(0).cast(dtypes.weakint)
   lds = UOp.alloc((2*steps*tile*20,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
-  staged = [lds[(((step % 2)*steps + k)*tile + r//16)*20 + r%16].store(_amd_load(x[xr(token_block*tile + r//16), ((step*steps + k)*16 + r%16)*2], 2)
-                                                                     .bitcast(dtypes.uint32))
-            for k in range(steps) for r in (tid + i*waves*32 for i in range(tile*16 // (waves*32)))]
-  lds = src if (direct:=small or bool(tables)) else lds.after(UOp.group(*staged).barrier())
+  # (the staged x is only built when it's read: a direct kernel's x may be fp8, whose pairs aren't a word)
+  if not (direct:=small or bool(tables)):
+    staged = [lds[(((step % 2)*steps + k)*tile + r//16)*20 + r%16].store(_amd_load(x[xr(token_block*tile + r//16), ((step*steps + k)*16 + r%16)*2], 2)
+                                                                       .bitcast(dtypes.uint32))
+              for k in range(steps) for r in (tid + i*waves*32 for i in range(tile*16 // (waves*32)))]
+  lds = src if direct else lds.after(UOp.group(*staged).barrier())
   def halves(w:UOp) -> list[UOp]: return [(w >> (16*i)).cast(dtypes.uint16).bitcast(dtypes.half) for i in range(2)]
   def pair(v:UOp) -> UOp: return v.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32) * 0x10001
   def afrags(buf:UOp, k:int, t:int) -> list[UOp]:
