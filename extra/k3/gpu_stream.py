@@ -19,6 +19,7 @@ from tinygrad.runtime.ops_nvme import NVMEDevice
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from extra.k3.store import STRIPE, part_off
 
+ROUTE_CAP = 64
 NV_STRIDE = 6  # per-drive state words: [tail, phase, wait_slot, wait_phase, has_miss, n_sqes]
 
 def cond_begin(state:UOp, flag:UOp, *deps:UOp) -> UOp: return state.after(UOp.native("cond_begin").call(flag, *deps))
@@ -70,7 +71,7 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, is_amd:bool=True, ND:int
   items = [("key", 1 if use_reg_route else E), ("bias", E if use_reg_route else 1), ("slot_pb", E), ("pos", E), ("pin_bits", pin_w),
            ("red_v", 8), ("red_i", 8), ("tj", N), ("tw", N), ("tneed", N4), ("tc", T), ("need", E4),
            ("skip", N), ("sc", T), ("eu", E), ("rmin", E), ("upos", N * T), ("unch", N), ("plive", N4 * 2),
-           ("sel", nw * K), ("sv", nw * K), ("usel", N), ("urank", N), ("ucode", N), ("usl", N), ("hit", N4),
+           ("sel", nw * K), ("sv", nw * K), ("cand", nw * 3 * ROUTE_CAP), ("usel", N), ("urank", N), ("ucode", N), ("usl", N), ("hit", N4),
            ("miss_u", N), ("miss_codes", N), ("miss_slots", N), ("meta", 8), ("bal", 8), ("nvl", max(ND, 1) * NV_STRIDE)]
   if ND > 0: items += [("sq_meta", max_sqes * 7)]
   for name, sz in items:
@@ -99,6 +100,7 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, is_amd:bool=True, ND:int
     unsigned char *sh_plive2 = (unsigned char *)(lds + {offs['plive'] + N4});
     int *sel = (int *)(lds + {offs['sel']});
     float *sv = (float *)(lds + {offs['sv']});
+    float *sh_cand = (float *)(lds + {offs['cand']});
     int *usel = (int *)(lds + {offs['usel']});
     int *urank = (int *)(lds + {offs['urank']});
     int *ucode = (int *)(lds + {offs['ucode']});
@@ -154,19 +156,53 @@ def _wave_argmax_s(v:str, i:str, s:str) -> str:
   }}""" for off in (16, 8, 4, 2, 1))
 
 def _route_wave_topk(E:int, K:int, lg_ptr:str, b_ptr:str, spb_ptr:str) -> str:
-  # Exact single-pass per-lane top-4 register heap with rare (<0.05%) refill; zero LDS wkey & zero lane-0 expf!
+  NK = ceildiv(E, 32)
   return f"""
+          {{
+          float *wcv = sh_cand + wid * {3 * ROUTE_CAP}, *wcs = wcv + {ROUTE_CAP};
+          int *wce = (int *)(wcs + {ROUTE_CAP});
+          float vx[{NK}], sx[{NK}], m = -1e38f;
+          #pragma unroll
+          for (int k = 0; k < {NK}; k++) {{
+            int e = lane + 32 * k;
+            sx[k] = 0.0f; vx[k] = -1e38f;
+            if (e < {E}) {{
+              sx[k] = 1.0f / (1.0f + __builtin_expf(-{lg_ptr}[t * {E} + e]));
+              vx[k] = sx[k] + {b_ptr}[e] + ({spb_ptr}[e] >= 0 ? beta : 0.0f);
+            }}
+            m = vx[k] > m ? vx[k] : m;
+          }}
+          wcv[lane] = m;
+          __builtin_amdgcn_wave_barrier();
+          int mrk = 0;
+          for (int j = 0; j < 32; j++) {{ float o = wcv[j]; mrk += (o > m || (o == m && j < lane)) ? 1 : 0; }}
+          float vcut = wcv[__builtin_ctz(__builtin_amdgcn_ballot_w32(mrk == {K - 1}))];
+          __builtin_amdgcn_wave_barrier();
+          unsigned int below = (1u << lane) - 1u;
+          int nc = 0;
+          #pragma unroll
+          for (int k = 0; k < {NK}; k++) {{
+            int c = vx[k] >= vcut && lane + 32 * k < {E};
+            unsigned int b = __builtin_amdgcn_ballot_w32(c);
+            int p = nc + __builtin_popcount(b & below);
+            if (c && p < {ROUTE_CAP}) {{ wcv[p] = vx[k]; wcs[p] = sx[k]; wce[p] = lane + 32 * k; }}
+            nc += __builtin_popcount(b);
+          }}
+          __builtin_amdgcn_wave_barrier();
+          if (nc <= {ROUTE_CAP} && vcut > -1e38f) {{
+            for (int i = lane; i < nc; i += 32) {{
+              float mv = wcv[i];
+              int r = 0;
+              for (int j = 0; j < nc; j++) {{ float o = wcv[j]; r += (o > mv || (o == mv && j < i)) ? 1 : 0; }}
+              if (r < {K}) {{ wsel[r] = wce[i]; wsv[r] = wcs[i]; }}
+            }}
+          }} else {{
           float v0 = -1e38f, v1 = -1e38f, v2 = -1e38f, v3 = -1e38f;
           float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
           int i0 = {E}, i1 = {E}, i2 = {E}, i3 = {E};
-          float lx[{ceildiv(E, 32)}];
-          #pragma unroll
-          for (int k = 0; k < {ceildiv(E, 32)}; k++) lx[k] = (lane + 32 * k < {E}) ? {lg_ptr}[t * {E} + lane + 32 * k] : 0.0f;
-          #pragma unroll
-          for (int k = 0; k < {ceildiv(E, 32)}; k++) {{
-            int e = lane + 32 * k;
-            if (e >= {E}) continue;
-            float s = 1.0f / (1.0f + __builtin_expf(-lx[k]));
+          #pragma unroll 1
+          for (int e = lane; e < {E}; e += 32) {{
+            float s = 1.0f / (1.0f + __builtin_expf(-{lg_ptr}[t * {E} + e]));
             float v = s + {b_ptr}[e] + ({spb_ptr}[e] >= 0 ? beta : 0.0f);
             if (v > v3 || (v == v3 && e < i3)) {{
               if (v > v2 || (v == v2 && e < i2)) {{
@@ -218,6 +254,9 @@ def _route_wave_topk(E:int, K:int, lg_ptr:str, b_ptr:str, spb_ptr:str) -> str:
               }}
             }}
             if (lane == 0) {{ wsel[r] = (bi < {E}) ? bi : r; wsv[r] = (bi < {E}) ? bs : 0.0f; }}
+          }}
+          }}
+          __builtin_amdgcn_wave_barrier();
           }}
   """
 
