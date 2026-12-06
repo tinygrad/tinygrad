@@ -188,6 +188,7 @@ def remove_invariant_axes(ind, st, x):
 pm_simplify_graph = PatternMatcher([
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
+  (UPat(GroupOp.Defines, name="x", src=(UPat(Ops.STACK, src=()),)), lambda x: x.replace(src=(UOp.const(1),)) if kernel_boundary(x) else None),
   (UPat.var("x").index(), lambda x: x.index(UOp.const(0)) if kernel_boundary(x) else x),
   (invalid_pat.stage(allow_any_len=True).index(allow_any_len=True), lambda i: i),
   (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP).after(*a.src[1:]) if (a:=x.src[0]).op is Ops.AFTER else UOp(Ops.NOOP)),
