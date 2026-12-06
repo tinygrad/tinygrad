@@ -562,7 +562,7 @@ class Engine:
     past the caches' (what of them it takes the experts' between prefills)"""
     self.tail = self.lent_from = self.slots - self.slots_of(self.window_bytes) - self.slots_of(self.piece_bytes)
     self.win = {**self.window_state(self.tail), **self.piece(self.slots - self.slots_of(self.piece_bytes))}
-    first, key = self.slots_of(self.cache_bytes), (self.devs, 0)
+    first, key = self.slots_of(self.cache_bytes), self.devs
     if first >= self.tail:
       raise MemoryError(f"the pool's {self.slots * self.part / 1e9:.2f} GB under the caches' {self.cache_bytes / 1e9:.2f} GB and the window's "
                         f"{(self.slots - self.tail) * self.part / 1e9:.2f} GB: no room for the window's graphs' scratch (a smaller CTX or WINDOW)")
@@ -597,7 +597,7 @@ class Engine:
     start, stop = self.arena
     room = (view.lend({"arena": (((stop - start) * view.part,), dtypes.int8)}, start)[0]["arena"].uop.base if stop > start else
             UOp.new_buffer(view.devs, 0, dtypes.int8))
-    view.window_init(self.short_window, _WindowArenas((view.devs, 0), room))
+    view.window_init(self.short_window, _WindowArenas(view.devs, room))
     view.tail = view.lent_from = view.slots - view.slots_of(view.window_bytes) - view.slots_of(view.piece_bytes)
     assert view.tail >= self.tail
     view.win = {**view.window_state(view.tail), **view.piece(view.slots - view.slots_of(view.piece_bytes))}

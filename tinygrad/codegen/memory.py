@@ -16,7 +16,7 @@ def _can_plan(b:UOp) -> bool:
 
 LaneKey = tuple[str, int]
 
-def memory_plan_rewrite(linear:UOp, arenas:dict[LaneKey, UOp]|None=None) -> UOp:
+def memory_plan_rewrite(linear:UOp, arenas:dict|None=None) -> UOp:
   if NO_MEMORY_PLANNER: return linear
 
   # compute lifetimes for all plannable internal buffers
@@ -51,12 +51,25 @@ def memory_plan_rewrite(linear:UOp, arenas:dict[LaneKey, UOp]|None=None) -> UOp:
   arena_sizes = {key: round_up(peak, block_size) for key, (peak, _) in peaks.items()}
 
   # build replace_map: each buffer becomes a SHRINK/BITCAST into a shared per-device-lane arena
-  def _arena(key:LaneKey, sz:int) -> UOp:
-    if arenas is None: return UOp.alloc((sz,), dtypes.int8, device=key[0])
-    if key not in arenas or arenas[key].max_numel() < sz: arenas[key] = UOp.new_buffer(key[0], sz, dtypes.int8)
-    return arenas[key]
-  planned = {key: _arena(key, sz) for key, sz in arena_sizes.items()}
-  replace_map = {buf_uop:planned[_key(buf_uop)][offset:offset+buf_uop.nbytes()].bitcast(buf_uop.dtype) for buf_uop, offset in offsets.items()}
+  lane_at:dict[LaneKey, int] = {}
+  if arenas is None: planned = {key: UOp.alloc((sz,), dtypes.int8, device=key[0]) for key, sz in arena_sizes.items()}
+  else:
+    group = {key: next((g for g in arenas if isinstance(g, tuple) and key[0] in g), key[0]) if isinstance(key[0], str) else key[0]
+             for key in arena_sizes}
+    ends:dict = defaultdict(int)
+    for key, sz in sorted(arena_sizes.items(), key=lambda x: (group[x[0]] != x[0][0], x[0][1])):
+      at = max(ends[group[key]], ends[key[0]]) if group[key] != key[0] else ends[key[0]]
+      lane_at[key], ends[key[0]] = at, at + sz
+    for g in set(group.values()):
+      sz = max(ends[d] for d in ends if d == g or (isinstance(g, tuple) and d in g))
+      if g not in arenas or arenas[g].max_numel() < sz: arenas[g] = UOp.new_buffer(g, sz, dtypes.int8)
+    planned = {key: arenas[group[key]] for key in arena_sizes}
+  def _place(buf_uop:UOp, offset:int) -> UOp:
+    k = _key(buf_uop)
+    v = planned[k][(o:=lane_at.get(k, 0) + offset):o+buf_uop.nbytes()]
+    if arenas is not None and group[k] != k[0]: v = v.mselect(group[k].index(k[0]))
+    return v.bitcast(buf_uop.dtype)
+  replace_map = {buf_uop:_place(buf_uop, offset) for buf_uop, offset in offsets.items()}
 
   if DEBUG >= 1 and (omem:=sum(nbytes.values()) / 1e6) != (nmem:=sum(arena_sizes.values()) / 1e6):
     print(f"memory reduced from {omem:.2f} MB -> {nmem:.2f} MB, {len(first_appearance)} -> {len(planned)} bufs")
