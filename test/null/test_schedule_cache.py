@@ -16,6 +16,7 @@ class TestScheduleCache(unittest.TestCase):
     _, externs = t.linear_with_externs()
     self.assertEqual({x.expr: x.arg.val for x in externs if x.is_bound_var}, {'pos': 42})
 
+  @Context(SCACHE=1)
   def test_view_offset_not_in_cache_key(self):
     # every use of a contiguous view is the same input, so slices at different offsets share one schedule
     x = Tensor.arange(16).float().clone().realize()

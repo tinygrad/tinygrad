@@ -1,6 +1,6 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import diskcache_get, diskcache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
@@ -91,12 +91,12 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
          *[x.value for x in to_program_config+schedule_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
-  if disk_key is not None and (hit:=diskcache_get("schedule_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
+  if disk_key is not None and (hit:=srccache_get("linear_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
   if linear.op is Ops.SINK: linear = create_linear(linear)
   scalars = [e for e in linear.toposort() if e.op is Ops.EXTERN and e.is_variable and e.arg.name is None] # they bind by slot at run
   ret = linear.substitute({e: UOp.variable(e.expr, e.vmin, e.vmax, dtype=e.dtype) for e in scalars}, walk=True)
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
   ret = canonical_alloc_slots(hcq_compile(ret, profile))
-  if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else diskcache_put("schedule_cache", disk_key, ret)
+  if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret
