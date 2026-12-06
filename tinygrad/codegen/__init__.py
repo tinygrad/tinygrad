@@ -449,7 +449,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   prg = prg.replace(src=(lst[-1],))
   # isa renderers need to allocate registers
   if isinstance(ctx, ISARenderer):
-    lin_ctx = ctx.linear_ctx_type(ctx, lst)
+    lin_ctx = ctx.linear_ctx_type(ctx, lst, prg.arg.local_size)
     lst = line_rewrite(lst, ctx.pre_regalloc_matcher, lin_ctx)
     regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ctx)
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)

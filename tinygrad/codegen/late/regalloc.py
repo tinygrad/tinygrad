@@ -1,12 +1,10 @@
 import bisect, itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
-from tinygrad.renderer.isa import ISARenderer, vdef, LinearContext, register_choices
+from tinygrad.renderer.isa import ISARenderer, vdef, LinearContext, register_choices, lanes
 
 # ops that participate in register allocation
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
-
-def lanes(r:UOp) -> tuple[UOp, ...]: return r.src if r.op is Ops.STACK else (r,)
 
 class LinearScanRegallocContext:
   # returns the uop that defines the virtual register
@@ -19,7 +17,7 @@ class LinearScanRegallocContext:
     # compute live ranges
     self.live_range: dict[UOp, list[int]] = {}
     self.defs = [register_choices(u) for u in uops]
-    choices = {p:rs for defs in self.defs for p,rs in defs.items()}
+    choices = {p:ctx.filter_choices(rs) for defs in self.defs for p,rs in defs.items()}
     lr = self.live_range
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
     for idx,u in reversed(list(enumerate(uops))):

@@ -17,6 +17,8 @@ class IselContext:
                          and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST} if sink is not None else set()
   def vreg(self, dtype:DType, choices:tuple[UOp, ...]|UOp, shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
+def lanes(r:UOp) -> tuple[UOp, ...]: return r.src if r.op is Ops.STACK else (r,)
+
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (r,) if (r:=physical_reg(u)) is not None else ()
@@ -39,11 +41,15 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
 class LinearContext:
-  def __init__(self, ren:'ISARenderer', uops:list[UOp]):
+  def __init__(self, ren:'ISARenderer', uops:list[UOp], local_size:tuple[int, ...]=()):
     self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u)]))
+  def filter_choices(self, rs:tuple[UOp, ...]) -> tuple[UOp, ...]: return rs
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def spill_size(self, r:UOp) -> int: raise NotImplementedError("arch specific")
-  def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
+  def assign_spill_slot(self, r:UOp) -> int:
+    slot = self.stack_size
+    self.stack_size += self.spill_size(r)
+    return slot
 
 class ISARenderer(Renderer):
   pre_isel_matcher: PatternMatcher

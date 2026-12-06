@@ -4,7 +4,6 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import ceildiv, round_up
 from tinygrad.uop.ops import UOp, Ops, AxisType
 from tinygrad.runtime.autogen import amdgpu_kd, hsa, libc
-from tinygrad.renderer.amd.dsl import Reg, FixedBitField
 from tinygrad.runtime.autogen.amd.common import OpType
 
 # instructions used for padding
@@ -12,7 +11,7 @@ from tinygrad.runtime.autogen.amd.rdna3.ins import s_code_end # same encoding as
 from tinygrad.runtime.autogen.amd.cdna.ins import s_nop as s_nop_cdna
 
 _arch_map = {"gfx9": "cdna", "gfx10": "rdna3", "gfx11": "rdna3", "gfx12": "rdna4"}
-def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()) -> bytes:
+def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=(), scratch_min:int=0, vgpr_limit:int|None=None) -> bytes:
   insts = [u.body.arg.code for u in lin.src]
 
   # ** scan for max vgpr/sgpr/accvgpr
@@ -25,14 +24,13 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()
       if opr_type in _ACCVGPR_TYPES: accvgpr_fields.add(opr_name)
       elif opr_type in {OpType.OPR_VGPR_OR_ACCVGPR, OpType.OPR_SRC_VGPR_OR_ACCVGPR, OpType.OPR_SRC_VGPR_OR_ACCVGPR_OR_CONST}:
         if getattr(inst, 'acc_cd', 0) == 1: accvgpr_fields.add(opr_name)
-    for name, field in inst._fields:
-      if isinstance(field, FixedBitField): continue
-      val = getattr(inst, name)
-      if not isinstance(val, Reg): continue
+    for name, val in inst.reg_fields():
       if 256 <= val.offset < 512:
         if name in accvgpr_fields: max_accvgpr = max(max_accvgpr, (val.offset - 256) + val.sz)
         else: max_vgpr = max(max_vgpr, (val.offset - 256) + val.sz)
       elif val.offset < 106: max_sgpr = max(max_sgpr, val.offset + val.sz)
+
+  if vgpr_limit is not None and max_vgpr > vgpr_limit: raise RuntimeError(f"{max_vgpr} vgprs exceed workgroup budget of {vgpr_limit}")
 
   # ** scan sink for metadata
   sink = prg.src[0]
@@ -46,6 +44,7 @@ def assemble_linear(prg:UOp, lin:UOp, arch:str, workgroup_ids:tuple[int, ...]=()
     elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL: lds_size += u.max_numel() * u.dtype.itemsize
     elif u.op is Ops.SPECIAL and u.arg.startswith("gidx"): gids.add(int(u.arg[-1]))
     elif u.op is Ops.RANGE and u.axis_type is AxisType.WARP and u.src[0].arg == 64: wave32 = True
+  scratch_size = max(scratch_size, scratch_min)
   code_bytes = b"".join(inst.to_bytes() for inst in insts)
 
   # ** pad text to ISA alignment
