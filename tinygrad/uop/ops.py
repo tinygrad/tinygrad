@@ -141,7 +141,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
       # always void
       return dtypes.void
     case Ops.CALL:
-      # a call has the dtype of its body, void for opaque bodies
+      # a call has the dtype of its body
       return src[0].dtype
     case Ops.NATIVE:
       return src[0].dtype if src else dtypes.void
@@ -201,7 +201,7 @@ class UOpMetaClass(type):
       if SPEC > 2:
         # SPEC=3 checks the shape
         _ = created._shape
-      with Context(CHECK_OOB=0): fret = spec_full.rewrite(created)
+      fret = spec_full.rewrite(created)
       if fret is not True: raise RuntimeError(f"SPEC ISSUE {fret}: {created}")
     return created
 
@@ -329,7 +329,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       assert len(self.src) == 1, "unary ops must have 1 src"
       return self.src[0]._shape
 
-    # elementwise ops keep the shape the same. all inputs with shape must match
     if self.op in GroupOp.Broadcastable:
       input_shapes = [x._shape for x in self.src]
       assert len(self.src) > 0 and all(x is not None for x in input_shapes), f"None input shape not supported for {self.op}"
@@ -367,10 +366,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return self.src[0].as_shape
       case Ops.PYLITERAL: return None
       case Ops.STAGE:
-        # STAGE adds the existing shape to the front, opposite of INDEX
+        # STAGE adds its range extents to the front, opposite of INDEX
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
-      # wmma output shape = accumulator shape (src[2])
       case Ops.WMMA:
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
@@ -447,7 +445,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in range_start: return self.src[range_start[self.op]:]
     if self.op is Ops.AFTER: return tuple(flatten([x.ended_ranges for x in self.src[1:]]))
     if self.op is Ops.BARRIER: return tuple(flatten([x.ended_ranges for x in self.src]))
-    # UNSHARD ends the DEVICE range: its src is per-device index math, the device axis is carried by the axis metadata
+    # UNSHARD ends its sharding ranges
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
@@ -458,7 +456,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def _ranges(self) -> dict[UOp, None]:
     ret: dict[UOp, None] = {}
     for s in self.src: ret.update(s.ranges)
-    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre pm_add_control_flow)
+    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre add_control_flow)
     for er in self.ended_ranges:
       for r in ((er,) if er.op is Ops.RANGE else er.ranges): ret.pop(r, None)
     return ret
@@ -682,7 +680,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD:
       if len(self.arg) != 1: raise RuntimeError(f"UOp is sharded on multiple axes {self.arg}, use .sharding")
       return self.arg[0]
-    # NOTE: they all have to share an axis, we always choose [-1]. src axes are right-aligned into the output shape
+    # NOTE: we always choose [-1]. src axes are right-aligned into the output shape
     if self.op in GroupOp.ALU.union({Ops.STACK}):
       return axes[-1] if (axes := dedup([x.axis+len(self.shape)-len(x.shape) for x in self.src if x.axis is not None])) else None
     if len(self.src) == 0 or (src_axis := self.src[0].axis) is None: return None
@@ -884,7 +882,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def buf_uop(self) -> UOp:
     if self.op is Ops.MSELECT: return self.src[0].buf_uop.mselect(self.arg)
     if self.op is Ops.MSTACK: return UOp(Ops.MSTACK, src=tuple(x.buf_uop for x in self.src))
-    if self.base.op is Ops.AFTER: return self.base.src[0].buf_uop.base
+    if self.base.op is Ops.AFTER: return self.base.src[0].buf_uop
     s = self
     while len(s.src) and s.op not in GroupOp.Defines|{Ops.STAGE, Ops.MSTACK}: s = s.src[0]
     return s
@@ -981,7 +979,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def expr(self) -> str:
     assert self.op in {Ops.PARAM, Ops.BUFFER, Ops.EXTERN}
-    # EXTERNs have no name, they are identified by their unique slot
     return f"e{self.arg.slot}" if self.op is Ops.EXTERN else (self.arg.name or f"p{self.arg.slot}")
   def bind(self, val:int|UOp):
     # EXTERNs have no runtime state, their values are bound at the call site
@@ -1117,7 +1114,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       if dtypes.is_int(self.dtype) and self.src[0].op is Ops.CMPLT and self.src[0].src == self.src[1:]:
         return min(self.src[1].vmin, self.src[2].vmin), min(self.src[1].vmax, self.src[2].vmax)
       return rounded(self.dtype, min(self.src[1].vmin, self.src[2].vmin), max(self.src[1].vmax, self.src[2].vmax))
-    # NOTE: returned UOp is assumed to be CONST
     if self.op in GroupOp.Defines and self.arg.vmin_vmax is not None: return self.arg.vmin_vmax
     if self.op in (Ops.RANGE, Ops.SPECIAL) and self.dtype is not dtypes.void: return 0, (self.src[0]-1).vmax
     if self.op is Ops.STACK: return min(x.vmin for x in self.src), max(x.vmax for x in self.src)
@@ -1369,6 +1365,8 @@ class ProgramInfo:
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
+      # a callee is opaque, its buffer args count as written
+      if u.op is Ops.CALL: outs += [s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM]
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),

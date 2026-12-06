@@ -3,7 +3,7 @@ from tinygrad.helpers import Timing, getenv, unwrap, wait_cond
 from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.engine.realize import link_linear, run_linear
-from tinygrad.codegen.compile import compile_linear
+from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.uop.ops import UOp
 from tinygrad.runtime.ops_amd import AMDSDMAQueue
 from tinygrad.codegen.hcq2 import make_submit
@@ -98,7 +98,7 @@ class TestUSBIntegrity(USBTestCase):
     if nbytes := target - put[0]:
       nops = UOp.from_buffer(Buffer("CPU", nbytes, initial_value=bytes(nbytes)), dtypes.uint8)
       hq = AMDSDMAQueue(make_submit(dev=self.dev.device, queue="COPY:0", deps=(nops,)))
-      run_linear(link_linear(compile_linear(lower_hcq(hq.submit(nops)))))
+      run_linear(link_linear(lower_and_compile(lower_hcq(hq.submit(nops)))))
     wait_cond(lambda: read[0], value=target)
     self.assertEqual(put[0], target)
 

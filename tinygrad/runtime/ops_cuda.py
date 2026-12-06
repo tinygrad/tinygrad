@@ -97,6 +97,7 @@ class CUDADevice(Compiled):
     check((api:=self.api).cuInit(0))
     self.cu_device = init_c_var(api.CUdevice, lambda x: check(api.cuDeviceGet(ctypes.byref(x), device_id)))
     self.context = init_c_var(api.CUcontext, lambda x: check(api.cuCtxCreate_v2(ctypes.byref(x), 0, self.cu_device)))
+    check(api.cuCtxSetCurrent(self.context))  # unnecessary and harmless on CUDA, necessary on HIP (tested on ROCm 10.1)
     self.streams = [init_c_var(api.CUstream, lambda x: check(api.cuStreamCreate(ctypes.byref(x), cuda.CU_STREAM_NON_BLOCKING))) for _ in range(2)]
     super().__init__(device, CUDAAllocator(self), None, arch=self.get_arch(device_id))
 

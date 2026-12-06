@@ -53,8 +53,8 @@ all_tensors: dict[weakref.ref[Tensor], None] = {}
 def _apply_map_to_tensors(applied_map:dict[UOp, UOp], name:str) -> None:
   with cpu_profile(TracingKey(name), "TINY"):
     # get tensors in scope
-    in_scope: dict[UOp, bool] = {}
-    def visitor(node: UOp) -> bool: return True if node in applied_map else any(in_scope.get(s, False) for s in node.src)
+    in_scope: dict[UOp, bool] = dict.fromkeys(applied_map, True)
+    def visitor(node: UOp) -> bool: return any(map(in_scope.get, node.src))
     scope_tensors: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and t.uop.topovisit(visitor, in_scope)]
 
     # get all Tensors and apply the map. always walk: replace exactly the nodes the map names, values are final
@@ -310,6 +310,10 @@ class Tensor(Mixin):
     if not assigned_to.has_buffer_identity() and not any(_tensor_holds(u) for u in views[1:]):
       self.uop = (x.uop.src[0] if x.uop.op is Ops.STAGE else x.uop).clone()
       return self
+    # TODO: this is a proxy for one to one mapping
+    # an EXPAND with more elements than its source repeats storage cells, so a write through it has many sources for one cell
+    if any(u.op is Ops.EXPAND and u.max_numel() > u.src[0].max_numel() for u in views):
+      raise RuntimeError("cannot assign through an expanded view; assign to the tensor before expand")
     # STORE+AFTER: STORE is the write effect (void), AFTER wraps the view for correct shape/ranging
     ib = next((u for u in reversed(views) if u.has_buffer_identity() and (u is self.uop or _tensor_holds(u))), views[-1])
     if ib is not self.uop:
@@ -512,7 +516,6 @@ class Tensor(Mixin):
     # backward fills .grad for every in-scope float tensor on a device that can hold it (DISK cannot)
     tensors_need_grad: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and \
                                        t.uop in all_uops and t.is_floating_point() and t.device is not None and not t.uop.on_disk()]
-    # clear contexts
     for t,g in zip(tensors_need_grad, self.gradient(*tensors_need_grad, gradient=gradient)):
       assert g.shape == t.shape, f"grad shape must match tensor shape, {g.shape!r} != {t.shape!r}"
       if g.device is None: g = g.clone(device=t.device)
@@ -599,5 +602,6 @@ def _profile_wrapper(fn: Callable[P, T]) -> Callable[P, T]:
   return _wrapper
 
 for name, fn in inspect.getmembers(Tensor, inspect.isfunction):
-  if name in ["__class__", "__del__", "__init__", "__new__", "__repr__", "backward", "sequential", "gradient"]: continue
-  setattr(Tensor, name, _profile_wrapper(fn))
+  if name in ["__init__", "__repr__", "__hash__"]: continue
+  wrapped = _profile_wrapper(fn)
+  setattr(Tensor, name, staticmethod(wrapped) if isinstance(inspect.getattr_static(Tensor, name), staticmethod) else wrapped)

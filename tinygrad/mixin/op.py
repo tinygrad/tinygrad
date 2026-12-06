@@ -179,11 +179,11 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
         vb = vb.pad_to(tuple(st if j == d+1 else None for j in range(vb.ndim)))
         vb = vb.reshape(vb.shape[:d] + (vb.shape[d]*vb.shape[d+1],) + vb.shape[d+2:])
         vb = vb.shrink_to(tuple(e-s if j == d else None for j in range(self.ndim)))
-      idx = type(self).arange(self.shape[d]).reshape([1]*d + [self.shape[d]] + [1]*(self.ndim - d - 1))
+      idx = self.arange(self.shape[d]).reshape([1]*d + [self.shape[d]] + [1]*(self.ndim - d - 1))
       per_dim.append((idx >= s) & (idx < e) & (((e-1-idx) if m['stride'] < 0 else (idx-s)) % st == 0))
     vb = vb.flip(tuple(d for d, m in enumerate(mops) if m['stride'] < 0))
     vb = vb.pad(tuple((m['boundary'][0], self.shape[d] - m['boundary'][1]) for d, m in enumerate(mops)))
-    return (type(self).uprod(*per_dim) if per_dim else type(self).const(True)).where(vb, self)
+    return (type(self).uprod(*per_dim) if per_dim else self.const(True)).where(vb, self)
 
   @classmethod
   def arange(cls, start, stop=None, step=1, dtype:DTypeLike|None=None) -> Self:
@@ -336,7 +336,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
         shrB, shrA = tuple((0,1) if i==d else None for i in range(X.ndim)), tuple((X.shape[i]-1,X.shape[i]) if i==d else None for i in range(X.ndim))
         xB, xA = (X.shrink(shr).expand(tuple(p if i==d else None for i in range(X.ndim))) if p > 0 else None for shr, p in ((shrB, pB), (shrA, pA)))
       pieces = [X_ for X_ in (xB, X, xA) if X_ is not None]
-      X = pieces[0].cat(*pieces[1:], dim=d)
+      X = type(self).cat(*pieces, dim=d)
     # shrink after for negative pads (reflection/replication must see full data first)
     return X.shrink(tuple((-min(pB,0), min(pA+s,s)) for (pB,pA),s in zip(pX, X.shape)))
 
@@ -467,7 +467,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     # align all tensors to output letters then summed letters, multiply, sum
     alpha = rhs + "".join(sorted(c for c in sz if c not in rhs))
     xs = [x.permute([s.index(c) for c in alpha if c in s]).reshape([sz[c] if c in s else 1 for c in alpha]) for s, x in zip(inputs, xs)]
-    return xs[0].uprod(*xs[1:]).sum(list(range(len(rhs), len(alpha))), dtype=dtype)
+    return cls.uprod(*xs).sum(list(range(len(rhs), len(alpha))), dtype=dtype)
 
   def gradient(self, *targets:Self, gradient:Self|None=None) -> list[Self]:
     """
@@ -769,7 +769,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     if all(t.shape[dim] == self.shape[dim] for t in args): return self.stack(*args, dim=dim).flatten(dim, dim+1)
     dim_cumsum = list(itertools.accumulate([t.shape[dim] for t in tensors], initial=0))
     padded = [t.pad(tuple((dim_cumsum[i], dim_cumsum[-1]-dim_cumsum[i+1]) if j==dim else None for j in range(t.ndim))) for i,t in enumerate(tensors)]
-    return padded[0].usum(*padded[1:])
+    return type(self).usum(*padded)
 
   def _cumalu(self, axis:int, op:Ops) -> Self:
     assert self.shape[axis] != 0 and op in GroupOp.Reduce
@@ -828,11 +828,11 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(indices.numpy())
     ```
     """
-    if self.ndim == 0: return self._split_cumalu(axis, Ops.MAX), type(self).zeros(self.shape, dtype=dtypes.int32, buffer=False)
+    if self.ndim == 0: return self._split_cumalu(axis, Ops.MAX), self.zeros(self.shape, dtype=dtypes.int32, buffer=False)
     values, n = self._split_cumalu(axis, Ops.MAX), int(self.shape[axis])
     x, values_t = self.transpose(axis, -1), values.transpose(axis, -1)
     match = x.unsqueeze(-1).eq(values_t.unsqueeze(-2)) * self._tri(n, n)
-    idx = (match * type(self).arange(n).reshape(n, 1)).max(-2).cast(dtypes.int32)
+    idx = (match * self.arange(n).reshape(n, 1)).max(-2).cast(dtypes.int32)
     return values, idx.transpose(-1, axis)
 
   def cummin(self, axis:int=0) -> tuple[Self, Self]:
@@ -906,7 +906,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     if axis is None: return self.flatten().argmax(0)
     axis = self._resolve_dim(axis)
     m = self.eq(self.max(axis=axis, keepdim=True))
-    idx = m * type(self).arange(self.shape[axis], 0, -1).reshape(self.shape[axis], *[1]*(self.ndim-axis-1))
+    idx = m * self.arange(self.shape[axis], 0, -1).reshape(self.shape[axis], *[1]*(self.ndim-axis-1))
     return (self.shape[axis] - idx.max(axis=axis, keepdim=keepdim)).cast(dtypes.int32)
 
   def argmin(self, axis=None, keepdim=False) -> Self:
@@ -980,7 +980,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     def compute_counts(t:Self): return (mask & t.unsqueeze(dim).eq(t.unsqueeze(dim+1))).sum(dim+1)
     count_orig, count_sorted = compute_counts(self), compute_counts(x)
     cond = self.unsqueeze(dim+1).eq(x.unsqueeze(dim)) & count_orig.unsqueeze(dim+1).eq(count_sorted.unsqueeze(dim))
-    idx = type(self).arange(orig_len).reshape(tuple(orig_len if i == dim else 1 for i in range(x.ndim)))
+    idx = self.arange(orig_len).reshape(tuple(orig_len if i == dim else 1 for i in range(x.ndim)))
     idx = (cond * idx.unsqueeze(dim+1)).sum(dim)
     return x, idx
 
@@ -1027,7 +1027,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
   def _one_hot_along_dim(self, num_classes:sint, dim:int=-1) -> Self:
     if not dtypes.is_int(self.dtype): raise RuntimeError(f"_one_hot_along_dim expects int index tensor, getting {self.dtype}")
     offset = self.ndim - self._resolve_dim(dim) - 1
-    return self.eq(type(self).arange(num_classes).reshape((num_classes,) + (1,) * offset))
+    return self.eq(self.arange(num_classes).reshape((num_classes,) + (1,) * offset))
 
   def one_hot(self, num_classes:int) -> Self:
     """
@@ -1085,13 +1085,13 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       in_sz, reshape = int(self.shape[i]), [1] * self.ndim
       reshape[i] = expand[i] = size[i]
       if mode == "linear":
-        arr = type(self).arange(size[i])
+        arr = self.arange(size[i])
         num, den = (arr*(in_sz-1), max(size[i]-1, 1)) if align_corners else ((arr*2+1)*in_sz - size[i], size[i]*2)
         num = num.clip(0, (in_sz-1)*den)
         low, high, perc = [y.reshape(reshape).expand(expand) for y in (num//den, (num+den-1)//den, (num % den).cast(dtypes.float32)/den)]
         x = x.gather(i, low).lerp(x.gather(i, high), perc)
       else:
-        scale, arr = in_sz / size[i], type(self).arange(1, size[i]+1, dtype=dtypes.float32) - (0.5 if mode=="nearest-exact" else 1)
+        scale, arr = in_sz / size[i], self.arange(1, size[i]+1, dtype=dtypes.float32) - (0.5 if mode=="nearest-exact" else 1)
         index = (scale*arr).cast(dtypes.int32).reshape(reshape).expand(expand)
         x = x.gather(i, index)
     return x.cast(self.dtype)
@@ -1182,7 +1182,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ```
     """
     if reduce not in {None, "add", "multiply"}: raise TypeError(f"{reduce=} must be one of None, 'multiply', or 'add'")
-    if isinstance(src, (int, float, bool)): src = type(self).full(index.shape, src, dtype=self.dtype, buffer=False)
+    if isinstance(src, (int, float, bool)): src = self.full(index.shape, src, dtype=self.dtype, buffer=False)
     elif reduce: raise TypeError("non-scalar src is not supported with reduce arg. use scatter_reduce")
     if reduce == "add": return self.scatter_reduce(dim, index, src, "sum", include_self=True)
     if reduce == "multiply": return self.scatter_reduce(dim, index, src, "prod", include_self=True)
@@ -1222,10 +1222,10 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     x, mask = self.flatten(), mask._broadcast_to(self.shape).flatten()
     mask_cumsum = mask.cumsum()
     if size is None:
-      counts = type(self).zeros(mask_cumsum[-1].item() if mask.numel() else 0, dtype=dtypes.int32, buffer=False)
+      counts = self.zeros(mask_cumsum[-1].item() if mask.numel() else 0, dtype=dtypes.int32, buffer=False)
       return x[counts.scatter(0, mask_cumsum, 1, reduce='add').cumsum()]
-    counts = type(self).zeros(size, dtype=dtypes.int32, buffer=False).scatter(0, mask_cumsum, 1, reduce='add')
-    return (type(self).arange(size) < mask.sum()).where(x[counts.cumsum()], fill_value).cast(self.dtype)
+    counts = self.zeros(size, dtype=dtypes.int32, buffer=False).scatter(0, mask_cumsum, 1, reduce='add')
+    return (self.arange(size) < mask.sum()).where(x[counts.cumsum()], fill_value).cast(self.dtype)
 
   def nonzero(self, size:int|None=None, fill_value:ConstType=0) -> Self:
     """
@@ -1253,9 +1253,9 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ```
     """
     if self.ndim == 0:
-      return type(self).zeros(size if size is not None else int(self.ne(0).item()), 0, dtype=dtypes.int32, device=self.device)
+      return self.zeros(size if size is not None else int(self.ne(0).item()), 0, dtype=dtypes.int32, device=self.device)
     mask = self.ne(0).flatten()
-    indices = type(self).stack(*[type(self).arange(s).reshape(*[1]*i, s, *[1]*(self.ndim-i-1)).expand(self.shape).flatten()
+    indices = type(self).stack(*[self.arange(s).reshape(*[1]*i, s, *[1]*(self.ndim-i-1)).expand(self.shape).flatten()
                              for i, s in enumerate(self.shape)], dim=-1)
     return indices.masked_select(mask.unsqueeze(-1).expand(*mask.shape, self.ndim),
                                  size=size*self.ndim if size is not None else None, fill_value=fill_value).reshape(-1, self.ndim)
@@ -1391,7 +1391,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     pooled = self.pad(pads, value=self.commit_dtype().min)._pool(k_, s_, dilation)
     if not return_indices: return pooled.max(axis)
     spatial_sz = int(prod(spatial_shape := self.shape[-len(k_):]))
-    idx = type(self).arange(spatial_sz, 0, -1).reshape(spatial_shape)
+    idx = self.arange(spatial_sz, 0, -1).reshape(spatial_shape)
     m = pooled.eq(pooled.max(axis, keepdim=True))
     idx = m * idx.pad(pads, value=idx.dtype.min)._pool(k_, s_, dilation)
     return pooled.max(axis), spatial_sz - idx.max(axis)
@@ -1435,7 +1435,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ret = self
     for dim in range(dims):
       ret = ret.transpose(0, dim)
-      ret = sum(type(self).const(tuple(float(m[k]) for m in mat), ret.dtype).reshape((len(mat),)+(1,)*(ret.ndim-1)) * ret[k]
+      ret = sum(self.const(tuple(float(m[k]) for m in mat), ret.dtype).reshape((len(mat),)+(1,)*(ret.ndim-1)) * ret[k]
                 for k in range(len(mat[0])))
       assert not isinstance(ret, int), "sum over empty winograd matrix"
       ret = ret.transpose(0, dim)
@@ -1548,7 +1548,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       x, w = pad_align(x.reshape(bs, iy, ix, groups, cin // 4, 4), 2, at=4, force=True), pad_align(w, 1, at=2, force=True)
     else: x, w = pad_align(x, 2), pad_align(w, 1)
 
-    # contiguous creates the image, and early realize static weights (TODO: test for the static weight)
+    # contiguous creates the image
     if FLOAT16: x, w = x.cast(dtypes.half).contiguous().cast(dtypes.float), w.cast(dtypes.half).contiguous().cast(dtypes.float)
     else: x, w = x.contiguous(), w.contiguous()
 
@@ -1838,8 +1838,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
   def qr(self) -> tuple[Self, Self]:
     assert self.ndim > 1, f"expected two or more dimensions, got {self.ndim}"
     b_shape, m, n = self.shape[:-2], int(self.shape[-2]), int(self.shape[-1])
-    R, Q = self, type(self).eye(m, dtype=self.dtype).expand(b_shape + (m, m))
-    idx = type(self).arange(m)
+    R, Q = self, self.eye(m, dtype=self.dtype).expand(b_shape + (m, m))
+    idx = self.arange(m)
     for i in range(min(m, n)):
       # full-length Householder reflector v with zeros above row i; w = tau*v is the rank-1 update factor
       at_i, x = idx.eq(i), (idx >= i).where(R[..., :, i], 0)
@@ -1862,12 +1862,12 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     num, q_num = min(m, n), max(m, n)
     # TODO: codegen infinite loop without contiguous
     U = R[..., :num, :num].contiguous()
-    V = type(self).eye(num, dtype=self.dtype).expand(b_shape + (num, num)).contiguous()
+    V = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num)).contiguous()
     #prepare round robin pairing: identity on first half, reversed on second half
-    permute = type(self).arange(num//2, dtype=dtypes.int).cat(
-                type(self).arange(num//2, num, dtype=dtypes.int).flip(0))
-    cols, h = type(self).arange(num, dtype=dtypes.int), num // 2
-    eye_num = type(self).eye(num, dtype=self.dtype).expand(b_shape + (num, num))
+    permute = self.arange(num//2, dtype=dtypes.int).cat(
+                self.arange(num//2, num, dtype=dtypes.int).flip(0))
+    cols, h = self.arange(num, dtype=dtypes.int), num // 2
+    eye_num = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num))
     def one_round_jacobi(U, V, permute):
       # permutation matrix P with P[a,b] = (a == permute[b]); first 2h columns are paired-column selectors
       P = cols.unsqueeze(1).eq(permute.unsqueeze(0)).cast(U.dtype)
@@ -1903,8 +1903,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     V = V.gather(-1, new_indices)
     # place U into the top-left num×num block of a q_num×q_num identity matrix
     pad_arg = (None,) * len(b_shape) + ((0, q_num - num), (0, q_num - num))
-    eye_q = type(self).eye(q_num, dtype=U.dtype).expand(b_shape + (q_num, q_num))
-    eye_n = type(self).eye(num, dtype=U.dtype).expand(b_shape + (num, num)).pad(pad_arg)
+    eye_q = self.eye(q_num, dtype=U.dtype).expand(b_shape + (q_num, q_num))
+    eye_n = self.eye(num, dtype=U.dtype).expand(b_shape + (num, num)).pad(pad_arg)
     U = Q @ (U.pad(pad_arg) + eye_q - eye_n)
     if not full_matrices: U = U[..., 0:num]
     return (U, S, V.transpose(-2, -1)) if m >= n else (V, S, U.transpose(-2, -1))
@@ -1942,7 +1942,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     # https://keccak.team/keccak_specs_summary.html
 
     def ctensor(l: Sequence[PyConst], dtype: DType = dtypes.uint64):
-      return type(self).const(tuple(l), dtype)
+      return self.const(tuple(l), dtype)
     rot_offsets = [44, 43, 21, 14, 28, 20, 3, 45, 61, 1, 6, 25, 8, 18, 27, 36, 10, 15, 56, 62, 55, 39, 41, 2]
     rot_offsets_v0, rot_offsets_v1 =  ctensor([0] + [1 << v for v in rot_offsets]), ctensor([1] + [1 << (64 - v) for v in rot_offsets])
 
@@ -1962,11 +1962,11 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     lbe = (data.shape[1] - 1) * 200 + rate - data_pad
     if data_pad == 1: mb = [(lbe, 0), (1, dsbyte ^ 0x80), (200 - rate, 0)]
     else: mb = [(lbe, 0), (1, dsbyte), (data_pad - 2, 0), (1, 0x80), (200 - rate, 0)]
-    pad_mask = type(self).cat(*(type(self).const(v, dtypes.uint8).expand(l) for l, v in mb if l > 0)).unsqueeze(0)
+    pad_mask = type(self).cat(*(self.const(v, dtypes.uint8).expand(l) for l, v in mb if l > 0)).unsqueeze(0)
 
     data = (data.flatten(1) ^ pad_mask).reshape(*data.shape[:2], 200).bitcast(dtypes.uint64)
 
-    state = type(self).zeros(bs, 25, dtype=dtypes.uint64, buffer=False)
+    state = self.zeros(bs, 25, dtype=dtypes.uint64, buffer=False)
     for k in range(int(data.shape[1])):
       state = state ^ data[:, k]
       for i in range(24): # f1600

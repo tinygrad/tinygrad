@@ -114,7 +114,7 @@ def main():
 
   # warmup the JIT
   if args.warmup or args.serve:
-    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup()
+    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark else 1)
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
@@ -122,19 +122,18 @@ def main():
   # do benchmark
   if args.benchmark is not None:
     keep, (n_pp, n_tg) = 20, args.benchmark
+    if (log:=getenv("BENCHMARK_LOG", "")): from extra.bench_log import bench_log
     gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0])
     for i in range(n_tg+1):
       profile_marker(f"decode @ {i-1}" if i else "prefill")
       if i == keep+1 and n_tg > 2*keep: print("...")
       GlobalCounters.reset()
-      if (log:=getenv("BENCHMARK_LOG", "")): from extra.bench_log import WallTimeEvent, BenchEvent
       with Timing(on_exit=lambda x: f", {(max(n_pp, 1) if i == 0 else 1)*1e9/x:8.2f} tok/s, {GlobalCounters.global_mem/x:7.2f} GB/s,"
                   f" {GlobalCounters.global_mem//1000000}/{GlobalCounters.mem_used//1000000} MB  --  "+\
                   tok.decode(toks[n_pp if i <= keep or n_tg <= 2*keep else max(n_pp, 1)+n_tg-keep+1:]).replace("\n", "\\n"),
-                  prefix=f"prefill {max(n_pp, 1):5d}: " if i == 0 else f"decode {i-1:6d}: ", enabled=i <= keep or i > n_tg-keep):
-        if log:
-          with WallTimeEvent(BenchEvent.STEP): next(gen)
-        else: next(gen)
+                  prefix=f"prefill {max(n_pp, 1):5d}: " if i == 0 else f"decode {i-1:6d}: ", enabled=i <= keep or i > n_tg-keep) as t:
+        next(gen)
+      if log: bench_log("tg" if i else f"pp{max(n_pp, 1)}", t.et * 1e-9 / (1 if i else max(n_pp, 1)))
     exit(0)
 
   # interactive chat

@@ -156,6 +156,16 @@ class TestAttention(unittest.TestCase):
     actual, _, _ = res(Tensor([[[[1.], [1.]]]]), lambda x: (x.square(), None))
     np.testing.assert_allclose(actual.numpy().flatten(), [5, 7], rtol=1e-4)
 
+  def test_gated_residual_fused(self):
+    cfg = self._make_config(dim=1, hc=HCConfig(count=2, sinkhorn_iters=0, eps=0.0, low_rank=1), fused=frozenset({"down_inject"}))
+    res = GatedResidual(cfg)
+    res.norm.weight, res.up.weight = Tensor([2., 4.]), Tensor([[0.], [4/3]])
+    res.down_inject.weight = Tensor([[np.log(3)/3, np.log(3)/3], [0., 0.], [0., np.log(3)/2]])
+    actual, _, _ = res(Tensor([[[[1.], [1.]]]]), lambda x: (x.square(), None))
+    np.testing.assert_allclose(actual.numpy().flatten(), [5, 7], rtol=1e-4)
+    out_hc = GatedResidual(cfg, inject=False)
+    self.assertTrue(hasattr(out_hc, "down") and not hasattr(out_hc, "down_inject") and not hasattr(out_hc, "inject"))
+
   def test_indexer(self):
     indexer = Indexer(self._make_config(dim=2, q_lora_rank=2, indexer=IndexerConfig(n_heads=1, head_dim=2, top_k=2, kpool=2, norm_eps=1e-6)))
     indexer.attn_q_b.weight, indexer.attn_k.weight = Tensor.eye(2), Tensor.eye(2)
@@ -451,6 +461,21 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
     np.testing.assert_allclose(prefill, decode, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(prefill_conv, decode_conv, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(prefill_recurrent, decode_recurrent, rtol=1e-3, atol=1e-3)
+
+  def test_gatedeltanet_fused(self):
+    ssm = SSMConfig(conv_kernel=2, state_size=1, group_count=1, time_step_rank=1, inner_size=1, silu_gate=False)
+    cfg = self._make_config(dim=1, hidden_dim=1, head_dim=1, rope_dim=1, v_head_dim=1, max_context=1, ssm=ssm,
+                            fused=frozenset({"attn_qkv_gate", "ssm_beta_alpha"}))
+    fused = GatedDeltaNetBlock(cfg, ssm)
+    fused.attn_qkv_gate.weight, fused.ssm_beta_alpha.weight = Tensor([[0.5], [0.4], [0.6], [0.3]]), Tensor([[0.2], [-0.1]])
+    fused.ssm_conv1d["weight"], fused.ssm_dt["bias"], fused.ssm_a = Tensor([[0.1, 0.5], [0.2, 0.4], [0.3, 0.6]]), Tensor([0.1]), Tensor([-0.2])
+    fused.ssm_norm.weight, fused.ssm_out.weight = Tensor([1.0]), Tensor([[0.8]])
+    x = Tensor([[[1.0]]])
+    fused._init_state(x)
+    q, k, v = (self._silu_np(a * b) for a, b in ((0.5, 0.5), (0.4, 0.4), (0.6, 0.6)))
+    core = v / (1.0 + np.exp(-0.2)) * (k / np.sqrt(k*k + 1e-6)) * (q / np.sqrt(q*q + 1e-6))
+    expected = core / np.sqrt(core*core + cfg.norm_eps) / (1.0 + np.exp(-0.3)) * 0.8
+    np.testing.assert_allclose(fused._attention(x, (0,)).realize().numpy().item(), expected, rtol=1e-4)
 
 class TestShortConv(unittest.TestCase):
   def test_short_conv(self):

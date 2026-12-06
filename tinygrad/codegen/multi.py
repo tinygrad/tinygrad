@@ -167,7 +167,7 @@ def copy_multi(multi:UOp, device:str | tuple[str, ...]):
     for ax in reversed(multi.arg):
       groups: dict[tuple, list[UOp]] = {}
       for idxs, p in pieces: groups.setdefault(idxs[:-1], []).append(p)
-      pieces = [(key, grp[0].cat(*grp[1:], dim=ax)) for key, grp in groups.items()]
+      pieces = [(key, UOp.cat(*grp, dim=ax)) for key, grp in groups.items()]
     return pieces[0][1]
   # multi-device target: unshard all axes and allreduce
   val = multi.src[0]

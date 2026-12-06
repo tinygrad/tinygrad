@@ -15,7 +15,6 @@ from tinygrad.codegen import full_rewrite_to_sink, linearize_cleanups
 from tinygrad.codegen.late.linearizer import linearize
 from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.engine.jit import bind_export
 from tinygrad.runtime.ops_python import PythonRenderer
 
 def full_rewrite(sink:UOp, ren:Renderer|None=None) -> UOp:
@@ -44,7 +43,7 @@ class KernelCountException(Exception):
     self.expected, self.got = expected, got
     super().__init__(f"expected {expected}, got {got}")
 
-def bound_schedule(*ts:Tensor) -> UOp: return bind_export(*Tensor.linear_with_externs(*ts))
+def bound_schedule(*ts:Tensor) -> UOp: return link_linear(*Tensor.linear_with_externs(*ts))
 
 def run_schedule(linear:UOp, externs:tuple[UOp, ...]=(), var_vals:dict[str, int]|None=None, update_stats=True, wait=False) -> None:
   var_vals = {**{f"e{i}": x.arg.val for i,x in enumerate(externs) if x.is_bound_var}, **(var_vals or {})}
