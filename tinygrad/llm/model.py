@@ -767,13 +767,14 @@ class Linear(nn.Linear):
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
-    if self.weight.dtype == dtypes.bfloat16:
-      xp = x.pad_to(x.max_shape) if not isinstance(x.numel(), int) else x
-      out = xp.cast(dtypes.bfloat16).matmul(self.weight.T, dtype=dtypes.float32)
-      if not isinstance(x.numel(), int):
-        out = out.contiguous().shrink(tuple((0, s) if i < x.ndim - 1 else None for i, s in enumerate(x.shape)))
-      return out if self.bias is None else out + self.bias
-    return super().__call__(x)
+    xp = x.pad_to(x.max_shape) if not isinstance(x.numel(), int) else x
+    if self.weight.dtype == dtypes.bfloat16 or (self.weight.dtype == dtypes.half and x.dtype == dtypes.float and
+                                                xp.numel() >= 16 * self.in_features and amd_custom_kernels_supported(self.weight.device)):
+      out = xp.cast(self.weight.dtype).matmul(self.weight.T, dtype=dtypes.float32)
+      out = out if self.bias is None else out + self.bias
+    else: out = super().__call__(xp)
+    if isinstance(x.numel(), int): return out
+    return out.contiguous().shrink(tuple((0, s) if i < x.ndim - 1 else None for i, s in enumerate(x.shape)))
 
 class ExpertWeights:
   """Like Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
