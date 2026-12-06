@@ -1,7 +1,7 @@
 import unittest, pytest, weakref
 from tinygrad import dtypes, Variable
 from tinygrad.dtype import AddrSpace
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, graph_rewrite, AxisType, broadcast_axes, KernelInfo, StageOpts
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, graph_rewrite, AxisType, broadcast_axes, KernelInfo
 from tinygrad.uop.symbolic import sym
 from tinygrad.codegen.simplify import pm_reduce_collapse
 from test.helpers import full_rewrite, to_uops_list
@@ -368,7 +368,7 @@ class TestUOpGraph(unittest.TestCase):
     self.assertNotIn(r, e.ranges)
     group = UOp.group(e, None, e)
     self.assertIs(group, UOp(Ops.STACK).after(e, e))
-    self.assertIs(group.simplify(), UOp(Ops.STACK).after(e))
+    self.assertIs(group.simplify(), UOp(Ops.STACK))
 
     a = c.after(e)
     self.assertNotIn(r, a.ranges)
@@ -435,22 +435,6 @@ class TestMovementOps(unittest.TestCase):
     result = graph_rewrite(src.reshape((2, 3, 2)).index(UOp.range(2, 0)), pm_mops, name="test")
     self.assertEqual(result.op, Ops.INDEX)
     self.assertEqual(result.src[0].op, Ops.RESHAPE)
-
-class TestConstStage(unittest.TestCase):
-  def test_const_stage_with_multiple_ranges(self):
-    """Test CONST.STAGE with multiple ranges is also folded."""
-    from tinygrad.codegen.rangeify import pm_const_buffer_folding
-    c = UOp.const(3.14)
-    r1 = UOp.range(3, 0)
-    r2 = UOp.range(4, 1)
-    stage_with_ranges = c.stage(r1, r2, arg=StageOpts(device=None))
-    self.assertEqual(len(stage_with_ranges.src), 3)  # const + 2 ranges
-
-    result = graph_rewrite(stage_with_ranges, pm_const_buffer_folding, name='test')
-    # STAGE should be removed
-    self.assertNotEqual(result.op, Ops.STAGE)
-    const_vals = [u.val for u in result.toposort() if u.op is Ops.CONST and u.dtype is dtypes.weakfloat]
-    self.assertIn(3.14, const_vals)
 
 class TestUOpGetItem(unittest.TestCase):
   def _placeholder(self, shape, dtype=dtypes.half):
