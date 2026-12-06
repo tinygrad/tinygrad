@@ -1,4 +1,4 @@
-import bisect, itertools
+import bisect, heapq, itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
 from tinygrad.renderer.isa import ISARenderer, vdef, LinearContext, register_choices, lanes
@@ -20,14 +20,17 @@ class LinearScanRegallocContext:
     choices = {p:ctx.filter_choices(rs) for defs in self.defs for p,rs in defs.items()}
     lr = self.live_range
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
+    last_use: dict[UOp, int] = {}
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
+      for s in u.src: last_use.setdefault(s, idx)
       for v in defs + tuple(vdef(s) for s in dedup(u.src)):
         if v is not None: lr.setdefault(v, []).append(idx)
       for v in defs:
         if (n:=max((e for s,e in loops.items() if s <= lr[v][0] < e), default=None)): lr[v].insert(0, n)
-      if u.op is Ops.RANGE: loops[idx] = max(j for j,x in enumerate(uops) if u in x.src)
+      if u.op is Ops.RANGE: loops[idx] = last_use[u]
     for l in lr.values(): l.reverse()
+    loop_ends = set(loops.values())
 
     # allocate registers
     self.spills: dict[UOp, int] = {} # mapping from virtual to stack offset
@@ -89,7 +92,7 @@ class LinearScanRegallocContext:
         live_ins.append(live_in)
 
       # loop epilogue at the loop's last reader, reload registers that were live at loop entry
-      if i in loops.values():
+      if i in loop_ends:
         # TODO: if a uop is in a different reg in live out vs live in move between registers instead of loading
         # TODO: don't reload if first use in loop is a load
         live_in = live_ins.pop()
@@ -99,11 +102,17 @@ class LinearScanRegallocContext:
         for v in list(live.keys()):
           if v in spilled and v not in live_in: live.pop(v)
 
-    slot_end: dict[tuple[int, int], int] = {}
+    # assign spill slots now that lifetimes/assignees are known
+    active: list[tuple[int, int, int]] = [] # binary heap of currently occupied slots (end, sz, slot)
+    free: dict[int, list[int]] = {} # available slots that have already been allocated
     for v in sorted(spilled, key=lambda v: lr[v][0]):
-      sz = ctx.spill_size(spilled[v])
-      if (slot:=next((s for (s,z),e in slot_end.items() if z == sz and e < lr[v][0]), None)) is None: slot = ctx.assign_spill_slot(spilled[v])
-      self.spills[v], slot_end[(slot, sz)] = slot, lr[v][-1]
+      start, sz = lr[v][0], ctx.spill_size(spilled[v])
+      while active and active[0][0] < start:
+        _, fsz, fslot = heapq.heappop(active)
+        free.setdefault(fsz, []).append(fslot)
+      slot = free[sz].pop() if free.get(sz) else ctx.assign_spill_slot(spilled[v])
+      self.spills[v] = slot
+      heapq.heappush(active, (lr[v][-1], sz, slot))
 
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)
