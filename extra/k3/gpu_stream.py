@@ -69,9 +69,9 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, is_amd:bool=True, ND:int
   offs, cur = {}, 0
   items = [("key", 1 if use_reg_route else E), ("bias", E if use_reg_route else 1), ("slot_pb", E), ("pos", E), ("pin_bits", pin_w),
            ("red_v", 8), ("red_i", 8), ("tj", N), ("tw", N), ("tneed", N4), ("tc", T), ("need", E4),
-           ("skip", N), ("sc", T), ("uhead", N), ("unext", N), ("plive", N4 * 2),
+           ("skip", N), ("sc", T), ("eu", E), ("rmin", E), ("upos", N * T), ("unch", N), ("plive", N4 * 2),
            ("sel", nw * K), ("sv", nw * K), ("usel", N), ("urank", N), ("ucode", N), ("usl", N), ("hit", N4),
-           ("miss_u", N), ("miss_codes", N), ("miss_slots", N), ("meta", 8)]
+           ("miss_u", N), ("miss_codes", N), ("miss_slots", N), ("meta", 8), ("bal", 8), ("nvl", max(ND, 1) * NV_STRIDE)]
   if ND > 0: items += [("sq_meta", max_sqes * 7)]
   for name, sz in items:
     offs[name], cur = cur, cur + sz
@@ -91,8 +91,10 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, is_amd:bool=True, ND:int
     unsigned char *sh_need = (unsigned char *)(lds + {offs['need']});
     int *sh_skip = (int *)(lds + {offs['skip']});
     int *sh_sc = (int *)(lds + {offs['sc']});
-    int *sh_uhead = (int *)(lds + {offs['uhead']});
-    int *sh_unext = (int *)(lds + {offs['unext']});
+    int *sh_eu = (int *)(lds + {offs['eu']});
+    int *sh_rmin = (int *)(lds + {offs['rmin']});
+    int *sh_upos = (int *)(lds + {offs['upos']});
+    int *sh_unch = (int *)(lds + {offs['unch']});
     unsigned char *sh_plive1 = (unsigned char *)(lds + {offs['plive']});
     unsigned char *sh_plive2 = (unsigned char *)(lds + {offs['plive'] + N4});
     int *sel = (int *)(lds + {offs['sel']});
@@ -106,9 +108,35 @@ def _lds_layout(E:int, K:int, T:int, SLOTS:int, nw:int, is_amd:bool=True, ND:int
     int *sh_miss_codes = (int *)(lds + {offs['miss_codes']});
     int *sh_miss_slots = (int *)(lds + {offs['miss_slots']});
     int *sh_m = (int *)(lds + {offs['meta']});
+    unsigned int *sh_bal = (unsigned int *)(lds + {offs['bal']});
+    unsigned int *sh_nvl = (unsigned int *)(lds + {offs['nvl']});
     {sq_decls}
   """
   return cur, decls
+
+def _lds_atomic(op:str, ptr:str, v:str, is_amd:bool) -> str:
+  if is_amd: return f"__hip_atomic_fetch_{op}({ptr}, {v}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);"
+  return {"min": f"if ({v} < *({ptr})) *({ptr}) = {v};", "or": f"*({ptr}) |= {v};", "add": f"*({ptr}) += {v};"}[op]
+
+def _compact(n:str, cond:str, emit:str, total:str, is_amd:bool) -> str:
+  if not is_amd: return f"{{ int _base = 0; for (int i = 0; i < {n}; i++) {{ if ({cond}) {{ int rk = _base++; {emit} }} }} {total} = _base; }}"
+  return f"""{{
+      int _base = 0;
+      for (int _i0 = 0; _i0 < {n}; _i0 += 256) {{
+        int i = _i0 + tid;
+        int _f = (i < {n}) && ({cond});
+        unsigned int _m = __builtin_amdgcn_ballot_w32(_f);
+        if (lane == 0) sh_bal[wid] = _m;
+        __builtin_amdgcn_s_barrier();
+        int rk = _base, _tot = 0;
+        for (int _w = 0; _w < 8; _w++) {{ int _c = __builtin_popcount(sh_bal[_w]); if (_w < wid) rk += _c; _tot += _c; }}
+        rk += __builtin_popcount(_m & ((1u << lane) - 1u));
+        if (_f) {{ {emit} }}
+        __builtin_amdgcn_s_barrier();
+        _base += _tot;
+      }}
+      {total} = _base;
+    }}"""
 
 def _wave_argmax(v:str, i:str) -> str:
   return "".join(f"""{{
@@ -131,8 +159,14 @@ def _route_wave_topk(E:int, K:int, lg_ptr:str, b_ptr:str, spb_ptr:str) -> str:
           float v0 = -1e38f, v1 = -1e38f, v2 = -1e38f, v3 = -1e38f;
           float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
           int i0 = {E}, i1 = {E}, i2 = {E}, i3 = {E};
-          for (int e = lane; e < {E}; e += 32) {{
-            float s = 1.0f / (1.0f + __builtin_expf(-{lg_ptr}[t * {E} + e]));
+          float lx[{ceildiv(E, 32)}];
+          #pragma unroll
+          for (int k = 0; k < {ceildiv(E, 32)}; k++) lx[k] = (lane + 32 * k < {E}) ? {lg_ptr}[t * {E} + lane + 32 * k] : 0.0f;
+          #pragma unroll
+          for (int k = 0; k < {ceildiv(E, 32)}; k++) {{
+            int e = lane + 32 * k;
+            if (e >= {E}) continue;
+            float s = 1.0f / (1.0f + __builtin_expf(-lx[k]));
             float v = s + {b_ptr}[e] + ({spb_ptr}[e] >= 0 ? beta : 0.0f);
             if (v > v3 || (v == v3 && e < i3)) {{
               if (v > v2 || (v == v2 && e < i2)) {{
@@ -367,8 +401,10 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   sq_sel = f"sq_{ND - 1}" if ND > 0 else "0"
   for d in range(ND - 2, -1, -1): sq_sel = f"(d == {d}u ? sq_{d} : {sq_sel})"
   nv_plan = f"""
-    for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
+    for (int i = 0; i < {ND * NV_STRIDE}; i++) sh_nvl[i] = nv[i];
+    for (int d = 0; d < {ND}; d++) sh_nvl[d * {NV_STRIDE} + 4] = 0u, sh_nvl[d * {NV_STRIDE} + 5] = 0u;
     int w2_cnt = 0, sq_cnt = 0;
+    unsigned long long sq_bytes = 0ULL;
     for (int m = 0; m < n_miss; m++) {{
       int code = ucode[miss_u[m]];
       int sl = slot_of[code];
@@ -388,7 +424,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
           if (nb > r2) nb = r2;
           int d = drv_map[c * {ND} + (int)(s % {ND})];
           add_d[d]++; add_tot++;
-          if ((int)nv[d * {NV_STRIDE} + 5] + add_d[d] > {max_wave_sqes} || sq_cnt + add_tot > {max_sqes}) {{ fits = 0; break; }}
+          if ((int)sh_nvl[d * {NV_STRIDE} + 5] + add_d[d] > {max_wave_sqes} || sq_cnt + add_tot > {max_sqes}) {{ fits = 0; break; }}
           o2 += nb; r2 -= nb;
         }}
       }}
@@ -406,8 +442,8 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         if (nb > rem) nb = rem;
         int d = drv_map[c * {ND} + (int)(s % {ND})];
         long long drv_off = (s / {ND}) * (1LL << 20) + in_s;
-        unsigned int qslot = nv[d * {NV_STRIDE} + 0];
-        unsigned int qph   = nv[d * {NV_STRIDE} + 1];
+        unsigned int qslot = sh_nvl[d * {NV_STRIDE} + 0];
+        unsigned int qph   = sh_nvl[d * {NV_STRIDE} + 1];
         unsigned int pidx = (unsigned int)((long long)sl * {PART_PAGES} + (done >> 12));
         unsigned int npages = (unsigned int)((nb + 4095LL) >> 12);
         unsigned long long lba = (unsigned long long)drv_off >> {LBA_SHIFT};
@@ -415,17 +451,19 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         sm[0] = (unsigned int)d; sm[1] = qslot; sm[2] = pidx; sm[3] = npages;
         sm[4] = (unsigned int)lba; sm[5] = (unsigned int)(lba >> 32); sm[6] = (unsigned int)((nb >> {LBA_SHIFT}) - 1);
         sq_cnt++;
-        nv[d * {NV_STRIDE} + 2] = qslot;
-        nv[d * {NV_STRIDE} + 3] = qph;
-        nv[d * {NV_STRIDE} + 4] = 1u;
-        nv[d * {NV_STRIDE} + 5] += 1u;
+        sh_nvl[d * {NV_STRIDE} + 2] = qslot;
+        sh_nvl[d * {NV_STRIDE} + 3] = qph;
+        sh_nvl[d * {NV_STRIDE} + 4] = 1u;
+        sh_nvl[d * {NV_STRIDE} + 5] += 1u;
         unsigned int nt_slot = (qslot + 1u) & 63u;
-        nv[d * {NV_STRIDE} + 0] = nt_slot;
-        nv[d * {NV_STRIDE} + 1] = qph ^ (nt_slot == 0u ? 1u : 0u);
-        stats[3] += (unsigned long long)nb;
+        sh_nvl[d * {NV_STRIDE} + 0] = nt_slot;
+        sh_nvl[d * {NV_STRIDE} + 1] = qph ^ (nt_slot == 0u ? 1u : 0u);
+        sq_bytes += (unsigned long long)nb;
         off += nb; rem -= nb; done += nb;
       }}
     }}
+    for (int i = 0; i < {ND * NV_STRIDE}; i++) nv[i] = sh_nvl[i];
+    stats[3] += sq_bytes;
     sh_m[6] = sq_cnt;
     miss_q[{2 * N}] = w2_cnt;
     any_miss[0] = (n_miss > 0) ? 1u : 0u;
@@ -470,31 +508,28 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         float *wsv = sv + wid * {K};
         for (int t = wid; t < {T}; t += {nw}) {{
           {_route_wave_topk(E, K, "logits", "sh_bias", "sh_slot_pb")}
-          if (lane == 0) {{
-            float sum = 0.0f;
-            for (int j = 0; j < {K}; j++) sum += wsv[j];
-            for (int a = 1; a < {K}; a++) {{
-              for (int j = a; j > 0 && wsv[j - 1] < wsv[j]; j--) {{
-                float tf = wsv[j]; wsv[j] = wsv[j - 1]; wsv[j - 1] = tf;
-                int ti = wsel[j]; wsel[j] = wsel[j - 1]; wsel[j - 1] = ti;
-              }}
-            }}
-            int c = 0, sc = 0;
-            for (int j = 0; j < {K}; j++) {{
-              float wj = wsv[j] / (sum + 1e-20f);
-              int e = wsel[j];
-              if (j < kmin || (wj >= tauc && (wj >= tau || sh_slot_pb[e] >= 0))) {{
-                sh_tj[t * {K} + c] = e;
-                sh_tw[t * {K} + c] = wj;
-                sh_tneed[t * {K} + c] = (t < full || c < kmin || sh_slot_pb[e] >= 0) ? 1 : 0;
-                c++;
-              }} else if (sh_slot_pb[e] < 0) {{
-                sh_skip[t * {K} + sc++] = e;
-              }}
-            }}
-            sh_tc[t] = c;
-            sh_sc[t] = sc;
+          float sum = 0.0f;
+          for (int j = 0; j < {K}; j++) sum += wsv[j];
+          float myv = lane < {K} ? wsv[lane] : 0.0f;
+          int mye = lane < {K} ? wsel[lane] : 0, rnk = 0;
+          for (int k = 0; k < {K}; k++) {{ float o = wsv[k]; rnk += (o > myv || (o == myv && k < lane)) ? 1 : 0; }}
+          __builtin_amdgcn_wave_barrier();
+          if (lane < {K}) {{ wsv[rnk] = myv; wsel[rnk] = mye; }}
+          __builtin_amdgcn_wave_barrier();
+          float wj = lane < {K} ? wsv[lane] / (sum + 1e-20f) : 0.0f;
+          int e = lane < {K} ? wsel[lane] : 0;
+          int in_pb = lane < {K} && sh_slot_pb[e] >= 0;
+          int keep = lane < {K} && (lane < kmin || (wj >= tauc && (wj >= tau || in_pb)));
+          int skp = lane < {K} && !keep && !in_pb;
+          unsigned int km = __builtin_amdgcn_ballot_w32(keep), skm = __builtin_amdgcn_ballot_w32(skp), lt = (1u << lane) - 1u;
+          int c = __builtin_popcount(km & lt);
+          if (keep) {{
+            sh_tj[t * {K} + c] = e;
+            sh_tw[t * {K} + c] = wj;
+            sh_tneed[t * {K} + c] = (t < full || c < kmin || in_pb) ? 1 : 0;
           }}
+          if (skp) sh_skip[t * {K} + __builtin_popcount(skm & lt)] = e;
+          if (lane == 0) {{ sh_tc[t] = __builtin_popcount(km); sh_sc[t] = __builtin_popcount(skm); }}
         }}
       }}
       {sync}
@@ -641,41 +676,49 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         }}
         sh_slot_pb[e] = slot_of[code];
         sh_need[e] = 0;
-        sh_pos[e] = -1;
+        sh_pos[e] = {N};
+        sh_rmin[e] = {K};
       }}
       for (int i = tid; i < {pin_w}; i += {nt}) sh_pin_bits[i] = 0u;
       {sync}
       {pin_pf_code}
       {sync}
       {route_code}
+      for (int idx = tid; idx < {N}; idx += {nt}) {{
+        if (idx % {K} < sh_tc[idx / {K}] && sh_tneed[idx]) sh_need[sh_tj[idx]] = 1;
+      }}
+      {sync}
+      for (int idx = tid; idx < {N}; idx += {nt}) {{
+        if (idx % {K} < sh_tc[idx / {K}] && sh_need[sh_tj[idx]]) {{
+          {_lds_atomic("min", "&sh_pos[sh_tj[idx]]", "idx", is_amd)}
+          {_lds_atomic("min", "&sh_rmin[sh_tj[idx]]", f"idx % {K}", is_amd)}
+        }}
+      }}
+      {sync}
+      int nu;
+      {_compact(str(N), f"i % {K} < sh_tc[i / {K}] && sh_need[sh_tj[i]] && sh_pos[sh_tj[i]] == i",
+                "int e = sh_tj[i]; usel[rk] = e; urank[rk] = sh_rmin[e]; sh_eu[e] = rk;", "nu", is_amd)}
+      for (int t = tid; t < {T}; t += {nt}) {{
+        int c = 0;
+        float ksum = 0.0f;
+        for (int j = 0; j < sh_tc[t]; j++) {{
+          int e = sh_tj[t * {K} + j];
+          if (!sh_need[e]) continue;
+          float wt = sh_tw[t * {K} + j];
+          sh_tw[t * {K} + c] = wt;
+          ksum += wt;
+          sh_tj[t * {K} + c] = sh_eu[e];
+          c++;
+        }}
+        if (renorm && ksum > 0.0f) {{
+          float inv = 1.0f / ksum;
+          for (int j = 0; j < c; j++) sh_tw[t * {K} + j] *= inv;
+        }}
+        sh_tc[t] = c;
+      }}
       if (tid == 0) {{
-        for (int t = 0; t < {T}; t++) {{
-          for (int j = 0; j < sh_tc[t]; j++) {{
-            if (sh_tneed[t * {K} + j]) sh_need[sh_tj[t * {K} + j]] = 1;
-          }}
-        }}
-        int nu = 0;
-        for (int t = 0; t < {T}; t++) {{
-          int c = 0;
-          float ksum = 0.0f;
-          for (int j = 0; j < sh_tc[t]; j++) {{
-            int e = sh_tj[t * {K} + j];
-            if (!sh_need[e]) continue;
-            if (sh_pos[e] < 0) {{ sh_pos[e] = nu; usel[nu] = e; urank[nu] = j; nu++; }}
-            if (j < urank[sh_pos[e]]) urank[sh_pos[e]] = j;
-            float wt = sh_tw[t * {K} + j];
-            sh_tw[t * {K} + c] = wt;
-            ksum += wt;
-            sh_tj[t * {K} + c] = sh_pos[e];
-            c++;
-          }}
-          if (renorm && ksum > 0.0f) {{
-            float inv = 1.0f / ksum;
-            for (int j = 0; j < c; j++) sh_tw[t * {K} + j] *= inv;
-          }}
-          sh_tc[t] = c;
-        }}
         sh_m[0] = nu;
+        sh_m[2] = 0;
         {save_skip_code}
       }}
       {sync}
@@ -693,33 +736,29 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
         sh_usl[u] = slot_of[code];
       }}
       {sync}
-      if (tid == 0) {{
-        int nm = 0, npfh = 0;
-        for (int u = 0; u < nu_all; u++) {{
-          int sl = sh_usl[u];
-          {pf_hit_check}
-          if (sl >= 0 && !is_pf) {{
-            hit[u] = 1;
-            int code = ucode[u];
-            int pw = (int)(meta_cl[(code / ({L} * {E}) * {L} + li) * 4 + 3] & 0xffffLL);
-            for (int q = 0; q < pw; q++) sh_pin_bits[(sl + q) >> 5] |= (1u << ((sl + q) & 31));
-          }} else if (sl >= 0 && is_pf) {{
-            hit[u] = 0;
-            npfh++;
-          }} else {{
-            hit[u] = 0;
-            miss_u[nm] = u;
-            sh_miss_codes[nm] = ucode[u];
-            nm++;
-          }}
+      for (int u = tid; u < nu_all; u += {nt}) {{
+        int sl = sh_usl[u];
+        {pf_hit_check}
+        hit[u] = (sl >= 0 && !is_pf) ? 1 : 0;
+        if (sl >= 0 && !is_pf) {{
+          int code = ucode[u];
+          int pw = (int)(meta_cl[(code / ({L} * {E}) * {L} + li) * 4 + 3] & 0xffffLL);
+          for (int q = 0; q < pw; q++) {{ {_lds_atomic("or", "&sh_pin_bits[(sl + q) >> 5]", "(1u << ((sl + q) & 31))", is_amd)} }}
+        }} else if (sl >= 0) {{
+          sh_usl[u] = -2;
+          {_lds_atomic("add", "&sh_m[2]", "1", is_amd)}
         }}
+      }}
+      {sync}
+      int nm;
+      {_compact("nu_all", "!hit[i] && sh_usl[i] != -2", "miss_u[rk] = i; sh_miss_codes[rk] = ucode[i];", "nm", is_amd)}
+      if (tid == 0) {{
         for (int a = 1; a < nm; a++) {{
           int key = sh_miss_codes[a], kc = key / ({L} * {E}), j = a - 1;
           while (j >= 0 && sh_miss_codes[j] / ({L} * {E}) > kc) {{ sh_miss_codes[j + 1] = sh_miss_codes[j]; j--; }}
           sh_miss_codes[j + 1] = key;
         }}
         sh_m[1] = nm;
-        sh_m[2] = npfh;
       }}
       {sync}
       int n_miss = sh_m[1];
@@ -763,40 +802,50 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
           ((float *)dst_p)[2 * {N} * c + {N} + p] = wt;
         }}
       }}
+      for (int i = tid; i < {N * T}; i += {nt}) sh_upos[i] = -1;
+      for (int p = tid; p < {N}; p += {nt}) {{ sh_plive1[p] = 0; sh_plive2[p] = 0; }}
+      {sync}
+      for (int idx = tid; idx < {N}; idx += {nt}) {{
+        int t = idx / {K}, j = idx % {K};
+        if (j < sh_tc[t]) {{
+          int u = sh_tj[idx], p = j * {T} + t;
+          sh_upos[u * {T} + t] = p;
+          if (hit[u]) sh_plive1[p] = 1; else sh_plive2[p] = 1;
+        }}
+      }}
+      for (int u = tid; u < nu_all; u += {nt}) {{
+        int code = ucode[u];
+        int c = code / ({L} * {E});
+        int w = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
+        sh_usl[u] = (c << 24) | (slot_of[code] / w);
+      }}
+      {sync}
+      for (int u = tid; u < nu_all; u += {nt}) {{
+        int cnt = 0;
+        for (int t = 0; t < {T}; t++) cnt += (sh_upos[u * {T} + t] >= 0) ? 1 : 0;
+        sh_unch[u] = (cnt + 3) / 4;
+      }}
+      {sync}
+      for (int u = tid; u < nu_all; u += {nt}) {{
+        int h = hit[u], ch = 0;
+        for (int v = 0; v < u; v++) if (hit[v] == h) ch += sh_unch[v];
+        int *dst = h ? umap1 : umap2;
+        int cnt = 0, base = 2 + ch * 6;
+        for (int t = 0; t < {T}; t++) {{
+          int p = sh_upos[u * {T} + t];
+          if (p < 0) continue;
+          if (cnt == 4) {{ dst[base + 1] = 4; ch++; base = 2 + ch * 6; cnt = 0; }}
+          if (cnt == 0) dst[base] = sh_usl[u];
+          dst[base + 2 + cnt++] = p;
+        }}
+        dst[base + 1] = cnt;
+      }}
+      int nz1, nz2;
+      {_compact(str(N), "!sh_plive1[i]", f"umap1[2 + {N * 6} + rk] = i;", "nz1", is_amd)}
+      {_compact(str(N), "!sh_plive2[i]", f"umap2[2 + {N * 6} + rk] = i;", "nz2", is_amd)}
       if (tid == 0) {{
-        for (int u = 0; u < nu_all; u++) sh_uhead[u] = -1;
-        for (int p = 0; p < {N}; p++) {{ sh_plive1[p] = 0; sh_plive2[p] = 0; }}
-        for (int t = {T} - 1; t >= 0; t--) {{
-          for (int j = sh_tc[t] - 1; j >= 0; j--) {{
-            int u = sh_tj[t * {K} + j], p = j * {T} + t;
-            sh_unext[p] = sh_uhead[u];
-            sh_uhead[u] = p;
-            if (hit[u]) sh_plive1[p] = 1; else sh_plive2[p] = 1;
-          }}
-        }}
         int nu1 = 0, nu2 = 0;
-        for (int u = 0; u < nu_all; u++) {{
-          int code = ucode[u];
-          int c = code / ({L} * {E});
-          int w = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
-          int sl_div = slot_of[code] / w;
-          int *dst = hit[u] ? umap1 : umap2;
-          int *dnu = hit[u] ? &nu1 : &nu2;
-          int p = sh_uhead[u];
-          while (p >= 0) {{
-            int base = 2 + (*dnu) * 6;
-            dst[base + 0] = (c << 24) | sl_div;
-            int cnt = 0;
-            while (p >= 0 && cnt < 4) {{ dst[base + 2 + cnt++] = p; p = sh_unext[p]; }}
-            dst[base + 1] = cnt;
-            (*dnu)++;
-          }}
-        }}
-        int nz1 = 0, nz2 = 0;
-        for (int p = 0; p < {N}; p++) {{
-          if (!sh_plive1[p]) umap1[2 + {N} * 6 + nz1++] = p;
-          if (!sh_plive2[p]) umap2[2 + {N} * 6 + nz2++] = p;
-        }}
+        for (int u = 0; u < nu_all; u++) {{ if (hit[u]) nu1 += sh_unch[u]; else nu2 += sh_unch[u]; }}
         umap1[0] = nu1; umap1[1] = nz1;
         umap2[0] = nu2; umap2[1] = nz2;
         stats[0] += (unsigned long long)nu_all;
