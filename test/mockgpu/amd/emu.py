@@ -1685,10 +1685,10 @@ def _compile_mubuf(inst: irc.MUBUF, ctx: _Ctx) -> UOp:
   srsrc, soffset = ctx.inst_field(type(inst).srsrc) * _c(4), ctx.inst_field(type(inst).soffset)
   offset, offen, idxen = ctx.inst_field(type(inst).offset), ctx.inst_field(type(inst).offen), ctx.inst_field(type(inst).idxen)
 
-  # V# descriptor: base[0:1], num_records[2], stride=word3[13:0]
+  # V# descriptor: base[47:0], stride[61:48], num_records[95:64]
   base = _u64(ctx.rsgpr_dyn(srsrc), ctx.rsgpr_dyn(srsrc + _c(1))) & _c(0xFFFFFFFFFFFF, dtypes.uint64)
   num_records = ctx.rsgpr_dyn(srsrc + _c(2))
-  stride = (ctx.rsgpr_dyn(srsrc + _c(3)) & _c(0x3FFF)).cast(dtypes.uint64)
+  stride = ((ctx.rsgpr_dyn(srsrc + _c(1)) >> _c(16)) & _c(0x3FFF)).cast(dtypes.uint64)
 
   lane = ctx.range()
   active = _lane_active(exec_mask, lane)
