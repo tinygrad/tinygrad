@@ -447,6 +447,7 @@ class TestSymbolic(unittest.TestCase):
     self.helper_test_variable((Variable("g", 0, 1)*128+Variable("l", 0, 31)*4) < 101, 0, 1, "((l+(g*32))<26)")
     self.helper_test_variable((Variable("a", -6, 6)*4+Variable("b", -6, 6)*8) < -3, 0, 1, "((a+(b*2))<0)")
     self.helper_test_variable((Variable("a", 0, 6)*4+Variable("b", -1, 0)) < 3, 0, 1, "(a<1)")
+    self.helper_test_variable((Variable("a", 0, 6)*4-Variable("b", 0, 1)) < 3, 0, 1, "(a<1)")
 
   def test_lt_sum_factor_rhs_partial(self):
     self.helper_test_variable((Variable("a", 0, 6)*6 + Variable("b", 0, 6)*4 + Variable("c", 0, 6)*8) < 4, 0, 1,
@@ -960,6 +961,7 @@ class TestSymbolic(unittest.TestCase):
     d = Variable("d", -3, 3)
     self.helper_test_variable((a<2), 0, 1, "(a<2)")
     self.helper_test_variable((a<=2), 0, 1, "(2<a).eq(False)")
+    self.helper_test_variable((a<=0), 0, 1, "(a<1)")
     self.helper_test_variable((a>1), 0, 1, "(1<a)")
     self.helper_test_variable((a>=1), 0, 1, "(a<1).eq(False)")
     self.helper_test_variable((a<1).ne(True), 0, 1, "(a<1).eq(False)")

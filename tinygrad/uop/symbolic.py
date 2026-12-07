@@ -204,9 +204,10 @@ symbolic_simple = sym_simple+mop_cleanup
 # ******** phase 2 builds on phase 1, it includes the old "symbolic", rules that match deeper ********
 
 def lt_folding(x:UOp, c:int) -> UOp|None:
-  p, np = partition([u.pop_const(Ops.MUL) for u in x.split_uop(Ops.ADD)], lambda uf: uf[1] == 1)
+  p, np = partition([u.pop_const(Ops.MUL) for u in x.split_uop(Ops.ADD)], lambda uf: abs(uf[1]) == 1)
   # d*y+p < c <=> y < ceildiv(c-p, d), so it folds when that bound is the same for p.vmin and p.vmax
-  if np and (d:=math.gcd(*[int(f) for _,f in np])) > 1 and (t:=ceildiv(c-sum(u.vmin for u,_ in p), d)) == ceildiv(c-sum(u.vmax for u,_ in p), d):
+  pmin, pmax = sum(u.vmin if f > 0 else -u.vmax for u,f in p), sum(u.vmax if f > 0 else -u.vmin for u,f in p)
+  if np and (d:=math.gcd(*[int(f) for _,f in np])) > 1 and (t:=ceildiv(c-pmin, d)) == ceildiv(c-pmax, d):
     return UOp.usum(*[u*(f//d) for u,f in np])<t
   return None
 
@@ -311,6 +312,8 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   (UPat.var("x", dtypes.sints+(dtypes.weakint,))*-1 < UPat.cvar("c"), lambda x,c: -c<x if fits(x, -c.vmin) else None),
   # canonicalize a simplex with positive coefficients > 0. NOTE: not x < 1 means x > 0
   ((UPat.var("x", dtypes.weakint)<1).logical_not(), lambda x: (newx<1).logical_not() if (newx:=canonicalize_simplex(x)) is not None else None),
+  ((UPat.cvar("c") < UPat.var("x", dtypes.ints+(dtypes.weakint,))).logical_not(),
+   lambda c,x: (x < c.val + 1) if c.val == x.vmin < x.vmax else None),
   # a range mod its own upper bound is just the range
   (UPat(Ops.RANGE, src=UPat.var("end"), name="r")%UPat.var("end"), lambda r,end: r),
   (UPat(Ops.RANGE, src=UPat.var("end"), name="r")//UPat.var("end"), lambda r,end: r.const_like(0)),
