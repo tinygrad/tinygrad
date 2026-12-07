@@ -32,8 +32,7 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
-    self.ren, self.stack_size = ren, 0
-    self.vregs = itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u)])-1, -1)
+    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u)])-1, -1)
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
@@ -202,9 +201,7 @@ XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG, name
 physical_regs = frozenset(GPR+XMM)
 def physical_reg(u:UOp) -> UOp|None:
   if u in physical_regs: return u
-  # NOTE: this is not the architectural dtype, it's the widest dtype we use
-  if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG and 0 <= u.arg.slot < len(physical_regs):
-    return (GPR+XMM)[u.arg.slot]
+  if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG and 0 <= u.arg.slot < len(physical_regs): return (GPR+XMM)[u.arg.slot]
   return None
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
