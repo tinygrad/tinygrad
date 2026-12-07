@@ -1894,10 +1894,13 @@ pm_flatten_linear = PatternMatcher([
 ])
 
 def resolve_returned_after(r:UOp, t:UOp) -> UOp|None:
-  """Extract a call output's matching store, preserving writes to the enclosing scope's storage (PARAMs and EXTERNs)."""
+  """A call output is its target after the matching store, or the stored value if that store writes all of a private target in order."""
   stores = [st for st in t.src if st.op is Ops.STORE and st.src[0].unsharded_base is r.unsharded_base]
   if len(stores) != 1: return None
-  return r.after(stores[0]) if r.unsharded_base.op in {Ops.PARAM, Ops.EXTERN} else stores[0].src[1]
+  dst = stores[0].src[0]
+  while dst.op is Ops.RESHAPE: dst = dst.src[0]  # storage is flat, its shaped views are reshapes of it
+  if dst is r and r.storage_base.op not in {Ops.PARAM, Ops.EXTERN}: return stores[0].src[1].reshape(r.shape)
+  return r.after(stores[0])
 
 # a store's storage keeps the views and drops AFTERs (they only sequence stores)
 pm_drop_after = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a: a.src[0])])

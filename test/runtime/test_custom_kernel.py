@@ -132,6 +132,22 @@ class TestCustomKernel(unittest.TestCase):
     x.realize(y)
     self.assertEqual(dst.tolist(), [1, 2])
 
+  def test_store_through_returned_output(self):
+    dst = Tensor([9, 9, 9, 9]).realize()
+    x = dst.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.store(s).sink())[0]
+    x.custom_kernel(Tensor([4, 3, 2, 1]).realize(), fxn=lambda d, s: d.store(s).sink())[0].realize()
+    self.assertEqual(dst.tolist(), [4, 3, 2, 1])
+
+  def test_partial_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d[1:3].store(s[1:3]).sink())[0]
+    self.assertEqual(out.tolist(), [10, 2, 3, 10])
+
+  def test_flipped_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.flip(0).store(s).sink())[0]
+    self.assertEqual(out.tolist(), [4, 3, 2, 1])
+
   def test_arange(self):
     ref = Tensor.arange(100)
     tst = Tensor.empty_like(ref)
