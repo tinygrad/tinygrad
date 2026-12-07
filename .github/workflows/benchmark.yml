@@ -128,8 +128,7 @@ jobs:
     - name: Run ${{ matrix.model }}
       run: |
         MODEL=${{ matrix.model }}
-        if [[ "${{ github.event_name }}" != "pull_request" ]]; then export BENCHMARK_LOG=${MODEL//./}; fi
-        python3 -m tinygrad.llm -m $MODEL --benchmark 512,20 --warmup
+        BENCHMARK_LOG=${MODEL//./} python3 -m tinygrad.llm -m $MODEL --benchmark 512,20 --warmup
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
