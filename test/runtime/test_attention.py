@@ -3,7 +3,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -526,6 +526,20 @@ class TestPairwiseTopk(unittest.TestCase):
         expected = set(np.argsort(-data[b, t])[:5].tolist())
         self.assertEqual(set(sel.numpy()[b, t].tolist()), expected)
         np.testing.assert_allclose(vals.numpy()[b, t], data[b, t][sel.numpy()[b, t]])
+
+class TestDSpark(unittest.TestCase):
+  def test_verify_draft(self):
+    l_np = np.array([[[0., 10., 0., 0., 0.], [0., 0., 10., 0., 0.], [0., 0., 0., 10., 0.], [0., 0., 0., 0., 10.]]] * 3, dtype=np.float32)
+    p_eq_np = np.array([[[-200., -200., 50., -200., -200.]] * 4] * 3, dtype=np.float32)
+    q_eq_np = np.array([[[0., 0., 1., 0., 0.]] * 3] * 3, dtype=np.float32)
+    logits, q_dummy, p_eq, q_eq = Tensor(l_np), Tensor(np.full((3, 3, 5), 0.2, dtype=np.float32)), Tensor(p_eq_np), Tensor(q_eq_np)
+    toks_g, toks_s = Tensor([[0, 1, 2, 3], [0, 1, 0, 3], [0, 4, 2, 3]], dtype=dtypes.int32), Tensor([[0, 0, 0, 0]] * 3, dtype=dtypes.int32)
+    t0, t1, jit_spec = Tensor([0.0]), Tensor([1.0]), TinyJit(_verify_draft)
+    Tensor.realize(logits, q_dummy, p_eq, q_eq, toks_g, toks_s, t0, t1)
+    exp_g = [[1, 2, 3, 4, 3], [1, 2, 3, 4, 1], [1, 2, 3, 4, 0]]
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+    np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
 
 if __name__ == '__main__':
   unittest.main()
