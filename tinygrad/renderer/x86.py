@@ -32,7 +32,8 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
-    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u)]))
+    self.ren, self.stack_size = ren, 0
+    self.vregs = itertools.count(max([ren.vreg_start]+[p.arg.slot+1 for u in uops for p in register_choices(u)]))
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
@@ -42,6 +43,7 @@ class ISARenderer(Renderer):
   pre_regalloc_matcher: PatternMatcher
   post_regalloc_matcher: PatternMatcher
   linear_ctx_type: type[LinearContext] = LinearContext
+  vreg_start = 0
 
   def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
@@ -199,19 +201,21 @@ RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
 XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
 def physical_reg(u:UOp) -> UOp|None:
+  if u in physical_regs: return u
   # NOTE: this is not the architectural dtype, it's the widest dtype we use
-  r = UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG)
-  return r if r in physical_regs else None
+  if u.addrspace is AddrSpace.REG and u.arg.slot < len(physical_regs):
+    return UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG)
+  return None
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
 
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-# a register buffer is its own virtual register, identified by its buffer slot
+# virtual reg slots come after physical regs
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
-  if physical_reg(x) is not None: return (x,)
-  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+  if x in physical_regs: return (x,)
+  return vreg(x.arg.slot+len(physical_regs), x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
 # a value moved into a register constrained to cons
@@ -688,6 +692,7 @@ class X86Renderer(ISARenderer):
   post_regalloc_matcher = post_regalloc_matcher
   code_for_op = {x: lambda: None for x in (Ops.SQRT, Ops.AND, Ops.OR, Ops.SHL, Ops.SHR, Ops.NEG, Ops.SUB, Ops.FDIV, Ops.CMPLT, Ops.CMPNE)}
   linear_ctx_type = X86LinearContext
+  vreg_start = len(physical_regs)
   def __init__(self, target:Target):
     if target.arch.split(",")[0] != "x86_64": raise RuntimeError(f"X86Renderer only supports x86_64, got {target.arch}")
     super().__init__(target)
