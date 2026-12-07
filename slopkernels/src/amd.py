@@ -185,7 +185,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
 @functools.cache
 def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv:UOp, *, valid_kv_len:UOp, d_blks:UOp, group:UOp, waves:UOp,
                                         g_split:int|UOp=1, lanes_per_tok:UOp, c_cap:int|UOp=DECODE_C_CAP, rel:UOp|None=None,
-                                        window:UOp|None=None, dpp:bool|UOp=True) -> UOp:
+                                        window:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True) -> UOp:
   vlen, (_, B, H_KV, max_n, _), T = _unbind(valid_kv_len), cache_kv.shape, q.shape[2]
   D, PARTIALS = d_blks * 64, out.shape[2] // T
   single_chunk = stats is None
@@ -193,10 +193,10 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   step_stride, u32_pl = waves_n * toks_per_w, (d_blks * 32) // lanes_per_tok
   dpl, scale_l2 = u32_pl * 2, D.cast(dtypes.float32).rsqrt() * LOG2E
   part_cap = PARTIALS.minimum(c_cap) if isinstance(PARTIALS, UOp) else PARTIALS
-  live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen + (T - 1), part_cap)
+  live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen + causal * (T - 1), part_cap)
   block_bhkv = UOp.range(B * H_KV * T, 0, AxisType.GLOBAL)
   tok, bk = block_bhkv % T, block_bhkv // T
-  if not (isinstance(T, int) and T == 1): vlen = (vlen + tok).minimum(max_n)
+  vlen = (vlen + causal * tok).minimum(max_n)
   nkv = vlen if window is None else (window > 0).where(vlen.minimum(window), vlen)
   kv0, total_steps = vlen - nkv, (nkv + step_stride - 1) // step_stride
   block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(live_chunks, 1, AxisType.GLOBAL)
@@ -298,7 +298,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
                  v1r[0].store(v1r.after(wi_a)[0].load() + w_wi * vh2[1].float()), lr[0].store(lr.after(wi_a)[0].load() + w_wi)).end(wi_a)
   vf, q_h, lsum = flat < tot_gd2, kv_head * group + h_f, lr.after(ad)[0].load()
   inv_l = lsum.maximum(1.0).reciprocal()
-  out_c = tok * PARTIALS + (zw if single_chunk else block_chunk)
+  out_c = tok if single_chunk else tok * PARTIALS + block_chunk
   o0, o1 = v0r.after(ad)[0].load() * inv_l, v1r.after(ad)[0].load() * inv_l
   sts = [out[b, q_h.valid(vf), out_c, d2_f * 2].store(o0.cast(out.dtype)),
          out[b, q_h.valid(vf), out_c, d2_f * 2 + 1].store(o1.cast(out.dtype))]
@@ -311,7 +311,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
 
 @functools.cache
 def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp, c_cap:int|UOp=DECODE_C_CAP, epl:int=4,
-                              sink:UOp|None=None, dpp:bool|UOp=True) -> UOp:
+                              sink:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True) -> UOp:
   vlen, (B, H, C, D), T = _unbind(valid_kv_len), partial.shape, o.shape[2]
   assert isinstance(D, UOp)
   C, w_c = C // T, 4
@@ -319,7 +319,7 @@ def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp
   wave, lane = UOp.range(w_c, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   tok, bh = block_bh % T, block_bh // T
   b, h, d0, c0 = bh // H, bh % H, block_dt * (WARP_SIZE * epl) + lane * epl, tok * C
-  live_c = _live_decode_chunks(vlen + (T - 1), C.minimum(c_cap) if isinstance(C, UOp) else C)
+  live_c = _live_decode_chunks(vlen + causal * (T - 1), C.minimum(c_cap) if isinstance(C, UOp) else C)
   ninf, zf = UOp.const(-1e30, dtypes.float32), UOp.const(0.0, dtypes.float32)
   # 4-wave parallel DPP combine: each wave accumulates 1/4 of chunks then reduces in 2KB LDS!
   c0_ok, c1_ok = lane < live_c, (lane + 32) < live_c
