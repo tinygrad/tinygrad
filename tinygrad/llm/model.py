@@ -282,11 +282,12 @@ def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|N
 
 def _causal_mask(x:Tensor, start_pos:StartPos, window:int=0, causal:bool=True) -> Tensor|None:
   T = x.shape[1]
-  if not window and (not causal or (len(start_pos) == 1 and not resolve(T != 1))): return None
-  q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + (Tensor.arange(T).reshape(1, 1, T, 1) if causal else 0)
+  if len(start_pos) == 1 and not window and (not causal or not resolve(T != 1)): return None
+  sp = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1)
+  q_pos = sp + (Tensor.arange(T).reshape(1, 1, T, 1) if causal else 0)
   k_pos = Tensor.arange(ssimplify(smax(start_pos) + T)).reshape(1, 1, 1, -1)
-  valid = (k_pos <= q_pos) if causal else (k_pos > q_pos-window)
-  if causal and window: valid = valid & (k_pos > q_pos-window)
+  valid = (k_pos <= q_pos) if causal else (k_pos < sp + Tensor(T))
+  if window: valid = valid & (k_pos > q_pos-window)
   return valid.where(0.0, -math.inf).cast(x.dtype)
 
 def clip_norm(x:Tensor, limit:float) -> Tensor: return x * (limit / x.square().sum(-1, keepdim=True).sqrt().maximum(limit))
@@ -715,7 +716,7 @@ class TransformerBlock(FFNBlock):
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
     sw, causal = self.config.sliding_window, self.config.causal
     # optional custom flash attention speedup on the KV cache
-    if idx_mask is None and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
+    if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:
       kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
       q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
@@ -724,15 +725,16 @@ class TransformerBlock(FFNBlock):
       _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
       q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
       valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
-      if causal and not sw and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
-        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
-                           T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
-      elif sh_m <= 256 and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+      if ((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256)) \
+          and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
         sw_eff = sw + sh_m - 1 if sw and not causal else sw
         c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
         attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
                            n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m, causal=int(causal))
+      elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
+        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
+                           T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
+                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
@@ -779,7 +781,9 @@ class RelAttentionBlock(TransformerBlock):
     (B, T, C), T_pad, H, w = x.shape, x.max_shape[1], self.config.n_kv_heads, conv["weight"]
     if taps is not None: w = w + taps.pad_to((B, T_pad, taps.shape[-1])).reshape(B, T_pad, H, -1).flip(-1).repeat_interleave(int(C)//H, dim=2)
     state, hist, pos = self.conv_states[conv["weight"]], w.max_shape[-1]-1, self.start_pos
-    p, xc = pos % (R:=int(state.shape[1])), x.cast(state.dtype).pad_to((B, R, C))
+    R = int(state.shape[1])
+    assert T_pad <= R - hist, f"conv ring buffer too small for T_pad={T_pad}, capacity={R - hist}"
+    p, xc = pos % R, x.cast(state.dtype).pad_to((B, R, C))
     in_range = ((Tensor.arange(R) - Tensor(pos)) % R < Tensor(T)).reshape(1, R, 1)
     ring = Tensor(state.uop.after(state.uop.store(in_range.where(xc.cat(xc, dim=1)[:, R-p:2*R-p], state).uop)))
     t = Tensor(pos) + Tensor.arange(T_pad) - hist
@@ -819,6 +823,7 @@ class RelAttentionBlock(TransformerBlock):
 
   def _init_state(self, x:Tensor):
     if not hasattr(self, "conv_states"):
+      # ring buffer of hist + max(32, T_init) rows; supports rollback up to R - hist - T tokens
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
     super()._init_state(x)
@@ -1247,8 +1252,8 @@ class Transformer:
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
     elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
     # only run the output projection on the last token
-    logits = tempered_logits(self.output(self.output_norm(x[:, -1:])).to(tokens.device), temperature, self.config)
-    return _gumbel(logits).argmax(-1)
+    logits = tempered_logits(self.output(self.output_norm(x[:, -1:]))[:, -1].to(tokens.device), temperature, self.config)
+    return _gumbel(logits).argmax(-1, keepdim=True)
 
   # built on first use: the copies keep their caches and stay out of the state_dict at load
   @functools.cached_property

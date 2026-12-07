@@ -3,7 +3,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _causal_mask,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -273,16 +273,32 @@ class TestAttention(unittest.TestCase):
   def test_rel_conv_rollback(self):
     ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=4)
     rng, block = np.random.default_rng(7), RelAttentionBlock(self._make_config(max_context=16, rel_attn=ra))
+    block._init_state(Tensor.zeros(1, 4, 4))
+    self.assertEqual(block.conv_states[block.attn_k_conv["weight"]].shape, (1, 35, 2))
     w_np, seq = rng.standard_normal((4, 4)).astype(np.float32), rng.standard_normal((1, 8, 4)).astype(np.float32)
     conv = {"weight": Tensor(w_np)}
-    block.conv_states, vp = {conv["weight"]: Tensor.zeros(1, 7, 4).contiguous().realize()}, UOp.variable("start_pos", 0, 12)
+    block.conv_states = {conv["weight"]: Tensor.zeros(1, 7, 4).contiguous().realize()}
+    vp, vt = UOp.variable("start_pos", 0, 12), UOp.variable("T", 1, 4)
     dirty = np.concatenate([seq[:, :3], rng.standard_normal((1, 1, 4)).astype(np.float32)], 1)
     ref = np.stack([(seq[:, t] + sum(seq[:, t-3+i] * w_np[:, i] for i in range(4) if t-3+i >= 0)) / 5**0.5 for t in range(8)], 1)
-    block.start_pos = vp.bind(0)
-    block._conv(conv, Tensor(dirty)).realize()
-    for p in (2, 4):  # roll back over garbage at pos 3, then wrap across ring size 7
-      block.start_pos = vp.bind(p)
-      np.testing.assert_allclose(block._conv(conv, Tensor(seq[:, p:p+4])).numpy(), ref[:, p:p+4], 1e-5, 1e-5)
+    def run(p:int, x_np:np.ndarray) -> np.ndarray:
+      block.start_pos, n = vp.bind(p), x_np.shape[1]
+      xp = Tensor(np.pad(x_np, ((0, 0), (0, 4 - n), (0, 0))))[:, :vt.bind(n)]
+      return block._conv(conv, xp).pad_to((1, 4, 4)).numpy()[:, :n]
+    run(0, dirty)
+    # roll back over garbage at pos 3 with symbolic T<T_pad, wrap across ring size 7, then reset at pos 0 on dirty ring
+    for p, n in ((2, 3), (4, 4), (0, 4)): np.testing.assert_allclose(run(p, seq[:, p:p+n]), ref[:, p:p+n], 1e-5, 1e-5)
+    with self.assertRaises(AssertionError): block._conv(conv, Tensor.zeros(1, 5, 4))
+
+  def test_noncausal_mask(self):
+    x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
+    self.assertIsNone(_causal_mask(x1, (5,), 0, causal=False))
+    np.testing.assert_array_equal(_causal_mask(x1, (5,), 3, causal=False).numpy() == 0,
+                                  [[[[False, False, False, True, True, True, True, True]]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 0, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[True]*8]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 3, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[False]*3 + [True]*5]]])
 
 class TestGatedDeltaNetBlock(unittest.TestCase):
   def _tensor_linspace(self, start:float, stop:float, shape:tuple[int, ...]) -> Tensor:

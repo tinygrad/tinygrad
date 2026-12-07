@@ -561,5 +561,24 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
+  def test_flash_decode_noncausal_e2e(self):
+    self._require_amd()
+    from tinygrad import nn
+    from tinygrad.llm import model as llm_model
+    from tinygrad.llm.model import TransformerBlock, TransformerConfig
+    cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=3, n_kv_heads=1, norm_eps=1e-5, vocab_size=32, head_dim=64,
+                            rope_theta=10000.0, rope_dim=64, v_head_dim=64, max_context=128, sliding_window=32, causal=False)
+    rng, blk = np.random.default_rng(1), TransformerBlock(cfg)
+    Tensor.realize(*(w.assign(Tensor(rng.standard_normal(w.shape).astype(np.float32) * 0.1)) for w in nn.state.get_parameters(blk)))
+    cache, x = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16), _rt(rng.standard_normal((1, 4, 64)).astype(np.float32))
+    blk._init_state(x)
+    outs = []
+    with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
+      for slop in (1, 0):
+        blk.cache_kv = _rt(cache)
+        with Context(SLOP=slop): outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 120).bind(100),)).numpy())
+    self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode"), 1)
+    np.testing.assert_allclose(outs[0], outs[1], rtol=5e-3, atol=5e-3)
+
 if __name__ == "__main__":
   unittest.main()
