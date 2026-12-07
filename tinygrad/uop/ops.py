@@ -586,7 +586,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
-    params = [UOp.param(r.arg.slot, dtype, addrspace=AddrSpace.REG) if r.op is Ops.BUFFER else r for r in regs]
+    params = [UOp.param(r.arg.slot, dtype, name=r.arg.name, addrspace=AddrSpace.REG) if r.op is Ops.BUFFER else r for r in regs]
     native = UOp.native(op, params[0].after(*params[1:])) if params else UOp.native(op, dtype=dtype)
     return native.call(*src)
   def contract(self, *rngs:UOp):
