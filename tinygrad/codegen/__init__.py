@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
@@ -631,13 +631,13 @@ def lower_sink_to_linear(call:UOp) -> UOp|None:
   cache_key = function.key + repr([x.value for x in schedule_config]).encode()
   # SCACHE >= 2 also persists the cache to disk
   sc_ret, disk_hit = schedule_cache.get(cache_key, None) if SCACHE else None, False
-  if sc_ret is None and SCACHE >= 2: disk_hit = (sc_ret:=diskcache_get("schedule_cache", {"key": cache_key})) is not None
+  if sc_ret is None and SCACHE >= 2 and not VIZ: disk_hit = (sc_ret:=srccache_get("linear_cache", {"key": cache_key})) is not None
   if sc_ret is None:
     if SPEC: type_verify(function, spec_tensor)
     # support recursive CALLs
     linear = create_schedule(get_kernel_graph(prepare_rangeify(function)))
     if SCACHE: schedule_cache[cache_key] = linear
-    if SCACHE >= 2: diskcache_put("schedule_cache", {"key": cache_key}, linear)
+    if SCACHE >= 2: srccache_put("linear_cache", {"key": cache_key}, linear)
   else:
     # schedule cache hit (memory or disk)
     linear = schedule_cache[cache_key] = sc_ret
