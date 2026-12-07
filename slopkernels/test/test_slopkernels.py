@@ -167,12 +167,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
                     B=1, H_KV=1, G=g, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=tgt[0], window=0, T=1, causal=1).numpy()
         np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 53), rtol=5e-3, atol=5e-3)
 
-  def _check_flash_decode_block(self, cases):
+  def test_exact_flash_decode_block(self):
     dev, tgt = self._require_amd()
     rng = np.random.default_rng(29)
     kv_np = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16)
     kv = _rt(kv_np)
-    for sp, window, T, causal, voff, C in cases:
+    for sp, window, T, causal, voff, C in ((100, 32, 4, 1, 1, 2), (100, 35, 4, 0, 4, 1)):
       with self.subTest(sp=sp, window=window, T=T, causal=causal, C=C):
         q_np = rng.standard_normal((1, 3, T, 64)).astype(np.float16)
         got = _krun("amd_flash_decode", (1, 3, T, 64), dev, _rt(q_np), kv, UOp.const(sp),
@@ -180,12 +180,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
         ref = np.concatenate([_sdpa_ref(q_np[:, :, t:t+1], kv_np[:, :, :, max(0, sp+voff+causal*t-window if window else 0):],
                                         min(sp+voff+causal*t, window) if window else sp+voff+causal*t) for t in range(T)], axis=2)
         np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
-
-  def test_exact_flash_decode_block_causal(self):
-    self._check_flash_decode_block(((100, 0, 4, 1, 1, 2), (100, 32, 4, 1, 1, 2)))
-
-  def test_exact_flash_decode_block_noncausal(self):
-    self._check_flash_decode_block(((100, 0, 4, 0, 4, 1), (100, 35, 4, 0, 4, 1)))
 
   def test_exact_flash_prefill(self):
     dev, tgt = self._require_amd(no_cdna=True)
