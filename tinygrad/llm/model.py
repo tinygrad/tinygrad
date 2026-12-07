@@ -690,14 +690,18 @@ class Linear(nn.Linear):
     x_in = xp.reshape(rows, self.groups, -1).permute(1, 0, 2).reshape(self.groups * rows, self.in_features) if self.groups > 1 else xp
     out_axis = 0 if self.groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
     raw_bytes = int(prod(int(d) for d in self.packed.uop.max_shard_shape))
-    if self.groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
+    pad16 = self.groups == 1 and target[0] == 12 and isinstance(x.numel(), int) and 8 <= tokens < 16 and in_f % 256 == 0
+    if self.groups == 1 and (tokens % 16 == 0 or pad16) and local_out % 16 == 0:
       arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
-      out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
+      if pad16: x_in = x_in.reshape(tokens, self.in_features).pad(((0, 16 - tokens), None))
+      out_shape = _shard_shape((splits * (16 if pad16 else tokens), out_f), out_axis, ndev)
       x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
       mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
       out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, self.packed, x_f16, _iq_lut(self.ggml_type, dev),
                         axis=out_axis, qtype=self.ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                         raw_bytes=raw_bytes)
+      if out is not None and pad16:
+        out = out.reshape(splits, 16, out_f)[:, :tokens].reshape(splits * tokens, out_f) if splits > 1 else out[:tokens]
     else:
       x_tokens = int(prod(x_shard[:-1]))
       pad4 = self.groups == 1 and target[0] == 12 and isinstance(x.numel(), int) and x_tokens in (2, 3) and in_f % 256 == 0
