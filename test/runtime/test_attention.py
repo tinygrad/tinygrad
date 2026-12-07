@@ -286,7 +286,7 @@ class TestAttention(unittest.TestCase):
       xp = Tensor(np.pad(x_np, ((0, 0), (0, 4 - n), (0, 0))))[:, :vt.bind(n)]
       return block._conv(conv, xp).pad_to((1, 4, 4)).numpy()[:, :n]
     run(0, dirty)
-    # roll back over garbage at pos 3 with symbolic T<T_pad, wrap across ring size 7, then reset at pos 0 on dirty ring
+    # rollback (symbolic T), wrap, and dirty pos=0 reset
     for p, n in ((2, 3), (4, 4), (0, 4)): np.testing.assert_allclose(run(p, seq[:, p:p+n]), ref[:, p:p+n], 1e-5, 1e-5)
     with self.assertRaises(AssertionError): block._conv(conv, Tensor.zeros(1, 5, 4))
 

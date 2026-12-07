@@ -823,7 +823,6 @@ class RelAttentionBlock(TransformerBlock):
 
   def _init_state(self, x:Tensor):
     if not hasattr(self, "conv_states"):
-      # ring buffer of hist + max(32, T_init) rows; supports rollback up to R - hist - T tokens
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
     super()._init_state(x)
