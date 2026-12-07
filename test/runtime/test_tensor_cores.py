@@ -20,8 +20,10 @@ from test.runtime.test_linearizer import helper_realized_ast, helper_linearizer_
 # NOTE: to_program always passes in Device[Device.DEFAULT].renderer explicitly for process_replay!!!
 
 def _tc_rand(*shape, dtype:DType, signed:bool=False) -> Tensor:
-  if signed and dtypes.is_float(dtype): return Tensor.randn(*shape).cast(dtype).realize()
-  return Tensor.randint(*shape, low=dtype.min, high=dtype.max+1, dtype=dtype) if dtypes.is_int(dtype) else Tensor.rand(*shape, dtype=dtype)
+  # random from numpy, Tensor.rand is slow on EMULATED device
+  if dtypes.is_int(dtype): x = np.random.randint(dtype.min, dtype.max+1, shape)
+  else: x = (np.random.randn if signed else np.random.rand)(*shape).astype(np.float32)
+  return Tensor(x, dtype=dtype).realize()
 
 def run_program(prg:UOp, bufs:list[Buffer]):
   buf_uops = buffer_uops(prg, bufs)
@@ -40,7 +42,7 @@ def tc_reduce_axis(r:Tensor) -> int:
 def helper_tc_ensure_uops_and_opts_count(N: int, M:int, K:int, dtype_in:DType, dtype_out:DType, axis:int=0, tc_select:int=-1, tc_opt:int=0,
                                          ensure_triggered:bool=True):
   _skip_unsupported_tc_dtypes(dtype_in, dtype_out)
-  a, b = _tc_rand(M, K, dtype=dtype_in), _tc_rand(K, N, dtype=dtype_in)
+  a, b = Tensor.empty(M, K, dtype=dtype_in), Tensor.empty(K, N, dtype=dtype_in)
   r = a.matmul(b, dtype=dtype_out)
   sched = r.schedule_linear()
   realized_ast = sched.src[-1].src[0]
@@ -118,8 +120,8 @@ class TestTensorCores(unittest.TestCase):
       with self.subTest(tc=tc):
         _skip_unsupported_tc_dtypes(tc.dtype_in, tc.dtype_out)
         with Context(ALLOW_TF32=1, TC_SELECT=i, TC_OPT=2):
-          a = _tc_rand(tc.dims[1]*8, tc.dims[2]*8, dtype=tc.dtype_in)
-          b = _tc_rand(tc.dims[2]*8, tc.dims[0]*8, dtype=tc.dtype_in)
+          a = Tensor.empty(tc.dims[1]*8, tc.dims[2]*8, dtype=tc.dtype_in)
+          b = Tensor.empty(tc.dims[2]*8, tc.dims[0]*8, dtype=tc.dtype_in)
           ast = a.matmul(b, dtype=tc.dtype_out).schedule_linear().src[-1].src[0]
           wmmas = [u for u in to_program(ast, Device[Device.DEFAULT].renderer).src[1].src if u.op is Ops.WMMA]
         self.assertGreater(len(wmmas), 0)
@@ -142,7 +144,7 @@ class TestTensorCores(unittest.TestCase):
     # same operand shapes
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in not in dtypes.fp8s)
     N, M, K = tc.dims
-    a, b = Tensor.rand(3, M*2, K*2, dtype=tc.dtype_in), Tensor.rand(3, K*2, N*2, dtype=tc.dtype_in)
+    a, b = _tc_rand(3, M*2, K*2, dtype=tc.dtype_in), _tc_rand(3, K*2, N*2, dtype=tc.dtype_in)
     helper_linearizer_opt(a.matmul(b, dtype=tc.dtype_out), [[Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))]],
                           atol=3e-2, rtol=1e-3, check_default_opt=False)
 
@@ -165,7 +167,7 @@ class TestTensorCores(unittest.TestCase):
                       .schedule_linear().src[-1].src[0], Device[Device.DEFAULT].renderer)
     sche.apply_opt(Opt(OptOps.TC, 0, (-1, 0, 1)))
     axis = sche.axes_of(AxisType.WEAK, reduce=True)[0]
-    x, y = Tensor.rand(M, K, dtype=tc.dtype_in), Tensor.rand(K, N, dtype=tc.dtype_in)
+    x, y = _tc_rand(M, K, dtype=tc.dtype_in), _tc_rand(K, N, dtype=tc.dtype_in)
     helper_linearizer_opt(x.matmul(y, dtype=tc.dtype_out),
                           [[Opt(OptOps.SPLIT, axis, (amt, AxisType.LOCAL, top))] for amt in (2, 4) for top in (False, True)],
                           apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
@@ -204,7 +206,7 @@ class TestTensorCores(unittest.TestCase):
   def test_tensor_cores_codegen(self):
     for tc in Device[Device.DEFAULT].renderer.tensor_cores:
       n, m, k = tc.dims
-      a, b = _tc_rand(m, k, dtype=tc.dtype_in), _tc_rand(k, n, dtype=tc.dtype_in)
+      a, b = Tensor.empty(m, k, dtype=tc.dtype_in), Tensor.empty(k, n, dtype=tc.dtype_in)
       r = a.matmul(b, dtype=tc.dtype_out)
       prg = to_program(replace_opts(r.schedule_linear().src[-1].src[0],
                         [Opt(op=OptOps.TC, axis=0, arg=(-1, 2, 1))]), Device[Device.DEFAULT].renderer)
@@ -246,9 +248,9 @@ class TestTensorCores(unittest.TestCase):
   def test_tensor_cores_padto_unroll(self):
     # a padded then fully unrolled reduce makes both operands of one WMMA constant, its output is still a register
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in in (dtypes.half, dtypes.float))
-    Tensor.manual_seed(3)
-    a = Tensor.rand(tc.dims[1]*2+1, tc.dims[2]*3-1, dtype=tc.dtype_in).realize()
-    b = Tensor.rand(tc.dims[2]*3-1, tc.dims[0]*2+1, dtype=tc.dtype_in).realize()
+    np.random.seed(3)
+    a = _tc_rand(tc.dims[1]*2+1, tc.dims[2]*3-1, dtype=tc.dtype_in)
+    b = _tc_rand(tc.dims[2]*3-1, tc.dims[0]*2+1, dtype=tc.dtype_in)
     sche = Scheduler(a.matmul(b, dtype=tc.dtype_out).schedule_linear().src[-1].src[0], Device[Device.DEFAULT].renderer)
     sche.apply_opt(tc_opt:=Opt(OptOps.TC, 0, (-1, 2, 1)))
     axis = sche.axes_of(AxisType.WEAK, reduce=True)[0]
@@ -262,14 +264,14 @@ class TestTensorCores(unittest.TestCase):
   def test_tensor_cores_padto_masked_operand(self):
     # tc_opt=2 pads K. an ALU between the load and the multiply is fine, a where with a defined false arm is not
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in in (dtypes.half, dtypes.float))
-    Tensor.manual_seed(3)
-    a = Tensor.rand(tc.dims[1]*2+1, tc.dims[2]*3-1, dtype=tc.dtype_in).realize()
-    b = Tensor.rand(tc.dims[2]*3-1, tc.dims[0]*2+1, dtype=tc.dtype_in).realize()
+    np.random.seed(3)
+    a = _tc_rand(tc.dims[1]*2+1, tc.dims[2]*3-1, dtype=tc.dtype_in)
+    b = _tc_rand(tc.dims[2]*3-1, tc.dims[0]*2+1, dtype=tc.dtype_in)
     tc_opt = Opt(OptOps.TC, 0, (-1, 2, 1))
     helper_linearizer_opt((a+1).matmul(b+1, dtype=tc.dtype_out), [[tc_opt]], check_default_opt=False, atol=3e-2, rtol=1e-3)
     one = Tensor(1, dtype=tc.dtype_in)
-    ma = (Tensor.rand(a.shape[0], 1) > 0.5).expand(a.shape).where(a, one)
-    mb = (Tensor.rand(1, b.shape[1]) > 0.5).expand(b.shape).where(b, one)
+    ma = (_tc_rand(a.shape[0], 1, dtype=dtypes.float) > 0.5).expand(a.shape).where(a, one)
+    mb = (_tc_rand(1, b.shape[1], dtype=dtypes.float) > 0.5).expand(b.shape).where(b, one)
     helper_linearizer_opt(ma.matmul(mb, dtype=tc.dtype_out), [[tc_opt]], check_default_opt=False, atol=3e-2, rtol=1e-3)
 
   @Context(ALLOW_TF32=1)
@@ -280,8 +282,8 @@ class TestTensorCores(unittest.TestCase):
     # Both the input channels and the kernel width can supply the tensor core K axis.
     n, m, k = tc.dims
     golden_result = None
-    a = _tc_rand(1, k, m+k-1, dtype=tc.dtype_in).realize()
-    b = _tc_rand(n, k, k, dtype=tc.dtype_in).realize()
+    a = _tc_rand(1, k, m+k-1, dtype=tc.dtype_in)
+    b = _tc_rand(n, k, k, dtype=tc.dtype_in)
     for axis in (0, 1):
       c = a.conv2d(b, dtype=tc.dtype_out)
       realized_ast, real_bufs = helper_realized_ast(c)
@@ -307,7 +309,7 @@ class TestTensorCores(unittest.TestCase):
     # skip fp8 tcs: the unoptimized ALU baseline quantizes products to fp8 (JAX promotion), which legitimately
     # differs from the MFMA path (f32 accumulation), so the baseline-vs-TC numerical gate can't hold for fp8.
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in not in dtypes.fp8s)
-    x, y = Tensor.rand(16, 64, dtype=tc.dtype_in).realize(), Tensor.rand(64, 16, dtype=tc.dtype_in).realize()
+    x, y = _tc_rand(16, 64, dtype=tc.dtype_in), _tc_rand(64, 16, dtype=tc.dtype_in)
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out)), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out)
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
@@ -322,7 +324,7 @@ class TestTensorCores(unittest.TestCase):
   def test_tensor_cores_unroll_casted_phi_with_children(self):
     # all STORE children are outside the loop
     tc = [tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in != tc.dtype_out and tc.dtype_in not in dtypes.fp8s][0]
-    x, y = Tensor.rand(16, 64, dtype=tc.dtype_in).realize(), Tensor.rand(64, 16, dtype=tc.dtype_in).realize()
+    x, y = _tc_rand(16, 64, dtype=tc.dtype_in), _tc_rand(64, 16, dtype=tc.dtype_in)
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out).relu()), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out).relu()
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
@@ -334,8 +336,8 @@ class TestTensorCores(unittest.TestCase):
                        "test requires half or float tensor cores")
   def test_tc_shape_padded(self):
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in in (dtypes.half, dtypes.float))
-    Tensor.manual_seed(3)
-    a, b = Tensor.rand(17, 23, dtype=tc.dtype_in).realize(), Tensor.rand(23, 29, dtype=tc.dtype_in).realize()
+    np.random.seed(3)
+    a, b = _tc_rand(17, 23, dtype=tc.dtype_in), _tc_rand(23, 29, dtype=tc.dtype_in)
     with Context(ALLOW_TF32=1):
       helper_linearizer_opt(a.matmul(b, dtype=tc.dtype_out), [[Opt(OptOps.TC, 0, (-1, 2, 2))]], check_default_opt=False, atol=3e-2, rtol=1e-3)
 
@@ -346,8 +348,8 @@ class TestTensorCores(unittest.TestCase):
   def test_tc_padto_full_upcast(self):
     # a fully upcast pad lane is gated to 0 on the WMMA operand
     tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in in (dtypes.half, dtypes.float))
-    Tensor.manual_seed(3)
-    a, b = Tensor.rand(17, 23, dtype=tc.dtype_in).realize(), Tensor.rand(23, 29, dtype=tc.dtype_in).realize()
+    np.random.seed(3)
+    a, b = _tc_rand(17, 23, dtype=tc.dtype_in), _tc_rand(23, 29, dtype=tc.dtype_in)
     with Context(ALLOW_TF32=1):
       helper_linearizer_opt(a.matmul(b, dtype=tc.dtype_out),
                             [[Opt(OptOps.TC, 0, (-1, 2, 1)), Opt(OptOps.PADTO, 0, 4), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))]],
