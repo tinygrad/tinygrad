@@ -73,9 +73,9 @@ def create_stage_and_index_srcs(ctx:IndexingContext, x:UOp) -> list[UOp]:
     elif s in ctx.realize_map:
       closed_ranges = ctx.range_map[s][1]
       if s.op is Ops.STORE:
-        # add the ends if this is a store
-        new_src = s.end(*[r for r in closed_ranges if r.op is Ops.RANGE])
-        del ctx.realize_map[s]
+        # every use of the STORE uses its END, except the END itself
+        end = s.end(*[r for r in closed_ranges if r.op is Ops.RANGE])
+        new_src = s if x is end else end
       else:
         removable = s.op not in ALWAYS_CONTIGUOUS and s not in ctx.non_removable
         new_src = new_src.stage(*closed_ranges, arg=StageOpts(device=s.device, removable=removable))
