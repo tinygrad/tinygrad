@@ -41,6 +41,10 @@ def walk_mop(u:UOp):
   if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
   return u
 
+def strip_zero_offset_shrink(x:UOp) -> UOp:
+  if x.op is Ops.MSTACK: return x.replace(src=tuple(map(strip_zero_offset_shrink, x.src)))
+  return x.src[0] if x.op is Ops.SHRINK and (x.marg[0][0], *x.shape[1:]) == (0, *x.src[0].shape[1:]) else x
+
 def found_after(ctx:dict[UOp, UOp], after:UOp, src:UOp):
   if (x:=src).op is Ops.CAST and x.dtype == dtypes.half and FLOAT16: x, after = x.src[0], after.cast(dtypes.float)
   while True:
@@ -257,6 +261,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
    lambda reduce,x: reduce.const_like(identity_element(reduce.arg[0], reduce.dtype)) if 0 in x.shape and 0 not in reduce.shape else None),
   # handle size 0
   (UPat(GroupOp.All-{Ops.SINK}, name="x"), lambda x: x.const_like(0) if x._shape is not None and 0 in x.shape else None),
+
+  # strip zero-offset shrinks from CALL srcs
+  (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *[strip_zero_offset_shrink(s) for s in x.src_without_body]))),
 
   # remove movement ops from SINK/AFTER. TODO: should be generic
   (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(walk_mop(u) for u in s.src if u.op is not Ops.NOOP))),

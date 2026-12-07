@@ -175,6 +175,17 @@ class TestCustomKernel(unittest.TestCase):
       if prg.op is not Ops.PROGRAM: continue
       self.assertTrue(len(prg.arg.globals) > 0, f"empty kernel compiled (no globals): name={prg.src[0].arg.name}")
 
+  def test_zero_offset_shrink(self):
+    for leading_axis_only in (False, True):
+      with self.subTest(leading_axis_only=leading_axis_only):
+        x = Tensor.ones((32,)).realize()
+        view = x.reshape((4,8)).shrink(((0,2), None if leading_axis_only else (0,2)))
+        y = Tensor.ones((view.shape)).realize()
+        ret = Tensor.custom_kernel(Tensor.empty_like(view), view, y, fxn=custom_elementwise_add_kernel)[0]
+        GlobalCounters.reset()
+        ret.realize()
+        assert_kernel_count(1 if leading_axis_only else 2)
+
 class TestUOpReduce(unittest.TestCase):
   def test_uop_sum_keepdim(self):
     a = Tensor.arange(6).reshape(2, 3).float()
