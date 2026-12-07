@@ -1,4 +1,4 @@
-import unittest, array, time
+import unittest, array
 from tinygrad.helpers import mv_address
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.runtime.support.usb import USBMMIOInterface
@@ -38,20 +38,6 @@ class TestHCQIface(unittest.TestCase):
     sub[:] = values
     self.assertEqual(sub[:], values.tolist())
     self.assertEqual(self.mv[2:5].tolist(), values.tolist())
-
-  def test_speed(self):
-    start = time.perf_counter()
-    for i in range(10000):
-      self.mmio[3:100] = array.array('I', [i] * 97)
-      _ = self.mmio[3:100]
-    end = time.perf_counter()
-
-    mvstart = time.perf_counter()
-    for i in range(10000):
-      self.mv[3:100] = array.array('I', [i] * 97)
-      _ = self.mv[3:100].tolist()
-    mvend = time.perf_counter()
-    print(f"speed: hcq {end - start:.6f}s vs plain mv {mvend - mvstart:.6f}s")
 
 class TestUSBMMIOInterface(unittest.TestCase):
   def setUp(self):

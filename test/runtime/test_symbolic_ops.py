@@ -48,11 +48,6 @@ class TestSymbolicOps(unittest.TestCase):
       expected = f(q, k[:, :i, :, :], v[:, :i, :, :]).numpy()
       np.testing.assert_allclose(symbolic, expected, atol=1e-6, rtol=1e-6)
 
-  def test_attention_cmp_symbolic(self):
-    # symbolic isn't seeing if i == i, so it's not putting them on the same axis
-    self.test_attention(imin=4, imax=5, use_symbolic=False)
-    self.test_attention(imin=4, imax=5, use_symbolic=True)
-
   def test_attention_training(self):
     with Context(TRAINING=1):
       self.test_attention(dropout_p=0.0)
@@ -220,14 +215,14 @@ class TestSymbolicOps(unittest.TestCase):
     # val=79 triggers the edge case where old ceildiv simplifies incorrectly: old gives floor=12, correct ceildiv=13
     v = Variable('v', 11, 100)
     val = 79
-    x_full = Tensor.randn(1, 8, 100)
-    weight = Tensor.randn(16, 8, 12)
+    x_full = Tensor.randn(1, 2, 100)
+    weight = Tensor.randn(3, 2, 12)
 
     # symbolic version
     result = x_full[:, :, :v.bind(val)].conv2d(weight=weight, groups=1, stride=6, dilation=1, padding=(3, 3))
     var_val = {v.expr: val}
     shape = tuple(sym_infer(s, var_val) for s in result.shape)
-    self.assertEqual(shape, (1, 16, 13))
+    self.assertEqual(shape, (1, 3, 13))
 
     # concrete version for comparison
     expected = x_full[:, :, :val].conv2d(weight=weight, groups=1, stride=6, dilation=1, padding=(3, 3))

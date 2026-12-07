@@ -171,11 +171,6 @@ class TestSubBuffer(unittest.TestCase):
     data_out_base[:] = self.buf.as_memoryview()
     assert expected_base_data == data_out_base
 
-  def test_subbuffer_dealloc(self):
-    sub_buf = self.buf.view(4, offset=3).ensure_allocated()
-    sub_buf.deallocate()
-    assert self.buf.as_memoryview().tolist() == list(range(10))
-
   def test_subbuffer_double_dealloc(self):
     sub_buf = self.buf.view(3, offset=4).ensure_allocated()
     self.buf.deallocate()

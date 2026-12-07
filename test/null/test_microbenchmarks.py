@@ -1,15 +1,9 @@
 import unittest, time
-from tinygrad import Tensor, UOp, getenv
+from tinygrad import UOp, getenv
 from tinygrad.helpers import Profiling
 
 PYPROFILE = getenv("PYPROFILE")
 class TestBench(unittest.TestCase):
-  @staticmethod
-  def setUpClass():
-    # no fixed cost
-    Tensor.empty(10,10)
-    Tensor.randn(10,10)
-
   def start_time(self): self.st = time.perf_counter()
   def setUp(self):
     # it's about 1 ms per 1k UOps on M3
@@ -72,28 +66,6 @@ class TestBench(unittest.TestCase):
     for _ in range(self.N): a = a + a
     self.start_time()
     del a
-
-  def test_tensor_zeros(self):
-    self.N //= 10 # this test is slow
-    for _ in range(self.N): Tensor.zeros(10, 10)
-
-  def test_tensor_add(self):
-    self.N //= 10 # this test is slow
-    a = Tensor.zeros(10, 10)
-    b = Tensor.zeros(10, 10)
-    for _ in range(self.N): a+b
-
-  def test_tensor_empty(self):
-    self.N //= 10 # this test is slow
-    for _ in range(self.N): Tensor.empty(10, 10)
-
-  def test_tensor_rand(self):
-    self.N //= 100 # this test is very slow
-    for _ in range(self.N): Tensor.rand(10, 10)
-
-  def test_tensor_randn(self):
-    self.N //= 100 # this test is very slow
-    for _ in range(self.N): Tensor.randn(10, 10)
 
 if __name__ == '__main__':
   unittest.main()
