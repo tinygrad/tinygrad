@@ -126,6 +126,12 @@ class TestCustomKernel(unittest.TestCase):
     assert all(x == 6 for x in c.flatten().tolist()), "all 6"
     assert all(x == 9 for x in d.flatten().tolist()), "all 9"
 
+  def test_read_only_output_after_store(self):
+    dst = Tensor([9, 9]).realize()
+    x, y = dst.custom_kernel(Tensor([1, 2]).realize(), fxn=lambda d, s: d.store(s).sink())
+    x.realize(y)
+    self.assertEqual(dst.tolist(), [1, 2])
+
   def test_arange(self):
     ref = Tensor.arange(100)
     tst = Tensor.empty_like(ref)
