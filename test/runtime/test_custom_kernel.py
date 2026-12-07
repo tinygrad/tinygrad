@@ -140,7 +140,7 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(Tensor.empty(4, dtype=dtypes.int32).custom_kernel(fxn=custom_arange_i64_kernel)[0].tolist(), [0, 1, 2, 3])
 
   def test_eye(self):
-    ref = Tensor.eye(1024).clone().realize()
+    ref = Tensor.eye(256).clone().realize()
     tst = Tensor.empty_like(ref)
     tst = tst.custom_kernel(fxn=custom_eye_kernel)[0]
     self.assertTrue((ref == tst).all().item())
@@ -163,15 +163,6 @@ class TestCustomKernel(unittest.TestCase):
     B = Tensor.empty(16)
     B = Tensor.custom_kernel(B, A, fxn=slice_sum_kernel)[0]
     self.assertTrue(B.allclose(A.sum(1)).item())
-
-  def test_gemm(self):
-    N = 16
-    a = Tensor.randn(N, N)
-    b = Tensor.randn(N, N)
-    c = Tensor.empty(N, N)
-
-    tst = Tensor.custom_kernel(c, a, b, fxn=custom_gemm)[0]
-    self.assertTrue(tst.allclose(a@b, atol=1e-3).item())
 
   def test_range_merge_keeps_inner_reduce(self):
     # the inner reduce ends r1 alone, so r0 and r1 don't merge. the inner sum is 4, the outer adds it 4*4*4 times

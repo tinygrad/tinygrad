@@ -3,10 +3,6 @@ from tinygrad import Tensor, dtypes
 # test cases are modified from pytorch test_indexing.py
 
 class TestIndexing(unittest.TestCase):
-  def test_single_int(self):
-    v = Tensor.randn(5, 7, 3)
-    self.assertEqual(v[4].shape, (7, 3))
-
   def test_multiple_int(self):
     v = Tensor.randn(5, 7, 3)
     self.assertEqual(v[4].shape, (7, 3))

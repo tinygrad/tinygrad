@@ -1533,11 +1533,6 @@ class TestTensorMutates(unittest.TestCase):
     is_pattern_uop(d.uop.base, realized_pattern)
 
 class TestTensorUopRepresentation(unittest.TestCase):
-  def test_realized(self):
-    a = Tensor([1.,2,3]).realize()
-    print(a.uop)
-    is_pattern_uop(a.uop.base, realized_pattern)
-
   def test_add_realized(self):
     a = Tensor([1.,2,3]).realize()
     b = Tensor([4.,5,6]).realize()

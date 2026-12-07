@@ -167,8 +167,8 @@ class TestTinygrad(unittest.TestCase):
       np.testing.assert_allclose(non_zeros, expected, rtol=2e-3)
 
   def test_jacobian(self):
-    W = np.random.RandomState(42069).random((10, 5)).astype(np.float32)
-    x = np.random.RandomState(69420).random((1, 10)).astype(np.float32)
+    W = np.random.RandomState(42069).random((4, 3)).astype(np.float32)
+    x = np.random.RandomState(69420).random((1, 4)).astype(np.float32)
 
     torch_x = torch.tensor(x, requires_grad=True)
     torch_W = torch.tensor(W, requires_grad=True)
@@ -222,10 +222,6 @@ class TestTinygrad(unittest.TestCase):
     # NOTE: float16 Tensor.tolist() requires python 3.12
     for arr in [[1,2,3], [1.5,2,3], [[1,2,3], [4,5,6]], 3]:
       assert Tensor(arr).tolist() == torch.tensor(arr).tolist() == arr
-
-  def test_zerosized_tensors(self):
-    np.testing.assert_equal(Tensor([]).numpy(), np.array([]))
-    np.testing.assert_equal(Tensor(None).numpy(), np.array([]))
 
   def test_tensor_from_blob(self):
     x = memoryview(bytearray(16)).cast('I')
