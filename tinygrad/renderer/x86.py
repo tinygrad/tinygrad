@@ -194,10 +194,10 @@ pre_isel_matcher = PatternMatcher([
 ])
 
 # ***** X86 registers *****
-GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=n) for i,n in
+GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i,n in
             enumerate(("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", *(f"r{i}" for i in range(8, 16)))))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
-XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG, name=f"xmm{i}") for i in range(16))
+XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
 def physical_reg(u:UOp) -> UOp|None:
   if u in physical_regs: return u
