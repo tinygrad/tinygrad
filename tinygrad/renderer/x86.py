@@ -194,14 +194,13 @@ pre_isel_matcher = PatternMatcher([
 ])
 
 # ***** X86 registers *****
-GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=n) for i,n in
-            enumerate(("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", *(f"r{i}" for i in range(8, 16)))))
+GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(16))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
-XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=f"xmm{i}") for i in range(16))
+XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
 def physical_reg(u:UOp) -> UOp|None:
   # NOTE: this is not the architectural dtype, it's the widest dtype we use
-  r = UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG, name=u.arg.name)
+  r = UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG)
   return r if r in physical_regs else None
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
@@ -527,9 +526,9 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
               vvvv_uop:UOp|None=None, imm_uop:UOp|None=None) -> bytes:
     nonlocal reg, opc
     # get the encoding values of the different fields
-    reg = unwrap(rdef(reg_uop)).arg.slot if reg_uop is not None else unwrap(reg)
-    rm = unwrap(rdef(rm_uop)).arg.slot
-    idx = unwrap(rdef(idx_uop)).arg.slot if idx_uop is not None and rdef(idx_uop) is not None else 4
+    reg = unwrap(rdef(reg_uop)).arg.slot & 0xf if reg_uop is not None else unwrap(reg)
+    rm = unwrap(rdef(rm_uop)).arg.slot & 0xf
+    idx = unwrap(rdef(idx_uop)).arg.slot & 0xf if idx_uop is not None and rdef(idx_uop) is not None else 4
     # for a memory operand the rm size is the element size carried by the address, otherwise it's the size of the value in the register
     rm_sz = scale_uop.src[0].val if scale_uop is not None else rm_uop.dtype.itemsize
     reg_sz = reg_uop.dtype.itemsize if reg_uop is not None else 0
@@ -541,7 +540,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # r extends reg field, x extends index field, b extends rm or base field
     r, _x, b = reg >> 3, idx >> 3, rm >> 3
     if sel: # VEX bytes
-      vvvv = (vd.arg.slot if (vd:=rdef(vvvv_uop)) is not None else reg) if vvvv_uop is not None else 0
+      vvvv = (vd.arg.slot & 0xf if (vd:=rdef(vvvv_uop)) is not None else reg) if vvvv_uop is not None else 0
       if sel == 1 and _x == b == we == 0: inst += bytes([0xC5, (~r & 0b1) << 7 | (~vvvv & 0b1111) << 3 | pp])
       else: inst += bytes([0xC4, (~r & 0b1) << 7 | (~_x & 0b1) << 6 | (~b & 0b1) << 5 | sel, we << 7 | (~vvvv & 0b1111) << 3 | pp])
     else: # optional PREFIX and REX bytes
@@ -586,7 +585,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # IMM byte
     if imm_uop is not None:
       if is_imm(imm_uop): inst += struct.pack(unwrap(imm_uop.dtype.fmt), imm_uop.src[0].val)
-      elif (r:=rdef(imm_uop)) is not None: inst += bytes([(r.arg.slot & 0b1111) << 4 | 0b0000])
+      elif (ir:=rdef(imm_uop)) is not None: inst += bytes([(ir.arg.slot & 0xf) << 4 | 0b0000])
     return inst
 
   # get the encoding structure of the uop
@@ -620,7 +619,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
 encodings = {
   # moves
   X86Ops.MOVABS: lambda x:
-   bytes([0x48 | (slot:=unwrap(rdef(x)).arg.slot) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
+   bytes([0x48 | (slot:=unwrap(rdef(x)).arg.slot & 0xf) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
   X86Ops.MOV: lambda x: encode(x, 0x8B), X86Ops.MOVi: lambda x: encode(x, 0xC7, reg=0),
   X86Ops.MOVm: lambda x: encode(x, 0x89), X86Ops.LEA: lambda x: encode(x, 0x8D),
   X86Ops.VMOVSS: lambda x: encode(x, 0x10, pp=2, sel=1), X86Ops.VMOVSSm: lambda x: encode(x, 0x11, pp=2, sel=1),
