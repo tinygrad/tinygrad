@@ -122,20 +122,9 @@ pm_remove_stage = PatternMatcher([
   (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP)),
 ])
 
-def strip_zero_offset_shrink(x:UOp) -> UOp:
-  return x.src[0] if x.op is Ops.SHRINK and all(resolve(start == 0, False) for start,_ in x.marg) else x
-
-def no_indexing_calls(u:UOp):
-  def strip(x:UOp) -> UOp:
-    # sometimes if call srcs have children the call will get an INDEX. we remove it here.
-    # TODO: we should add safety checks here for contiguous
-    if x.op is Ops.INDEX: return x.src[0]
-    # SHRINK with offset 0 is fine, also inside an MSTACK
-    return x.replace(src=tuple(map(strip_zero_offset_shrink, x.src))) if x.op is Ops.MSTACK else strip_zero_offset_shrink(x)
-  return u.replace(src=tuple(map(strip, u.src)))
-
 pm_no_indexing_calls = PatternMatcher([
-  (UPat(Ops.CALL, name="u"), no_indexing_calls),
+  # sometimes if call srcs have children the call will get an INDEX. we remove it here.
+  (UPat(Ops.CALL, name="u"), lambda u: u.replace(src=tuple(x.src[0] if x.op is Ops.INDEX else x for x in u.src))),
 ])
 
 # the kernel graph is what gets executed: no shape views left in it, the storage of a value is just the storage
