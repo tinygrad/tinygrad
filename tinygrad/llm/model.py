@@ -787,6 +787,7 @@ class DFlashBlock(TransformerBlock):
     self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
 
   def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
+    assert len(start_pos) == 1, "independent positions are not supported for dflash"
     self._init_state(ctx:=self.ctx_norm((feats * self.ctx_mix["weight"]).sum(-1)))
     (B, T, _), c = ctx.shape, self.config
     k, v = (w(ctx).reshape(B, T, c.n_kv_heads, c.head_dim).transpose(1, 2) for w in (self.attn_k_ctx, self.attn_v_ctx))
@@ -1389,7 +1390,8 @@ class Transformer:
                                                if v is not None}, repeats)
 
     # all float state items should be float16, not float32
-    state_dict = {k:v.cast('float16') if getenv("HALF", 1) and v.dtype == dtypes.float32 and not k.endswith('.scale') else v
+    state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
+                  and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
                   for k,v in state_dict.items()}
 
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
