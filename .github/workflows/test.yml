@@ -36,6 +36,7 @@ jobs:
         deps: "docs testing_minimal"
     - name: Build wheel and show size
       run: |
+        DEV=NULL python3 -m slopkernels
         uv build --wheel
         ls -lh dist/*.whl
     - name: Use as an external package
