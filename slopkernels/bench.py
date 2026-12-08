@@ -876,6 +876,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     ("Q4_K", 64, 8, 1024, 2048, 512, False), ("Q4_K", 64, 8, 2048, 1024, 128, True), ("Q4_K", 128, 8, 768, 2048, 128, False),
     ("Q4_K", 256, 8, 1024, 2048, 64, False), ("IQ3_XXS", 384, 8, 1024, 2048, 64, False), ("Q4_K", 512, 8, 512, 1024, 32, False),
     ("Q8_0", 64, 8, 1024, 384, 64, False), ("MXFP4", 64, 8, 1024, 640, 64, False), ("MXFP4", 32, 4, 2880, 2880, 64, False),
+    ("NVFP4", 64, 8, 1024, 1152, 64, False),
     ("Q4_K", 8, 2, 70, 512, 16, False), ("Q4_K", 8, 2, 77, 512, 16, False),
   ): _add_moe(qn, ne, tk, mn, mk, t_tok=t_t, down_proj=dn)
   _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="skewed")
