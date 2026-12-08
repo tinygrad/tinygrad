@@ -15,7 +15,8 @@ def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  return src.src if src.op is Ops.AFTER else (src,)
+  ret = src.src if src.op is Ops.AFTER else (src,)
+  return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
@@ -23,16 +24,16 @@ def vdef(u:UOp) -> UOp|None:
   operands = regs(u)
   return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
 
-def rdef(u:UOp) -> UOp|None: return physical_reg(p) if (p:=vdef(u)) is not None else None
+def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   operands = regs(u)
-  return {p:(r,) if (r:=physical_reg(p)) is not None else operands[i+1].src
+  return {p:(p,) if p in physical_regs else operands[i+1].src
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
-    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u)]))
+    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u)])-1, -1)
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
@@ -183,35 +184,37 @@ def gated_store(ctx:itertools.count, addr:UOp, gate:UOp, val:UOp):
   sel = gate.where(addr, local.index(UOp.cconst(0, dtypes.int32)))
   return sel.store(val)
 
+def buf_to_reg(ctx:itertools.count, x:UOp) -> UOp|None:
+  if x.addrspace is not AddrSpace.REG: return None
+  # vector BUFFERs get modeled in scratch space
+  if (n:=x.max_numel()) > 1: return scratch_buffer(x.dtype, n, next(ctx))
+  # scalar BUFFERs become virtual registers
+  return UOp.placeholder((1,), x.dtype, next(ctx), AddrSpace.REG) if x.arg.slot >= 0 else None
+
 # legalize the new style graph for isel. NOTE: this runs after the spec is verified, some of these rewrites violate it
 pre_isel_matcher = PatternMatcher([
-  # vector BUFFERs get modeled in scratch space
-  (UPat(Ops.BUFFER, name="x"),
-   lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx)) if x.addrspace is AddrSpace.REG and (n:=x.max_numel()) > 1 else None),
+  (UPat(Ops.BUFFER, name="x"), buf_to_reg),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").store(UPat.var("val"), UPat.var("gate")), gated_store),
 ])
 
 # ***** X86 registers *****
-GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=n) for i,n in
-            enumerate(("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", *(f"r{i}" for i in range(8, 16)))))
+# register slot domain: <0=virtual, 0-15=GPR, 16-31=XMM
+GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(16))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
-XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG, name=f"xmm{i}") for i in range(16))
+XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
-def physical_reg(u:UOp) -> UOp|None:
-  # NOTE: this is not the architectural dtype, it's the widest dtype we use
-  r = UOp.placeholder((1,), dtypes.uint64, u.arg.slot, AddrSpace.REG, name=u.arg.name)
-  return r if r in physical_regs else None
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
-
+# four bit register encoding within each GPR/XMM bank
+REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-# a register buffer is its own virtual register, identified by its buffer slot
+# a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
-  if physical_reg(x) is not None: return (x,)
+  if x in physical_regs: return (x,)
   return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
@@ -527,9 +530,9 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
               vvvv_uop:UOp|None=None, imm_uop:UOp|None=None) -> bytes:
     nonlocal reg, opc
     # get the encoding values of the different fields
-    reg = unwrap(rdef(reg_uop)).arg.slot if reg_uop is not None else unwrap(reg)
-    rm = unwrap(rdef(rm_uop)).arg.slot
-    idx = unwrap(rdef(idx_uop)).arg.slot if idx_uop is not None and rdef(idx_uop) is not None else 4
+    reg = unwrap(rdef(reg_uop)).arg.slot & REG_MASK if reg_uop is not None else unwrap(reg)
+    rm = unwrap(rdef(rm_uop)).arg.slot & REG_MASK
+    idx = unwrap(rdef(idx_uop)).arg.slot & REG_MASK if idx_uop is not None and rdef(idx_uop) is not None else 4
     # for a memory operand the rm size is the element size carried by the address, otherwise it's the size of the value in the register
     rm_sz = scale_uop.src[0].val if scale_uop is not None else rm_uop.dtype.itemsize
     reg_sz = reg_uop.dtype.itemsize if reg_uop is not None else 0
@@ -541,9 +544,9 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # r extends reg field, x extends index field, b extends rm or base field
     r, _x, b = reg >> 3, idx >> 3, rm >> 3
     if sel: # VEX bytes
-      vvvv = (vd.arg.slot if (vd:=rdef(vvvv_uop)) is not None else reg) if vvvv_uop is not None else 0
-      if sel == 1 and _x == b == we == 0: inst += bytes([0xC5, (~r & 0b1) << 7 | (~vvvv & 0b1111) << 3 | pp])
-      else: inst += bytes([0xC4, (~r & 0b1) << 7 | (~_x & 0b1) << 6 | (~b & 0b1) << 5 | sel, we << 7 | (~vvvv & 0b1111) << 3 | pp])
+      vvvv = (vd.arg.slot & REG_MASK if (vd:=rdef(vvvv_uop)) is not None else reg) if vvvv_uop is not None else 0
+      if sel == 1 and _x == b == we == 0: inst += bytes([0xC5, (~r & 0b1) << 7 | (~vvvv & REG_MASK) << 3 | pp])
+      else: inst += bytes([0xC4, (~r & 0b1) << 7 | (~_x & 0b1) << 6 | (~b & 0b1) << 5 | sel, we << 7 | (~vvvv & REG_MASK) << 3 | pp])
     else: # optional PREFIX and REX bytes
       # PREFIX byte signaling 16 bit variant of instruction
       if sz == 2: inst += bytes([0x66])
@@ -586,7 +589,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # IMM byte
     if imm_uop is not None:
       if is_imm(imm_uop): inst += struct.pack(unwrap(imm_uop.dtype.fmt), imm_uop.src[0].val)
-      elif (r:=rdef(imm_uop)) is not None: inst += bytes([(r.arg.slot & 0b1111) << 4 | 0b0000])
+      elif (r:=rdef(imm_uop)) is not None: inst += bytes([(r.arg.slot & REG_MASK) << 4 | 0b0000])
     return inst
 
   # get the encoding structure of the uop
@@ -620,7 +623,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
 encodings = {
   # moves
   X86Ops.MOVABS: lambda x:
-   bytes([0x48 | (slot:=unwrap(rdef(x)).arg.slot) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
+   bytes([0x48 | (slot:=unwrap(rdef(x)).arg.slot & REG_MASK) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
   X86Ops.MOV: lambda x: encode(x, 0x8B), X86Ops.MOVi: lambda x: encode(x, 0xC7, reg=0),
   X86Ops.MOVm: lambda x: encode(x, 0x89), X86Ops.LEA: lambda x: encode(x, 0x8D),
   X86Ops.VMOVSS: lambda x: encode(x, 0x10, pp=2, sel=1), X86Ops.VMOVSSm: lambda x: encode(x, 0x11, pp=2, sel=1),

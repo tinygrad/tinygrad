@@ -27,7 +27,7 @@ class WallTimeEvent:
     bench_log(self.field, self.time)
     return False
 
-if (BENCHMARK_LOG := getenv("BENCHMARK_LOG", "")):
+if (BENCHMARK_LOG := getenv("BENCHMARK_LOG", "")) and (INFLUXDB_HOST := getenv("INFLUXDB_HOST", "")):
   from influxdb_client_3 import InfluxDBClient3, Point, WriteOptions, write_client_options
   from influxdb_client_3.write_client.client.write_api import WriteType
 
@@ -48,6 +48,6 @@ if (BENCHMARK_LOG := getenv("BENCHMARK_LOG", "")):
 
     wco = write_client_options(write_options=WriteOptions(write_type=WriteType.synchronous, retry_interval=5000, max_retries=5,
                                                           max_retry_delay=30000, exponential_base=2))
-    with InfluxDBClient3(host=getenv("INFLUXDB_HOST", ""), org=getenv("INFLUXDB_ORG", "tiny"), token=getenv("INFLUXDB_TOKEN", ""),
+    with InfluxDBClient3(host=INFLUXDB_HOST, org=getenv("INFLUXDB_ORG", "tiny"), token=getenv("INFLUXDB_TOKEN", ""),
                          auth_scheme="Basic", database="benchmarks", write_client_options=wco) as client:
       client.write(points)

@@ -253,11 +253,13 @@ TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 0), ContextVar("TC_MIN_GLOBALS", 0)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
+REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
 RING, ALL2ALL, ALLREDUCE_CAST = ContextVar("RING", 1), ContextVar("ALL2ALL", 0), ContextVar("ALLREDUCE_CAST", 1)
+RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE = ContextVar("RING_ALLREDUCE_THRESHOLD", 256_000), ContextVar("LATE_ALLREDUCE", 1)
 NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k to gpu k
 CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
 VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
-HCQ_RUNTIME_DEV = _DEV("HCQ_RUNTIME_DEV", "CPU:TCC" if sys.platform == "linux" and _has_lib("tcc") else "CPU:LLVM")
+HOST_RENDERER = "TCC" if sys.platform == "linux" and _has_lib("tcc") else "CLANG"
 # TODO: this is broken for some indexing
 DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
 FUSE_OPTIM = ContextVar("FUSE_OPTIM", 0)
@@ -296,7 +298,7 @@ CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
-SCACHE = ContextVar("SCACHE", 1)
+SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
 USE_ATOMICS = ContextVar("USE_ATOMICS", 0)
 # don't allow broadcast
@@ -452,6 +454,10 @@ def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
   conn.commit()
   cur.close()
   return val
+
+source_key = functools.cache(lambda: hashlib.sha256(repr(sorted((str(p), p.stat().st_mtime_ns) for p in BASEDIR.rglob("*.py"))).encode()).hexdigest())
+def srccache_get(table:str, key:dict|str|int): return hit[-1] if (hit:=diskcache_get(table, key)) and hit[0] == source_key() else None
+def srccache_put(table:str, key:dict|str|int, val:Any): return diskcache_put(table, key, (source_key(), [*val.toposort(enter_calls=True)], val))[-1]
 
 def diskcache(func:Callable[..., T]):
   def wrapper(*args, **kwargs) -> T:

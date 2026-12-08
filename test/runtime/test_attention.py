@@ -4,7 +4,7 @@ from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.helpers import DEV
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -267,9 +267,39 @@ class TestAttention(unittest.TestCase):
     # each head adds its taps to the conv weight, out = (x + conv) / sqrt(5)
     ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
     block, conv = RelAttentionBlock(self._make_config(n_kv_heads=2, rel_attn=ra)), {"weight": Tensor([[1., 0.], [0., 1.], [1., 1.], [0., 0.]])}
-    block.conv_states, block.initial = {conv["weight"]: Tensor([[[1., 2., 3., 4.]]]).contiguous().realize()}, Tensor(False)
+    block.conv_states, block.start_pos = {conv["weight"]: Tensor([[[1., 2., 3., 4.], [0.]*4, [0.]*4]]).contiguous().realize()}, 1
     out = block._conv(conv, Tensor([[[1., 0., 2., 1.], [0., 3., 1., 2.]]]), Tensor([[[1., 0., 0., 2.], [0., 3., 1., 0.]]]))
     np.testing.assert_allclose((out * 5 ** 0.5).numpy(), [[[3., 0., 13., 9.], [4., 6., 5., 4.]]], rtol=1e-6)
+
+  def test_rel_conv_rollback(self):
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
+    rng, block = np.random.default_rng(7), RelAttentionBlock(self._make_config(max_context=16, rel_attn=ra))
+    block._init_state(Tensor.zeros(1, 4, 4))
+    self.assertEqual(block.conv_states[block.attn_k_conv["weight"]].shape, (1, 33, 2))
+    w_np, seq = rng.standard_normal((2, 2)).astype(np.float32), rng.standard_normal((1, 6, 2)).astype(np.float32)
+    dirty = np.concatenate([seq[:, :3], rng.standard_normal((1, 1, 2)).astype(np.float32)], 1)
+    ref = np.stack([(seq[:, t] + sum(seq[:, t-1+i] * w_np[:, i] for i in range(2) if t-1+i >= 0)) / 3**0.5 for t in range(6)], 1)
+    w, st = Tensor(w_np), Tensor(rng.standard_normal((1, 5, 2)).astype(np.float32))
+    inps = [Tensor(np.pad(x, ((0, 0), (0, 4 - x.shape[1]), (0, 0)))) for x in (dirty, seq[:, 3:6])]
+    Tensor.realize(w, st, *inps)
+    conv, block.conv_states = {"weight": w}, {w: st}
+    vp, vt = UOp.variable("start_pos", 0, 12), UOp.variable("T", 1, 4)
+    def run(p:int, x:Tensor, n:int) -> np.ndarray:
+      block.start_pos = vp.bind(p)
+      return block._conv(conv, x[:, :vt.bind(n)]).pad_to((1, 4, 2)).numpy()[:, :n]
+    np.testing.assert_allclose(run(0, inps[0], 4)[:, :3], ref[:, :3], 1e-5, 1e-5)
+    np.testing.assert_allclose(run(3, inps[1], 3), ref[:, 3:6], 1e-5, 1e-5)
+    with self.assertRaises(AssertionError): block._conv(conv, Tensor.zeros(1, 5, 2))
+
+  def test_noncausal_mask(self):
+    x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
+    self.assertIsNone(_causal_mask(x1, (5,), 0, causal=False))
+    np.testing.assert_array_equal(_causal_mask(x1, (5,), 3, causal=False).numpy() == 0,
+                                  [[[[False, False, False, True, True, True, True, True]]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 0, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[True]*8]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 3, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[False]*3 + [True]*5]]])
 
 class TestGatedDeltaNetBlock(unittest.TestCase):
   def _tensor_linspace(self, start:float, stop:float, shape:tuple[int, ...]) -> Tensor:
@@ -514,6 +544,20 @@ class TestPairwiseTopk(unittest.TestCase):
         expected = set(np.argsort(-data[b, t])[:5].tolist())
         self.assertEqual(set(sel.numpy()[b, t].tolist()), expected)
         np.testing.assert_allclose(vals.numpy()[b, t], data[b, t][sel.numpy()[b, t]])
+
+class TestDSpark(unittest.TestCase):
+  def test_verify_draft(self):
+    l_np = np.array([[[0., 10., 0., 0., 0.], [0., 0., 10., 0., 0.], [0., 0., 0., 10., 0.], [0., 0., 0., 0., 10.]]] * 3, dtype=np.float32)
+    p_eq_np = np.array([[[-200., -200., 50., -200., -200.]] * 4] * 3, dtype=np.float32)
+    q_eq_np = np.array([[[0., 0., 1., 0., 0.]] * 3] * 3, dtype=np.float32)
+    logits, q_dummy, p_eq, q_eq = Tensor(l_np), Tensor(np.full((3, 3, 5), 0.2, dtype=np.float32)), Tensor(p_eq_np), Tensor(q_eq_np)
+    toks_g, toks_s = Tensor([[0, 1, 2, 3], [0, 1, 0, 3], [0, 4, 2, 3]], dtype=dtypes.int32), Tensor([[0, 0, 0, 0]] * 3, dtype=dtypes.int32)
+    t0, t1, jit_spec = Tensor([0.0]), Tensor([1.0]), TinyJit(_verify_draft)
+    Tensor.realize(logits, q_dummy, p_eq, q_eq, toks_g, toks_s, t0, t1)
+    exp_g = [[1, 2, 3, 4, 3], [1, 2, 3, 4, 1], [1, 2, 3, 4, 0]]
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+    np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
 
 if __name__ == '__main__':
   unittest.main()

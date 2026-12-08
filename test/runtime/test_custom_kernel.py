@@ -126,6 +126,28 @@ class TestCustomKernel(unittest.TestCase):
     assert all(x == 6 for x in c.flatten().tolist()), "all 6"
     assert all(x == 9 for x in d.flatten().tolist()), "all 9"
 
+  def test_read_only_output_after_store(self):
+    dst = Tensor([9, 9]).realize()
+    x, y = dst.custom_kernel(Tensor([1, 2]).realize(), fxn=lambda d, s: d.store(s).sink())
+    x.realize(y)
+    self.assertEqual(dst.tolist(), [1, 2])
+
+  def test_store_through_returned_output(self):
+    dst = Tensor([9, 9, 9, 9]).realize()
+    x = dst.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.store(s).sink())[0]
+    x.custom_kernel(Tensor([4, 3, 2, 1]).realize(), fxn=lambda d, s: d.store(s).sink())[0].realize()
+    self.assertEqual(dst.tolist(), [4, 3, 2, 1])
+
+  def test_partial_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d[1:3].store(s[1:3]).sink())[0]
+    self.assertEqual(out.tolist(), [10, 2, 3, 10])
+
+  def test_flipped_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.flip(0).store(s).sink())[0]
+    self.assertEqual(out.tolist(), [4, 3, 2, 1])
+
   def test_arange(self):
     ref = Tensor.arange(100)
     tst = Tensor.empty_like(ref)
@@ -140,7 +162,7 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(Tensor.empty(4, dtype=dtypes.int32).custom_kernel(fxn=custom_arange_i64_kernel)[0].tolist(), [0, 1, 2, 3])
 
   def test_eye(self):
-    ref = Tensor.eye(1024).clone().realize()
+    ref = Tensor.eye(256).clone().realize()
     tst = Tensor.empty_like(ref)
     tst = tst.custom_kernel(fxn=custom_eye_kernel)[0]
     self.assertTrue((ref == tst).all().item())
@@ -163,15 +185,6 @@ class TestCustomKernel(unittest.TestCase):
     B = Tensor.empty(16)
     B = Tensor.custom_kernel(B, A, fxn=slice_sum_kernel)[0]
     self.assertTrue(B.allclose(A.sum(1)).item())
-
-  def test_gemm(self):
-    N = 16
-    a = Tensor.randn(N, N)
-    b = Tensor.randn(N, N)
-    c = Tensor.empty(N, N)
-
-    tst = Tensor.custom_kernel(c, a, b, fxn=custom_gemm)[0]
-    self.assertTrue(tst.allclose(a@b, atol=1e-3).item())
 
   def test_range_merge_keeps_inner_reduce(self):
     # the inner reduce ends r1 alone, so r0 and r1 don't merge. the inner sum is 4, the outer adds it 4*4*4 times

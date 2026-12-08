@@ -59,7 +59,7 @@ def flash_attention(q:Tensor, assigned_kv:Tensor, valid_end:int|UOp) -> Tensor:
     if decode and M == 1 and D in (64, 128, 256) and (grp := H // H_KV) in (1, 2, 4, 8) and N_phys % 64 == 0:
       ch = min(48, ceildiv(N_phys, 64))
       kf = unwrap(slopkernels.get("amd_flash_decode")).specialize(
-        B=B, H_KV=H_KV, G=grp, d_blks=D // 64, n_blks=N_phys // 64, C=ch, valid_kv_offset=v_off, arch=target[0])
+        B=B, H_KV=H_KV, G=grp, d_blks=D // 64, n_blks=N_phys // 64, C=ch, valid_kv_offset=v_off, arch=target[0], window=0, T=1, causal=1)
       if kf.op is Ops.SINK and kf.arg is None:
         kf = kf.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(q.device), arg=replace(b.arg, device=q.device))
                             for b in kf.toposort() if b.op is Ops.ALLOC and b.arg.device is None})

@@ -1,4 +1,4 @@
-from tinygrad.helpers import all_same, prod, getenv, ALLREDUCE_CAST
+from tinygrad.helpers import all_same, prod, LATE_ALLREDUCE, ALLREDUCE_CAST
 from tinygrad.uop.ops import Ops, UOp, PatternMatcher, UPat, GroupOp, AxisType, graph_rewrite, broadcast_axes, sint_to_uop
 from tinygrad.dtype import dtypes
 from tinygrad.codegen.allreduce import handle_allreduce
@@ -50,7 +50,7 @@ replace_allreduce = PatternMatcher([
 _early_allreduce = PatternMatcher([
   (UPat(Ops.ALLREDUCE, src=(UPat.var("buf"),), name="red"), handle_allreduce),
 ])
-if not getenv("LATE_ALLREDUCE", 1): replace_allreduce = _early_allreduce + replace_allreduce
+if not LATE_ALLREDUCE: replace_allreduce = _early_allreduce + replace_allreduce
 
 # ***** multi functions *****
 

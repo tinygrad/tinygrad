@@ -3,7 +3,8 @@ from tinygrad.dtype import AddrSpace, dtypes, to_dtype
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, rewrite_group, identity_element, resolve_returned_after
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.symbolic import symbolic
-from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
+from tinygrad.helpers import prod, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
+from tinygrad.helpers import REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
@@ -40,6 +41,10 @@ def walk_mop(u:UOp):
   if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.UNSHARD, Ops.BITCAST}: return walk_mop(u.src[0])
   if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
   return u
+
+def strip_zero_offset_shrink(x:UOp) -> UOp:
+  if x.op is Ops.MSTACK: return x.replace(src=tuple(map(strip_zero_offset_shrink, x.src)))
+  return x.src[0] if x.op is Ops.SHRINK and (x.marg[0][0], *x.shape[1:]) == (0, *x.src[0].shape[1:]) else x
 
 def found_after(ctx:dict[UOp, UOp], after:UOp, src:UOp):
   if (x:=src).op is Ops.CAST and x.dtype == dtypes.half and FLOAT16: x, after = x.src[0], after.cast(dtypes.float)
@@ -79,9 +84,7 @@ def _mop_index(r:UOp, idx:UOp):
   # the gates the movement op dropped from the indexes still gate the value
   return UOp.uprod(*dropped).where(ret, ret.dtype.const(0)) if dropped else ret
 
-pm_mops = PatternMatcher([
-  # handle movement ops on INDEX
-  (UPat(GroupOp.Movement, name="r").f(Ops.INDEX, allow_any_len=True, name="idx"), _mop_index),
+pm_views = PatternMatcher([
   # A store through a padded view gates the destination index, not its loaded value.
   (UPat.var("a").where(UPat.var("b").where(UPat.var("dst"), 0), UPat.var("pad")).store(UPat.var("val")),
    lambda a,b,dst,pad,val: (a&b).where(dst, 0).store(val) if pad.is_invalid else None),
@@ -95,12 +98,14 @@ pm_mops = PatternMatcher([
    lambda a,x: a.src[0].index(*x.src[1:]).after(*a.src[1:]) if a.addrspace is AddrSpace.ALU else None),
 ])
 
+pm_mops = pm_views+PatternMatcher([(UPat(GroupOp.Movement, name="r").f(Ops.INDEX, allow_any_len=True, name="idx"), _mop_index)])
+
 # *****************
 # 0. do some cleanup rewrites, mostly copied from the old stuff
 
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
-  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
+  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<REDUCEOP_SPLIT_THRESHOLD.value: return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
   # cap output buffer to 2**22: heuristic number of global outputs to achieve max occupancy with enough locals+upcasts for gemm
   #   ~2**10 should be enough if GROUP is used
@@ -114,7 +119,7 @@ def split_reduceop(reduce:UOp, x:UOp):
   is_expanded = [r not in UOp.sink(*idxs).ranges for r in rngs]
 
   if not (split_candidates:=[(i,d) for i in range(reduce.arg[1])
-                             for d in range(min(256,2**getenv("REDUCEOP_SPLIT_SIZE",22)//prod(reduce.shape)),8-1,-1)
+                             for d in range(min(256,2**REDUCEOP_SPLIT_SIZE.value//prod(reduce.shape)),8-1,-1)
                              if x.shape[i]%d==0 and not is_expanded[i]]): return None
   dim_to_split, divisor = split_candidates[0]
   splitted = x.unflatten(dim_to_split, (divisor, -1)).permute(tuple([d for d in range(x.ndim+1) if d!=dim_to_split]+[dim_to_split]))
@@ -167,16 +172,6 @@ def copy_to_anon_store(x:UOp, copy:UOp):
   buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(x.max_shape)
   return buf.after(buf.store(x)).shrink_to(copy.shape)
 
-def stage_to_anon_store(x:UOp, stg:UOp):
-  if stg.arg is not None and stg.arg.addrspace is not AddrSpace.GLOBAL: return None
-  if (device:=stg.arg.device if stg.arg is not None and stg.arg.device is not None else x.device) is None:
-    raise RuntimeError("global storage needs a device, stage a value with a device or give the STAGE one")
-  # the buffer created here is inside the call and is not persisted, like the buffers created for copies
-  buf = UOp.alloc(stg.max_shape, stg.dtype, device=device)
-  view = buf.shrink_to(stg.shape)
-  dst = view.index(*stg.src[1:]) if len(stg.src) > 1 else view
-  return view.after(dst.store(x).end(*stg.src[1:]))
-
 def materialize_cross_device_src(dest:UOp, src:UOp):
   # cross-device copies must read a whole buffer (SDMA can't do offset copies)
   if src.device is None or dest.device == src.device or src.has_buffer_identity(after_ok=True): return None
@@ -225,9 +220,6 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   (UPat(Ops.STAGE, src=(UPat.var("x"),)),
    lambda x: x if x.has_buffer_identity(after_ok=True) or x.op is Ops.COPY else None),
 
-  # a GLOBAL STAGE stores each value slice at its leading range coordinates in a fresh call-local buffer
-  (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="stg"), stage_to_anon_store),
-
   # reshaping on STORE can be a NOOP
   (UPat(Ops.STORE, src=(UPat(Ops.RESHAPE, src=(UPat.var("dst",),), allow_any_len=True),
                         UPat(Ops.RESHAPE, src=(UPat.var("src",),), allow_any_len=True))),
@@ -258,6 +250,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # handle size 0
   (UPat(GroupOp.All-{Ops.SINK}, name="x"), lambda x: x.const_like(0) if x._shape is not None and 0 in x.shape else None),
 
+  # strip zero-offset shrinks from CALL srcs
+  (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *[strip_zero_offset_shrink(s) for s in x.src_without_body]))),
+
   # remove movement ops from SINK/AFTER. TODO: should be generic
   (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(walk_mop(u) for u in s.src if u.op is not Ops.NOOP))),
   (UPat(Ops.AFTER, name="s"), lambda s: s.replace(src=(s.src[0],)+tuple(walk_mop(u) for u in s.src[1:] if u.op is not Ops.NOOP))),
@@ -267,7 +262,7 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
 def prepare_rangeify(sink:UOp) -> UOp:
   # prepare for rangeify
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")
-  tsink = graph_rewrite(tsink, pm_mops+pm_inline_calls+pm_disk_copy, name="inline calls")
+  tsink = graph_rewrite(tsink, pm_views+pm_inline_calls+pm_disk_copy, name="inline calls")
   if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
-  tsink = graph_rewrite(tsink, pm_mops+earliest_rewrites, bottom_up=True, name="earliest rewrites")
+  tsink = graph_rewrite(tsink, pm_views+earliest_rewrites, bottom_up=True, name="earliest rewrites")
   return tsink

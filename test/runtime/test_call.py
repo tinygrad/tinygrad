@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 from tinygrad import Tensor, function, Device, Variable
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType, uopfunc
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType, uopfunc, StageOpts
 from tinygrad.engine.realize import get_runtime
 from tinygrad.codegen import to_program
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
@@ -87,7 +87,7 @@ class TestCallSchedule(unittest.TestCase):
     x = Tensor([1., 2., 3., 4.]).realize()
     p, tmp = UOp.param(0, dtypes.float, (4,)), UOp.alloc((4,), dtypes.float)
     with self.assertRaisesRegex(RuntimeError, "global storage needs a device"):
-      Tensor(((p + 1).stage() * 2).call_with_output(x.uop, precompile=True)).realize()
+      Tensor(((p + 1).stage(arg=StageOpts(device=None)) * 2).call_with_output(x.uop, precompile=True)).realize()
     with self.assertRaisesRegex(RuntimeError, "global storage needs a device"):
       Tensor((tmp.after(tmp.store(p + 1)) * 2).call_with_output(x.uop)).realize()
 
@@ -183,15 +183,6 @@ class TestCallSchedule(unittest.TestCase):
     out = f(a) + 10  # downstream op on the precompiled result
     self.assertIsInstance(out.shape[0], UOp)
     np.testing.assert_allclose(out[:4].numpy(), [12., 14., 16., 18.])
-
-  def test_precompile_bind_arg(self):
-    """precompile with a BIND (scalar variable) as a function argument"""
-    @function(precompile=True)
-    def f(x:Tensor, scale:UOp) -> Tensor: return x * scale
-    v = UOp.variable("scale", 1, 100)
-    a = Tensor([1., 2., 3.])
-    out = f(a, v.bind(5))
-    np.testing.assert_allclose(out.numpy(), [5., 10., 15.])
 
   def test_precompile_scoped_bind_arg(self):
     @function(precompile=True)

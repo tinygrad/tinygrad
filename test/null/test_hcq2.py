@@ -171,6 +171,12 @@ class TestHCQ2Schedule(unittest.TestCase):
     a = (self.x + 1).contiguous()
     self.assertEqual(self.kernels(self.batch((a + 1).contiguous(), (a + 2).contiguous())), ["kernel", "exec_barrier", "kernel", "kernel"])
 
+  def test_exec_barrier_after_native_write(self):
+    # D's store keeps outs from defaulting to every buffer
+    def kernel(C:UOp, D:UOp) -> UOp: return UOp.group(UOp.native("{0}[0] += 1;", fmt=True).call(C), D[0].store(1)).sink(arg=KernelInfo())
+    c, d = Tensor.custom_kernel(Tensor.zeros(1).contiguous(), Tensor.empty(1), fxn=kernel)[:2]
+    self.assertEqual(self.kernels(self.batch((c + 1).contiguous(), d)), ["kernel", "exec_barrier", "kernel", "exec_barrier", "kernel"])
+
   def test_a_copy_waits_for_the_kernel_when_the_scalar_is_first(self):
     n, B = Tensor(Variable("n", 0, 10, dtypes.int).bind(5)), Tensor.ones(4, dtype=dtypes.int).contiguous().realize()
     b = self.batch(Tensor.custom_kernel(n, Tensor.empty(4, dtype=dtypes.int), B, fxn=add_n)[1].to("NULL:1"))

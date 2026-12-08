@@ -336,7 +336,7 @@ jobs:
           DEV: CL::IMAGE_PITCH_ALIGNMENT=64
         run: |
           IMAGE=1 FLOAT16=1 python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/driving_supercombo.onnx" /tmp/openpilot_image.pkl --benchmark-runs 1
-          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=44 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.pkl
+          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=40 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.pkl
       - name: Run process replay tests
         uses: ./.github/actions/process-replay
 
@@ -585,7 +585,7 @@ jobs:
       - name: Run test_hcq2 on MOCKPCI
         run: python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
       - name: Run test_hcq2 on MOCKPCI with LLVM
-        run: HCQ_RUNTIME_DEV=CPU:LLVM python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
+        run: DEV="MOCKPCI+AMD;CPU:::hcq=LLVM" python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
       - name: Run disk copy tests on MOCKPCI
         run: python -m pytest test/runtime/test_disk_tensor.py -k test_copy_from_disk
       - name: Run test_tiny on MOCKPCI over REMOTE
@@ -602,7 +602,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: [amd, amdllvm]
-        arch: [gfx1100, gfx1201, gfx950]
+        arch: [gfx1100, gfx1201, gfx942, gfx950]
 
     name: Linux (${{ matrix.backend }} ${{ matrix.arch }})
     runs-on: *linux
