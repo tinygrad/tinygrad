@@ -212,6 +212,7 @@ WGPR = tuple(r for r in GPR if r is not RSP)
 # four-bit register encoding within each GPR/XMM bank
 REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
+# register slot domain: <0=virtual, 0-15=GPR, 16-31=XMM
 
 # ***** X86 instruction selection *****
 # a register buffer is its own virtual register, identified by a negative buffer slot
