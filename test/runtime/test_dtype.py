@@ -110,7 +110,6 @@ class _DTypePairs:
       if dtype.itemsize == self.DTYPE.itemsize:
         _test_ops(a_dtype=self.DTYPE, b_dtype=dtype)
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_upcast_ops(self):
     for dtype in get_available_cast_dtypes(self.DTYPE):
       if dtype.itemsize > self.DTYPE.itemsize:

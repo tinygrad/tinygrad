@@ -1,6 +1,5 @@
 import unittest, functools
 from tinygrad import Tensor, Context, Device
-from tinygrad.helpers import DEV
 import numpy as np
 
 def orthogonality_helper(A:Tensor, tolerance=1e-5):
@@ -77,7 +76,6 @@ class TestLinAlg(unittest.TestCase):
     np.testing.assert_allclose(S.numpy(), [np.sqrt(10), 0.0], atol=1e-4, rtol=1e-4)
     reconstruction_helper([U, S.unsqueeze(-2) * Tensor.eye(2), V], a)
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_newton_schulz(self):
     coefficients = [(2, -1.5, 0.5), (2.0, -1.4, 0.2, 0.2)]#these params map to the sign function
     sizes = [(2,2), (3,2), (2,3), (2,2,2)]

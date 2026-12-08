@@ -1,7 +1,6 @@
 import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
-from tinygrad.helpers import DEV
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
@@ -410,7 +409,6 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
 
     return outputs, conv_states, recurrent_states
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_gatedeltanet_reference_and_reset(self):
     config = self._make_config(max_context=3)
     block = self._make_block(config)

@@ -33,7 +33,6 @@ def get_prg(insts, n_waves:int=1) -> UOp:
   renderer = Device["NULL"].renderer
   return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
 
-
 class TestAMDCache(unittest.TestCase):
   def setUp(self): amd_instruction_cache.clear()
   def icache_size(self) -> int: return sum(len(entries) for entries in amd_instruction_cache.values())

@@ -3,7 +3,6 @@ from tinygrad import Tensor, Variable, GlobalCounters, Context, Device
 from tinygrad.uop.ops import sym_infer
 from tinygrad.dtype import dtypes
 from tinygrad.renderer.nir import NIRRenderer
-from tinygrad.helpers import DEV
 from examples.gpt2 import Attention
 import numpy as np
 
@@ -100,7 +99,6 @@ class TestSymbolicOps(unittest.TestCase):
         expected = f(a[:i, :], b[:j, :]).numpy()
         np.testing.assert_allclose(symbolic, expected, atol=1e-6, rtol=1e-6)
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_cat_dim1_two_vars(self):
     def f(a, b): return a.cat(b, dim=1).realize()
     a = Tensor.rand(3, 10)

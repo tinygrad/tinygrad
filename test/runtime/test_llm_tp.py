@@ -131,7 +131,6 @@ class TestTensorParallel(unittest.TestCase):
         with patch("tinygrad.llm.model._load_kernel", return_value=None):
           np.testing.assert_allclose(p_ep.blk[0]._feed_forward(x.shard(DEVICES)).to(Device.DEFAULT).numpy(), ref, atol=2e-2, rtol=2e-2)
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_axis0_biased_experts_and_sharded_kda(self):
     # 1. Biased axis-0 split experts must not count projection bias once per device.
     E, O, I = shape = (4, 8, 256)

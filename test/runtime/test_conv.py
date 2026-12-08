@@ -1,7 +1,6 @@
 import unittest
 import numpy as np
 from tinygrad.tensor import Tensor
-from tinygrad.helpers import DEV
 
 class TestConv(unittest.TestCase):
   def test_simple(self):
@@ -13,7 +12,6 @@ class TestConv(unittest.TestCase):
     assert ret[0,0,0,0] == 48
     assert ret[0,0,0,1] == 72
 
-  @unittest.skipIf(DEV.interface.startswith("MOCK") and DEV.renderer == "X86", "X86 emulator compilation exceeds CI timeout")
   def test_two_overlapping_binops_no_rerun(self):
     x = Tensor.randn(1,3,8,16)
     w = Tensor.randn(4,3,3,3)
