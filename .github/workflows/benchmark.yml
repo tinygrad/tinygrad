@@ -15,7 +15,12 @@ on:
       - master
       - update_benchmark
       - update_benchmark_staging
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: benchmarks-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # the goal of this test is to replicate a normal person on a laptop running the test
@@ -31,7 +36,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -90,14 +95,20 @@ jobs:
         dev: ['METAL', 'AMD', 'NV']
         model: ['llama3.2:3b-f16', 'qwen3.8:27b', 'olmoe']
         # qwen3.8:27b doesn't fit on mac
-        exclude: [{ dev: 'METAL', model: 'qwen3.8:27b' }, { dev: 'AMD', model: 'olmoe' }, { dev: 'NV', model: 'olmoe' }]
+        exclude:
+          - { dev: 'METAL', model: 'qwen3.8:27b' }
+          - { dev: 'AMD', model: 'olmoe' }
+          - { dev: 'NV', model: 'olmoe' }
+          - { dev: "${{ github.event_name == 'pull_request' && 'METAL' || '' }}" }
+          - { dev: "${{ github.event_name == 'pull_request' && 'NV' || '' }}" }
     timeout-minutes: 20
     defaults:
       run:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+      JITBEAM: ${{ matrix.dev != 'AMD' && '2' || '0' }}
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -117,7 +128,7 @@ jobs:
     - name: Run ${{ matrix.model }}
       run: |
         MODEL=${{ matrix.model }}
-        BENCHMARK_LOG=${MODEL//./} JITBEAM=2 IGNORE_BEAM_CACHE=1 python3 -m tinygrad.llm -m $MODEL --benchmark 512,20 --warmup
+        BENCHMARK_LOG=${MODEL//./} python3 -m tinygrad.llm -m $MODEL --benchmark 512,20 --warmup
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
@@ -134,7 +145,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -179,7 +190,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -218,7 +229,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -260,7 +271,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -311,7 +322,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -418,7 +429,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     env:
       DEV: ${{ matrix.dev }}
       # sha for https://huggingface.co/commaai/openpilot-lfs
@@ -456,7 +467,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -485,7 +496,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -528,7 +539,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6

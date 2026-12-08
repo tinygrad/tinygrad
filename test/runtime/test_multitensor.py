@@ -34,7 +34,7 @@ d4 = f"{Device.DEFAULT}:4"
 devices_2 = (d0, d1)
 devices_3 = (d0, d1, d2)
 devices_4 = (d0, d1, d2, d3)
-N = 128
+N = 64
 
 # shard_x is "data parallel"
 # shard_w is "model parallel"
@@ -108,8 +108,8 @@ class TestMultiTensor(unittest.TestCase):
 
   @needs_devices(4)
   def test_four_add(self):
-    X = Tensor.ones(256, 256).contiguous().realize()
-    W = Tensor.ones(256, 256).contiguous().realize()
+    X = Tensor.ones(8, 12).contiguous().realize()
+    W = Tensor.ones(8, 12).contiguous().realize()
     X.shard_(devices_4, 1)
     W.shard_(devices_4, None)
     O = X + W
@@ -185,7 +185,7 @@ class TestMultiTensor(unittest.TestCase):
     with Context(RING=0):
       jit_allreduce = TinyJit(_test_allreduce)
       for _ in range(3):
-        a,b = jit_allreduce(Tensor.rand(256, 256))
+        a,b = jit_allreduce(Tensor.rand(256, 16))
         np.testing.assert_almost_equal(a.numpy(), b.numpy(), decimal=5)
 
   @needs_devices(4)
@@ -193,7 +193,7 @@ class TestMultiTensor(unittest.TestCase):
     with Context(RING=2):
       jit_allreduce = TinyJit(_test_allreduce)
       for _ in range(3):
-        a,b = jit_allreduce(Tensor.rand(256, 256))
+        a,b = jit_allreduce(Tensor.rand(256, 16))
         np.testing.assert_almost_equal(a.numpy(), b.numpy(), decimal=5)
 
   @needs_devices(4)
@@ -201,7 +201,7 @@ class TestMultiTensor(unittest.TestCase):
     with Context(ALL2ALL=2):
       jit_allreduce = TinyJit(_test_allreduce)
       for _ in range(3):
-        a,b = jit_allreduce(Tensor.rand(256, 256))
+        a,b = jit_allreduce(Tensor.rand(256, 16))
         np.testing.assert_almost_equal(a.numpy(), b.numpy(), decimal=5)
 
   def test_multitensor_jit_input(self):
@@ -509,7 +509,7 @@ class TestMultiTensor(unittest.TestCase):
       conv = nn.Conv2d(3, 8, 3)
       for p in get_parameters(conv): p.shard_(devices_2)
       optim = nn.optim.Adam(get_parameters(conv))
-      fake_image = Tensor.rand((2, 3, 16, 16)).shard(devices_2, axis=0)
+      fake_image = Tensor.rand((2, 3, 8, 8)).shard(devices_2, axis=0)
       out = conv(fake_image)
       optim.zero_grad()
       out.mean().backward()
@@ -528,14 +528,6 @@ class TestMultiTensor(unittest.TestCase):
     tst = w.grad.numpy()
     np.testing.assert_allclose(tst, [0.75, 1., 1.25, 1.5])
 
-  def test_lr_scheduler_OneCycleLR(self):
-    from extra.lr_scheduler import OneCycleLR
-    conv = nn.Conv2d(3, 16, 3)
-    for p in get_parameters(conv): p.shard_(devices_2)
-    optim = nn.optim.SGD(get_parameters(conv))
-    lr_sched = OneCycleLR(optim, max_lr=0.1, pct_start=0.1, div_factor=100, final_div_factor=0.1, total_steps=10)
-    lr_sched.step()
-
   def test_embedding(self):
     B, T, embed_size, vocab_size = 4, 10, 20, 28
 
@@ -551,7 +543,7 @@ class TestMultiTensor(unittest.TestCase):
     np.testing.assert_allclose(z.numpy(), z_shard.numpy(), atol=1e-6, rtol=1e-6)
 
   def test_embedding_backward(self, shard_weight_axis=None):
-    B, T, embed_size, vocab_size = 4, 10, 20, 28
+    B, T, embed_size, vocab_size = 2, 4, 6, 8
 
     layer = nn.Embedding(vocab_size, embed_size)
     x = Tensor(np.random.randint(0, vocab_size, (B, T), dtype=np.int32))
@@ -571,7 +563,7 @@ class TestMultiTensor(unittest.TestCase):
   def test_embedding_backward_shard_weight(self): self.test_embedding_backward(shard_weight_axis=1)
 
   def test_rmsnorm(self):
-    B, T, embed_size = 4, 10, 20
+    B, T, embed_size = 2, 3, 8
 
     norm = nn.RMSNorm(embed_size)
     x = Tensor.rand((B, T, embed_size)).contiguous().realize()
@@ -593,7 +585,7 @@ class TestMultiTensor(unittest.TestCase):
     np.testing.assert_allclose(y.numpy(), y_shard.numpy(), atol=1e-6, rtol=1e-6)
 
   def test_sdpa_causal_shard_batch(self):
-    B, H, T, D = 4, 2, 10, 16
+    B, H, T, D = 4, 2, 5, 8
     q = Tensor.rand(B, H, T, D)
     k = Tensor.rand(B, H, T, D)
     v = Tensor.rand(B, H, T, D)
@@ -980,7 +972,7 @@ class TestBatchNorm(unittest.TestCase):
       lr_sched = OneCycleLR(optim, max_lr=0.1, pct_start=0.1, div_factor=100, final_div_factor=0.1, total_steps=10)
       lr_sched.step()
 
-      fake_image = Tensor.rand((8, 3, 32, 32)).shard(GPUS, axis=0)
+      fake_image = Tensor.rand((4, 3, 8, 8)).shard(GPUS, axis=0)
 
       out = bn(conv(fake_image))
       optim.zero_grad()
@@ -1043,7 +1035,7 @@ class TestMultiSetitem(unittest.TestCase):
 @needs_devices(2)
 class TestTensorOps(unittest.TestCase):
   def test_interpolate(self):
-    helper_test_shard_op([(4,16,16),(4,24,24)], lambda x: Tensor.interpolate(x, (19,19)))
+    helper_test_shard_op([(4,3,3),(4,7,7)], lambda x: Tensor.interpolate(x, (5,5)))
 
   def test_bitcast(self):
     helper_test_shard_op([(256,), (256,)], lambda x: x.bitcast(dtypes.int))

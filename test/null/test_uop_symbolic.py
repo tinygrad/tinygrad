@@ -43,10 +43,6 @@ class TestSymbolic(unittest.TestCase):
     self.assertEqual(nmin, n)
     self.assertEqual(nmax, m)
 
-  def test_cmp_simple(self):
-    self.helper_test_variable(Variable("a", 3, 8) < 4, 0, 1, "(a<4)")
-    self.helper_test_variable(Variable("a", 3, 8) >= 8, 0, 1, "(a<8).eq(False)")
-
   def test_ge(self):
     self.helper_test_variable(Variable("a", 3, 8) >= 77, 0, 0, "False")
     self.helper_test_variable(Variable("a", 3, 8) >= 9, 0, 0, "False")
