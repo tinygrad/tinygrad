@@ -79,6 +79,8 @@ def main():
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
   parser.add_argument("--no_chat_template", action="store_true", help="Don't use the model's chat template, always use the fallback template")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
+  parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
+  parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
@@ -86,7 +88,10 @@ def main():
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
-    model, kv = (Transformer.from_hf if path.is_dir() else Transformer.from_gguf)(path, args.max_context, shard=args.shard)
+    assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
+    model, kv = (Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
+                 Transformer.from_gguf(path, args.max_context, shard=args.shard,
+                                       draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "

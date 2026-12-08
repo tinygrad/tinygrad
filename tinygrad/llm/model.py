@@ -308,6 +308,14 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
 def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
+def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
+  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
+  target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
+  residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
+  sampled = greedy.where(logits, _gumbel(residual)).argmax(-1)
+  accepted = greedy.where(sampled[:, :-1] == draft_tokens, Tensor.rand_like(target_p) * draft_p < target_p)
+  return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
+
 def pairwise_topk(x: Tensor, k: int) -> tuple[Tensor, Tensor]:
   n = x.shape[-1]
   vals = Tensor.arange(n).reshape(1,1,n).cast(x.dtype).expand(x.shape)
@@ -405,6 +413,14 @@ class LoopConfig:  # run blocks [start, end) count times
   gate_rank: int
 
 @dataclass(frozen=True)
+class DFlashConfig:
+  config: TransformerConfig
+  target_layers: tuple[int, ...]
+  block_size: int
+  markov_rank: int
+  n_draft: int = 3
+
+@dataclass(frozen=True)
 class TransformerConfig:
   num_blocks: int
   dim: int
@@ -474,6 +490,7 @@ class TransformerConfig:
   loop: LoopConfig|None = None
   fused: frozenset[str] = frozenset()
   causal: bool = True
+  dflash: DFlashConfig|None = None
 
 class AttentionResidual:
   def __init__(self, config:TransformerConfig, new_block:bool=False, queries:int|None=None):
@@ -660,7 +677,8 @@ class FFNBlock:
     return self._attention(x, start_pos, mask), mask
 
   def __call__(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, tokens:Tensor|None=None, pre:Tensor|None=None,
-               prev_pass:Tensor|None=None):
+               prev_pass:Tensor|None=None, hiddens:list[Tensor]|None=None):
+    if hiddens is not None: hiddens.append(x)
     self._init_state(x)
     if hasattr(self, 'ple'): self.ple._init_state(x)
     # we pass in the weights implicitly so we unpack the GGUF on the fly
@@ -760,6 +778,55 @@ class TransformerBlock(FFNBlock):
       self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
                                             device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
+
+class DFlashBlock(TransformerBlock):
+  def __init__(self, config:TransformerConfig, n_targets:int):
+    super().__init__(replace(config, causal=False))
+    self.ctx_norm, self.attn_k_ctx_norm = nn.RMSNorm(config.dim, config.norm_eps), nn.RMSNorm(config.head_dim, config.norm_eps)
+    self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
+    self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
+
+  def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
+    assert len(start_pos) == 1, "independent positions are not supported for dflash"
+    self._init_state(ctx:=self.ctx_norm((feats * self.ctx_mix["weight"]).sum(-1)))
+    (B, T, _), c = ctx.shape, self.config
+    k, v = (w(ctx).reshape(B, T, c.n_kv_heads, c.head_dim).transpose(1, 2) for w in (self.attn_k_ctx, self.attn_v_ctx))
+    k = apply_rope(self.attn_k_ctx_norm(k), self.freqs_cis[start_pos[0]:start_pos[0]+T])
+    return _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
+
+class DFlash:
+  def __init__(self, config:TransformerConfig):
+    dflash = unwrap(config.dflash)
+    assert 0 < dflash.n_draft < dflash.block_size
+    self.config, self.dflash, cfg = config, dflash, dflash.config
+    D, V, R, swa, n_tgt = cfg.dim, config.vocab_size, dflash.markov_rank, cfg.sliding_window_layers, len(dflash.target_layers)
+    self.blk = [DFlashBlock(replace(cfg, sliding_window=cfg.sliding_window if not swa or swa[i] else 0), n_tgt) for i in range(cfg.num_blocks)]
+    self.token_embd_norm, self.output_norm = nn.RMSNorm(D, cfg.norm_eps), nn.RMSNorm(D, cfg.norm_eps)
+    self.markov_ctx_norm, self.markov_ctx_mix = nn.RMSNorm(D, cfg.norm_eps), {"weight": Tensor.zeros(n_tgt)}
+    self.mask_embd, self.markov_w1, self.markov_w2 = {"weight": Tensor.zeros(dflash.block_size-1, D)}, nn.Embedding(V, R), Linear(R, V)
+    self.joint_proj = Linear(2*R + 2*D, 3*R)
+
+  def cache_ctx(self, hiddens:list[Tensor], start_pos:StartPos) -> list[Tensor]:
+    feats = Tensor.stack(*(s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[i] for i in self.dflash.target_layers)), dim=-1)
+    if not hasattr(self, "markov_ctx"):
+      self.markov_ctx = Tensor.zeros(feats.shape[0], self.config.max_context, self.config.dim, dtype=dtypes.half, device=feats.device)
+    markov = self.markov_ctx_norm((feats * self.markov_ctx_mix["weight"]).sum(-1))
+    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1)]
+
+  def __call__(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor, token_embd:nn.Embedding, output:Linear) -> tuple[Tensor, Tensor]:
+    anchor = Tensor(anchor_id, dtype=dtypes.int32, device=token_embd.weight.device).reshape(1)
+    x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
+    for b in self.blk: x = b(x, (anchor_pos,))[0]
+    logits = output(h:=self.output_norm(x[:, 1:]))
+    ctx = self.markov_ctx[:, anchor_pos-1:anchor_pos].float().squeeze(1)
+    state, drafts, probs = Tensor.zeros(1, self.dflash.markov_rank, device=ctx.device), [anchor], []
+    for i in range(self.dflash.n_draft):
+      gate, cand, markov = self.joint_proj(state.cat(self.markov_w1(drafts[-1]).float(), h[:, i], ctx, dim=-1)).chunk(3, dim=-1)
+      state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
+      bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
+      probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
+      drafts.append(_gumbel(col).argmax(-1))
+    return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
   def __init__(self, config:TransformerConfig):
@@ -1239,31 +1306,38 @@ class Transformer:
     # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
+    if config.dflash is not None:
+      assert not self.has_recurrent_block
+      self.dflash, self.spec_jit = DFlash(config), TinyJit(self._spec_step)
 
-  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
+  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
     elif self.config.attn_res_block_size: x = x.unsqueeze(2)
     idx_mask, pre = None, None
-    for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre)
+    hiddens: list[Tensor]|None = [] if self.config.dflash else None
+    for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre, hiddens=hiddens)
     if pre is not None: x = weighted_sum(x, pre)
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
     elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
     # only run the output projection on the last token
-    logits = tempered_logits(self.output(self.output_norm(x[:, -1:]))[:, -1].to(tokens.device), temperature, self.config)
-    return _gumbel(logits).argmax(-1, keepdim=True)
+    x = self.output_norm(x if hiddens is not None else x[:, -1:])
+    logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
+    out = _gumbel(logits).argmax(-1, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
+    return out
 
   # built on first use: the copies keep their caches and stay out of the state_dict at load
   @functools.cached_property
   def looped_blk(self) -> list[Callable]:
     loop = unwrap(self.config.loop)
     passes = [[copy.copy(b) for b in self.blk[loop.start:loop.end]] for _ in range(loop.count)]
-    def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None):
+    def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, hiddens:list[Tensor]|None=None):
       h, prev_pass = prelude, None
       for i, blocks in enumerate(passes):
         if i > 0: prev_pass, h = h[:, :, prelude.shape[2]:], prelude
-        for block in blocks: h, idx_mask, pre = block(h, start_pos, idx_mask, tokens, pre, prev_pass)
+        for block in blocks: h, idx_mask, pre = block(h, start_pos, idx_mask, tokens, pre, prev_pass, hiddens)
       return h, idx_mask, pre
     return [*self.blk[:loop.start], run_loop, *self.blk[loop.end:]]
 
@@ -1275,10 +1349,16 @@ class Transformer:
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
-  def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None,
-                realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
+  def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
+                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
     kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
+    if draft is not None:
+      assert shard == 1, "tensor parallel is not supported for draft"
+      dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
+      assert dkv['general.architecture'] == 'dflash'
+      kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
+      entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
     # kimi-k31 is kimi-k3 plus dsa indexers
     if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
@@ -1310,7 +1390,8 @@ class Transformer:
                                                if v is not None}, repeats)
 
     # all float state items should be float16, not float32
-    state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype) and not k.endswith('.scale') else v
+    state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
+                  and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
                   for k,v in state_dict.items()}
 
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
@@ -1386,7 +1467,7 @@ class Transformer:
     rope_interleave = arch == 'bailingmoe3' or (not kda and 'blk.0.attn_q.bias' not in state_dict and 'blk.0.attn_q_norm.weight' not in state_dict
                                                 and ((arch == 'llama' and rope_dim == head_dim) or kv_lora_rank > 0))
     for name in (() if rope_interleave else state_dict):
-      if kda or '.indexer.' in name: continue
+      if kda or '.indexer.' in name or name.startswith('dflash.'): continue
       if ('attn_q.weight' in name or 'attn_q_b.weight' in name) and (arch == 'llama' or kv_lora_rank):
         state_dict[name] = permute_rope(state_dict[name], n_heads, rope_dim)
       elif arch == 'llama' and 'attn_k.weight' in name:
@@ -1446,6 +1527,16 @@ class Transformer:
         if f'{arch}.attention.relative_length' in kv else None, attn_res_normed=arch == 'inkling2_loop',
       loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None,
       fused=frozenset(w for w in ("down_inject", "attn_qkv_gate", "ssm_beta_alpha") if any(k.endswith(f".{w}.weight") for k in state_dict)))
+    if 'dflash.block_count' in kv:
+      draft_head_dim, draft_q_norm = kv['dflash.attention.key_length'], 'dflash.blk.0.attn_q_norm.weight'
+      draft_cfg = TransformerConfig(kv['dflash.block_count'], config.dim, kv['dflash.feed_forward_length'], kv['dflash.attention.head_count'],
+        kv['dflash.attention.head_count_kv'], kv['dflash.attention.layer_norm_rms_epsilon'], config.vocab_size, draft_head_dim,
+        kv.get('dflash.rope.freq_base', 10000.0), kv.get('dflash.rope.dimension_count', draft_head_dim), draft_head_dim, max_context=max_context,
+        qk_norm=int(state_dict[draft_q_norm].shape[0]) if draft_q_norm in state_dict else 0,
+        sliding_window=kv.get('dflash.attention.sliding_window', 0),
+        sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
+      config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
+                                                   int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
@@ -1548,6 +1639,10 @@ class Transformer:
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
     return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
 
+  def _spec_step(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
+    draft_tokens, draft_probs = self.dflash(anchor_id, anchor_pos, temperature, self.token_embd, self.output)
+    return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
+
   def generate(self, tokens:list[int], chunk_size:int=32, temperature:float=0.0):
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
@@ -1560,13 +1655,22 @@ class Transformer:
     start_pos = self.get_start_pos(tokens)
     out, prompt_len = None, len(tokens)
     while len(tokens) < self.max_context:
-      n_toks = min(chunk_size, len(tokens) - start_pos)
-      for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
-      sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
-      out = self(t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out, (sp,), temp).realize()
-      start_pos += n_toks
-      # chunked prefill: keep processing until all prompt tokens are consumed
-      if start_pos < len(tokens): continue
-      tokens.append(int(out.item()))
-      self._cached_tokens = tokens[:-1]
-      yield tokens[-1]
+      if (dflash:=self.config.dflash) is not None and 0 < start_pos == len(tokens)-1 < self.max_context - dflash.n_draft - 1:
+        res = self.spec_jit(UOp.variable("draft_anchor", 0, self.config.vocab_size - 1).bind(tokens[-1]),
+                             UOp.variable("draft_pos", 1, self.max_context - dflash.n_draft - 1).bind(start_pos), temp)
+        *outs, n = map(int, res.flatten().data())
+        start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
+      else:
+        n_toks = min(chunk_size, len(tokens) - start_pos)
+        for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
+        sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
+        inp = t[:, sp:sp+nt] if start_pos < prompt_len else Tensor([[tokens[-1]]], dtype="int32") if out is None else out
+        out = self(inp, (sp,), temp).realize()
+        start_pos += n_toks
+        # chunked prefill: keep processing until all prompt tokens are consumed
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      for tok in step:
+        tokens.append(tok)
+        self._cached_tokens = tokens[:-1]
+        yield tok
