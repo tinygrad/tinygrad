@@ -1449,7 +1449,7 @@ class Engine:
     if self.W: self.window_lend()
     self.dry_steps()
 
-  def step(self, toks:list[int], pos:int, given:list[int]|None=None, record:bool=True) -> tuple[list[int], list[int], np.ndarray|None]:
+  def step(self, toks:list[int], pos:int, given:list[int]|None=None) -> tuple[list[int], list[int], np.ndarray|None]:
     """a step of the tokens at positions pos..: the gpus run routing, LFU cache eviction, NVMe P2P reads, and experts autonomously"""
     T, t0 = len(toks), time.perf_counter()
     assert T in self.jits and pos + T <= self.max_context
@@ -1464,7 +1464,7 @@ class Engine:
       if time.perf_counter() - t1 > 60: raise RuntimeError("the step's graph didn't finish")
     ret, G = self.res_np[1:1 + T + 2 * self.width], self.width
     self.times += (t1 - t0, time.perf_counter() - t1)
-    if record: self.step_s[T].append(time.perf_counter() - t0 + self.chain_s)
+    if getattr(self, "_record_step", True): self.step_s[T].append(time.perf_counter() - t0 + self.chain_s)
     self.chain_s = 0.0
     scores = ret[T + G:].view(np.float32).copy() if self.draft is not None and self.draft.scored else None
     return ret[:T].tolist(), ret[T:T + G].tolist(), scores
@@ -1592,13 +1592,16 @@ class Engine:
   def steps(self, tokens:list[int], pos:int, end:int, *, cap_prior:bool=False) -> tuple[list[int], list[int], np.ndarray|None]:
     """the tokens from pos to end in steps of the most of them there's a graph of (each given the token after it), the last step's outputs"""
     out:tuple[list[int], list[int], np.ndarray|None] = ([], [], None)
-    tail, self.io.tail = self.io.tail, 0
-    while pos < end:
-      T = max(t for t in self.jits if t <= end - pos)
-      if cap_prior and pos + T == end: self.cap_prefill_prior()
-      out = self.step(tokens[pos:pos + T], pos, tokens[pos + 1:pos + 1 + T], record=False)
-      pos += T
-    self.io.tail = tail
+    tail, self.io.tail, self._record_step = self.io.tail, 0, False
+    try:
+      while pos < end:
+        T = max(t for t in self.jits if t <= end - pos)
+        if cap_prior and pos + T == end: self.cap_prefill_prior()
+        out = self.step(tokens[pos:pos + T], pos, tokens[pos + 1:pos + 1 + T])
+        pos += T
+    finally:
+      self._record_step = True
+      self.io.tail = tail
     return out
 
   def generate(self, tokens:list[int], temperature:float=0.0):
