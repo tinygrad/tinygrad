@@ -183,11 +183,16 @@ def gated_store(ctx:itertools.count, addr:UOp, gate:UOp, val:UOp):
   sel = gate.where(addr, local.index(UOp.cconst(0, dtypes.int32)))
   return sel.store(val)
 
+def buf_to_reg(ctx:itertools.count, x:UOp) -> UOp|None:
+  if x.addrspace is not AddrSpace.REG: return None
+  # vector BUFFERs get modeled in scratch space
+  if (n:=x.max_numel()) > 1: return scratch_buffer(x.dtype, n, next(ctx))
+  # scalar BUFFERs become virtual registers
+  return UOp.placeholder((1,), x.dtype, next(ctx), AddrSpace.REG) if x.arg.slot >= 0 else None
+
 # legalize the new style graph for isel. NOTE: this runs after the spec is verified, some of these rewrites violate it
 pre_isel_matcher = PatternMatcher([
-  # vector BUFFERs get modeled in scratch space
-  (UPat(Ops.BUFFER, name="x"),
-   lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx)) if x.addrspace is AddrSpace.REG and (n:=x.max_numel()) > 1 else None),
+  (UPat(Ops.BUFFER, name="x"), buf_to_reg),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").store(UPat.var("val"), UPat.var("gate")), gated_store),
@@ -211,7 +216,7 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 # a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   if x in physical_regs: return (x,)
-  return vreg(-x.arg.slot-1, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
 # a value moved into a register constrained to cons
