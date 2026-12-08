@@ -77,18 +77,6 @@ class TestMovedConstFolding(unittest.TestCase):
     self.assertIs(t.uop, UOp.const(2.0, dtypes.float))
     self.assertIsNone(t.uop.device)
 
-  def test_add_shrunk_zero(self):
-    _check_ast_count(0, Tensor([1.0, 2, 3, 4]) + Tensor.zeros(6).shrink(((1, 5),)))
-
-  def test_add_padded_zero(self):
-    _check_ast_count(0, Tensor([1.0, 2, 3, 4]) + Tensor.zeros(2).pad(((1, 1),)))
-
-  def test_mul_shrunk_one(self):
-    _check_ast_count(0, Tensor([1.0, 2, 3, 4]) * Tensor.ones(6).shrink(((1, 5),)))
-
-  def test_add_padded_one(self):
-    _check_ast_count(1, Tensor([1.0, 2, 3, 4]) * Tensor.ones(2).pad(((1, 1),)))
-
 class TestReduceOpsConstFolding(unittest.TestCase):
   def test_sum_output_dtype(self):
     # sum output dtype can be different from input

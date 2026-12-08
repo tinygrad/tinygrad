@@ -622,5 +622,14 @@ class TestFunctionTuple(unittest.TestCase):
 
   def test_custom_kernel_precompile_further_compute_multi(self): self.test_custom_kernel_precompile_further_compute(multi=True, kernel_count=4)
 
+  def test_inlined_2d_output_fuses(self):
+    @function
+    def f(a:Tensor) -> Tensor: return (a+1)*3
+    a = Tensor([[1., 2.], [3., 4.]]).realize()
+    GlobalCounters.reset()
+    out = (f(a)*2).realize()
+    assert_kernel_count(1)
+    np.testing.assert_equal(out.numpy(), [[12., 18.], [24., 30.]])
+
 if __name__ == '__main__':
   unittest.main()

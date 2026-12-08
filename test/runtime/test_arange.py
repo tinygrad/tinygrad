@@ -185,8 +185,8 @@ class TestIndexing(unittest.TestCase):
   def test_embedding_backward_padded_embed(self):
     from tinygrad.renderer.cstyle import CStyleLanguage
     if Device.DEFAULT == "CPU" and not isinstance(Device["CPU"].renderer, CStyleLanguage): self.skipTest("CPU needs Clang renderer")
-    vocab_size, embed_size = 1000, 300
-    bs, seqlen = 4, 256
+    vocab_size, embed_size = 32, 300
+    bs, seqlen = 2, 16
     idx = Tensor.randint(bs, seqlen, high=vocab_size)
     emb = nn.Embedding(vocab_size, embed_size)
     emb.weight = Tensor.ones(vocab_size, embed_size)

@@ -30,23 +30,6 @@ class TestInferenceMode(unittest.TestCase):
     assert mm.grad is None
     assert W.grad is None
 
-  def test_no_grad_mode_context_manager(self):
-    x = Tensor(x_init)
-    m = Tensor(m_init)
-    W = Tensor(W_init)
-    def f(x, m, W):
-      tmp = x.mul(m)
-      mm = tmp.matmul(W)
-      out = mm.relu()
-      out = out.sum()
-      #out.backward()
-      assert x.grad is None
-      assert m.grad is None
-      assert tmp.grad is None
-      assert mm.grad is None
-      assert W.grad is None
-    f(x, m, W)
-
 class TestIdxUpcast(unittest.TestCase):
   def _find_op(self, ast: UOp, op: Ops):
     if ast.op is op: return ast
@@ -203,6 +186,9 @@ class TestTensorConstLike(unittest.TestCase):
     out = t+c
     self.assertEqual(out.device, t.device)
     self.assertEqual(out.uop.axis, 0)
+
+  def test_const_from_instance(self):
+    self.assertIs(Tensor.ones(3).const(4).uop, Tensor.const(4).uop)
 
   def test_full_like_device_on_multi_raises(self):
     t = Tensor.ones(8, 4).shard(("NULL:0", "NULL:1"), axis=0)

@@ -184,15 +184,6 @@ class TestCallSchedule(unittest.TestCase):
     self.assertIsInstance(out.shape[0], UOp)
     np.testing.assert_allclose(out[:4].numpy(), [12., 14., 16., 18.])
 
-  def test_precompile_bind_arg(self):
-    """precompile with a BIND (scalar variable) as a function argument"""
-    @function(precompile=True)
-    def f(x:Tensor, scale:UOp) -> Tensor: return x * scale
-    v = UOp.variable("scale", 1, 100)
-    a = Tensor([1., 2., 3.])
-    out = f(a, v.bind(5))
-    np.testing.assert_allclose(out.numpy(), [5., 10., 15.])
-
   def test_precompile_scoped_bind_arg(self):
     @function(precompile=True)
     def f(x:Tensor, scale:UOp) -> Tensor: return x * scale

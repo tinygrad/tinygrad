@@ -280,12 +280,13 @@ def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|N
     mask = (Tensor.zeros(1, 1, T, S, dtype=q.dtype, buffer=False) if mask is None else mask).expand(B, H, T, S).cat(sink.expand(B, H, T, 1), dim=-1)
   return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
 
-def _causal_mask(x:Tensor, start_pos:StartPos, window:int=0) -> Tensor|None:
+def _causal_mask(x:Tensor, start_pos:StartPos, window:int=0, causal:bool=True) -> Tensor|None:
   T = x.shape[1]
-  if len(start_pos) == 1 and not resolve(T != 1) and not window: return None
-  q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(T).reshape(1, 1, T, 1)
+  if len(start_pos) == 1 and not window and (not causal or not resolve(T != 1)): return None
+  sp = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1)
+  q_pos = sp + (Tensor.arange(T).reshape(1, 1, T, 1) if causal else 0)
   k_pos = Tensor.arange(ssimplify(smax(start_pos) + T)).reshape(1, 1, 1, -1)
-  valid = k_pos <= q_pos
+  valid = (k_pos <= q_pos) if causal else (k_pos < sp + Tensor(T))
   if window: valid = valid & (k_pos > q_pos-window)
   return valid.where(0.0, -math.inf).cast(x.dtype)
 
@@ -297,6 +298,15 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
 def topk_mask(x:Tensor, k:int) -> Tensor: return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
+
+def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
+  if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
+  # mask instead of slicing so argmax keeps a splittable width
+  if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
+  return logits / temperature.maximum(1e-12)
+
+# Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
+def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
 def pairwise_topk(x: Tensor, k: int) -> tuple[Tensor, Tensor]:
   n = x.shape[-1]
@@ -462,6 +472,8 @@ class TransformerConfig:
   logit_softcap: float = 0.0
   rel_attn: RelAttnConfig|None = None
   loop: LoopConfig|None = None
+  fused: frozenset[str] = frozenset()
+  causal: bool = True
 
 class AttentionResidual:
   def __init__(self, config:TransformerConfig, new_block:bool=False, queries:int|None=None):
@@ -528,19 +540,24 @@ class GroupedRMSNorm:  # x: (B, T, count, dim), w: (count*dim,)
 
 class GatedResidual(HyperConnection):
   def __init__(self, config:TransformerConfig, inject:bool=True):
-    self.count, self.dim, low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
+    self.count, self.dim, self.low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
     self.norm = GroupedRMSNorm(self.count, self.dim, config.norm_eps)
-    self.down, self.up = Linear(self.count*self.dim, low_rank, bias=False), Linear(low_rank, self.count*self.dim, bias=False)
-    if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
+    self.up = Linear(self.low_rank, self.count*self.dim, bias=False)
+    if inject and "down_inject" in config.fused: self.down_inject = Linear(self.count*self.dim, self.low_rank + self.count, bias=False)
+    else:
+      self.down = Linear(self.count*self.dim, self.low_rank, bias=False)
+      if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
 
   def mix(self, xs:Tensor) -> tuple[Tensor, Tensor]:
     xn = self.norm(xs).flatten(2)
-    return (self.up((self.down(xn) / self.count).silu()).sigmoid() * xn).reshape(xs.shape).mean(2), xn
+    if hasattr(self, "down_inject"): down, inject = (self.down_inject(xn) / self.count).split([self.low_rank, self.count], dim=-1)
+    else: down, inject = self.down(xn) / self.count, self.inject(xn) / self.count if hasattr(self, "inject") else xn
+    return (self.up(down.silu()).sigmoid() * xn).reshape(xs.shape).mean(2), inject
 
   def __call__(self, xs:Tensor, sublayer:Sublayer, pre:Tensor|None=None) -> tuple[Tensor, Tensor|None, Tensor|None]:
-    mixed, xn = self.mix(xs)
+    mixed, inject = self.mix(xs)
     out, aux = sublayer(mixed)
-    return xs + out.unsqueeze(2) * (self.inject(xn) / self.count).sigmoid().unsqueeze(-1) * 2, aux, pre
+    return xs + out.unsqueeze(2) * inject.sigmoid().unsqueeze(-1) * 2, aux, pre
 
 class LoopCtrl:
   def __init__(self, config:TransformerConfig):
@@ -697,8 +714,9 @@ class TransformerBlock(FFNBlock):
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
+    sw, causal = self.config.sliding_window, self.config.causal
     # optional custom flash attention speedup on the KV cache
-    if idx_mask is None and not self.config.sliding_window and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
+    if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:
       kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
       q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
@@ -707,12 +725,13 @@ class TransformerBlock(FFNBlock):
       _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
       q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
       valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
-      if resolve(T_real == 1, False) and sh_m == 1 and D % 64 == 0 and 1 <= D <= 512 \
-          and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
-        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group,
-                           d_blks=D // 64, n_blks=N_phys // 64, C=min(max(8, 64 // (sh_b * sh_hkv)), 64, ceildiv(N_phys, 64)),
-                           valid_kv_offset=valid_kv_offset, arch=target[0])
-      elif target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
+      if ((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256)) \
+          and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+        sw_eff = sw + sh_m - 1 if sw and not causal else sw
+        c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
+        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
+                           n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m, causal=int(causal))
+      elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
         attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
                            T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
                            d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
@@ -722,7 +741,7 @@ class TransformerBlock(FFNBlock):
     assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, self.config.sliding_window))
+            _causal_mask(x, start_pos, sw, causal))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
@@ -761,13 +780,20 @@ class RelAttentionBlock(TransformerBlock):
   def _conv(self, conv:dict[str, Tensor], x:Tensor, taps:Tensor|None=None) -> Tensor:
     (B, T, C), T_pad, H, w = x.shape, x.max_shape[1], self.config.n_kv_heads, conv["weight"]
     if taps is not None: w = w + taps.pad_to((B, T_pad, taps.shape[-1])).reshape(B, T_pad, H, -1).flip(-1).repeat_interleave(int(C)//H, dim=2)
-    out, store = short_conv(self.conv_states[conv["weight"]], x, w, self.initial, silu=False)
-    return Tensor(((x + out[:, :T]) / math.sqrt((1 if taps is None else 2) * w.shape[-1] + 1)).contiguous().uop.after(store))
+    state, hist, pos = self.conv_states[conv["weight"]], w.max_shape[-1]-1, self.start_pos
+    R = int(state.shape[1])
+    assert T_pad <= R - hist, f"conv ring buffer too small for T_pad={T_pad}, capacity={R - hist}"
+    p, xc = pos % R, x.cast(state.dtype).pad_to((B, R, C))
+    in_range = ((Tensor.arange(R) - Tensor(pos)) % R < Tensor(T)).reshape(1, R, 1)
+    ring = Tensor(state.uop.after(state.uop.store(in_range.where(xc.cat(xc, dim=1)[:, R-p:2*R-p], state).uop)))
+    t = Tensor(pos) + Tensor.arange(T_pad) - hist
+    out = functools.reduce(lambda a,b: a+b, (((s:=t+i) >= 0).reshape(1, T_pad, 1).where(ring[:, s % R], 0) * w[..., i] for i in range(w.shape[-1])))
+    return (x + out[:, :T]) / math.sqrt((1 if taps is None else 2) * w.shape[-1] + 1)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for relative attention"
     (B, T), cfg, ra, H, window = x.shape[:2], self.config, unwrap(self.config.rel_attn), self.config.n_heads, self.config.sliding_window
-    self.initial, pos = Tensor(start_pos[0]).eq(0), Tensor(start_pos[0]) + Tensor.arange(T)
+    self.start_pos, pos = start_pos[0], Tensor(start_pos[0]) + Tensor.arange(T)
     log_scale = 1 if window else (1 + ra.log_scale_alpha * ((pos + 1).float() / ra.log_scale_floor).maximum(1).log()).reshape(1, T, 1, 1)
     xq, xk, xv = (x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])
     if not window: xq, xk, xv = self.attn_q_inp_norm(xq), self.attn_k_inp_norm(xk), self.attn_v_inp_norm(xv)
@@ -782,20 +808,22 @@ class RelAttentionBlock(TransformerBlock):
     bias = rel.pad((0, 1)).contiguous().gather(-1, dist.expand(B, H, T, -1).cast(dtypes.int32))
     if (mask:=_causal_mask(x, start_pos, window)) is not None: bias = bias + mask
     sink = self.attn_sink_proj(xq).transpose(1, 2).unsqueeze(-1).float().contiguous()
-    N, Hkv, D, sp, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], None
-    if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and resolve(T == 1, False) and D % 64 == 0 and D <= 512 \
-       and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv)):
-      attn = _run_kernel("amd_flash_decode_rel", (B, H, 1, D), x.device, q.transpose(1, 2).half(), ckv.transpose(0, 1), rel, sink.reshape(B, H, 1),
+    N, Hkv, D, sp, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], rel.max_shape[2], None
+    if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 \
+       and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv, sink)):
+      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), ckv.transpose(0, 1),
+                         rel.pad_to((B, H, T_pad, rel.shape[-1])), sink.reshape(B, H, T).pad_to((B, H, T_pad)),
                          sp if isinstance(sp, UOp) else UOp.const(sp), B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
-                         C=min(max(8, 64 // (B * Hkv)), 64, ceildiv(N, 64)), valid_kv_offset=1, window=window, extent=int(rel.shape[-1]))
-    attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn).transpose(1, 2).reshape(B, T, -1)
+                         C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
+                         valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad)
+    attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn[:, :, :T]).transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
   def _init_state(self, x:Tensor):
     if not hasattr(self, "conv_states"):
-      self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1, w.shape[0], device=x.device).clone()
+      self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
     super()._init_state(x)
 
@@ -1079,12 +1107,13 @@ class GatedDeltaNetBlock(FFNBlock):
       else: self.ssm_g_a, self.ssm_g_b = Linear(config.dim, self.head_v_dim, bias=False), Linear(self.head_v_dim, ssm.inner_size, bias=False)
       if ssm.full_rank[1]: self.ssm_f = Linear(config.dim, ssm.inner_size, bias=False)
       else: self.ssm_f_a, self.ssm_f_b = Linear(config.dim, self.head_k_dim, bias=False), Linear(self.head_k_dim, ssm.inner_size, bias=False)
+      self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
     else:
-      self.attn_qkv = Linear(config.dim, self.conv_channels, bias=False)
       self.ssm_conv1d = {"weight": Tensor.zeros(self.conv_channels, self.ssm_conv_kernel)}
-      self.attn_gate = Linear(config.dim, ssm.inner_size, bias=False)
-      self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False)
-    self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
+      if "attn_qkv_gate" in config.fused: self.attn_qkv_gate = Linear(config.dim, self.conv_channels + ssm.inner_size, bias=False)
+      else: self.attn_qkv, self.attn_gate = Linear(config.dim, self.conv_channels, bias=False), Linear(config.dim, ssm.inner_size, bias=False)
+      if "ssm_beta_alpha" in config.fused: self.ssm_beta_alpha = Linear(config.dim, 2 * self.num_v_heads, bias=False)
+      else: self.ssm_beta, self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False), Linear(config.dim, self.num_v_heads, bias=False)
     self.ssm_dt = {"bias": Tensor.zeros(ssm.inner_size if ssm.kda else self.num_v_heads)}
     self.ssm_a = Tensor.zeros(self.num_v_heads, 1) if ssm.kda else Tensor.zeros(self.num_v_heads)
     self.ssm_norm, self.ssm_out = nn.RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
@@ -1101,19 +1130,25 @@ class GatedDeltaNetBlock(FFNBlock):
     T_pad = x.max_shape[1]  # symbolic chunks are padded to their max size: one graph serves every size
 
     # input processing
-    out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
+    if is_kda:
+      out_gate = self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))
+      beta, alpha = self.ssm_beta(x), self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))
+      conv_ins: tuple[Tensor, ...] = (self.attn_q(x), self.attn_k(x), self.attn_v(x))
+    else:
+      if hasattr(self, "attn_qkv_gate"): qkv, out_gate = self.attn_qkv_gate(x).split([self.conv_channels, self.num_v_heads * self.head_v_dim], dim=-1)
+      else: qkv, out_gate = self.attn_qkv(x), self.attn_gate(x)
+      beta, alpha = self.ssm_beta_alpha(x).chunk(2, dim=-1) if hasattr(self, "ssm_beta_alpha") else (self.ssm_beta(x), self.ssm_alpha(x))
+      conv_ins = (qkv,)
     out_gate = out_gate.reshape(B, T, self.num_v_heads, self.head_v_dim)
-    beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
-    alpha = (self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))) if is_kda else self.ssm_alpha(x)
+    beta = beta.sigmoid().reshape(B, T, self.num_v_heads)
     g, a = (alpha.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
     # the decay: log_alpha = softplus(g) * A, or bounded by gate_lower_bound: sigmoid(g * |A|) * lb
     log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
 
     # qkv conv, conv_state is reset when starting from position 0
-    projs = (self.attn_q, self.attn_k, self.attn_v) if is_kda else (self.attn_qkv,)
     convs = (self.ssm_conv1d_q, self.ssm_conv1d_k, self.ssm_conv1d_v) if is_kda else (self.ssm_conv1d,)
     states = self.conv_states if is_kda else [self.conv_state]
-    conv_outs, conv_state_stores = zip(*(short_conv(s, proj(x), w["weight"].flatten(1), initial) for s, proj, w in zip(states, projs, convs)))
+    conv_outs, conv_state_stores = zip(*(short_conv(s, inp, w["weight"].flatten(1), initial) for s, inp, w in zip(states, conv_ins, convs)))
     # padded steps are exact no-ops: beta=0 (delta rule off), log_alpha=0 (decay 1 after exp)
     if symbolic:
       out_gate = out_gate.pad_to((B, T_pad, self.num_v_heads, self.head_v_dim))
@@ -1154,7 +1189,7 @@ class GatedDeltaNetBlock(FFNBlock):
       # store the updated recurrent state in place, then read the stacked outputs after the state and conv writes
       state_store = self.recurrent_state.uop.after(self.recurrent_state.uop.store(state.cast(self.recurrent_state.dtype).uop))
       conv_writes = [c.uop.after(st) for c, st in zip(states, conv_state_stores)]
-      core = Tensor(outs[0].stack(*outs[1:], dim=1).contiguous().uop.after(state_store, *conv_writes))
+      core = Tensor(Tensor.stack(*outs, dim=1).contiguous().uop.after(state_store, *conv_writes))
 
     # output; undo the padding before the output projection
     z = (self.ssm_norm(core) * (out_gate.silu() if unwrap(self.config.ssm).silu_gate else out_gate.sigmoid())).cast(x.dtype).contiguous()
@@ -1216,12 +1251,8 @@ class Transformer:
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
     elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
     # only run the output projection on the last token
-    logits = self.output(self.output_norm(x[:, -1:]))[:, -1].to(tokens.device)
-    if (cap:=self.config.logit_softcap): logits = (logits / cap).tanh() * cap
-    # mask instead of slicing so argmax keeps a splittable width
-    if (pad:=logits.shape[-1] - self.config.vocab_size): logits = logits[:, :self.config.vocab_size].pad((None, (0, pad)), value=float("-inf"))
-    # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
-    return (logits / temperature.maximum(1e-12) - (Tensor.rand_like(logits).maximum(1e-12).log().neg()).log()).argmax(-1, keepdim=True)
+    logits = tempered_logits(self.output(self.output_norm(x[:, -1:]))[:, -1].to(tokens.device), temperature, self.config)
+    return _gumbel(logits).argmax(-1, keepdim=True)
 
   # built on first use: the copies keep their caches and stay out of the state_dict at load
   @functools.cached_property
@@ -1319,7 +1350,8 @@ class Transformer:
     if arch in ('qwen35', 'qwen35moe', 'qwen4exp'):
       ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')},
                       silu_gate=arch != 'qwen4exp')
-      ssm_layers = tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(num_blocks))
+      ssm_layers = (tuple(kv[f'{arch}.attention.recurrent_layers'][:num_blocks]) if f'{arch}.attention.recurrent_layers' in kv else
+                    tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(num_blocks)))
     elif kda:
       ssm_layers = tuple(x == 0 for x in n_kv_heads)[:num_blocks]
       n_kv_heads = max(n_kv_heads)
@@ -1412,7 +1444,8 @@ class Transformer:
       rel_attn=RelAttnConfig(*(kv[f'{arch}.{k}'] for k in ('attention.relative_length', 'attention.relative_extent', 'attention.qk_clip',
         'attention.relative_clip', 'attention.log_scale_floor', 'attention.log_scale_alpha', 'shortconv.l_cache')))
         if f'{arch}.attention.relative_length' in kv else None, attn_res_normed=arch == 'inkling2_loop',
-      loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None)
+      loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None,
+      fused=frozenset(w for w in ("down_inject", "attn_qkv_gate", "ssm_beta_alpha") if any(k.endswith(f".{w}.weight") for k in state_dict)))
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
@@ -1504,8 +1537,8 @@ class Transformer:
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
 
-  def warmup(self):
-    for _ in range(2): list(zip(range(2), self.generate([0])))
+  def warmup(self, prefill:int=1):
+    for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix

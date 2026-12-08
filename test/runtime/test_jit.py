@@ -124,6 +124,7 @@ class TestJit(unittest.TestCase):
       xc = jf(a)
       np.testing.assert_allclose(a.numpy().sum(axis=(1,)) + 5, xc.numpy().view(np.float32), atol=1e-4, rtol=5e-5)
 
+  @Context(SCACHE=1)
   def test_jitbeam_triggers_beam(self):
     from unittest.mock import patch
     from tinygrad.helpers import getenv as _getenv

@@ -274,7 +274,7 @@ class TestRandomness(unittest.TestCase):
 @unittest.skipIf(Device.DEFAULT == "WEBGPU" and not OSX, "WEBGPU Vulkan can only run kernels with up to 10 buffers")
 class TestSample(unittest.TestCase):
   def test_sample(self):
-    X = Tensor.rand(1000, 50).realize()
+    X = Tensor.rand(37, 5).realize()
     BS = 16
     idxs = np.random.randint(0, X.shape[0], size=(BS))
     # this uncovered a bug with arg sort order

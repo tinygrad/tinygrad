@@ -16,8 +16,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
     if st.op is not Ops.STORE or (item is not st and item.src[0] is not st.src[0]):
       items.append(item)
       continue
-    target, src = st.src
-    while src.op is Ops.AFTER: src = src.src[0]
+    target, src = st.src[0], st.src[1].without_after
     base = src.storage_base
     if item is not st and base.op is not Ops.ALLOC:
       items.append(item)
@@ -41,6 +40,10 @@ def walk_mop(u:UOp):
   if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.UNSHARD, Ops.BITCAST}: return walk_mop(u.src[0])
   if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
   return u
+
+def strip_zero_offset_shrink(x:UOp) -> UOp:
+  if x.op is Ops.MSTACK: return x.replace(src=tuple(map(strip_zero_offset_shrink, x.src)))
+  return x.src[0] if x.op is Ops.SHRINK and (x.marg[0][0], *x.shape[1:]) == (0, *x.src[0].shape[1:]) else x
 
 def found_after(ctx:dict[UOp, UOp], after:UOp, src:UOp):
   if (x:=src).op is Ops.CAST and x.dtype == dtypes.half and FLOAT16: x, after = x.src[0], after.cast(dtypes.float)
@@ -78,7 +81,7 @@ def _mop_index(r:UOp, idx:UOp):
   dropped = dedup(c for i in idxs for c in _valid(i).split_uop(Ops.AND) if c not in kept)
   if (ret := r.src[0].index(*new_idxs, arg=idx.arg)).shape != idx.shape and partial: return None
   # the gates the movement op dropped from the indexes still gate the value
-  return dropped[0].uprod(*dropped[1:]).where(ret, ret.dtype.const(0)) if dropped else ret
+  return UOp.uprod(*dropped).where(ret, ret.dtype.const(0)) if dropped else ret
 
 pm_mops = PatternMatcher([
   # handle movement ops on INDEX
@@ -156,9 +159,9 @@ def expand_bitcast(bc:UOp) -> UOp|None:
   if ns > os:
     tmp = tmp.reshape(x.shape[:-1] + (x.shape[-1]//(rate := ns//os), rate))
     parts = [tmp.shrink((None,)*(len(tmp.shape)-1) + ((i, i+1),)).cast(new_uint)<<8*i*os for i in range(rate)]
-    return parts[0].usum(*parts[1:]).squeeze(-1).bitcast(bc.dtype)
+    return UOp.usum(*parts).squeeze(-1).bitcast(bc.dtype)
   parts = [tmp>>8*i*ns for i in range(os//ns)]
-  return parts[0].stack(*parts[1:], dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
+  return UOp.stack(*parts, dim=-1).flatten(-2).cast(new_uint).bitcast(bc.dtype)
 
 def copy_to_anon_store(x:UOp, copy:UOp):
   # copies are always cross device: pad to the max shape so the copy reads a whole buffer (SDMA can't do offset copies)
@@ -258,6 +261,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
    lambda reduce,x: reduce.const_like(identity_element(reduce.arg[0], reduce.dtype)) if 0 in x.shape and 0 not in reduce.shape else None),
   # handle size 0
   (UPat(GroupOp.All-{Ops.SINK}, name="x"), lambda x: x.const_like(0) if x._shape is not None and 0 in x.shape else None),
+
+  # strip zero-offset shrinks from CALL srcs
+  (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *[strip_zero_offset_shrink(s) for s in x.src_without_body]))),
 
   # remove movement ops from SINK/AFTER. TODO: should be generic
   (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(walk_mop(u) for u in s.src if u.op is not Ops.NOOP))),

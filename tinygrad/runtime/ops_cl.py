@@ -38,12 +38,13 @@ class CLCompiler(Compiler):
 
 @uopfunc
 def cl_run(buf:UOp, cmds:tuple) -> UOp: # one in-order queue, every call after the last
-  cb = buf
+  cb, calls = buf, []
   for fn, *args in cmds:
     h = ccall(fn, *[cb.index(a[0]) if isinstance(a, tuple) else cb.bitcast(dtypes.uint64).index(a).load() if isinstance(a, int) else a for a in args])
     if fn is cl.clCreateImage: h = buf.bitcast(dtypes.uint64).index(args[-1][0] // 8).store(h) # the image replaces its errcode, not chained
-    cb = cb.after(h)
-  return cb.sink()
+    calls.append(h)
+    cb = buf.after(h)
+  return buf.after(*calls).sink()
 
 class CLQueue(HWQueue):
   def q64(self, *vals) -> int: return self.q(*[UOp.const(v, dtypes.uint64) if isinstance(v, int) else v.cast(dtypes.uint64) for v in vals])

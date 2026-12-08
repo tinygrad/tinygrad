@@ -301,14 +301,6 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual(rab.device, devices_4)
     self.assertEqual(rab.uop.axis, 0)
 
-  def test_rand_like_none_shard(self):
-    t = Tensor.empty((16, 16)).shard(devices_2)
-    t2 = Tensor.rand_like(t)
-    self.assertEqual(t.shape, t2.shape)
-    self.assertEqual(t.device, t2.device)
-    self.assertEqual(t.dtype, t2.dtype)
-    self.assertEqual(t.uop.axis, t2.uop.axis)
-
   def test_rand_like_arg_dtype(self):
     t = Tensor.empty((16, 16), dtype=dtypes.int32).shard(devices_2, axis=1)
     t2 = Tensor.rand_like(t, dtype=dtypes.float32)

@@ -398,6 +398,8 @@ class AMDComputeQueue(HWQueue):
 
     self.set_grbm()
     if self.gc.version[0] != 9: self.spi_config(tracing=False)
+    if SQTT_LIMIT_SE: # the cu masks stick, turn every cu back on
+      for i in range(8 if self.gc.version[0] != 9 else 4): self.wreg(getattr(self.gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{i}'), 0xffffffff)
     self.memory_barrier()
 
   ### exec
@@ -782,7 +784,7 @@ class PCIIface(PCIIfaceBase):
 
   def sleep(self, timeout):
     if hasattr(self.pci_dev, 'irq_poller') and self.pci_dev.irq_poller is not None and (events_cnt:=len(self.pci_dev.irq_poller.poll(timeout))):
-      self.pci_dev.irq_fd.read(8 * events_cnt)
+      self.pci_dev.irq_fd.read(8 * events_cnt, binary=True)
     self._collect_interrupts()
     if self.dev_impl.is_err_state: raise RuntimeError("Device is in error state")
 

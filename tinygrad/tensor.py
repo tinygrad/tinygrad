@@ -21,6 +21,7 @@ from tinygrad.device import Buffer
 class ExportCtx:
   externs: dict[UOp, UOp] = field(default_factory=dict)
   allocs: dict[UOp, UOp] = field(default_factory=dict)
+  calls: dict[tuple[UOp, int], UOp] = field(default_factory=dict)
 
 def to_extern(ctx:ExportCtx, x:UOp) -> UOp|None:
   # realized storage and bound Variables are runtime state
@@ -34,12 +35,13 @@ def canonicalize_alloc(ctx:ExportCtx, b:UOp) -> UOp|None:
   return ctx.allocs.get(b)
 
 def export_call(ctx:ExportCtx, c:UOp) -> UOp:
+  if (e:=ctx.calls.get(key:=(c.body, len(c.src)))) is not None: return c.replace(src=(e.body, *c.src[1:], *e.src[len(c.src):]))
   # a call body is its own scope for ALLOC slots, the EXTERNs are shared
-  c = c.replace(src=(graph_rewrite(c.body, pm_export, ctx=ExportCtx(ctx.externs), bottom_up=True, name="export call body"),)+c.src[1:])
+  c = c.replace(src=(graph_rewrite(c.body, pm_export, ExportCtx(ctx.externs, calls=ctx.calls), bottom_up=True, name="export call body"),)+c.src[1:])
   # what it reads from the enclosing scope, the EXTERNs, the free Variables and a kernel's device number, are its args. nested calls are done
   kernel = isinstance(c.body.arg, KernelInfo)
-  return c.lift_args([u for u in c.body.toposort() if u.op is Ops.EXTERN or (u.is_variable and u.arg.slot == -1) or
-                      (kernel and u.op is Ops.RANGE and u.axis_type is AxisType.DEVICE)])
+  return ctx.calls.setdefault(key, c.lift_args([u for u in c.body.toposort() if u.op is Ops.EXTERN or (u.is_variable and u.arg.slot == -1) or
+                                                (kernel and u.op is Ops.RANGE and u.axis_type is AxisType.DEVICE)]))
 
 pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),
@@ -53,8 +55,8 @@ all_tensors: dict[weakref.ref[Tensor], None] = {}
 def _apply_map_to_tensors(applied_map:dict[UOp, UOp], name:str) -> None:
   with cpu_profile(TracingKey(name), "TINY"):
     # get tensors in scope
-    in_scope: dict[UOp, bool] = {}
-    def visitor(node: UOp) -> bool: return True if node in applied_map else any(in_scope.get(s, False) for s in node.src)
+    in_scope: dict[UOp, bool] = dict.fromkeys(applied_map, True)
+    def visitor(node: UOp) -> bool: return any(map(in_scope.get, node.src))
     scope_tensors: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and t.uop.topovisit(visitor, in_scope)]
 
     # get all Tensors and apply the map. always walk: replace exactly the nodes the map names, values are final
@@ -516,7 +518,6 @@ class Tensor(Mixin):
     # backward fills .grad for every in-scope float tensor on a device that can hold it (DISK cannot)
     tensors_need_grad: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and \
                                        t.uop in all_uops and t.is_floating_point() and t.device is not None and not t.uop.on_disk()]
-    # clear contexts
     for t,g in zip(tensors_need_grad, self.gradient(*tensors_need_grad, gradient=gradient)):
       assert g.shape == t.shape, f"grad shape must match tensor shape, {g.shape!r} != {t.shape!r}"
       if g.device is None: g = g.clone(device=t.device)
@@ -603,5 +604,6 @@ def _profile_wrapper(fn: Callable[P, T]) -> Callable[P, T]:
   return _wrapper
 
 for name, fn in inspect.getmembers(Tensor, inspect.isfunction):
-  if name in ["__class__", "__del__", "__init__", "__new__", "__repr__", "backward", "sequential", "gradient"]: continue
-  setattr(Tensor, name, _profile_wrapper(fn))
+  if name in ["__init__", "__repr__", "__hash__"]: continue
+  wrapped = _profile_wrapper(fn)
+  setattr(Tensor, name, staticmethod(wrapped) if isinstance(inspect.getattr_static(Tensor, name), staticmethod) else wrapped)
