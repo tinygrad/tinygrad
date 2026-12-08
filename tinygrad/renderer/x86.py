@@ -589,7 +589,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # IMM byte
     if imm_uop is not None:
       if is_imm(imm_uop): inst += struct.pack(unwrap(imm_uop.dtype.fmt), imm_uop.src[0].val)
-      elif (ir:=rdef(imm_uop)) is not None: inst += bytes([(ir.arg.slot & REG_MASK) << 4 | 0b0000])
+      elif (r:=rdef(imm_uop)) is not None: inst += bytes([(r.arg.slot & REG_MASK) << 4 | 0b0000])
     return inst
 
   # get the encoding structure of the uop
