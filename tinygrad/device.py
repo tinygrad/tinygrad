@@ -16,6 +16,7 @@ from tinygrad.uop.ops import PatternMatcher
 
 ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "CPU", "DSP", "WEBGPU"]
 HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL"))
+HOST_DEVS = frozenset(("CPU", "PYTHON"))
 UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
 
 class _Device:
@@ -44,8 +45,8 @@ class _Device:
     except Exception as e: raise RuntimeError(f"no target for {device}: set its arch in DEV, or open it") from e
     iface = type(d.iface).__name__[:-5] if hasattr(d, "iface") else ""
     return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
-  def renderer_for(self, device:str, renderer:str="") -> Renderer:
-    return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=renderer or t.renderer))
+  def renderer_for(self, device:str, hcq=False) -> Renderer:
+    return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
   @property
   def default(self) -> Compiled: return self[self.DEFAULT]
   def get_available_devices(self) -> Iterator[str]:
@@ -72,9 +73,9 @@ def node_of(dev:str) -> str:
   if dev.split(":")[0] not in HCQ_DEVS or not nodes: return "local"
   assert len(nodes) == 1 or NODE_NDEVS, f"REMOTE={getenv('REMOTE', '')} has several nodes, set NODE_NDEVS to the gpus of one"
   return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
-def host_of(dev:str) -> str:
+def host_of(dev:str="") -> str:
   if dev.split(":")[0] == "NULL": return dev
-  return DEV.host if (node:=node_of(dev)) == "local" else f"CPU:{node}"
+  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU") if (node:=node_of(dev)) == "local" else f"CPU:{node}"
 def peer_group(dev:str) -> str:
   if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
   return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]

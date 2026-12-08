@@ -21,8 +21,7 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
   if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
-    dev = Device.canonicalize(to_tuple(c.device)[0])
-    return ast, Device.renderer_for(dev, Device.target_for(dev).get("hcq", "") if c.arg.hcq is not None else "")
+    return ast, Device.renderer_for(Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
   return None
 
 def lower_and_compile(linear:UOp, verbose=True) -> UOp:
@@ -78,7 +77,7 @@ def hcq_compile(linear:UOp, profile:bool) -> UOp:
 
 def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
-  return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), DEV.host})]
+  return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
 def canonical_alloc_slots(linear:UOp) -> UOp:

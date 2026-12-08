@@ -14,7 +14,7 @@ if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
 from tinygrad.codegen.compile import compile_linear, hcq_compile
-from tinygrad.device import DEV, Buffer
+from tinygrad.device import DEV, host_of, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
@@ -427,7 +427,7 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
   """Deduplicate and compile all unique KernelInfo ASTs + HCQ graphs for a batch of linears into tinygrad caches."""
   if not linears: return 0, 0.0
   t0, ren, ctx = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
-  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(DEV.host))]))
+  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(host_of()))]))
   unique_asts: dict[Any, UOp] = {}
   for lin in linears:
     for c in lin.toposort():

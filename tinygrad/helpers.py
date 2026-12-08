@@ -229,7 +229,6 @@ class Target:
   # replaces if not already set
   def replacedefault(self, **kwargs) -> Target: return replace(self, **{k:v for k,v in kwargs.items() if not getattr(self, k)})
 
-HOST_DEVS = frozenset(("CPU", "PYTHON"))
 class _DEV(ContextVar):
   _value: list[Target] = [Target()]
   @property
@@ -239,8 +238,6 @@ class _DEV(ContextVar):
     self._value = v if isinstance(v, list) else [v] if isinstance(v, Target) else [Target.parse(t) for t in v.split(';')]
   def __repr__(self) -> str: return ";".join([repr(t) for t in self._value])
   def __getattr__(self, k): return getattr(self._value[0], k)
-  @property
-  def host(self) -> str: return next((t.device for t in self._value if t.device in HOST_DEVS), "CPU")
   # get target for device string, kwargs are passed if not already specified
   def target(self, dev:str, **kwargs) -> Target:
     assert (v:=getenv(k:=f"{dev}_CC", "")) == "", \
