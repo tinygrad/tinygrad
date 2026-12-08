@@ -428,7 +428,7 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
   if not linears: return 0, 0.0
   t0, ren, ctx = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
   dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(HCQ_RUNTIME_DEV.device))]))
-  hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
+  hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device))
   unique_asts: dict[Any, UOp] = {}
   for lin in linears:
     for c in lin.toposort():

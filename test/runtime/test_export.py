@@ -22,7 +22,7 @@ class TestExportRun(unittest.TestCase):
     _, second = b.export()
     # the compiler only gets the targets, it opens no device
     dev = ";".join(repr(Device.target_for(d)) for d in dict.fromkeys([Device.DEFAULT, host_of(Device.DEFAULT)]))
-    host = repr(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
+    host = repr(Device.target_for(HCQ_RUNTIME_DEV.device))
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as compiler:
       linear = parse_uir(compiler.submit(compile_uir, render_uir(fn), dev, host).result())
     Tensor.run(linear, first)

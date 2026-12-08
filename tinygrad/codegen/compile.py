@@ -21,7 +21,8 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
   if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
-    return ast, Device.renderer_for(Device.canonicalize(to_tuple(c.device)[0]), HCQ_RUNTIME_DEV if c.arg.hcq is not None else DEV)
+    dev = Device.canonicalize(to_tuple(c.device)[0])
+    return ast, Device.renderer_for(dev, Device.target_for(dev).get("hcq", "") if c.arg.hcq is not None else "")
   return None
 
 def lower_and_compile(linear:UOp, verbose=True) -> UOp:
