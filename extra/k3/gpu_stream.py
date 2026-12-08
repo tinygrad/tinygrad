@@ -20,6 +20,7 @@ from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from extra.k3.store import STRIPE, part_off
 
 ROUTE_CAP = 64
+PF_INFLIGHT_CAP = 32
 NV_STRIDE = 6  # per-drive state words: [tail, phase, wait_slot, wait_phase, has_miss, n_sqes]
 
 def cond_begin(state:UOp, flag:UOp, *deps:UOp) -> UOp: return state.after(UOp.native("cond_begin").call(flag, *deps))
@@ -446,6 +447,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
       any_miss[0] = 0u;
       any_miss[1] = 0u;
       any_miss[2] = (sh_m[2] > 0) ? 1u : 0u;
+      pf_any_miss[1] = (pf_inflight[0] > 0 && (sh_m[2] > 0 || pf_inflight[0] >= 16 || li == {L - 1})) ? 1u : 0u;
     }} else {{
     for (int i = 0; i < {ND * NV_STRIDE}; i++) sh_nvl[i] = nv[i];
     for (int d = 0; d < {ND}; d++) sh_nvl[d * {NV_STRIDE} + 4] = 0u, sh_nvl[d * {NV_STRIDE} + 5] = 0u;
@@ -515,6 +517,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
     any_miss[0] = (n_miss > 0) ? 1u : 0u;
     any_miss[1] = (w2_cnt > 0) ? 1u : 0u;
     any_miss[2] = (n_miss > 0 || sh_m[2] > 0) ? 1u : 0u;
+    pf_any_miss[1] = (pf_inflight[0] > 0 && (sh_m[2] > 0 || pf_inflight[0] >= 16 || li == {L - 1})) ? 1u : 0u;
     }}
   """ if ND > 0 else """
     any_miss[0] = 0u;
@@ -640,24 +643,20 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
       }}
     """
   prp_decl = (f"const unsigned long long *prp = (const unsigned long long *)(@12@); int *miss_q = (int *)(@13@); "
-              f"const unsigned int *pf_any_miss = (const unsigned int *)(@{14 + ND}@); "
+              f"unsigned int *pf_any_miss = (unsigned int *)(@{14 + ND}@); "
               f"const int *pf_inflight = (const int *)(@{15 + ND}@); int *skip_buf = (int *)(@{16 + ND}@);"
               if ND > 0 else "")
-  pin_pf_code = """
-      if (tid == 0 && pf_any_miss[0] != 0u) {
-        int pfc = pf_inflight[0];
-        for (int k = 0; k < pfc; k++) {
-          int psl = pf_inflight[1 + k * 3 + 1], pw = pf_inflight[1 + k * 3 + 2];
-          for (int q = 0; q < pw; q++) sh_pin_bits[(psl + q) >> 5] |= (1u << ((psl + q) & 31));
-        }
-      }
+  pin_pf_code = f"""
+      int _pfc = pf_inflight[0];
+      for (int k = tid; k < _pfc; k += {nt}) {{
+        int psl = pf_inflight[1 + k * 3 + 1], pw = pf_inflight[1 + k * 3 + 2];
+        for (int q = 0; q < pw; q++) {{ {_lds_atomic("or", "&sh_pin_bits[(psl + q) >> 5]", "(1u << ((psl + q) & 31))", is_amd)} }}
+      }}
   """ if ND > 0 else ""
   pf_hit_check = """
           int is_pf = 0;
-          if (pf_any_miss[0] != 0u) {
-            int pfc = pf_inflight[0];
-            for (int k = 0; k < pfc; k++) if (pf_inflight[1 + k * 3] == ucode[u]) { is_pf = 1; break; }
-          }
+          int pfc = pf_inflight[0];
+          for (int k = 0; k < pfc; k++) if (pf_inflight[1 + k * 3] == ucode[u]) { is_pf = 1; break; }
   """ if ND > 0 else "int is_pf = 0;"
   save_skip_code = f"""
         if (fill > 0) {{
@@ -670,7 +669,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
           skip_buf[0] = 0;
         }}
   """ if ND > 0 else ""
-  skip_zero = "skip_buf[0] = 0;" if ND > 0 else ""
+  skip_zero = "skip_buf[0] = 0; pf_any_miss[1] = 0u;" if ND > 0 else ""
   bias_load = "sh_bias[e] = bias[e];" if (is_amd and E <= 1024) else ""
   p_off = 17 + ND if ND > 0 else 12
   return _fmt_c(f"""({{
@@ -946,11 +945,14 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
     int li = ((const int *)(@li@))[0];
     int enabled = (params[7] > 0.5f);
     int pf = (int)params[8], pf_tail = (int)params[9], fill = (int)params[10];
-    if (!enabled || ((li + 1 >= {L} || pf <= 0) && fill <= 0)) {{
+    int drained = (pf_any_miss[1] != 0u);
+    if (!enabled || li + 1 >= {L} || (pf <= 0 && fill <= 0)) {{
       if (tid == 0) {{
         pf_any_miss[0] = 0u;
-        pf_inflight[0] = 0;
-        for (int d = 0; d < {ND}; d++) pf_nv[d * {NV_STRIDE} + 4] = 0u, pf_nv[d * {NV_STRIDE} + 5] = 0u;
+        if (!enabled || li + 1 >= {L} || drained) {{
+          pf_inflight[0] = 0;
+          for (int d = 0; d < {ND}; d++) pf_nv[d * {NV_STRIDE} + 4] = 0u, pf_nv[d * {NV_STRIDE} + 5] = 0u;
+        }}
       }}
     }} else {{
       float tau = params[0], tauc = params[1], beta = params[2];
@@ -958,8 +960,8 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
       int full = (tau > 0.0f && tail > 0) ? tail : {T};
       {lds_decls}
       for (int i = tid; i < {pin_w}; i += 256) sh_pin_bits[i] = 0u;
-      int lj = (li + 1 < {L}) ? (li + 1) : li;
-      if (li + 1 < {L} && pf > 0) {{
+      int lj = li + 1;
+      if (pf > 0) {{
         for (int e = tid; e < {E}; e += 256) {{
           sh_pos[e] = 0;
           sh_bias[e] = next_bias[e];
@@ -974,6 +976,13 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
         }}
       }}
       __builtin_amdgcn_s_barrier();
+      if (!drained) {{
+        int _pfc = pf_inflight[0];
+        for (int k = tid; k < _pfc; k += 256) {{
+          int psl = pf_inflight[1 + k * 3 + 1], pw = pf_inflight[1 + k * 3 + 2];
+          for (int q = 0; q < pw; q++) {{ {_lds_atomic("or", "&sh_pin_bits[(psl + q) >> 5]", "(1u << ((psl + q) & 31))", True)} }}
+        }}
+      }}
       int nu2 = umap2[0];
       for (int u = tid; u < nu2; u += 256) {{
         int sp = umap2[2 + u * 6 + 0];
@@ -1061,16 +1070,24 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
       int n_bg = sh_m[4];
       if (n_bg == 0) {{
         if (tid == 0) {{
-          pf_inflight[0] = 0;
+          if (drained) {{
+            pf_inflight[0] = 0;
+            for (int d = 0; d < {ND}; d++) pf_nv[d * {NV_STRIDE} + 4] = 0u, pf_nv[d * {NV_STRIDE} + 5] = 0u;
+          }}
           pf_any_miss[0] = 0u;
         }}
       }} else {{
       {_lfu_evict_code(L, E, SLOTS, True, "n_bg", False)}
       if (tid == 0) {{
         for (int i = 0; i < {ND * NV_STRIDE}; i++) sh_nvl[i] = pf_nv[i];
-        for (int d = 0; d < {ND}; d++) sh_nvl[d * {NV_STRIDE} + 4] = 0u, sh_nvl[d * {NV_STRIDE} + 5] = 0u;
+        if (drained) {{
+          for (int d = 0; d < {ND}; d++) sh_nvl[d * {NV_STRIDE} + 4] = 0u, sh_nvl[d * {NV_STRIDE} + 5] = 0u;
+        }}
+        int base_sent = drained ? 0 : pf_inflight[0];
         int pf_sent = 0, pf_sq_cnt = 0;
         unsigned long long pf_sq_bytes = 0ULL;
+        unsigned int new_d[{max(ND, 1)}];
+        for (int d = 0; d < {ND}; d++) new_d[d] = 0u;
         for (int m = 0; m < n_bg; m++) {{
           int sl = sh_miss_slots[m];
           if (sl < 0) continue;
@@ -1082,8 +1099,8 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
           int pw = (int)(meta_cl[cl * 4 + 3] & 0xffffLL);
           long long off = meta_cl[cl * 4 + 0] + (long long)e * meta_cl[cl * 4 + 1];
           long long rem = meta_cl[cl * 4 + 2];
-          int fits = 1;
-          {{
+          int fits = (base_sent + pf_sent < {PF_INFLIGHT_CAP}) ? 1 : 0;
+          if (fits) {{
             int add_d[{max(ND, 1)}], add_tot = 0;
             for (int d = 0; d < {ND}; d++) add_d[d] = 0;
             long long o2 = off, r2 = rem;
@@ -1119,6 +1136,7 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
             sm[0] = (unsigned int)d; sm[1] = qslot; sm[2] = pidx; sm[3] = npages;
             sm[4] = (unsigned int)lba; sm[5] = (unsigned int)(lba >> 32); sm[6] = (unsigned int)((nb >> {LBA_SHIFT}) - 1);
             pf_sq_cnt++;
+            new_d[d] = 1u;
             sh_nvl[d * {NV_STRIDE} + 2] = qslot;
             sh_nvl[d * {NV_STRIDE} + 3] = qph;
             sh_nvl[d * {NV_STRIDE} + 4] = 1u;
@@ -1129,14 +1147,16 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
             pf_sq_bytes += (unsigned long long)nb;
             off += nb; rem -= nb; done += nb;
           }}
-          pf_inflight[1 + pf_sent * 3 + 0] = code;
-          pf_inflight[1 + pf_sent * 3 + 1] = sl;
-          pf_inflight[1 + pf_sent * 3 + 2] = pw;
+          int pi = base_sent + pf_sent;
+          pf_inflight[1 + pi * 3 + 0] = code;
+          pf_inflight[1 + pi * 3 + 1] = sl;
+          pf_inflight[1 + pi * 3 + 2] = pw;
           pf_sent++;
         }}
         for (int i = 0; i < {ND * NV_STRIDE}; i++) pf_nv[i] = sh_nvl[i];
+        for (int d = 0; d < {ND}; d++) sh_bal[d] = new_d[d];
         stats[3] += pf_sq_bytes;
-        pf_inflight[0] = pf_sent;
+        pf_inflight[0] = base_sent + pf_sent;
         sh_m[6] = pf_sq_cnt;
         stats[4] += (unsigned long long)(pf_sent > sh_m[7] ? pf_sent - sh_m[7] : 0);
         stats[5] += (unsigned long long)sh_m[7];
@@ -1160,7 +1180,7 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
         }}
         {sys_fence}
         __builtin_amdgcn_s_barrier();
-        if (tid < {ND} && sh_nvl[tid * {NV_STRIDE} + 4] != 0u) {{
+        if (tid < {ND} && sh_bal[tid] != 0u) {{
           unsigned int d = (unsigned int)tid, qslot = sh_nvl[tid * {NV_STRIDE} + 2];
           volatile _u4p *sqe4 = (volatile _u4p *)(({pf_sq_sel}) + qslot * 16);
           if ({sys_rb} != 0u) stats[7] += 1ULL;
@@ -1406,7 +1426,8 @@ class GPUStream:
     # Prefetch (qid=2) state buffers: drained after part1+shared (~540us overlap!), re-issued right after demand_wait before part2
     self.pf_any_miss = _replicated_tensor(np.zeros(2, np.uint32), devs, dtypes.uint32)
     self.pf_miss_w1 = _view_u32(self.pf_any_miss, 0, devs)
-    self.pf_inflight = _replicated_tensor(np.zeros(1 + 3 * N, np.int32), devs, dtypes.int32)
+    self.pf_need_wait = _view_u32(self.pf_any_miss, 1, devs)
+    self.pf_inflight = _replicated_tensor(np.zeros(1 + 3 * max(PF_INFLIGHT_CAP, N), np.int32), devs, dtypes.int32)
     self.skip_buf = _replicated_tensor(np.zeros(1 + N, np.int32), devs, dtypes.int32)
     self.pf_nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
     self.pf_nv_tail:list[Tensor] = []
@@ -1513,7 +1534,7 @@ class GPUStream:
     _upload(self.slot_freq, sf)
     _upload(self.mask, state["mask"].astype(np.uint8, copy=False))
     _upload(self.pf_any_miss, np.zeros(2, np.uint32))
-    _upload(self.pf_inflight, np.zeros(1 + 3 * self.K * self.T_max, np.int32))
+    _upload(self.pf_inflight, np.zeros(1 + 3 * max(PF_INFLIGHT_CAP, self.K * self.T_max), np.int32))
 
   def sync_to_host(self, state:dict[str, np.ndarray]):
     _download(self.slot_of, state["slot_of"])
@@ -1605,8 +1626,8 @@ class GPUStream:
       yb = Tensor(self.y_buf_uop)[:, :N] if len(self.devs) > 1 else Tensor(self.y_buf_uop)[:N]
       if y1.shape != yb.shape: yb = yb.reshape(y1.shape)
       y1_w = yb.assign(y1.cast(yb.dtype))
-    # 1) Drain previous layer's background prefetch (qid=2) AFTER part1 + shared + GL2 invalidate
-    ch["pf_miss"] = cond_begin(ch["pf_miss"], self.pf_miss_w1.uop, ch["pf_miss"], y1_w.uop, *(d.uop for d in overlap_deps))
+    # 1) Drain previous layers' background prefetch (qid=2) ONLY when needed (pf_hit > 0, ring >= 16, or last layer)
+    ch["pf_miss"] = cond_begin(ch["pf_miss"], self.pf_need_wait.uop, ch["pf_miss"], y1_w.uop, *(d.uop for d in overlap_deps))
     pw_outs = UOp.custom_kernel(ch["pf_nv"], ch["pf_miss"], *(c.uop for c in self.pf_cqs), fxn=_make_wait_fxn(ND))
     ch["pf_nv"] = pw_outs[0]
     u_pf = ch["pf_nv"]
