@@ -299,6 +299,7 @@ def _lfu_evict_code(L:int, E:int, SLOTS:int, is_amd:bool, n_var:str, fallback_ze
     """
     return (f"if (gb < 0) gb = 0;\n{body}" if fallback_zero else f"if (gb >= 0) {{\n{body}\n}} else {{ sh_miss_slots[{idx_expr}] = -1; }}")
   return f"""
+    int ev_full = 0;
     for (int m0 = 0; m0 < {n_var}; ) {{
       if (tid == 0) {{
         int c0 = sh_miss_codes[m0] / ({L} * {E});
@@ -316,7 +317,7 @@ def _lfu_evict_code(L:int, E:int, SLOTS:int, is_amd:bool, n_var:str, fallback_ze
       {sync}
       int w = sh_m[3], bsz = sh_m[5], nb = {SLOTS} / w;
       int w_cap = (bsz <= 4) ? 256 : ((bsz <= 12) ? 512 : 1024);
-      int win = ({SLOTS} > 1024 && {is_amd_i}) ? (w_cap < nb ? w_cap : nb) : nb;
+      int win = (!ev_full && {SLOTS} > 1024 && {is_amd_i}) ? (w_cap < nb ? w_cap : nb) : nb;
       int start_b = (win < nb) ? (int)(stats[6] % (unsigned long long)nb) : 0;
       if (bsz == 1) {{
         float best_s = 1e38f; int best_b = -1;
@@ -343,6 +344,7 @@ def _lfu_evict_code(L:int, E:int, SLOTS:int, is_amd:bool, n_var:str, fallback_ze
         {wave_red_min}
         {sync}
         if (tid == 0) {{
+          sh_m[6] = 0;
           if (win < nb) stats[6] += (unsigned long long)win;
           float gs = 1e38f; int gb = -1;
           for (int l = 0; l < {n_waves}; l++) {{
@@ -350,9 +352,14 @@ def _lfu_evict_code(L:int, E:int, SLOTS:int, is_amd:bool, n_var:str, fallback_ze
               gs = sh_red_v[l]; gb = sh_red_i[l];
             }}
           }}
-          {commit("m0")}
+          if (gb < 0 && win < nb) {{ sh_m[6] = 1; }}
+          else {{
+            {commit("m0")}
+          }}
         }}
         {sync}
+        if (sh_m[6]) {{ ev_full = 1; continue; }}
+        ev_full = 0;
         m0 += 1;
       }} else {{
         float tv0 = 1e38f, tv1 = 1e38f, tv2 = 1e38f, tv3 = 1e38f;
@@ -418,11 +425,16 @@ def _lfu_evict_code(L:int, E:int, SLOTS:int, is_amd:bool, n_var:str, fallback_ze
                 gs = sh_red_v[l]; gb = sh_red_i[l];
               }}
             }}
-            {commit("m0 + j")}
+            if (gb < 0 && win < nb) {{ sh_m[6] = 2; }}
+            else {{
+              {commit("m0 + j")}
+            }}
           }}
           {sync}
+          if (sh_m[6] == 2) break;
           done_j = j + 1;
         }}
+        ev_full = (sh_m[6] == 2) ? 1 : 0;
         m0 += done_j;
       }}
     }}
