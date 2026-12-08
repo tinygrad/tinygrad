@@ -1906,7 +1906,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM])
+    bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
     params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
     linear = list(UOp.sink(*params.values()).toposort())[:-1]
     seen = set(linear)
@@ -1952,7 +1952,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-    args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
+    args = [values.get(b, b) if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
     params.append(UOp.param(len(bufs), dtypes.int, addrspace=AddrSpace.ALU))
