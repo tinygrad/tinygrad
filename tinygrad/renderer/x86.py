@@ -200,16 +200,16 @@ pre_isel_matcher = PatternMatcher([
 ])
 
 # ***** X86 registers *****
+# register slot domain: <0=virtual, 0-15=GPR, 16-31=XMM
 GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(16))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
 XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
-# four-bit register encoding within each GPR/XMM bank
+# four bit register encoding within each GPR/XMM bank
 REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
-# register slot domain: <0=virtual, 0-15=GPR, 16-31=XMM
 
 # ***** X86 instruction selection *****
 # a register buffer is its own virtual register, identified by a negative buffer slot
