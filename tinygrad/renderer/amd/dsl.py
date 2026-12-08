@@ -15,6 +15,9 @@ class Reg:
             248: "INV_2PI", 249: "SDWA", 250: "DPP", 251: "VCCZ", 252: "EXECZ", 253: "SCC", 254: "SRC_LDS_DIRECT", 255: "LIT"}
   _PAIRS = {106: "VCC", 126: "EXEC"}
 
+  @property
+  def indices(self) -> range: return range(self.offset, self.offset + self.sz)
+
   def __init__(self, offset: int = 0, sz: int = 512, *, neg: bool = False, abs_: bool = False, hi: bool = False):
     self.offset, self.sz = offset, sz
     self.neg, self.abs_, self.hi = neg, abs_, hi
@@ -400,6 +403,10 @@ class Inst:
   def canonical_op_regs(self) -> dict[str, int]:
     """Get register counts with canonical names: {'s0', 's1', 's2', 'd', 'data'}."""
     return {k: max(1, v // 32) for k, v in self.canonical_op_bits.items()}
+
+  def reg_fields(self):
+    for name,field in self._fields:
+      if not isinstance(field, FixedBitField) and isinstance(reg:=getattr(self, name), Reg): yield name, reg
 
   def num_srcs(self) -> int:
     """Get number of source operands from operand info."""
