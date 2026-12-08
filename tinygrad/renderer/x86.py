@@ -15,7 +15,8 @@ def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  return src.src if src.op is Ops.AFTER else (src,)
+  ret = src.src if src.op is Ops.AFTER else (src,)
+  return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
@@ -23,11 +24,11 @@ def vdef(u:UOp) -> UOp|None:
   operands = regs(u)
   return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
 
-def rdef(u:UOp) -> UOp|None: return physical_reg(p) if (p:=vdef(u)) is not None else None
+def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   operands = regs(u)
-  return {p:(r,) if (r:=physical_reg(p)) is not None else operands[i+1].src
+  return {p:(p,) if p in physical_regs else operands[i+1].src
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
 class LinearContext:
@@ -203,10 +204,6 @@ GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in rang
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
 XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
 physical_regs = frozenset(GPR+XMM)
-def physical_reg(u:UOp) -> UOp|None:
-  if u in physical_regs: return u
-  if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG and 0 <= u.arg.slot < len(physical_regs): return (GPR+XMM)[u.arg.slot]
-  return None
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
 # four-bit register encoding within each GPR/XMM bank
