@@ -6,7 +6,7 @@ from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
-from tinygrad.codegen.prepare import pm_gated_index
+from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
 sys.setrecursionlimit(10000)
@@ -200,7 +200,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_insert_stages, ctx=count_uses(tsink), bottom_up=True, name="insert stages")
   tsink = graph_rewrite(tsink, pm_add_ranges+pm_convert_index_to_where, walk=True, name="add ranges")
   tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
-  tsink = graph_rewrite(tsink, pm_simplify_graph+pm_gated_index+symbolic+pm_reduce_simplify, name="simplify graph")
+  tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
   ctx = BufferCtx(count_vars=tsink.device == 'WEBGPU', has_limit=bool(buffer_limit(tsink.device)))
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx=ctx, walk=True, name="count buffers")
