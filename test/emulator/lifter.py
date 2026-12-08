@@ -51,7 +51,7 @@ def emit_cfg(regions:list["CFGRegion"], routes:UOp, active:UOp, waves:UOp, axes:
 
 def run_program(prg:UOp, args:list[UOp], inputs:tuple[UOp, ...]=()) -> None:
   linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
-  run_linear(link_linear(linear, input_uops=inputs), input_uops=inputs, update_stats=False)
+  run_linear(link_linear(linear, input_uops=list(inputs)), input_uops=inputs, update_stats=False)
 
 # a block has an empty body; a loop contains its header block and the rest of its iteration.
 CFGRegion = tuple[int, list["CFGRegion"]]

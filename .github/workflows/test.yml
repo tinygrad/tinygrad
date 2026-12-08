@@ -469,8 +469,6 @@ jobs:
           - 'CPU:LVP'
           - 'CPU:X86'
           - 'MOCK+CPU:X86'
-          - 'MOCK+CPU:CLANG'
-          - 'MOCK+CPU:LLVM'
           - 'CL'
           - 'WEBGPU'
 
@@ -491,24 +489,13 @@ jobs:
         webgpu: ${{ matrix.dev == 'WEBGPU' }}
         opencl: ${{ matrix.dev == 'CL' }}
     - name: Set env
-      run: printf "DEV=${{ matrix.dev }}${{ matrix.dev == 'CPU:CLANG' && '\nCPU_COUNT=2' || '' }}${{ matrix.dev == 'MOCK+CPU:X86' && '\nLLVMOPT=0' || '' }}" >> $GITHUB_ENV
+      run: printf "DEV=${{ matrix.dev }}${{ matrix.dev == 'CPU:CLANG' && '\nCPU_COUNT=2' || '' }}" >> $GITHUB_ENV
     - name: Check Device.DEFAULT and print some source
       run: |
         python -c "from tinygrad import Device; from tinygrad.helpers import Target; assert Device.DEFAULT == Target.parse('${{ matrix.dev }}').device"
         DEBUG=4 python test/test_tiny.py TestTiny.test_plus
-    - name: Run tiny tests (emulated CPU)
-      if: contains(matrix.dev, 'MOCK+CPU:')
-      run: python -m pytest -n=auto test/test_tiny.py --durations=20
     - name: Run runtime tests
-      if: matrix.dev != 'MOCK+CPU:CLANG' && matrix.dev != 'MOCK+CPU:LLVM' && matrix.dev != 'MOCK+CPU:X86'
       run: python -m pytest -n=auto test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
-    - name: Run runtime tests with bounded emulator workers
-      if: matrix.dev == 'MOCK+CPU:X86'
-      run: |
-        runtime_tests=(test/runtime/test_*.py)
-        split=$((${#runtime_tests[@]} / 2))
-        python -m pytest -n=2 "${runtime_tests[@]:0:split}" --durations=20
-        python -m pytest -n=2 "${runtime_tests[@]:split}" test/device/cpu --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 

@@ -1,10 +1,5 @@
+# ruff: noqa: F403, F405
 import unittest
-from tinygrad.runtime.autogen.amd.rdna3.ins import (
-  NULL, VOPD, VOPDOp, ds_bpermute_b32, ds_load_b128, ds_permute_b32, ds_swizzle_b32, global_load_b128, global_load_b32,
-  global_store_b32, s, s_add_u32, s_branch, s_cbranch_scc0, s_cmp_eq_u32, s_endpgm, scratch_load_b32, scratch_store_b32, v,
-  v_add_f32_e32, v_add_f32_e64, v_cndmask_b32_e32, v_fma_mixlo_f16, v_mov_b32_e32, v_mul_f32_e32, v_perm_b32,
-  v_wmma_f32_16x16x16_f16,
-)
 from tinygrad.helpers import dedup, DEBUG, Context
 from tinygrad import UOp, Device
 from tinygrad.uop.ops import Ops
@@ -14,6 +9,8 @@ from tinygrad.runtime.support.elf import elf_loader
 from test.mockgpu.amd.emu import lift, instruction_cache as amd_instruction_cache
 from test.device.cpu.emu import decode as x86_decode, lift as x86_lift, instruction_call as x86_instruction_call
 from test.device.cpu.emu import instruction_cache as cpu_instruction_cache
+from tinygrad.runtime.autogen.amd.rdna3.ins import *
+from tinygrad.renderer.amd.dsl import s, v, NULL
 
 def dedup_body(lst:list[UOp]) -> list[UOp]: return dedup([u.body for u in lst])
 
@@ -30,14 +27,14 @@ def get_calls(prg:UOp, name_prefix:str) -> list[UOp]:
       if DEBUG >= 4: print(u.body.src[2].arg)
   return ret
 
-# ** AMD emulator reuse spec
+# ** AMD emulator CALL cache spec
 
 def get_prg(insts, n_waves:int=1) -> UOp:
   renderer = Device["NULL"].renderer
   return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
 
 
-class TestAMDReuse(unittest.TestCase):
+class TestAMDCache(unittest.TestCase):
   def setUp(self): amd_instruction_cache.clear()
   def icache_size(self) -> int: return sum(len(entries) for entries in amd_instruction_cache.values())
 
@@ -304,7 +301,7 @@ def x86_asm(instructions:list[str]) -> bytes:
 def get_cpu_prg(instructions:list[str]) -> UOp:
   return to_program(x86_lift(x86_decode(x86_asm(instructions)), 0, "test_cpu_emu"), Device["NULL"].renderer)
 
-class TestCPUReuse(unittest.TestCase):
+class TestCPUCache(unittest.TestCase):
   def setUp(self): cpu_instruction_cache.clear()
 
   def test_reuse_reg(self):

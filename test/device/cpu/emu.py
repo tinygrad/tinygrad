@@ -10,8 +10,8 @@ from capstone import x86 as cs_x86
 
 from tinygrad.codegen import to_program, to_program_cache, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
-from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import Context, ContextVar, PROFILE, VIZ
+from tinygrad.dtype import dtypes, DType, AddrSpace
+from tinygrad.helpers import Context, ContextVar, PROFILE, VIZ, unwrap
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
 from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg
@@ -92,16 +92,16 @@ def _decoder():
   return md
 
 @functools.cache
-def _libm_symbols() -> dict[int, tuple[str, object, list[object]]]:
+def _libm_symbols() -> dict[int, tuple[str, DType, list[DType]]]:
   from tinygrad.runtime.support.c import DLL
   lib = DLL("m", "m")
-  symbols = {}
+  symbols:dict[int, tuple[str, DType, list[DType]]] = {}
   for base_name in ("exp2", "exp", "log2", "log", "pow", "sin", "cos", "tanh", "sqrt", "fmod", "copysign", "atan",
                     "asin", "acos", "atan2", "sinh", "cosh", "tan", "log10", "expm1", "log1p", "ceil", "floor", "trunc",
                     "round", "fabs", "fmax", "fmin"):
     for suffix, dt in (("", dtypes.float64), ("f", dtypes.float32)):
       name = base_name + suffix
-      try: address = ctypes.cast(getattr(lib, name), ctypes.c_void_p).value
+      try: address = unwrap(ctypes.cast(getattr(lib, name), ctypes.c_void_p).value)
       except AttributeError: continue
       argc = 2 if base_name in ("pow", "fmod", "copysign", "atan2", "fmax", "fmin") else 1
       symbols[address] = (name, dt, [dt] * argc)
@@ -135,7 +135,7 @@ def attach_body(call:UOp) -> UOp:
 instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
 method_cache:dict[tuple, UOp] = {}
 method_dynamic:dict[tuple, list[int]] = {}
-cache_stats = collections.Counter()
+cache_stats:collections.Counter[str] = collections.Counter()
 
 def compact_program(prg:UOp) -> UOp:
   """Drop compile-time graphs from a compiled program while retaining its runtime links and binary."""
@@ -236,7 +236,9 @@ def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
 
 class _Instruction:
   def __init__(self, insn:CsInsn):
-    self.insn, self.stores, self.branch_cond = insn, [], None
+    self.insn = insn
+    self.stores:list[UOp] = []
+    self.branch_cond:UOp|None = None
     self.dynamic:dict[UOp, tuple] = {}
 
   def _dynamic(self, kind:tuple) -> UOp:
@@ -925,7 +927,7 @@ class _Instruction:
     a = [x.bitcast(dt) for x in self._read_vector_operand(dst, size, count)]
     b = [x.bitcast(dt) for x in self._read_vector_operand(left, size, count)]
     c = [x.bitcast(dt) for x in self._read_vector_operand(right, size, count)]
-    form = int(re.search(r"(132|213|231)", m)[1])  # operand ordering
+    form = int(unwrap(re.search(r"(132|213|231)", m))[1])  # operand ordering
     if form == 132: product, addend = [x*z for x,z in zip(a,c)], b
     elif form == 213: product, addend = [y*x for y,x in zip(b,a)], c
     else: product, addend = [y*z for y,z in zip(b,c)], a
