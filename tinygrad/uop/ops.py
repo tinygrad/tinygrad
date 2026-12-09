@@ -1304,10 +1304,16 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if p.arg.slot+1 >= len(self.src): raise RuntimeError(f"scalar param {p.expr} at slot {p.arg.slot} has no arg, the call passes {len(self.src)-1}")
     return UOp.const(a.arg.val, p.dtype) if (a:=self.src[1+p.arg.slot]).is_bound_var else a
 
+  @functools.cached_property
+  def _bound_symbols(self) -> dict[UOp, sint]: return {}
+
   def bind_symbols(self, x):
-    # the scalar params in x (launch sizes, estimates) become this call's args
+    # the scalar params in x (launch sizes, estimates) become this call's args. kept, a jit asks again on every run
     if not isinstance(x, UOp): return x
-    return x.substitute({p:self.scalar_arg(p).ccast(p.dtype) for p in x.variables() if p.op is Ops.PARAM and p.arg.slot >= 0}, walk=True).ssimplify()
+    if x not in self._bound_symbols:
+      self._bound_symbols[x] = x.substitute({p:self.scalar_arg(p).ccast(p.dtype) for p in x.variables() if p.op is Ops.PARAM and p.arg.slot >= 0},
+                                            walk=True).ssimplify()
+    return self._bound_symbols[x]
 
   @property
   def src_without_body(self) -> tuple[UOp, ...]: return self.src[1:] if self.op is Ops.CALL else self.src
