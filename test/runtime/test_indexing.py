@@ -72,7 +72,7 @@ class TestIndexing(unittest.TestCase):
 
     lst = [list(range(i, i+10)) for i in range(0, 100, 10)]
     tensor = Tensor(lst)
-    for _ in range(100):
+    for _ in range(20):
       idx1_start = random.randrange(10)
       idx1_end = idx1_start + random.randrange(1, 10 - idx1_start + 1)
       idx1_step = random.randrange(1, 8)

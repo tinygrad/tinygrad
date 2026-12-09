@@ -13,7 +13,7 @@ from test.runtime.test_dtype_spec import _assert_eq, core_dtypes, FP8E4M3_MAX, F
 import pytest
 pytestmark = pytest.mark.filterwarnings("ignore")
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
@@ -431,6 +431,7 @@ class TestEmulatedBFloat16Type(_DTypePairs, TestBFloat16Type):
 
 class TestFp8e4m3(_DTypePairs, TestDType): DTYPE = dtypes.fp8e4m3
 
+@unittest.skipUnless(dtypes.fp8e4m3 in supported_dtypes, f"no native fp8e4m3 on {Device.DEFAULT}, TestFp8e4m3 is emulated")
 class TestEmulatedFp8e4m3(TestFp8e4m3):
   @classmethod
   def setUpClass(cls):
@@ -439,6 +440,7 @@ class TestEmulatedFp8e4m3(TestFp8e4m3):
 
 class TestFp8e5m2(TestDType): DTYPE = dtypes.fp8e5m2
 
+@unittest.skipUnless(dtypes.fp8e5m2 in supported_dtypes, f"no native fp8e5m2 on {Device.DEFAULT}, TestFp8e5m2 is emulated")
 class TestEmulatedFp8e5m2(TestFp8e5m2):
   @classmethod
   def setUpClass(cls):

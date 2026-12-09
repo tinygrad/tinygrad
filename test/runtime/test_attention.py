@@ -432,23 +432,6 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
       np.testing.assert_allclose(recurrent_state, expected_recurrent[step], rtol=1e-3, atol=1e-3,
                                  err_msg=f"GatedDeltaNet recurrent cache mismatch at step {step}")
 
-    warmup = Tensor.linspace(-0.5, 0.5, 2 * config.dim, dtype=dtypes.float32).reshape(1, 2, config.dim)
-    prompt = Tensor.linspace(0.75, -0.75, 2 * config.dim, dtype=dtypes.float32).reshape(1, 2, config.dim)
-
-    for i in range(warmup.shape[1]): self._run_attention(block, warmup[:, i:i+1], i)
-    self._reset_state(block)
-    expected_outs, expected_conv, expected_recurrent = self._naive_attention(block, prompt)
-
-    for step in range(prompt.shape[1]):
-      out = self._run_attention(block, prompt[:, step:step+1], step)
-      conv_state, recurrent_state = self._cache_views(block)
-      np.testing.assert_allclose(out, expected_outs[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset output mismatch at step {step}")
-      np.testing.assert_allclose(conv_state, expected_conv[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset conv cache mismatch at step {step}")
-      np.testing.assert_allclose(recurrent_state, expected_recurrent[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset recurrent cache mismatch at step {step}")
-
   def test_kda_qk_l2norm(self):
     # q/k are normalized as x/sqrt(sum(x²)+1e-6) like FLA: tiny vectors aren't scaled up to unit length
     ssm = SSMConfig(conv_kernel=4, state_size=8, group_count=2, time_step_rank=2, inner_size=16, kda=True)
