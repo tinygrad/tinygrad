@@ -14,7 +14,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, getenv
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
-from test.emulator.lifter import lower_body, instruction_block, emit_block, cfg_regions, emit_cfg
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, loop_active
 
 REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -756,7 +756,6 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
 
   # construct basic blocks
   block_calls:dict[int, UOp] = {}
-  block_values:dict[int, dict[UOp, UOp]] = {}
   for block_pc, pcs in blocks.items():
     cond, instructions = UOp.const(True), []
     for pc in pcs:
@@ -771,13 +770,20 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
       values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
         else {taken:_c(next(iter(dsts.values()), -1))}
-    body, bufs = instruction_block(instructions)
-    block_calls[block_pc] = body.call(*bufs)
-    block_values[block_pc] = values
+    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
 
-  return emit_cfg(regions, routes, active, _c(1), axes,
-                  functools.partial(emit_block, block_calls=block_calls, block_values=block_values, buffers=buffers,
-                                    route=route, n_waves=1, routed=routed), initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
+  def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
+    for pc, body in regions:
+      if body:
+        loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
+        end = emit_dispatch(body, scopes+(loop,), loop)
+        check = loop_active(routes.after(end, *scopes, loop), active, _c(pc), _c(1))
+        end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
+      else:
+        call = block_calls[pc]
+        end = call.replace(src=(call.body, *call.src_without_body[:-1], _c(pc).after(end, *scopes)))
+    return end
+  return emit_dispatch(regions, (), initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
 
 class X86Machine:
   """A decoded function lifted to one CPU program. Integer arguments use the SysV register ABI."""

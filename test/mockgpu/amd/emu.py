@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.emulator.lifter import lower_body, instruction_block, emit_block, cfg_regions, emit_cfg
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, loop_active
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1851,7 +1851,6 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   buffers[route] = (routes, 1)
   # construct basic blocks
   block_calls:dict[int, UOp] = {}
-  block_values:dict[int, dict[UOp, UOp]] = {}
   for block_pc, offs in cfg["blocks"].items():
     cond, instructions = UOp.const(True), []
     for off in offs:
@@ -1861,14 +1860,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    body, bufs = instruction_block(instructions)
-    block_calls[block_pc] = body.call(*bufs)
     values = {_Ctx.scratch_stride:_c(scratch_size)}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-    block_values[block_pc] = values
+    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)
@@ -1893,10 +1890,20 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   init = UOp.group(init_vgpr, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
-  ret = emit_cfg(regions, routes, active, _c(n_waves, dtypes.int), axes,
-                 functools.partial(emit_block, block_calls=block_calls, block_values=block_values, buffers=buffers,
-                                   route=route, n_waves=n_waves, routed=routed), initialized, (wg,)).end(wg)
-  ret = ret.sink(_Ctx.vmem, arg=KernelInfo(name=name))
+  def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
+    for pc, body in regions:
+      if body:
+        loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
+        end = emit_dispatch(body, scopes+(loop,), loop)
+        # waves that exited keep their route while the remaining waves repeat the loop.
+        check = loop_active(routes.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n_waves, dtypes.int))
+        end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
+      else:
+        # complete the block for every participating wave before entering its successors, including barrier successors.
+        call = block_calls[pc]
+        end = call.replace(src=(call.body, *call.src_without_body[:-1], _c(pc, dtypes.int).after(end, *scopes)))
+    return end
+  ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
   ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   return ret
 
