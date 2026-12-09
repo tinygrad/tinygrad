@@ -1,0 +1,90 @@
+"""Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
+import itertools
+from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.helpers import dedup
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, graph_rewrite, PatternMatcher, UPat
+
+def lower_body(sink:UOp) -> UOp:
+  """Package a sink as a CALL with renumbered local PARAM slots."""
+  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
+  body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
+  return body.call(*bufs)
+
+def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
+  """Compose instruction CALLs into one basic block CALL."""
+  bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
+  params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
+  linear = list(params.values())
+  for call in instructions: linear.append(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))))
+  body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
+  return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
+
+def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
+  """Emit a basic block CALL for each independent execution currently at that block."""
+  bufs = call.src_without_body
+  args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
+  args.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
+  params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
+  params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
+  # add gate and wave range to the CALL; the region walker binds the final block PC argument.
+  w = UOp.range(buffers[route][0].shape[0], 0, dtype=dtypes.int)
+  gate = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in bufs else ()
+  call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gate, w).shrink(((w*s, (w+1)*s),))
+               if (s:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(bufs, params)]
+  return UOp.group(call.body.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
+
+@uopfunc
+def emu_loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):
+  w = UOp.range(count, 0, dtype=dtypes.int)
+  return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
+
+# a block has an empty body; a loop contains its header block and the rest of its iteration.
+CFGRegion = tuple[int, list["CFGRegion"]]
+
+def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
+  """Partition a CFG into sequential regions and nested loops in execution order."""
+  # number the reachable blocks in DFS postorder, without recursion on long instruction streams.
+  order:dict[int, int] = {}
+  seen, pending = set(), [(entry, False)]
+  while pending:
+    pc, visited = pending.pop()
+    if visited: order[pc] = len(order)
+    elif pc not in seen:
+      seen.add(pc)
+      pending.append((pc, True))
+      pending.extend((dst, False) for dst in sorted(paths[pc], reverse=True))
+  preds:dict[int, set[int]] = {pc:set() for pc in order}
+  for pc in order:
+    for dst in paths[pc]: preds[dst].add(pc)
+  def build(remaining:set[int]) -> list[CFGRegion]:
+    regions: list[CFGRegion] = []
+    # reverse postorder and predecessor walks partition this region into SCCs in execution order.
+    for pc in sorted(remaining, key=order.__getitem__, reverse=True):
+      if pc not in remaining: continue
+      component, todo = set(), [pc]
+      while todo:
+        if (dst:=todo.pop()) not in remaining: continue
+        remaining.remove(dst)
+        component.add(dst)
+        todo.extend(preds[dst])
+      body:list[CFGRegion] = []
+      if len(component) > 1 or pc in paths[pc]:
+        # Bourdoncle WTO: removing the max-postorder head exposes nested loops; the original DFS order still applies,
+        # and after one pass through body every wave still in component is guaranteed to be at pc.
+        body = [(pc, [])] + build(component - {pc})
+      regions.append((pc, body))
+    return regions
+  return build(set(order))
+
+def call_post_lift(call:UOp):
+  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
+  return call.replace(src=(body,)+call.src_without_body)
+
+pm_post_lift = PatternMatcher([
+  # remove NATIVE
+  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
+  # renumber ALLOC
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
+  # recursively call post lift
+  (UPat(Ops.CALL, name="call"), call_post_lift),
+])
