@@ -20,7 +20,7 @@ def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
   return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
 
 def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
-  """Emit a basic block, gated on which threads actively run that basic block."""
+  """Emit an emu_block for each independent execution currently at that block."""
   bufs = call.src_without_body
   args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
   block_pc = UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU)
