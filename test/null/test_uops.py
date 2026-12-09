@@ -734,5 +734,16 @@ class TestAssembly(unittest.TestCase):
       self.assertNotIn(Ops.MUL, ops)
       self.assertNotIn(Ops.NEG, ops)
 
+  def test_double_ops(self):
+    x, out = UOp.param(0, dtypes.float64, 4).index(UOp.const(0)), UOp.param(1, dtypes.float64, 4).index(UOp.const(0))
+    for op, expected in ((Ops.RECIP, "rcp.rn.f64"), (Ops.SQRT, "sqrt.rn.f64")):
+      src = self.renderer.render(to_uops_list([out.store(x.alu(op))], ren=self.renderer))
+      self.assertIn(expected, src)
+      self.assertNotIn(".approx.f64", src)
+    for op in (Ops.EXP2, Ops.LOG2, Ops.SIN):
+      uops = to_uops_list([out.store(x.alu(op))], ren=self.renderer)
+      self.assertNotIn(op, [u.op for u in uops])
+      self.assertNotIn(".approx.f64", self.renderer.render(uops))
+
 if __name__ == '__main__':
   unittest.main()
