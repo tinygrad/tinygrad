@@ -1,6 +1,6 @@
 """Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
 from collections.abc import Callable, Iterator
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import dedup
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
@@ -9,20 +9,12 @@ def lower_body(sink:UOp) -> UOp:
   body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
-def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
-  bufs = dedup([b.buf_uop for call in instructions for b in call.src[1:] if b.buf_uop.op is Ops.PARAM])
-  params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
-  linear = list(UOp.sink(*params.values()).toposort())[:-1]
-  seen = set(linear)
+def instruction_block(instructions:list[UOp]) -> tuple[UOp, list[UOp]]:
+  bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
+  params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
+  linear = list(params.values())
   for call in instructions:
-    args = [params.get(b, b) for b in call.src[1:]]
-    inputs = UOp.sink(*args)
-    nodes = inputs.toposort(lambda u:u not in seen)
-    nodes.pop(inputs)
-    seen.update(nodes)
-    linear.extend(nodes)
-    linear.append(call.replace(src=(call.body, *args)))
-    if any(b in call.src[1:] for b in ordering_buffers): seen = set(linear)
+    linear.append(call.replace(src=(call.body, *(params[b] for b in call.src[1:]))))
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   return body, bufs
 

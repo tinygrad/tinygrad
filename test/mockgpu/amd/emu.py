@@ -1896,7 +1896,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
     args = [values.get(b, b) if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
-    params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
+    params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
     params.append(UOp.param(len(bufs), dtypes.int, addrspace=AddrSpace.ALU))
     # add gates and wave range to the CALL
     w = UOp.range(n_waves, 0, dtype=dtypes.int)

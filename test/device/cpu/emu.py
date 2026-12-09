@@ -1601,7 +1601,6 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
     values.update({taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2
                   else {taken:_c(next(iter(dsts.values()), -1))})
     instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("x86_branch"))))
-    # Load dynamic fields inside the chunks instead of promoting thousands of scalar arguments through every CFG helper.
     loaded = []
     for call in instructions:
       args = []
@@ -1614,17 +1613,14 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
       loaded.append(call.replace(src=(call.body, *args)))
     chunks = []
     for i in range(0, len(loaded), 128):
-      chunk, chunk_bufs = instruction_block(loaded[i:i+128], STATE)
-      if dynamic in chunk_bufs:
-        dynamic_param = next(p for p in chunk.src[1].toposort() if p.op is Ops.PARAM and p.arg.slot == chunk_bufs.index(dynamic))
-        chunk = chunk.substitute({dynamic:dynamic_param})
+      chunk, chunk_bufs = instruction_block(loaded[i:i+128])
       chunk = chunk.substitute({chunk.src[0]:chunk.src[0].replace(arg=KernelInfo("x86_chunk"))})
       chunks.append(chunk.call(*chunk_bufs))
-    body, bufs = instruction_block(chunks, STATE)
-    args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b] for b in bufs]
+    body, bufs = instruction_block(chunks)
+    args = [values.get(b, buffers.get(b, b)) for b in bufs]
     args += [_c(block_pc).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, addrspace=AddrSpace.ALU if i >= len(bufs) or bufs[i].addrspace is AddrSpace.ALU
-                        else AddrSpace.GLOBAL, name=bufs[i].arg.name if i < len(bufs) else None) for i,a in enumerate(args)]
+                        else AddrSpace.GLOBAL) for i,a in enumerate(args)]
     w = UOp.range(1, 0, dtype=dtypes.int)
     gates = (UOp.range(params[bufs.index(route)][0].load().eq(params[-1]).cast(dtypes.uint64), 1, dtype=dtypes.int),)
     call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w) for b,p in zip(bufs, params)]
