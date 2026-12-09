@@ -23,8 +23,7 @@ def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
   """Emit a basic block CALL for each independent execution currently at that block."""
   bufs = call.src_without_body
   args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
-  block_pc = UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU)
-  args.append(block_pc)
+  args.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
   params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
   params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
   # add gate and wave range to the CALL; the region walker binds the final block PC argument.
