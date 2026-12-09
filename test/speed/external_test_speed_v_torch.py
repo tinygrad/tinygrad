@@ -34,7 +34,7 @@ def helper_test_speed(f1, *args):
   global save_ops, save_mem
   ets = []
   ret = None
-  cache_defeat = np.zeros((2048,2048))
+  cache_defeat = np.zeros((2048,2048)) if str(torch_device) != "cuda" else None
   for i in range(CNT):
     del ret
 
@@ -46,7 +46,7 @@ def helper_test_speed(f1, *args):
     [x.numpy() if isinstance(x, Tensor) or str(torch_device) == "cpu" else x.cpu().numpy() for x in args if x is not None]
 
     # clear 32MB global memory cache (CPU and global memory only)
-    cache_defeat += 1
+    if cache_defeat is not None: cache_defeat += 1
 
     # manual pre sync
     if isinstance(args[0], Tensor):
