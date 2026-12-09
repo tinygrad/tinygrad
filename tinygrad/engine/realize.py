@@ -10,7 +10,7 @@ from tinygrad.dtype import AddrSpace, dtypes, truncate
 from tinygrad.renderer import TinyELF
 from tinygrad.codegen import to_program
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.hcq2 import unwrap_view, unwrap_lane, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
+from tinygrad.codegen.hcq2 import unwrap_lane, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
 
 # **************** Helpers ****************
 
@@ -181,12 +181,12 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
   return UOp.from_buffer(owned if isinstance(owned, Buffer) else owned(b), b.dtype, host_of())
 
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
-  if unwrap_lane(buf:=(v:=unwrap_view(g.src[0]))[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
+  if unwrap_lane(buf:=(v:=g.src[0].buffer_view)[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
   ctx.refs.append(buf) # add to refs
   return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
 
 def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
-  base, off = unwrap_view(buf)
+  base, off = buf.buffer_view
   mv = cast(Buffer, base.buffer).ensure_allocated().host.view(fmt='B')
   for o, data in writes: mv[off + o:off + o + len(data)] = data
   return UOp(Ops.NOOP)

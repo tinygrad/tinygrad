@@ -5,7 +5,7 @@ from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, flatten
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher, uopfunc
 from tinygrad.device import Buffer, BufferSpec, Compiled, is_iface_usb, host_of
-from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, unwrap_view, all_devices_in, to_name, get_time_ms, ins
+from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, all_devices_in, to_name, get_time_ms, ins
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.runtime.support import c
 
@@ -262,7 +262,7 @@ def usb_patch(link:UOp, addr:UOp, val:UOp, slot:UOp) -> UOp: # poke only on chan
 
 def is_host(b:UOp) -> bool: return not all_devices_in(b.device, HCQ_DEVS - {"CPU"})
 def is_remote(b:UOp) -> bool:
-  return (p:=unwrap_view(b)[0]).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
+  return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
 def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr("CPU") + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
@@ -278,7 +278,7 @@ def usb_store(b:UOp, idx:UOp, v:UOp) -> UOp: # kernargs: poke on change
     return stored
   link, addr = usb_link(b.device).after(*usb_deps(b)), usb_addr(b, idx, v.dtype)
   v = v.bitcast({d.itemsize: d for d in dtypes.uints}[v.dtype.itemsize]) # bitcast to uint raw bits
-  if str(unwrap_view(b)[0].arg.name).startswith("kernargs"):
+  if str(b.storage_base.arg.name).startswith("kernargs"):
     cache = UOp.alloc((int(idx.vmax - idx.vmin) + 1,), v.dtype, device=host_of(), name="usb_arg_cache")
     return usb_patch(link, addr, v, patch(cache, [], bytes(v.dtype.itemsize * cache.max_numel())).index(idx - idx.vmin))
   return usb_poke_word(link, addr, v)
@@ -354,7 +354,7 @@ def usb_recv(link:UOp, table:UOp, i:UOp, run:UOp, go:UOp, stage:UOp) -> UOp: # c
 def is_staged(call:UOp) -> bool: return call.op is Ops.CALL and call.body.op is Ops.STORE and is_host(call.src[1]) != is_host(call.src[2])
 def usb_window(call:UOp) -> tuple[UOp, int]: return (call.src[2], CHUNK) if is_host(call.src[2]) else (call.src[1], 2 * CHUNK) # host, chunk bytes
 def usb_hostaddr(host:UOp, dev:str) -> UOp:
-  base, boff = unwrap_view(host)
+  base, boff = host.buffer_view
   return base.bitcast(dtypes.uint8)[boff:boff + host.nbytes()].getaddr(dev)
 
 def chunks(nbytes:int, chunk_sz:int) -> list[tuple[UOp|int, int]]: # (index, bytes): full chunks as one range, then the tail

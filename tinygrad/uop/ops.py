@@ -914,9 +914,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if after_ok and self.op == Ops.AFTER: return self.src[0].has_buffer_identity(after_ok)
     return self.op in GroupOp.Defines and self.addrspace is not AddrSpace.ALU
 
-  @functools.cached_property
-  def _buffer_view(self) -> tuple[UOp, int]:
-    # Cache only the UOp and byte offset, never an allocated Buffer view.
+  @property
+  def buffer_view(self) -> tuple[UOp, int]:
+    if self.op in {Ops.BITCAST, Ops.AFTER}: return self.src[0].buffer_view
+    if self is self.base: return self, 0
+    if self.op is Ops.SHRINK and self.src[1].op is Ops.CONST: return (v:=self.src[0].buffer_view)[0], v[1] + self.src[1].arg*self.dtype.itemsize
     if (cv := self.contiguous_view()) is None: raise RuntimeError(f"non-contiguous view is not supported for {self.device} buffer")
     return cv[0], cv[1]*cv[0].dtype.itemsize
 
@@ -929,7 +931,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # this buffer can process disk tensors and simple movement ops.
     # NOTE: the view Buffer returned here is transient (short-lived), it only wraps an offset into the base BUFFER's storage
     if self is not self.base:
-      src, offset = self._buffer_view
+      src, offset = self.buffer_view
       if isinstance(buf:=src.buffer, MultiBuffer):
         mbuf = MultiBuffer.__new__(MultiBuffer)
         mbuf.bufs = [x.view(prod(self.max_shape) * self.dtype.itemsize, offset) for x in buf.bufs]

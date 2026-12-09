@@ -5,7 +5,7 @@ from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compil
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import ceildiv, round_up, to_tuple, flatten, wait_cond
 from tinygrad.runtime.autogen import nvme, pci
-from tinygrad.codegen.hcq2 import to_name, ins, unwrap_view, copy_submit, get_call_arg_uops
+from tinygrad.codegen.hcq2 import to_name, ins, copy_submit, get_call_arg_uops
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice, PCIIfaceBase, System, filter_visible_devices
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
@@ -138,7 +138,7 @@ def nvme_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # builds the c
   for call, off in zip(calls, itertools.accumulate(cmds, initial=0)):
     n = start + off
     (dst, src), (full, rem) = get_call_arg_uops(call), divmod(get_call_arg_uops(call)[1].nbytes(), max_xfer)
-    (dbase, doff), soff = unwrap_view(dst), unwrap_view(src)[1]
+    (dbase, doff), soff = dst.buffer_view, src.buffer_view[1]
     assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
       f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
     prps, lba0 = dbase.getaddr(drive) + doff // 0x1000 * 16, src.getaddr(drive) >> lba_shift
