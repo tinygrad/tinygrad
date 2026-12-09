@@ -201,25 +201,26 @@ class _Instruction:
       return UOp.sink()
     if m in ("mov", "movabs"): self._mov()
     elif m == "lea": self._write_operand(self.insn.operands[0], self._address(self.insn.operands[1].mem))
-    elif m in ("movzx", "movsxd"): self._extend(m != "movzx")
+    elif m in ("movzx", "movsx", "movsxd"): self._extend(m != "movzx")
     elif m in ("add", "sub", "and", "or", "xor", "cmp"): self._binary(m)
     elif m == "imul": self._imul()
     elif m in ("shl", "shr", "sar"): self._shift(m)
-    elif m == "idiv": self._div(True)
+    elif m in ("idiv", "div"): self._div(m == "idiv")
     elif m == "cmovne": self._cmov("ne")
-    elif m in ("sete", "setl"): self._setcc(m[3:])
+    elif m in ("sete", "setl", "setb", "setne"): self._setcc(m[3:])
     elif m in ("vmovss", "vmovsd"): self._move_xmm(m)
-    elif m in ("vaddss", "vsubss", "vmulss", "vdivss"): self._binary_xmm(m)
+    elif m in ("vaddss", "vaddsd", "vsubss", "vsubsd", "vmulss", "vmulsd", "vdivss", "vdivsd"): self._binary_xmm(m)
     elif m == "vmovups": self._move_vector(m)
     elif m == "vinsertps": self._insert_ps(m)
-    elif m == "vpinsrw": self._insert_int(m)
+    elif m in ("vpinsrw", "vpinsrd"): self._insert_int(m)
     elif m in ("vpextrw", "vpextrd"): self._extract_int(m)
-    elif m == "vblendvps": self._blend_variable(m)
-    elif m == "vsqrtss": self._sqrt_vector(m)
+    elif m in ("vblendvps", "vblendvpd"): self._blend_variable(m)
+    elif m in ("vsqrtss", "vsqrtsd"): self._sqrt_vector(m)
+    elif m == "vroundss": self._round_vector(m)
     elif m == "vpsrldq": self._shift_bytes(m)
-    elif m in ("vcvtph2ps", "vcvtps2ph", "vcvtsi2ss", "vcvttss2si"): self._convert(m)
-    elif m == "vmovd": self._move_between_gpr_xmm(m)
-    elif m in ("vcmpltss", "vcmpneqss"): self._compare_vector_mask(m)
+    elif m in ("vcvtph2ps", "vcvtps2ph", "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss"): self._convert(m)
+    elif m in ("vmovd", "vmovq"): self._move_between_gpr_xmm(m)
+    elif m in ("vcmpltss", "vcmpltsd", "vcmpneqss", "vcmpneqsd", "vcmpeqss", "vcmpeqsd"): self._compare_vector_mask(m)
     else: raise NotImplementedError(f"{self.insn.address:#x}: {self.insn.mnemonic} {self.insn.op_str}")
     return UOp.sink(*self.stores)
 
@@ -640,6 +641,21 @@ class _Instruction:
     count = 1 if m.endswith(("ss", "sd")) else self._vector_size(dst.reg) // size
     values = [value.bitcast(dt).sqrt().bitcast(UINT_DT[size]) for value in self._read_vector_operand(src, size, count)]
     if m.endswith(("ss", "sd")) and len(self.insn.operands) == 3:
+      return self._write_scalar_merged(dst, self.insn.operands[1], values[0], size)
+    self._vec_write(dst.reg, values, size)
+
+  def _round_vector(self, m:str) -> None:
+    dst, src, imm = self.insn.operands[0], self.insn.operands[-2], self.insn.operands[-1]
+    dt, size = self._float_type(m), 4 if m.endswith(("ss", "ps")) else 8
+    count = 1 if m.endswith(("ss", "sd")) else self._vector_size(dst.reg) // size
+    values = []
+    for value in self._read_vector_operand(src, size, count):
+      value = value.bitcast(dt)
+      truncated = UOp(Ops.TRUNC, src=(value,))
+      value = value.round() if imm.imm & 3 == 0 else (value < truncated).where(truncated - _c(1, dt), truncated) if imm.imm & 3 == 1 else \
+        (value > truncated).where(truncated + _c(1, dt), truncated) if imm.imm & 3 == 2 else truncated
+      values.append(value.bitcast(UINT_DT[size]))
+    if m.endswith(("ss", "sd")) and len(self.insn.operands) == 4:
       return self._write_scalar_merged(dst, self.insn.operands[1], values[0], size)
     self._vec_write(dst.reg, values, size)
 
