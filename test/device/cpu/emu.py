@@ -10,7 +10,7 @@ from capstone import x86 as cs_x86
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import Context, getenv
+from tinygrad.helpers import Context, DEV
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, graph_rewrite
 from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
@@ -789,7 +789,7 @@ class X86Machine:
   """A decoded function lifted to one CPU program. Integer arguments use the SysV register ABI."""
   def __init__(self, code:bytes, base:int=0):
     calls = decode(code, base)
-    emu_dev = "CPU:CLANG" if getenv("EMU_CLANG", 0) else "CPU:LLVM"
+    emu_dev = f"CPU:{DEV.target('CPU').get('emu', 'LLVM')}"
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       renderer = Device["CPU"].renderer
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
