@@ -4,7 +4,6 @@ This is a functional emulator for leaf functions, not a system emulator. Instruc
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
 import ctypes, functools, itertools, re
-from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
 
@@ -160,8 +159,8 @@ def _dynamic_value(insn:CsInsn, kind:tuple) -> int:
   if kind[0] == "disp": return (mem.disp if insn.disp_size else 0) & _mask(8)
   raise RuntimeError(f"unknown dynamic x86 field {kind}")
 
-def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
-  """Lower a decoded CALL(NATIVE), reusing bodies across register renames and dynamic encoded fields."""
+def instruction_call(call:UOp) -> tuple[UOp, UOp|None]:
+  """Lower a decoded CALL(NATIVE), reusing bodies and supplying encoded fields as constants at each call site."""
   insn = call.body.arg.code
   key, name = _semantic_encoding(insn)
   if (cached:=instruction_cache.get(key)) is None:
@@ -170,11 +169,7 @@ def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
     cached = lower_body(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
   lowered, branch_cond, dynamic = cached
-  values = {}
-  for param,kind in dynamic.items():
-    value = param.bind(_dynamic_value(insn, kind))
-    if inst_idx is not None: value = value.replace(arg=replace(value.arg, name=f"{value.arg.name}_i{inst_idx}"))
-    values[param] = value
+  values = {param:_c(_dynamic_value(insn, kind)) for param,kind in dynamic.items()}
   return lowered.replace(src=(lowered.body, *(values.get(b, b) for b in lowered.src[1:]))), \
     branch_cond.substitute(values) if branch_cond is not None else None
 
@@ -751,7 +746,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   fallthrough = UOp.param(7, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
   buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base)) if routed else UOp.group()
-  by_address = {call.body.arg.code.address:(i, call) for i,call in enumerate(calls)}
+  by_address = {call.body.arg.code.address:call for call in calls}
   axes = itertools.count(10)
 
   # construct basic blocks
@@ -759,8 +754,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   for block_pc, pcs in blocks.items():
     cond, instructions = UOp.const(True), []
     for pc in pcs:
-      inst_idx, native_call = by_address[pc]
-      call, branch_cond = instruction_call(native_call, inst_idx)
+      call, branch_cond = instruction_call(by_address[pc])
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
     values = {}
