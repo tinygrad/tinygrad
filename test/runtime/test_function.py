@@ -341,6 +341,13 @@ class TestFunctionMulti(unittest.TestCase):
     x = Tensor(UOp.param(0, dtypes.float, 3).unshard(0, rl).index(3*rl).reshape(1).copy_to_device("CPU"))
     self.assertEqual(function(lambda x: x+x)(x).sum().gradient(x)[0].tolist(), [2.0])
 
+  def test_precompile_returns_sharded_input(self):
+    @function(precompile=True)
+    def f(x:Tensor, y:Tensor) -> tuple[Tensor, Tensor]: return x, x+y
+    a, b = f(Tensor([1.,2.,3.,4.]).shard(self.devices_2, axis=0), Tensor([10.,20.,30.,40.]).shard(self.devices_2, axis=0))
+    np.testing.assert_equal(a.numpy(), [1,2,3,4])
+    np.testing.assert_equal(b.numpy(), [11,22,33,44])
+
   def test_call_axis_shard_inside(self):
     @function
     def f(x:Tensor, w:Tensor) -> Tensor:
