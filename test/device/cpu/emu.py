@@ -1611,12 +1611,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
           args.append(dynamic.index(_c(slot, dtypes.int)).load())
         else: args.append(b)
       loaded.append(call.replace(src=(call.body, *args)))
-    chunks = []
-    for i in range(0, len(loaded), 128):
-      chunk, chunk_bufs = instruction_block(loaded[i:i+128])
-      chunk = chunk.substitute({chunk.src[0]:chunk.src[0].replace(arg=KernelInfo("x86_chunk"))})
-      chunks.append(chunk.call(*chunk_bufs))
-    body, bufs = instruction_block(chunks)
+    body, bufs = instruction_block(loaded)
     args = [values.get(b, buffers.get(b, b)) for b in bufs]
     args += [_c(block_pc).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, addrspace=AddrSpace.ALU if i >= len(bufs) or bufs[i].addrspace is AddrSpace.ALU
