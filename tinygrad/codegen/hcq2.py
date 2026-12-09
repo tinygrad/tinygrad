@@ -55,7 +55,6 @@ def estimate_uop(call:UOp) -> Estimates:
   return Estimates()
 
 def get_enqueue_devs(call:UOp) -> tuple[str, ...]:
-  if call.op is not Ops.CALL: return () # entries can be AFTER-wrapped calls
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return ()
   runs_on = call.device if call.body.op is Ops.STORE and all_devices_in(call.device, HCQ_DEVS - UVM_DEVS) else get_call_arg_uops(call)[0].device
   devs = tuple(Device.canonicalize(d) for d in to_tuple(runs_on))
@@ -380,7 +379,7 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
 
 @rewrite_group(new_ctx=False)
 def sched_batches(l:UOp, profile:bool) -> UOp:
-  copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
+  copies = [c for c in l.src if c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if all_devices_in(d, HCQ_DEVS)})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
@@ -502,7 +501,7 @@ pm_lift_deps = PatternMatcher([
 ])
 
 def _needs_arg(u:UOp, root:bool) -> bool:
-  if u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN): return u.addrspace is AddrSpace.GLOBAL
+  if u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN): return u.addrspace is AddrSpace.GLOBAL or u.is_variable
   # every Variable is an arg, the root also takes the inputs
   return u.op is Ops.PARAM and (u.is_variable or root)
 

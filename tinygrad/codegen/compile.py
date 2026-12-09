@@ -69,7 +69,7 @@ pm_beam = PatternMatcher([
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
-  if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
+  if any(c.without_after.arg.hcq is not None for c in linear.src): return linear # compiled already
 
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
@@ -96,11 +96,11 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if disk_key is not None and (hit:=srccache_get("linear_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
 
   # schedule
-  if linear.op is Ops.SINK: linear = create_linear(linear)
-  if validate: linear = graph_rewrite(linear, pm_validate, name="validate", walk=True)
-  if beam >= 1: linear = graph_rewrite(linear, pm_beam, ctx=beam, walk=True)
+  ret = create_linear(linear) if linear.op is Ops.SINK else linear
+  if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
+  if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
 
   # compile
-  ret = canonical_alloc_slots(hcq_compile(linear, profile))
+  ret = canonical_alloc_slots(hcq_compile(ret, profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret
