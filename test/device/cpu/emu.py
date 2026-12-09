@@ -1612,7 +1612,6 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
           args.append(dynamic.index(_c(slot, dtypes.int)).load())
         else: args.append(b)
       loaded.append(call.replace(src=(call.body, *args)))
-    # Unlike GPU code, x86 kernels often contain one enormous straight-line block. Keep each lowered helper a manageable size.
     chunks = []
     for i in range(0, len(loaded), 128):
       chunk, chunk_bufs = instruction_block(loaded[i:i+128], STATE)
@@ -1641,7 +1640,7 @@ class X86Machine:
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
     emu_dev = "CPU:CLANG" if getenv("EMU_CLANG", 0) else "CPU:LLVM"
-    with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES=""):
+    with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
