@@ -393,7 +393,7 @@ jobs:
     - name: Test speed vs theoretical
       # no targets for METAL
       if: ${{ matrix.dev != 'METAL' }}
-      run: BEAM_DEBUG=1 DEBUG=1 python -m pytest -rA test/external/speed_v_theoretical.py --durations=20
+      run: CAPTURE_PROCESS_REPLAY=0 BEAM_DEBUG=1 DEBUG=1 python -m pytest -rA test/external/speed_v_theoretical.py --durations=20
     - name: Train MNIST
       run: time TARGET_EVAL_ACC_PCT=96.0 python3 examples/beautiful_mnist.py
     # TODO: HEVC decode timing test
