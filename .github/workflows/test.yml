@@ -498,7 +498,7 @@ jobs:
         DEBUG=4 python test/test_tiny.py TestTiny.test_plus
     - name: Run runtime tests (MOCK CPU)
       if: matrix.dev == 'MOCK+CPU:X86'
-      run: python -m pytest -n=auto test/device/cpu/test_cpu.py::TestCPU::test_arch_feats test/test_tiny.py::TestTiny::test_plus --durations=20
+      run: python -m pytest -n=auto test/device/cpu test/test_tiny.py --durations=20
     - name: Run runtime tests
       if: matrix.dev != 'MOCK+CPU:X86'
       run: python -m pytest -n=auto test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
