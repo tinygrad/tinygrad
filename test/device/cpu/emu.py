@@ -8,10 +8,10 @@ from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
 
-from tinygrad.codegen import to_program, to_program_cache, to_program_config
+from tinygrad.codegen import to_program, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.helpers import Context, PROFILE, VIZ, unwrap, getenv
+from tinygrad.helpers import Context, unwrap, getenv
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
 from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg
@@ -124,20 +124,8 @@ def decode(code:bytes, base:int=0) -> list[UOp]:
   return [UOp.native(insn).call(*STATE) for insn in _decoder().disasm(code, base)]
 
 instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
-method_cache:dict[tuple, UOp] = {}
-method_dynamic:dict[tuple, list[int]] = {}
-
-def compact_program(prg:UOp) -> UOp:
-  """Drop compile-time graphs from a compiled program while retaining its runtime links and binary."""
-  if not prg.src[0].src: return prg
-  params = tuple(u for u in prg.src[1].src if u.op is Ops.PARAM)
-  links = tuple(compact_program(u.body).call() for u in prg.src[1].src if u.op is Ops.CALL and u.body.op is Ops.PROGRAM)
-  return prg.replace(src=(UOp.sink(arg=prg.src[0].arg), UOp(Ops.LINEAR, src=params+links), *prg.src[2:]))
-
-def compact_method_programs() -> None:
-  if VIZ.value or PROFILE.value: return
-  for key, prg in list(to_program_cache.items()):
-    if prg.src[0].arg.function_name.startswith(("x86_", "emu_")): to_program_cache[key] = compact_program(prg)
+dispatch_cache:dict[tuple, UOp] = {}
+dispatch_dynamic:dict[tuple, list[int]] = {}
 
 DYNAMIC_IMM = {"mov", "movabs", "add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb", "imul", "push",
                "shl", "sal", "shr", "sar", "rol", "ror", "rorx", "bt", "bts", "btr", "btc"}
@@ -1624,14 +1612,12 @@ class X86Machine:
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
-      if (cached:=method_cache.get(key)) is None:
+      if (cached:=dispatch_cache.get(key)) is None:
         dynamic_values:list[int] = []
-        cached = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
-        compact_method_programs()
-        cached = method_cache[key] = compact_program(cached) if not VIZ.value and not PROFILE.value else cached
-        method_dynamic[key] = dynamic_values
+        cached = dispatch_cache[key] = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
+        dispatch_dynamic[key] = dynamic_values
       self.prg = cached
-      values = method_dynamic[key]
+      values = dispatch_dynamic[key]
       self._dynamic = (ctypes.c_uint64 * max(1, len(values)))(*values)
 
   @staticmethod
