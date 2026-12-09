@@ -29,7 +29,6 @@ def forward_call_outputs(sink:UOp) -> UOp:
       if base.op is Ops.ALLOC and src.has_buffer_identity(after_ok=True) and base.numel() == tb.numel():
         placed[key] = tb if base.shape == tb.shape else tb.reshape(base.shape)
       elif src.op is Ops.STAGE: placed[key] = target.after(target.store(src.src[0]))
-      elif src.op in {Ops.BUFFER, Ops.UNSHARD} and src.has_buffer_identity(): placed[key] = target
       if key in placed:
         if item is not st: placed[item] = st.src[1]
         items.append(st.src[1])
