@@ -237,7 +237,7 @@ class NVDriver(VirtDriver):
         file._mapping_signal = True
     elif nr == nv_gpu.NV_ESC_RM_FREE:
       st = nv_gpu.NVOS00_PARAMETERS.from_address(argp)
-      self.object_by_handle.pop(st.hObjectOld)
+      if st.hObjectOld not in self.host_mems: self.object_by_handle.pop(st.hObjectOld)
     elif nr == nv_gpu.NV_ESC_RM_MAP_MEMORY_DMA:
       pass # mappings are same as uvm
     elif nr == nv_gpu.NV_ESC_CARD_INFO:

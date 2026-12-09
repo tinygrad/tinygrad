@@ -501,16 +501,15 @@ class NVKIface:
 
   def free(self, storage:BufferStorage):
     mem = storage.meta
-    if mem.hMemory > NVKIface.host_object_enumerator: # not a host object, clear phys mem.
-      made = nv_gpu.NVOS00_PARAMETERS(hRoot=self.root, hObjectParent=self.dev.nvdevice, hObjectOld=mem.hMemory)
-      nv_iowr(self.fd_ctl, nv_gpu.NV_ESC_RM_FREE, made)
-      if made.status != 0: raise RuntimeError(f"_gpu_free returned {get_error_str(made.status)}")
+    made = nv_gpu.NVOS00_PARAMETERS(hRoot=self.root, hObjectParent=self.dev.nvdevice, hObjectOld=mem.hMemory)
+    nv_iowr(self.fd_ctl, nv_gpu.NV_ESC_RM_FREE, made)
+    if made.status != 0: raise RuntimeError(f"_gpu_free returned {get_error_str(made.status)}")
     self.uvm(nv_gpu.UVM_FREE, nv_gpu.UVM_FREE_PARAMS(base=storage.buf, length=mem.length))
     if storage.host is not None: FileIOInterface.munmap(storage.buf, mem.length)
 
   def unmap(self, mapping:BufferStorage):
     mem, owns_range = mapping.meta
-    if owns_range: self.uvm(nv_gpu.UVM_FREE, nv_gpu.UVM_FREE_PARAMS(base=mapping.buf, length=mem.length))
+    if owns_range: self.free(replace(mapping, meta=mem, host=None))
 
   def _gpu_uvm_map(self, va_base, size, mem_handle, create_range=True, has_cpu_mapping=False) -> BufferStorage:
     if create_range:
