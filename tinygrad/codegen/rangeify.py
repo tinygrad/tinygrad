@@ -16,7 +16,7 @@ def new_ranges(shape:tuple[sint, ...], rid=itertools.count(1)) -> tuple[UOp, ...
 
 def broadcast_ranges(x:UOp, s:UOp, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
   if x.op not in GroupOp.Broadcastable: return rngs
-  return tuple(UOp.const(0) if resolve(sz == 1, default=False) else r for sz,r in zip(s.shape, rngs[len(x.shape)-len(s.shape):]))
+  return tuple(UOp.const(0) if sz == 1 else r for sz,r in zip(s.shape, rngs[len(x.shape)-len(s.shape):]))
 
 pm_add_ranges = PatternMatcher([
   (UPat.var("dst").store(UPat.var("src")), lambda dst, src: dst.index(*(r:=new_ranges(dst.shape))).store(src.index(*r)).end(*r)),
@@ -84,7 +84,7 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
     if x.op is Ops.MSTACK or x.op is Ops.MSELECT or x.op is Ops.CALL and (x.body.op is Ops.PROGRAM or isinstance(x.body.arg, KernelInfo)):
       for s in x.src_without_body:
         if not (call_arg(a:=s if x.op is Ops.CALL else s.base) or a.op is Ops.CONST):
-          stages[a] = a.stage(arg=StageOpts(device=a.device or tsink.device, removable=False))
+          stages[a] = a.stage(arg=StageOpts(device=a.device or tsink.device))
   return {k:v for k,v in stages.items() if not v.arg.removable or k.ndim > 0}
 
 pm_insert_stages = PatternMatcher([
@@ -93,8 +93,8 @@ pm_insert_stages = PatternMatcher([
 
 def split_graph(src:UOp, device=None) -> UOp:
   src_ranges = [r for r in src.ranges if r.axis_type is not AxisType.DEVICE]
-  src_shape = tuple(s if (r.op is Ops.RANGE and (s:=r.src[0]).op is not Ops.CONST) else int(r.vmax+1) for r in src_ranges)
-  st = src.substitute(dict(zip(src_ranges, rngs:=new_ranges(src_shape))), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
+  rngs = new_ranges(tuple(r.src[0] for r in src_ranges))
+  st = src.substitute(dict(zip(src_ranges, rngs)), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
   return st.index(*src_ranges)
 
 @dataclass
@@ -113,7 +113,7 @@ def count_srcs(ctx, op, src):
 
 def count_buffers(ctx, x:UOp):
   buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
-  if x.op is Ops.STAGE and (x.arg is not None and (not x.arg.removable or len(buffers) > 3 or reduce)):
+  if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
     x = x.replace(arg=replace(x.arg, removable=False))
   if ctx.has_limit and x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
