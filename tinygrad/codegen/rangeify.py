@@ -1,4 +1,4 @@
-import itertools, sys
+import itertools
 from dataclasses import dataclass, field, replace
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
@@ -8,8 +8,6 @@ from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
-
-sys.setrecursionlimit(10000)
 
 def new_ranges(shape:tuple[sint, ...], rid=itertools.count(1)) -> tuple[UOp, ...]:
   return tuple(UOp.range(sz, -next(rid), AxisType.WEAK) for sz in shape)
