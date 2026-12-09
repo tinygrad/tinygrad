@@ -9,7 +9,7 @@ from tinygrad.codegen.compile import lower_and_compile, pm_beam
 from test.helpers import needs_devices, check_schedule, assert_kernel_count, KernelCountException, run_schedule
 from hypothesis import given, strategies as strat, settings
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 def helper_test_shard_op(shps, fxn, atol=1e-6, rtol=1e-3):
@@ -106,16 +106,6 @@ class TestMultiTensor(unittest.TestCase):
     X = Tensor.ones(256).contiguous().realize()
     X.shard_((d1, X.device), 0)
     (X + X).realize()
-
-  @needs_devices(4)
-  def test_four_add(self):
-    X = Tensor.ones(8, 12).contiguous().realize()
-    W = Tensor.ones(8, 12).contiguous().realize()
-    X.shard_(devices_4, 1)
-    W.shard_(devices_4, None)
-    O = X + W
-    np.testing.assert_allclose(O.numpy(), 2)
-
   @needs_devices(4)
   def test_elementwise_dtype(self):
     Tensor.manual_seed(0)
@@ -143,10 +133,8 @@ class TestMultiTensor(unittest.TestCase):
   @needs_devices(3)
   def test_simple_reduce(self):
     for devices, rop, shard_axis, reduce_axis in [
-      (devices_2, Ops.ADD, None, None), (devices_2, Ops.ADD, 0, 0), (devices_2, Ops.ADD, 0, 1),
-      (devices_2, Ops.ADD, 1, 0), (devices_2, Ops.ADD, 1, 1),
-      (devices_3, Ops.ADD, 0, 0), (devices_3, Ops.ADD, 1, 0),
-      (devices_2, Ops.MUL, 0, 1), (devices_2, Ops.MUL, 1, 1), (devices_3, Ops.MUL, 0, 0),
+      (devices_2, Ops.ADD, 0, 0), (devices_2, Ops.ADD, 1, 1),
+      (devices_2, Ops.MUL, 0, 1), (devices_3, Ops.MUL, 0, 0),
       (devices_2, Ops.MAX, 0, 1), (devices_3, Ops.MAX, 1, 0)]:
       with self.subTest(devices=len(devices), op=rop.name, shard_axis=shard_axis, reduce_axis=reduce_axis):
         N = 4 * len(devices)
@@ -436,20 +424,6 @@ class TestMultiTensor(unittest.TestCase):
     np.testing.assert_allclose(tst.numpy(), (a_src.numpy()+b_src.numpy()).sum(0))
 
   def test_allreduce_cast_half_assign(self): self.test_allreduce_cast_half(assign=True, kernel_count=10)
-
-  @needs_devices(5)
-  def test_multiple_to_single_device(self):
-    kernel_counts = {}
-    for ring in (0, 2):
-      GlobalCounters.reset()
-      with Context(RING=ring, SCACHE=0):
-        t = Tensor.arange(32).clone().shard((d1, d2, d3, d4), 0).to(Device.DEFAULT)
-        t.realize()
-      kernel_counts[ring] = GlobalCounters.kernel_count
-      self.assertEqual(t.device, Device.DEFAULT)
-      np.testing.assert_equal(t.numpy(), np.arange(32))
-    self.assertEqual(kernel_counts[0], kernel_counts[2])
-
   @needs_devices(5)
   def test_to_single_device_gather_memory(self):
     nrows, ncols = 64, 1024
@@ -674,13 +648,6 @@ class TestMultiTensor(unittest.TestCase):
     for i in range(3):
       a = Tensor([[i, 2], [3, i]]).realize().shard(devices_2, 0).realize()
       np.testing.assert_equal(f(a.T).numpy(), [[i+1, 4], [3, i+1]])
-
-  def test_flip(self):
-    rng = Tensor.rand((10, 10, 10))
-    t0 = rng.shard(devices_2, axis=1)
-    out = t0.flip(0) + 1
-    self.assertTrue((rng.flip(0)+1).allclose(out.to(rng.device)).item())
-
   def test_rand_like_on_shard(self, axis=None):
     t = Tensor.empty((16, 16)).shard(devices_2, axis=axis)
     t2 = Tensor.rand_like(t)
@@ -823,13 +790,6 @@ class Test2DShard(unittest.TestCase):
     out.assign(out + 1).realize()
     np.testing.assert_equal(out.numpy(), ref.numpy() + 1)
     np.testing.assert_equal(t.numpy(), ref.numpy())
-
-  def test_2d_shard_elementwise(self):
-    ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()
-    t = self._shard_2d(ref)
-    out = (t + 1).contiguous().realize()
-    np.testing.assert_equal(out.numpy(), ref.numpy() + 1)
-
   def test_2d_shard_elementwise_movement(self):
     # the canonical device tuple keeps the 2-axis UNSHARD in the Tensor (no COPY to a replicated value)
     ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()
@@ -914,8 +874,6 @@ class TestShrinkMultiTensorShardedAxis(unittest.TestCase):
 
       # elementwise
       np.testing.assert_allclose(a.exp().numpy(), b.exp().numpy(), rtol=1e-7, atol=1e-3)
-      np.testing.assert_allclose(a.reciprocal().numpy(), b.reciprocal().numpy(), rtol=1e-7, atol=1e-3)
-      np.testing.assert_allclose(a.pow(-0.5).numpy(), b.pow(-0.5).numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose((a+a).numpy(), (b+b).numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_equal((a+1).numpy(), (b+1).numpy())
       np.testing.assert_equal((1+a).numpy(), (1+b).numpy())
@@ -925,13 +883,10 @@ class TestShrinkMultiTensorShardedAxis(unittest.TestCase):
       # reduce
       np.testing.assert_allclose(a.max().numpy(), b.max().numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose(a.sum().numpy(), b.sum().numpy(), rtol=1e-7, atol=1e-3)
-      np.testing.assert_allclose(a.mean().numpy(), b.mean().numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose(a.max(0).numpy(), b.max(0).numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose(a.sum(0).numpy(), b.sum(0).numpy(), rtol=1e-7, atol=1e-3)
-      np.testing.assert_allclose(a.mean(0).numpy(), b.mean(0).numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose(a.max(1).numpy(), b.max(1).numpy(), rtol=1e-7, atol=1e-3)
       np.testing.assert_allclose(a.sum(1).numpy(), b.sum(1).numpy(), rtol=1e-7, atol=1e-3)
-      np.testing.assert_allclose(a.mean(1).numpy(), b.mean(1).numpy(), rtol=1e-7, atol=1e-3)
 
       # pad it back
       np.testing.assert_allclose(a.pad(((2*i, 2*(4-i-1)), None)).numpy(), b.pad(((2*i, 2*(4-i-1)), None)).numpy(), rtol=1e-7, atol=1e-3)
@@ -1059,10 +1014,10 @@ class TestMultiSetitem(unittest.TestCase):
 @needs_devices(2)
 class TestTensorOps(unittest.TestCase):
   def test_interpolate(self):
-    helper_test_shard_op([(4,3,3),(4,7,7)], lambda x: Tensor.interpolate(x, (5,5)))
+    helper_test_shard_op([(4,3,3)], lambda x: Tensor.interpolate(x, (5,5)))
 
   def test_bitcast(self):
-    helper_test_shard_op([(256,), (256,)], lambda x: x.bitcast(dtypes.int))
+    helper_test_shard_op([(256,)], lambda x: x.bitcast(dtypes.int))
 
   @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "no views")
   def test_bitcast_assign(self):

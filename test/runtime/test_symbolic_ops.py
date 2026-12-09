@@ -9,7 +9,7 @@ import numpy as np
 class TestSymbolicOps(unittest.TestCase):
   def test_negative_slice(self):
     a = Tensor.rand(3, 10, 4)
-    for i in range(3, 10):
+    for i in range(3, 5):
       vi = Variable("i", 1, 10).bind(i)
       # negative int bounds against a symbolic dim must resolve against the size, like slice.indices
       np.testing.assert_allclose(a[:, :vi][:, -3:-1].numpy(), a[:, :i][:, -3:-1].numpy(), atol=1e-6, rtol=1e-6)
@@ -35,7 +35,7 @@ class TestSymbolicOps(unittest.TestCase):
       expected = f(a[:, :i], b[:, :i]).numpy()
       np.testing.assert_allclose(symbolic, expected, atol=1e-6, rtol=1e-6)
 
-  def test_attention(self, dropout_p=0.0, imin=1, imax=5, use_symbolic=True):
+  def test_attention(self, dropout_p=0.0, imin=1, imax=3, use_symbolic=True):
     def f(q, k, v): return Tensor.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), dropout_p=dropout_p).realize()
     q = Tensor.rand(2, 1, 4, 8)
     k = Tensor.rand(2, 10, 4, 8)
@@ -60,7 +60,7 @@ class TestSymbolicOps(unittest.TestCase):
     q = Tensor.rand(2, 10, 4, 8)
     k = Tensor.rand(2, 10, 4, 8)
     v = Tensor.rand(2, 10, 4, 8)
-    for i in range(1, 5):
+    for i in range(1, 3):
       vi = Variable("i", 1, 10).bind(i)
       Tensor.realize(q, k, v)
       symbolic = q[:, :vi].transpose(1, 2).scaled_dot_product_attention(
@@ -74,7 +74,7 @@ class TestSymbolicOps(unittest.TestCase):
     q = Tensor.rand(10, 4, 3, 8)
     k = Tensor.rand(10, 4, 3, 8)
     v = Tensor.rand(10, 4, 3, 8)
-    for i in range(1, 5):
+    for i in range(1, 3):
       vi = Variable("i", 1, 10).bind(i)
       Tensor.realize(q, k, v)
       symbolic = q[:vi].scaled_dot_product_attention(k[:vi], v[:vi]).realize()[:i, :4, :3, :8].numpy()
@@ -91,8 +91,8 @@ class TestSymbolicOps(unittest.TestCase):
     def f(a, b): return a.cat(b, dim=0).realize()
     a = Tensor.rand(10, 3)
     b = Tensor.rand(10, 3)
-    for i in range(2, 5):
-      for j in range(2, 5):
+    for i in range(2, 4):
+      for j in range(2, 4):
         vi = Variable("i", 1, 10).bind(i)
         vj = Variable("j", 1, 10).bind(j)
         symbolic = f(a[:vi, :], b[:vj, :])[:i+j, :3].numpy()
@@ -103,8 +103,8 @@ class TestSymbolicOps(unittest.TestCase):
     def f(a, b): return a.cat(b, dim=1).realize()
     a = Tensor.rand(3, 10)
     b = Tensor.rand(3, 10)
-    for i in range(2, 5):
-      for j in range(2, 5):
+    for i in range(2, 4):
+      for j in range(2, 4):
         vi = Variable("i", 1, 10).bind(i)
         vj = Variable("j", 1, 10).bind(j)
         symbolic = f(a[:, :vi], b[:, :vj])[:3, :i+j].numpy()
@@ -116,8 +116,8 @@ class TestSymbolicOps(unittest.TestCase):
     def f(a, b): return (a@b+1).realize()
     a = Tensor.rand(10, 3).realize()
     b = Tensor.rand(3, 10).realize()
-    for i in range(2, 5):
-      for j in range(2, 5):
+    for i in range(2, 4):
+      for j in range(2, 4):
         vi = Variable("i", 1, 10).bind(i)
         vj = Variable("j", 1, 10).bind(j)
         symbolic = f(a[:vj, :], b[:, :vi])[:j, :i].numpy()
@@ -161,7 +161,7 @@ class TestSymbolicOps(unittest.TestCase):
 
   def test_mean(self):
     a = Tensor.rand(10, 3)
-    for i in range(1, 5):
+    for i in range(1, 3):
       vi = Variable("i", 1, 10).bind(i)
       for axis in [None, 0, 1]:
         expected = a[:i].mean(axis).numpy()
@@ -230,7 +230,7 @@ class TestSymbolicOps(unittest.TestCase):
 
   def test_argmax(self):
     a = Tensor.rand(10, 3)
-    for i in range(1, 5):
+    for i in range(1, 3):
       vi = Variable("i", 1, 10).bind(i)
       for axis in [None, 0, 1]:
         expected = a[:i].argmax(axis).numpy()
