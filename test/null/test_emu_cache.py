@@ -313,7 +313,7 @@ class TestCPUCache(unittest.TestCase):
     self.assertEqual(len(calls), 2)
     self.assertEqual(len(dedup_body(calls)), 1)
     lowered = [x86_instruction_call(call)[0] for call in x86_decode(x86_asm(["mov rbx, rax", "mov rdx, rcx"]))]
-    self.assertEqual([[u.arg.val for u in call.src[1:] if u.is_bound_var] for call in lowered], [[3,0], [2,1]])
+    self.assertEqual([[u.vmin for u in call.src[1:] if u.op in (Ops.CONST, Ops.CAST)] for call in lowered], [[3,0], [2,1]])
 
   def test_reuse_load_regs_and_disp(self):
     prg = get_cpu_prg([
