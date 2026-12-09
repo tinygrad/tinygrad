@@ -393,7 +393,7 @@ jobs:
       if: ${{ matrix.dev != 'AMD' }}
       env:
         HALF: ${{ matrix.dev == 'NV' && '1' || '0' }}
-      run: CAPTURE_PROCESS_REPLAY=0 BIG=2 ${{ matrix.dev == 'METAL' && 'MPS=1' || 'TORCHCUDA=1' }} python3 test/speed/external_test_speed_v_torch.py
+      run: CAPTURE_PROCESS_REPLAY=0 BIG=2 CNT=4 ${{ matrix.dev == 'METAL' && 'MPS=1' || 'TORCHCUDA=1' }} python3 test/speed/external_test_speed_v_torch.py
     - name: Test speed vs theoretical
       # no targets for METAL
       if: ${{ matrix.dev != 'METAL' }}
