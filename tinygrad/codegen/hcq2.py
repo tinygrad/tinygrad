@@ -61,16 +61,10 @@ def get_enqueue_devs(call:UOp) -> tuple[str, ...]:
   if not all_devices_in(devs, HCQ_DEVS) or (call.body.op is Ops.STORE and all_devices_in(devs, UVM_DEVS)): return ()
   return devs
 
-def unwrap_view(v:UOp) -> tuple[UOp, int]: # look through views to (base, byte offset)
-  if v.op in (Ops.BITCAST, Ops.AFTER): return unwrap_view(v.src[0])
-  if v.op is not Ops.SHRINK: return v, 0
-  base, off = unwrap_view(v.src[0])
-  return base, off + v.src[1].val * v.dtype.itemsize
-
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
-  sel, off = unwrap_view(v)
+  sel, off = v.buffer_view
   if sel.op is not Ops.MSELECT: return sel, None, off
-  return (inner:=unwrap_view(sel.src[0]))[0], sel.arg, off + inner[1]
+  return (inner:=sel.src[0].buffer_view)[0], sel.arg, off + inner[1]
 
 # **** commands
 
@@ -369,8 +363,8 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
   estimates = [estimate_uop(c) for c, _, _ in ctx.batch]
   stamps = [tuple(2 * s + 1 for s in ctx.stamps(d, tag)) for tag, (_, d, _) in enumerate(ctx.batch)]
   profile_keys = [c.body.key if c.body.op is Ops.PROGRAM else None for c, _, _ in ctx.batch]
-  args = [[unwrap_lane(c.src[1 + g])[:2] for g in getattr(c.body.arg, "globals", range(len(c.src) - 1))] for c, _, _ in ctx.batch]
-  bufs = [tuple(b.arg.slot for b, _ in a) if all(b.op in (Ops.PARAM, Ops.EXTERN) and lane is None for b, lane in a) else () for a in args]
+  args = [[c.src[1 + g].storage_base for g in getattr(c.body.arg, "globals", range(len(c.src) - 1))] for c, _, _ in ctx.batch]
+  bufs = [tuple(b.arg.slot for b in a) if all(b.op in (Ops.PARAM, Ops.EXTERN) for b in a) else () for a in args]
   kerns = tuple(zip([d for _, d, _ in ctx.batch], names, estimates, stamps, profile_keys, bufs, [get_call_outs_ins(c) for c, _, _ in ctx.batch]))
   slots = ctx.slots if ctx.profile else {} # profiling reads them
   info = HCQInfo(tuple(ctx.queues), skip_wait=skip_wait, kernels=kerns, slots=tuple((d, i) for i, d in enumerate(slots)),

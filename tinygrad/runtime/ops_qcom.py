@@ -3,7 +3,7 @@ import os, ctypes, functools, mmap, struct, array, math, select, contextlib, tim
 from typing import Any
 from tinygrad.device import Compiled, BufferStorage, BufferSpec, Buffer, Device, Allocator
 from tinygrad.renderer import TinyELF
-from tinygrad.codegen.hcq2 import HWQueue, host_of, ccall, cstruct, patch, unwrap_view, layout_args, pack_args, make_program
+from tinygrad.codegen.hcq2 import HWQueue, host_of, ccall, cstruct, patch, layout_args, pack_args, make_program
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, System
 from tinygrad.runtime.autogen import kgsl, msm_drm, mesa, libc
@@ -190,10 +190,9 @@ class QCOMComputeQueue(HWQueue):
     self._cache_flush(write_back=True, invalidate=False, sync=False, memsync=False)
 
   def submit(self, cmdbuf:UOp) -> UOp:
-    ib, ib_off = unwrap_view(cmdbuf)
     fd, ctx = [UOp.variable(to_name(self.devs[0], n), 0, 2**31 - 1, dtypes.int32) for n in ("fd", "ctx")]
     iface = MSMIface if Device.target_for(self.devs[0]).interface == "MSM" else KGSLIface
-    req = iface.submit_req(ib.getaddr(self.devs) + ib_off, cmdbuf.max_numel(), ctx)
+    req = iface.submit_req(cmdbuf.storage_base.getaddr(self.devs), cmdbuf.max_numel(), ctx)
     return qcom_submit(req.after(cmdbuf), UOp.alloc((1,), dtypes.int32, device=self.devs[0], name="submit_ret"), fd, iface.submit_ioctl)
 
 class QCOMProgramData:
