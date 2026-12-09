@@ -19,20 +19,8 @@ def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
 
-def call_post_lift(call:UOp):
-  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
-  return call.replace(src=(body,)+call.src_without_body)
-
-pm_post_lift = PatternMatcher([
-  # remove NATIVE
-  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
-  # renumber ALLOC
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
-  # recursively call post lift
-  (UPat(Ops.CALL, name="call"), call_post_lift),
-])
-
 def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
+  """Emit a basic block, gated on which threads actively run that basic block."""
   bufs = call.src_without_body
   args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
   block_pc = UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU)
@@ -88,3 +76,16 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
       regions.append((pc, body))
     return regions
   return build(set(order))
+
+def call_post_lift(call:UOp):
+  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
+  return call.replace(src=(body,)+call.src_without_body)
+
+pm_post_lift = PatternMatcher([
+  # remove NATIVE
+  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
+  # renumber ALLOC
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
+  # recursively call post lift
+  (UPat(Ops.CALL, name="call"), call_post_lift),
+])
