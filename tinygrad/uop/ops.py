@@ -956,7 +956,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.BUFFER and self.addrspace in (AddrSpace.LOCAL, AddrSpace.REG): return None
     # an ALLOC (directly or as an MSTACK source) is not realized
     if self.op_in_backward_slice_with_self(Ops.ALLOC): return None
-    # NOTE: this is used by the JIT to determine which inputs we capture
     return self.buffer if self.buffer.is_allocated() else None
   @property
   def is_realized(self) -> bool: return self.base.realized is not None

@@ -3,6 +3,7 @@ import numpy as np
 from tinygrad import Tensor, Device, nn, GlobalCounters, TinyJit, dtypes, Variable, function, getenv
 from tinygrad.uop.ops import Ops, UOp, AxisType, graph_rewrite
 from tinygrad.helpers import Context
+from tinygrad.engine.jit import JitError
 from tinygrad.nn.state import get_parameters, get_state_dict
 from tinygrad.codegen.compile import lower_and_compile, pm_beam
 from test.helpers import needs_devices, check_schedule, assert_kernel_count, KernelCountException, run_schedule
@@ -472,6 +473,8 @@ class TestMultiTensor(unittest.TestCase):
       tt = Tensor.ones(2, 64).contiguous().realize().shard(devices_2, 0).realize()
       out = f(tt)
       np.testing.assert_allclose(out.numpy(), np.full(64, 2.0))
+    # the same local shards in another layout are another input
+    with self.assertRaises(JitError): f(Tensor.ones(1, 128).contiguous().realize().shard(devices_2, 1).realize())
 
   def _test_matmul_shard_axis(self, shard_x, shard_w, device):
     X = Tensor.kaiming_uniform(N, N).realize()
@@ -658,6 +661,13 @@ class TestMultiTensor(unittest.TestCase):
       b = Tensor.full((4, 4), i*2).contiguous().realize().shard(devices_2, None).realize()
       out = f(a, b)
       np.testing.assert_allclose(out.numpy(), np.full((4, 4), i) + np.full((4, 4), i*2), atol=1e-4, rtol=1e-5)
+
+  def test_multitensor_jit_input_view(self):
+    @TinyJit
+    def f(a): return (a+1).realize()
+    for i in range(3):
+      a = Tensor([[i, 2], [3, i]]).realize().shard(devices_2, 0).realize()
+      np.testing.assert_equal(f(a.T).numpy(), [[i+1, 4], [3, i+1]])
 
   def test_flip(self):
     rng = Tensor.rand((10, 10, 10))
