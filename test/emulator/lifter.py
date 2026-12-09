@@ -4,16 +4,17 @@ from tinygrad.helpers import dedup
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
 def lower_body(sink:UOp) -> UOp:
+  """Package a sink as a CALL with renumbered local PARAM slots."""
   bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
   body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
 def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
+  """Compose instruction CALLs into one basic block CALL."""
   bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
   params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
   linear = list(params.values())
-  for call in instructions:
-    linear.append(call.replace(src=(call.body, *(params[b] for b in call.src[1:]))))
+  for call in instructions: linear.append(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))))
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
 
@@ -41,6 +42,7 @@ def loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):
 CFGRegion = tuple[int, list["CFGRegion"]]
 
 def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
+  """Partition a CFG into sequential regions and nested loops in execution order."""
   # number the reachable blocks in DFS postorder, without recursion on long instruction streams.
   order:dict[int, int] = {}
   seen, pending = set(), [(entry, False)]
