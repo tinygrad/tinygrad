@@ -223,6 +223,18 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_attn_res_mix(self):
+    self._require_amd()
+    from tinygrad.llm.model import AttentionResidual, TransformerConfig
+    rng = np.random.default_rng(35)
+    for D, N, Q, T, normed, lazy in ((128, 2, 4, 1, True, True), (2304, 4, 3, 2, True, True), (2304, 11, 1, 1, False, False)):
+      ar = AttentionResidual(TransformerConfig(1, D, D, 4, 4, 1e-6, 32, 32, 10000.0, 32, 32, attn_res_block_size=2, attn_res_normed=normed),
+                             queries=Q if Q > 1 else None)
+      w = _rt(rng.normal(0, 0.3, (Q, D) if Q > 1 else (D,)).astype(np.float32))
+      ar.weight, x = (w.cast(dtypes.float16) if lazy else w), _rt(rng.normal(0, 0.5, (1, T, N, D)).astype(np.float32))
+      with Context(SLOP=0): ref = ar.mix(x).numpy()
+      with Context(SLOP=1): np.testing.assert_allclose(ar.mix(x).numpy(), ref, rtol=2e-3, atol=2e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)

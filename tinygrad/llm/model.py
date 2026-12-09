@@ -498,6 +498,15 @@ class AttentionResidual:
     self.norm_eps, self.new_block, self.normed = config.norm_eps, new_block, config.attn_res_normed
 
   def mix(self, xs:Tensor) -> Tensor:  # xs: (B, T, N, D) streams -> (B, T, D), or (B, T, Q, D) with Q queries
+    if ((target := _amd_target(xs.device)) is not None and target[0] >= 11 and xs.dtype == dtypes.float32 and xs.uop.axis is None
+        and (w := self.weight.uop).axis is None and int(xs.shape[-1]) % 4 == 0 and int(xs.shape[2]) <= 16
+        and (Q := int(self.weight.shape[0]) if self.weight.ndim > 1 else 1) <= 16):
+      B, Tm, N, D = map(int, (xp := xs.pad_to(xs.max_shape)).shape)
+      rw = int(w.op is Ops.CAST and w.dtype == dtypes.half and w.src[0].dtype == dtypes.float and w.src[0].contiguous_view() is not None)
+      if (out := _run_kernel("amd_attn_res_mix", (B*Tm, Q, D), xs.device, xp.reshape(B*Tm, N, D).contiguous(),
+                             (Tensor(w.src[0]) if rw else self.weight.float()).reshape(Q, D).contiguous(), tokens=B*Tm, n_streams=N,
+                             n_queries=Q, features=D, normed=int(self.normed), round_w=rw, norm_eps=float(self.norm_eps))) is not None:
+        return out.reshape(B, Tm, *self.weight.shape).shrink_to(*xs.shape[:2], *self.weight.shape)
     xn = xs.rmsnorm(eps=self.norm_eps)
     scores = (xn.unsqueeze(-2) * self.weight.reshape(-1, xs.shape[-1])).sum(-1) * (int(xs.shape[-1])**-0.5 if self.normed else 1.0)
     out = (scores.softmax(2).unsqueeze(-1) * (xn if self.normed else xs).unsqueeze(3)).sum(2)
