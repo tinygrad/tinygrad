@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, loop_active
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1896,13 +1896,14 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
         loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
         end = emit_dispatch(body, scopes+(loop,), loop)
         # waves that exited keep their route while the remaining waves repeat the loop.
-        check = loop_active(routes.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n_waves, dtypes.int))
+        check = emu_loop_active(routes.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n_waves, dtypes.int))
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
       else:
         # complete the block for every participating wave before entering its successors, including barrier successors.
         call = block_calls[pc]
         end = call.replace(src=(call.body, *call.src_without_body[:-1], _c(pc, dtypes.int).after(end, *scopes)))
     return end
+
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
   ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   return ret

@@ -33,7 +33,7 @@ def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
   return UOp.group(call.body.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
 
 @uopfunc
-def loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):
+def emu_loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):
   w = UOp.range(count, 0, dtype=dtypes.int)
   return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
 

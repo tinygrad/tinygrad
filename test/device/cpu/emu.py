@@ -13,7 +13,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, getenv
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, loop_active
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active
 
 REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -773,7 +773,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
       if body:
         loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
         end = emit_dispatch(body, scopes+(loop,), loop)
-        check = loop_active(routes.after(end, *scopes, loop), active, _c(pc), _c(1))
+        check = emu_loop_active(routes.after(end, *scopes, loop), active, _c(pc), _c(1))
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
       else:
         call = block_calls[pc]
