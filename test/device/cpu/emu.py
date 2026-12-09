@@ -3,7 +3,7 @@
 This is a functional emulator for leaf functions, not a system emulator. Instructions and control flow are lifted to
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
-import copy, ctypes, functools, itertools, re
+import ctypes, functools, itertools, re
 from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
@@ -1559,22 +1559,21 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   fallthrough = UOp.param(7, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
   buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, route:routes}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base))
+  by_address = {call.body.arg.code.address:(i, call) for i,call in enumerate(calls)}
   axes = itertools.count(10)
 
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
     cond = UOp.const(True)
     instructions = []
-    by_address = {call.body.arg.code.address:(i, call) for i,call in enumerate(calls)}
     for pc in blocks[block_pc]:
       inst_idx, native_call = by_address[pc]
       call, branch_cond = instruction_call(native_call, inst_idx)
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
-    values:dict[UOp, UOp] = {}
     dsts = {kind:dst for dst,kind in paths[block_pc].items()}
     target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
-    values.update({taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2
-                  else {taken:_c(next(iter(dsts.values()), -1))})
+    values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
+      else {taken:_c(next(iter(dsts.values()), -1))}
     instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("x86_branch"))))
     body, bufs = instruction_block(instructions)
     args = [values.get(b, buffers.get(b, b)) for b in bufs]
@@ -1592,15 +1591,13 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
 class X86Machine:
   """A decoded function lifted to one CPU program. Integer arguments use the SysV register ABI."""
   def __init__(self, code:bytes, base:int=0):
-    self.code, self.base = code, base
-    self.calls = decode(code, base)
-    self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
+    calls = decode(code, base)
     emu_dev = "CPU:CLANG" if getenv("EMU_CLANG", 0) else "CPU:LLVM"
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
-      renderer = copy.copy(Device["CPU"].renderer)
+      renderer = Device["CPU"].renderer
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=dispatch_cache.get(key)) is None:
-        cached = dispatch_cache[key] = to_program(lift(self.calls, base, "x86_function"), renderer)
+        cached = dispatch_cache[key] = to_program(lift(calls, base, "x86_function"), renderer)
       self.prg = cached
 
   @staticmethod
