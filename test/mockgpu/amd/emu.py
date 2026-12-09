@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3

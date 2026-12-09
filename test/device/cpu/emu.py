@@ -13,7 +13,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, DEV
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, graph_rewrite
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 
 REGS = UOp.param(-1, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(-1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
