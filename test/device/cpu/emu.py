@@ -288,15 +288,18 @@ class _Instruction:
     self._write_operand(dst, value)
 
   def _flag(self, flag:int) -> UOp: return FLAGS.index(_c(flag)).load().ne(_c(0))
-  def _set_flag(self, flag:int, value:UOp) -> None: self.stores.append(FLAGS.index(_c(flag)).store(_bool(value).cast(dtypes.uint64)))
+  def _set_flag(self, flag:int, value:UOp, cond:UOp|None=None) -> None:
+    value = _bool(value)
+    if cond is not None: value = cond.where(value, self._flag(flag))
+    self.stores.append(FLAGS.index(_c(flag)).store(value.cast(dtypes.uint64)))
 
-  def _common_flags(self, result:UOp, size:int) -> None:
+  def _common_flags(self, result:UOp, size:int, cond:UOp|None=None) -> None:
     low = result.cast(dtypes.uint8)
     parity = _c(0, dtypes.uint8)
     for i in range(8): parity = parity ^ ((low >> _c(i, dtypes.uint8)) & _c(1, dtypes.uint8))
-    self._set_flag(PF, parity.eq(_c(0, dtypes.uint8)))
-    self._set_flag(ZF, result.eq(_c(0, result.dtype)))
-    self._set_flag(SF, (result & _c(1 << (size * 8 - 1), result.dtype)).ne(_c(0, result.dtype)))
+    self._set_flag(PF, parity.eq(_c(0, dtypes.uint8)), cond)
+    self._set_flag(ZF, result.eq(_c(0, result.dtype)), cond)
+    self._set_flag(SF, (result & _c(1 << (size * 8 - 1), result.dtype)).ne(_c(0, result.dtype)), cond)
 
   def _binary(self, m:str) -> None:
     dst, src = self.insn.operands
@@ -357,14 +360,19 @@ class _Instruction:
     elif m == "shr": result = old >> count
     else: result = (old.cast(SINT_DT[dst.size]) >> count.cast(SINT_DT[dst.size])).cast(old.dtype)
     result = result.cast(old.dtype)
-    self._write_operand(dst, result)
-    self._common_flags(result, dst.size)
+    active = count.ne(_c(0, old.dtype))
+    self._write_operand(dst, active.where(result, old))
+    self._common_flags(result, dst.size, active)
     safe_count = count.maximum(_c(1, old.dtype))
     shifted_out = (old >> (safe_count - _c(1, old.dtype))) & _c(1, old.dtype) if m in ("shr", "sar") else \
                   (old >> (_c(dst.size * 8, old.dtype) - safe_count)) & _c(1, old.dtype)
-    self._set_flag(CF, count.ne(_c(0, old.dtype)) & shifted_out.ne(_c(0, old.dtype)))
-    self._set_flag(OF, _c(0, dtypes.bool))
-    self._set_flag(AF, _c(0, dtypes.bool))
+    cf = shifted_out.ne(_c(0, old.dtype))
+    self._set_flag(CF, cf, active)
+    sign = _c(1 << (dst.size * 8 - 1), old.dtype)
+    of = (old & sign).ne(_c(0, old.dtype)) if m == "shr" else \
+      ((result & sign).ne(_c(0, old.dtype)) ^ cf) if m in ("shl", "sal") else _c(0, dtypes.bool)
+    self._set_flag(OF, count.eq(_c(1, old.dtype)) & of, active)
+    self._set_flag(AF, _c(0, dtypes.bool), active)
 
   def _unsigned_div_128(self, hi:UOp, lo:UOp, divisor:UOp) -> tuple[UOp, UOp]:
     quotient, remainder = _c(0), _c(0)
@@ -497,7 +505,7 @@ class _Instruction:
     if dst.type == cs_x86.X86_OP_REG and self.insn.reg_name(dst.reg).startswith(("xmm", "ymm", "zmm")):
       value = self._vec_read(src.reg, size, 1)[0] if src.type == cs_x86.X86_OP_REG and \
         self.insn.reg_name(src.reg).startswith(("xmm", "ymm", "zmm")) else self._read_operand(src, size)
-      self._vec_write(dst.reg, [value], size)
+      self._vec_write(dst.reg, [value] + [_c(0, UINT_DT[size])] * (16 // size - 1), size)
     else:
       value = self._vec_read(src.reg, size, 1)[0]
       self._write_operand(dst, value)
@@ -592,6 +600,7 @@ class _Instruction:
       self.stores.append(MASKS.index(_c(int(self.insn.reg_name(dst.reg)[1:]))).store(bits))
     else:
       values = [((bits >> _c(i)) & _c(1)).cast(UINT_DT[size]) * _c(_mask(size), UINT_DT[size]) for i in range(count)]
+      if count == 1: values += self._vec_read(left.reg, size)[1:]
       self._vec_write(dst.reg, values, size, predicated=False)
 
   def _insert_ps(self, m:str) -> None:
@@ -637,7 +646,7 @@ class _Instruction:
   def _shift_bytes(self, m:str) -> None:
     dst, left, right = self._vector_operands(m)
     values = self._read_vector_operand(left, 1, self._vector_size(dst.reg))
-    amount = right.imm
+    amount = min(right.imm, 16)
     shifted = []
     for base in range(0, len(values), 16):
       chunk = values[base:base+16]
