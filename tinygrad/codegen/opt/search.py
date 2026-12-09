@@ -58,7 +58,7 @@ def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
   ret = None
   try:
     st = time.perf_counter()
-    ast, dev = x[1].copy().get_optimized_ast(name_override="test"), x[1].ren.target.device
+    ast, dev = x[1].get_optimized_ast(name_override="test"), x[1].ren.target.device
     prg = to_program(ast.substitute({p: p.replace(arg=replace(p.arg, device=dev)) for p in ast.toposort()
                                      if p.op is Ops.PARAM and p.addrspace is not AddrSpace.ALU}), x[1].ren)
     et = time.perf_counter() - st
@@ -143,7 +143,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
           if getenv("BEAM_LOG_SURPASS_MAX"): print(f"too much compute. {this_compute_ops} when least is {least_compute_ops}")
           continue
         seen_libs.add(lib)
-        try: tms = _time_program(prg, var_vals, args, early_stop=beam[0][1]*3 if len(beam) else 1.0,
+        try: tms = _time_program(prg, var_vals, args, early_stop=beam[0][1]*3,
                                  allow_test_size=allow_test_size, clear_l2=hasattr(dev, 'invalidate_caches'),
                                  dev_timeout=getenv("BEAM_DEV_TIMEOUT", 1))
         except Exception as e:
@@ -161,7 +161,7 @@ def beam_search(s:Scheduler, amt:int, allow_test_size=True):
 
       # done
       opts = sorted(timed, key=lambda x: x[1])
-      exiting = len(opts) == 0 or (opts[0][1] < min_progress) or (len(beam) > 0 and ((beam[0][1]-opts[0][1]) < min_progress))
+      exiting = len(opts) == 0 or (opts[0][1] < min_progress) or ((beam[0][1]-opts[0][1]) < min_progress)
       if not exiting: beam = opts[:amt]
       elif len(opts) > 0 and opts[0][1] < beam[0][1]: beam = opts[:1]
       if DEBUG >= 2:
