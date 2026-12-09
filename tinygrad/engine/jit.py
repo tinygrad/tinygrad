@@ -2,7 +2,6 @@ from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE
-from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp, Variable, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
@@ -43,7 +42,7 @@ class CapturedJit(Generic[ReturnType]):
   _linear: UOp
   _externs: tuple[UOp, ...]  # the storage the jit holds, linked after the inputs
   expected_names: list[int|str]
-  expected_input_info: list[tuple[UOp, tuple[Variable, ...], DType, str]]  # (view, variables, dtype, device) per input
+  expected_input_info: list[tuple[UOp, tuple[Variable, ...]]]  # (view, bound variables) per input
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
   _linked: UOp|None = None
   _copies: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
@@ -87,10 +86,10 @@ def _prepare_jit_inputs(args, kwargs):
   input_buf_uops = [b for t in tensors for b in _collect_bufs(t.uop)]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
   views = UOp.sink(*(t.uop for t in tensors)).substitute({b:b.as_extern(i) for i,b in enumerate(input_buf_uops)}, extra_pm=mop_cleanup).src
-  inputs = [(*u.unbind_all(), u.dtype, u.device) for u in views]
+  inputs = [u.unbind_all() for u in views]
   _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
   var_vals = {k.expr:v for k,v in _var_vals.items()}
-  expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[2], x[3]) for x in inputs]
+  expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr))) for x in inputs]
   return input_buf_uops, var_vals, names, expected_input_info
 
 class _TinyJit(Generic[ReturnType]):
