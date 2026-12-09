@@ -348,7 +348,8 @@ def select_renderer(t:Target) -> Renderer:
   if not (renderers:=Device.get_class(t.device).renderers): raise RuntimeError(f"{t.device} has no renderers, it can't run kernels")
   assert (rn:=next((renderer_name(r, t.device) for r in renderers if getenv(f"{t.device}_{renderer_name(r, t.device)}")), None)) is None, \
     f"{t.device}_{rn}=1 is deprecated, use DEV={t.device}:{rn} instead"
-  candidates = select_by_name(renderers, lambda r: renderer_name(r, t.device), t.renderer, f"{t.device} has no renderer {t.renderer!r}")
+  candidates = [c for n in t.renderer.split("|") for c in
+                select_by_name(renderers, lambda r: renderer_name(r, t.device), n, f"{t.device} has no renderer {n!r}")]
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
 class Compiled:

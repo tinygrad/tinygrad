@@ -333,7 +333,7 @@ class TCCRenderer(ClangRenderer):
   def __init__(self, target:Target):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import TCCCompiler
-    self.compiler = TCCCompiler(arch:=target.arch.split(","), "compile_tcc_obj")
+    self.compiler = TCCCompiler(arch:=target.arch.split(","))
     self.barrier = f'__asm__ volatile("{dict(x86_64="mfence", arm64="dmb ish")[arch[0]]}":::"memory");'
 
 class OpenCLRenderer(CStyleLanguage):

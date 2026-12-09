@@ -1,4 +1,4 @@
-import subprocess, tempfile, pathlib
+import subprocess, tempfile, pathlib, sys
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump
 
@@ -24,6 +24,12 @@ class ClangCompiler(Compiler):
   def disassemble(self, lib: bytes): cpu_objdump(lib)
 
 class TCCCompiler(ClangCompiler):
+  def __init__(self, arch:list[str]):
+    assert sys.platform == "linux", "tcc is linux only"
+    from tinygrad.runtime.autogen import tcc
+    tcc.tcc_delete(tcc.tcc_new())
+    super().__init__(arch, "compile_tcc_obj")
+
   def compile(self, src:str) -> bytes:
     from tinygrad.runtime.autogen import tcc
     with tempfile.NamedTemporaryFile() as f:
