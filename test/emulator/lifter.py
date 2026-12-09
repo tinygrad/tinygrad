@@ -1,6 +1,7 @@
 """Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
 from collections.abc import Callable, Iterator
 from tinygrad.dtype import dtypes
+from tinygrad.helpers import dedup
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
 def lower_body(sink:UOp) -> UOp:
@@ -9,21 +10,21 @@ def lower_body(sink:UOp) -> UOp:
   return body.call(*bufs)
 
 def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
-  """Compose instruction CALLs into an explicitly ordered PROGRAM and return its external buffers."""
-  bufs = list(dict.fromkeys(buf for call in instructions for b in call.src[1:] if (buf:=b.buf_uop).op is Ops.PARAM))
-  params = {b:b.param_like(i, name=f"{b.arg.name}_{i}" if b.is_bound_var else b.arg.name) for i,b in enumerate(bufs)}
+  bufs = dedup([b.buf_uop for call in instructions for b in call.src[1:] if b.buf_uop.op is Ops.PARAM])
+  params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
   linear = list(UOp.sink(*params.values()).toposort())[:-1]
-  seen:set[UOp] = set()
+  seen = set(linear)
   for call in instructions:
     args = [params.get(b, b) for b in call.src[1:]]
     inputs = UOp.sink(*args)
-    nodes = inputs.toposort(lambda u:u.op is not Ops.PARAM and u not in seen)
+    nodes = inputs.toposort(lambda u:u not in seen)
     nodes.pop(inputs)
     seen.update(nodes)
     linear.extend(nodes)
     linear.append(call.replace(src=(call.body, *args)))
-    if any(b in call.src[1:] for b in ordering_buffers): seen.clear()
-  return UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink)))), bufs
+    if any(b in call.src[1:] for b in ordering_buffers): seen = set(linear)
+  body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
+  return body, bufs
 
 @uopfunc
 def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
