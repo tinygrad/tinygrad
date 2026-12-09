@@ -12,14 +12,14 @@ from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, getenv
 from tinygrad.engine.realize import run_linear
-from tinygrad.uop.ops import UOp, KernelInfo, Ops
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active
+from tinygrad.uop.ops import UOp, KernelInfo, Ops, graph_rewrite
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 
-REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
-XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
-FLAGS = UOp.param(2, dtypes.uint64, 6, name="flags")
-VMEM = UOp.param(3, dtypes.uint8, 1 << 48, name="vmem")
-MASKS = UOp.param(4, dtypes.uint64, 8, name="masks")
+REGS = UOp.param(-1, dtypes.uint64, 16, name="regs")
+XMM = UOp.param(-1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
+FLAGS = UOp.param(-1, dtypes.uint64, 6, name="flags")
+VMEM = UOp.param(-1, dtypes.uint8, 1 << 48, name="vmem")
+MASKS = UOp.param(-1, dtypes.uint64, 8, name="masks")
 STATE = (REGS, XMM, FLAGS, VMEM, MASKS)
 GPR_NAMES = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 CF, PF, AF, ZF, SF, OF = range(6)
@@ -741,11 +741,11 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   routed = any(body or len(paths[pc]) > 1 for pc, body in regions)
 
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
-  routes = UOp.alloc((1,), dtypes.uint64, 6, AddrSpace.REG)
-  active = UOp.alloc((1,), dtypes.bool, 7, AddrSpace.REG)
-  route = UOp.param(5, dtypes.uint64, (1,), name="route")
-  taken = UOp.param(6, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
-  fallthrough = UOp.param(7, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
+  routes = UOp.alloc((1,), dtypes.uint64, addrspace=AddrSpace.REG)
+  active = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
+  route = UOp.param(-1, dtypes.uint64, (1,), name="route")
+  taken = UOp.param(-1, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
+  fallthrough = UOp.param(-1, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
   buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base)) if routed else UOp.group()
   by_address = {call.body.arg.code.address:call for call in calls}
@@ -779,7 +779,11 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
         call = block_calls[pc]
         end = call.replace(src=(call.body, *call.src_without_body[:-1], _c(pc).after(end, *scopes)))
     return end
-  return emit_dispatch(regions, (), initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
+  ret = emit_dispatch(regions, (), initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
+  ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
+  nodes = set(ret.toposort())
+  return ret.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace)
+                         for i,b in enumerate(b for b in STATE if b in nodes)})
 
 class X86Machine:
   """A decoded function lifted to one CPU program. Integer arguments use the SysV register ABI."""
@@ -806,13 +810,13 @@ class X86Machine:
     self._stack = (ctypes.c_uint8 * stack_size)()
     stack_top = ((ctypes.addressof(self._stack) + stack_size - 16) & ~0xf) + 8  # SysV function-entry alignment
     self._regs[GPR_NAMES.index("rsp")] = stack_top
-    self._state = {
-      0:self._buffer(ctypes.addressof(self._regs), 16, dtypes.uint64),
-      1:self._buffer(ctypes.addressof(self._xmm), 256, dtypes.uint64),
-      2:self._buffer(ctypes.addressof(self._flags), 6, dtypes.uint64),
-      3:self._buffer(0, 1 << 48, dtypes.uint8),
-      4:self._buffer(ctypes.addressof(self._masks), 8, dtypes.uint64),
-    }
+    self._state = (
+      self._buffer(ctypes.addressof(self._regs), 16, dtypes.uint64),
+      self._buffer(ctypes.addressof(self._xmm), 256, dtypes.uint64),
+      self._buffer(ctypes.addressof(self._flags), 6, dtypes.uint64),
+      self._buffer(0, 1 << 48, dtypes.uint8),
+      self._buffer(ctypes.addressof(self._masks), 8, dtypes.uint64),
+    )
 
   def run(self, *args:int) -> int:
     self.reset()
@@ -840,7 +844,8 @@ class X86Machine:
 
   def _run(self) -> int:
     with Context(DEV="CPU", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
-      args = [self._state[3]] * (max(p.arg.slot for p in self.prg.kernel_params) + 1)
-      for p in self.prg.kernel_params: args[p.arg.slot] = p if p.addrspace is AddrSpace.ALU else self._state[p.arg.slot]
+      state = {p.arg.name:b for p,b in zip(STATE, self._state)}
+      args = [state[VMEM.arg.name]] * (max(p.arg.slot for p in self.prg.kernel_params) + 1)
+      for p in self.prg.kernel_params: args[p.arg.slot] = p if p.addrspace is AddrSpace.ALU else state[p.arg.name]
       run_linear(UOp(Ops.LINEAR, src=(self.prg.call(*args),)), input_uops=args, update_stats=False)
     return self._regs[0]

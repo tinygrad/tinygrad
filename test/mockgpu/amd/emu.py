@@ -50,7 +50,7 @@ class _MXCSRContext:
     if lib is None or not hasattr(self, '_saved'): return
     lib.set_fpcr(self._saved)
 
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite, PatternMatcher, UPat
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.engine.realize import link_linear, run_linear
@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active
+from test.emulator.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1801,19 +1801,6 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
   words = {_Ctx.inst_word(i):_c((bits >> (32*i)) & 0xffffffff) for i in range(inst.size()//4)}
   call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
   return call, cond.substitute(words) if cond is not None else None
-
-def call_post_lift(call:UOp):
-  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
-  return call.replace(src=(body,)+call.src_without_body)
-
-pm_post_lift = PatternMatcher([
-  # remove NATIVE
-  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
-  # renumber ALLOC
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
-  # recursively call post lift
-  (UPat(Ops.CALL, name="call"), call_post_lift),
-])
 
 # instructions that directly read/write PC
 PC_INSTS = ("S_GETPC", "S_SETPC")

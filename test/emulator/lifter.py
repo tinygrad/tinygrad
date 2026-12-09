@@ -1,7 +1,8 @@
 """Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
+import itertools
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import dedup
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, graph_rewrite, PatternMatcher, UPat
 
 def lower_body(sink:UOp) -> UOp:
   """Package a sink as a CALL with renumbered local PARAM slots."""
@@ -17,6 +18,19 @@ def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
   for call in instructions: linear.append(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))))
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
+
+def call_post_lift(call:UOp):
+  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
+  return call.replace(src=(body,)+call.src_without_body)
+
+pm_post_lift = PatternMatcher([
+  # remove NATIVE
+  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
+  # renumber ALLOC
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
+  # recursively call post lift
+  (UPat(Ops.CALL, name="call"), call_post_lift),
+])
 
 def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
   bufs = call.src_without_body
