@@ -11,12 +11,10 @@ from capstone import x86 as cs_x86
 from tinygrad.codegen import to_program, to_program_cache, to_program_config
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.helpers import Context, ContextVar, PROFILE, VIZ, unwrap
+from tinygrad.helpers import Context, PROFILE, VIZ, unwrap, getenv
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
 from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg
-
-EMU_CLANG = ContextVar("EMU_CLANG", 0)
 
 REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -222,7 +220,7 @@ def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
     cache_stats["instruction_misses"] += 1
     compiler = _Instruction(insn)
     body = compiler.compile()
-    cached = lower_body(UOp.sink(body), name), compiler.branch_cond, compiler.dynamic
+    cached = lower_body(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
   else: cache_stats["instruction_hits"] += 1
   lowered, branch_cond, dynamic = cached
@@ -1602,7 +1600,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
     target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
     values.update({taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2
                   else {taken:_c(next(iter(dsts.values()), -1))})
-    instructions.append(lower_body(route[0].store(target).sink(), "x86_branch"))
+    instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("x86_branch"))))
     # Load dynamic fields inside the chunks instead of promoting thousands of scalar arguments through every CFG helper.
     loaded = []
     for call in instructions:
@@ -1642,7 +1640,7 @@ class X86Machine:
     self.code, self.base = code, base
     self.calls = decode(code, base)
     self.insns = {call.body.arg.code.address:call.body.arg.code for call in self.calls}
-    emu_dev = "CPU:CLANG" if EMU_CLANG.value else "CPU:LLVM"
+    emu_dev = "CPU:CLANG" if getenv("EMU_CLANG", 0) else "CPU:LLVM"
     with Context(DEV=emu_dev, NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES=""):
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))

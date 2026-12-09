@@ -1,22 +1,17 @@
 """Architecture-neutral helpers for instruction emulators lowered to tinygrad UOps."""
 from collections.abc import Callable, Iterator
 from tinygrad.dtype import dtypes
-from tinygrad.engine.realize import link_linear, run_linear
-from tinygrad.codegen.compile import compile_linear
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 
-def _param_like(u:UOp, slot:int, name:str|None=None) -> UOp: return u.param_like(slot, name=u.arg.name if name is None else name)
-
-def lower_body(sink:UOp, name:str) -> UOp:
-  """Turn an instruction/body SINK into a CALL with its PARAMs collected and renumbered."""
+def lower_body(sink:UOp) -> UOp:
   bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
-  body = sink.substitute({b:_param_like(b, i) for i,b in enumerate(bufs)}, walk=True)
-  return body.replace(arg=KernelInfo(name)).call(*bufs)
+  body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
+  return body.call(*bufs)
 
 def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=()) -> tuple[UOp, list[UOp]]:
   """Compose instruction CALLs into an explicitly ordered PROGRAM and return its external buffers."""
   bufs = list(dict.fromkeys(buf for call in instructions for b in call.src[1:] if (buf:=b.buf_uop).op is Ops.PARAM))
-  params = {b:_param_like(b, i, f"{b.arg.name}_{i}" if b.is_bound_var else None) for i,b in enumerate(bufs)}
+  params = {b:b.param_like(i, name=f"{b.arg.name}_{i}" if b.is_bound_var else b.arg.name) for i,b in enumerate(bufs)}
   linear = list(UOp.sink(*params.values()).toposort())[:-1]
   seen:set[UOp] = set()
   for call in instructions:
@@ -35,29 +30,26 @@ def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
   w = UOp.range(waves, 0, dtype=dtypes.int)
   return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
 
-def emit_cfg(regions:list["CFGRegion"], routes:UOp, active:UOp, waves:UOp, axes:Iterator[int],
+# a block has an empty body; a loop contains its header block and the rest of its iteration.
+CFGRegion = tuple[int, list["CFGRegion"]]
+
+def emit_cfg(regions:list[CFGRegion], routes:UOp, active:UOp, waves:UOp, axes:Iterator[int],
              emit_block:Callable[[int, UOp, tuple[UOp, ...]], UOp], end:UOp, scopes:tuple[UOp, ...]=()) -> UOp:
-  """Emit structured CFG regions with per-route loopback and exit checks."""
-  def emit_dispatch(regions:list["CFGRegion"], scopes:tuple[UOp, ...], end:UOp) -> UOp:
+  def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:
       if body:
         loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
         end = emit_dispatch(body, scopes+(loop,), loop)
+        # waves that exited keep their route while the remaining waves repeat the loop.
         check = emu_loop_active(routes.after(end, *scopes, loop), active, UOp.const(pc, routes.dtype), waves)
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
-      else: end = emit_block(pc, end, scopes)
+      else:
+        # complete the block for every participating wave before entering its successors, including barrier successors.
+        end = emit_block(pc, end, scopes)
     return end
   return emit_dispatch(regions, scopes, end)
 
-def run_program(prg:UOp, args:list[UOp], inputs:tuple[UOp, ...]=()) -> None:
-  linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
-  run_linear(link_linear(linear, input_uops=list(inputs)), input_uops=inputs, update_stats=False)
-
-# a block has an empty body; a loop contains its header block and the rest of its iteration.
-CFGRegion = tuple[int, list["CFGRegion"]]
-
 def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
-  """Partition a reducible CFG into sequential regions and nested loops in execution order."""
   # number the reachable blocks in DFS postorder, without recursion on long instruction streams.
   order:dict[int, int] = {}
   seen, pending = set(), [(entry, False)]

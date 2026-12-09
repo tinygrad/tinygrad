@@ -53,11 +53,13 @@ class _MXCSRContext:
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite, PatternMatcher, UPat
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, Device
+from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
 from test.emulator.lifter import lower_body as shared_lower_body, instruction_block as shared_instruction_block, cfg_regions as shared_cfg_regions
-from test.emulator.lifter import emit_cfg as shared_emit_cfg, run_program as shared_run_program
+from test.emulator.lifter import emit_cfg as shared_emit_cfg
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1793,12 +1795,11 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
     sink = _get_handler(inst)(inst, ctx)
     base, mask = ctx.canonical_mask(inst_bytes)
     name = f"{_op_name(inst).lower()}_{base.to_bytes(len(inst_bytes), 'little').hex()}"
-    call = shared_lower_body(sink, name)
+    call = shared_lower_body(sink.replace(arg=KernelInfo(name)))
     ret = call, ctx.branch_cond
     entries.append((base, mask, ret))
   call, cond = ret
-  words = {_Ctx.inst_word(i):UOp.variable(f"inst_w{i}", 0, dtypes.u32.max, dtypes.u32).bind((bits >> (32*i)) & 0xffffffff)
-           for i in range(inst.size()//4)}
+  words = {_Ctx.inst_word(i):_c((bits >> (32*i)) & 0xffffffff) for i in range(inst.size()//4)}
   call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
   return call, cond.substitute(words) if cond is not None else None
 
@@ -1859,7 +1860,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       instructions.append(call)
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
-      instructions.append(shared_lower_body(route[0].store(target).sink(), "emu_branch"))
+      instructions.append(shared_lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
     body, bufs = shared_instruction_block(instructions)
     block_calls[block_pc] = body.call(*bufs)
   # set per wave registers
@@ -1889,15 +1890,14 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
     call = block_calls[block_pc]
     bufs = call.src_without_body
-    values = {_Ctx.scratch_stride:_c(scratch_size), **{b:_c(b.arg.val, b.dtype) for b in bufs if b.is_bound_var}}
+    values = {_Ctx.scratch_stride:_c(scratch_size)}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
                     else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-    args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
+    args = [values.get(b, b) if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
     args += [_c(block_pc, dtypes.int).after(end, *scopes)]
-    params = [UOp.param(i, a.dtype, a.shape, name=f"{b.arg.name}_{i}" if b.is_bound_var else b.arg.name, addrspace=b.addrspace)
-              for i,(a,b) in enumerate(zip(args, bufs))]
+    params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
     params.append(UOp.param(len(bufs), dtypes.int, addrspace=AddrSpace.ALU))
     # add gates and wave range to the CALL
     w = UOp.range(n_waves, 0, dtype=dtypes.int)
@@ -1938,5 +1938,7 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
   args = [vmem_buf.as_extern(0)] * (max(p.arg.slot for p in prg.kernel_params) + 1)
   for p in prg.kernel_params:
     if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(args_ptr)
-  with _MXCSRContext(): shared_run_program(prg, args, (vmem_buf,))
+  with _MXCSRContext():
+    linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
+    run_linear(link_linear(linear, input_uops=[vmem_buf]), input_uops=[vmem_buf], update_stats=False)
   return 0
