@@ -343,10 +343,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
            Ops.LINEAR | Ops.PROGRAM | Ops.SOURCE | Ops.NOOP:
         return None
 
-      # special (terrible) case for RESHAPE on NOOP
-      case Ops.RESHAPE:
-        if self.src[0].op is Ops.NOOP: return self.marg
-
       case Ops.INDEX:
         return tuple(d for s in self.src[1:] for d in s.shape) + self.src[0].shape[len(self.src)-1:]
 
