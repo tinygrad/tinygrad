@@ -316,13 +316,14 @@ jobs:
       fail-fast: false
       matrix:
         dev: ['METAL', 'AMD', 'NV']
-    timeout-minutes: 14
+        exclude: [{ dev: "${{ github.event_name == 'pull_request' && 'METAL' || '' }}" }]
+    timeout-minutes: 5
     defaults:
       run:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
