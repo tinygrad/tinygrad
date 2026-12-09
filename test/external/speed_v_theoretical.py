@@ -50,7 +50,7 @@ class TestKernelSpeed(unittest.TestCase):
     if K is None: K = M
     a = self._get_tensor(M, K)
     b = self._get_tensor(K, N)
-    tm = self._time_kernel(c:=a @ b, beam=3)
+    tm = self._time_kernel(c:=a @ b, beam=2)
 
     ops = 2 * M * N * K
     mems = a.dtype.itemsize * M * K + b.dtype.itemsize * K * N + c.dtype.itemsize * M * N
