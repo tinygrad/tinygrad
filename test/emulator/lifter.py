@@ -57,7 +57,7 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
   for pc in order:
     for dst in paths[pc]: preds[dst].add(pc)
   def build(remaining:set[int]) -> list[CFGRegion]:
-    regions:list[CFGRegion] = []
+    regions: list[CFGRegion] = []
     # reverse postorder and predecessor walks partition this region into SCCs in execution order.
     for pc in sorted(remaining, key=order.__getitem__, reverse=True):
       if pc not in remaining: continue

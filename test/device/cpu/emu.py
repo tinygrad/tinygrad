@@ -3,7 +3,7 @@
 This is a functional emulator for leaf functions, not a system emulator. Instructions and control flow are lifted to
 UOps and compiled by tinygrad's CPU/LLVM backend using the same instruction/block/CFG helpers as the AMD emulator.
 """
-import collections, copy, ctypes, functools, itertools, re
+import copy, ctypes, functools, itertools, re
 from dataclasses import replace
 from capstone import Cs, CsInsn, CS_ARCH_X86, CS_MODE_64
 from capstone import x86 as cs_x86
@@ -123,17 +123,9 @@ def decode(code:bytes, base:int=0) -> list[UOp]:
   """Decode every instruction to CALL(NATIVE(CsInsn), register/XMM/flag/memory state)."""
   return [UOp.native(insn).call(*STATE) for insn in _decoder().disasm(code, base)]
 
-def attach_body(call:UOp) -> UOp:
-  """Attach the instruction's UOp SINK to its NATIVE node, preserving the decoded CALL and its arguments."""
-  assert call.op is Ops.CALL and call.body.op is Ops.NATIVE
-  compiler = _Instruction(call.body.arg.code)
-  body = compiler.compile()
-  return call.replace(src=(call.body.replace(src=(body,)),)+call.src[1:])
-
 instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
 method_cache:dict[tuple, UOp] = {}
 method_dynamic:dict[tuple, list[int]] = {}
-cache_stats:collections.Counter[str] = collections.Counter()
 
 def compact_program(prg:UOp) -> UOp:
   """Drop compile-time graphs from a compiled program while retaining its runtime links and binary."""
@@ -217,12 +209,10 @@ def instruction_call(call:UOp, inst_idx:int|None=None) -> tuple[UOp, UOp|None]:
   insn = call.body.arg.code
   key, name = _semantic_encoding(insn)
   if (cached:=instruction_cache.get(key)) is None:
-    cache_stats["instruction_misses"] += 1
     compiler = _Instruction(insn)
     body = compiler.compile()
     cached = lower_body(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
-  else: cache_stats["instruction_hits"] += 1
   lowered, branch_cond, dynamic = cached
   values = {}
   for param,kind in dynamic.items():
@@ -1635,13 +1625,11 @@ class X86Machine:
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=method_cache.get(key)) is None:
-        cache_stats["method_misses"] += 1
         dynamic_values:list[int] = []
         cached = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
         compact_method_programs()
         cached = method_cache[key] = compact_program(cached) if not VIZ.value and not PROFILE.value else cached
         method_dynamic[key] = dynamic_values
-      else: cache_stats["method_hits"] += 1
       self.prg = cached
       values = method_dynamic[key]
       self._dynamic = (ctypes.c_uint64 * max(1, len(values)))(*values)

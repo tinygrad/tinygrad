@@ -1904,8 +1904,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
                  if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
     return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
-  ret = emit_cfg(regions, routes, active, _c(n_waves, dtypes.int), axes, emit_block, initialized, (wg,))
-  ret = ret.end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
+  ret = emit_cfg(regions, routes, active, _c(n_waves, dtypes.int), axes, emit_block, initialized, (wg,)).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
   ret = graph_rewrite(ret, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
   return ret
 
