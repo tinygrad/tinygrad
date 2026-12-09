@@ -14,7 +14,7 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.helpers import Context, unwrap, getenv
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops
-from test.emulator.lifter import lower_body, instruction_block, cfg_regions, emit_cfg
+from test.emulator.lifter import lower_body, instruction_block, emit_block, cfg_regions, emit_cfg
 
 REGS = UOp.param(0, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -1550,6 +1550,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
       paths[start] = {target:UNCOND} if last.mnemonic == "jmp" else {target:COND_TAKEN, fallthrough:COND_NOT_TAKEN}
     else: paths[start] = {fallthrough:UNCOND} if fallthrough in insts else {}
   regions = cfg_regions(paths, base)
+  routed = any(body or len(paths[pc]) > 1 for pc, body in regions)
 
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
   routes = UOp.alloc((1,), dtypes.uint64, 6, AddrSpace.REG)
@@ -1557,36 +1558,35 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   route = UOp.param(5, dtypes.uint64, (1,), name="route")
   taken = UOp.param(6, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
   fallthrough = UOp.param(7, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
-  buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, route:routes}
-  initialized = routes.index(_c(0, dtypes.int)).store(_c(base))
+  buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
+  initialized = routes.index(_c(0, dtypes.int)).store(_c(base)) if routed else UOp.group()
   by_address = {call.body.arg.code.address:(i, call) for i,call in enumerate(calls)}
   axes = itertools.count(10)
 
-  def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
-    cond = UOp.const(True)
-    instructions = []
-    for pc in blocks[block_pc]:
+  # construct basic blocks
+  block_calls:dict[int, UOp] = {}
+  block_values:dict[int, dict[UOp, UOp]] = {}
+  for block_pc, pcs in blocks.items():
+    cond, instructions = UOp.const(True), []
+    for pc in pcs:
       inst_idx, native_call = by_address[pc]
       call, branch_cond = instruction_call(native_call, inst_idx)
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
-    dsts = {kind:dst for dst,kind in paths[block_pc].items()}
-    target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
-    values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
-      else {taken:_c(next(iter(dsts.values()), -1))}
-    instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("x86_branch"))))
+    values = {}
+    if routed:
+      dsts = {kind:dst for dst,kind in paths[block_pc].items()}
+      target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
+      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+      values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
+        else {taken:_c(next(iter(dsts.values()), -1))}
     body, bufs = instruction_block(instructions)
-    args = [values.get(b, buffers.get(b, b)) for b in bufs]
-    args += [_c(block_pc).after(end, *scopes)]
-    params = [UOp.param(i, a.dtype, a.shape, addrspace=AddrSpace.ALU if i >= len(bufs) or bufs[i].addrspace is AddrSpace.ALU
-                        else AddrSpace.GLOBAL) for i,a in enumerate(args)]
-    w = UOp.range(1, 0, dtype=dtypes.int)
-    gates = (UOp.range(params[bufs.index(route)][0].load().eq(params[-1]).cast(dtypes.uint64), 1, dtype=dtypes.int),)
-    call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w) for b,p in zip(bufs, params)]
-    block = UOp.group(body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("x86_block", optimized=True))
-    return block.call(*args)
+    block_calls[block_pc] = body.call(*bufs)
+    block_values[block_pc] = values
 
-  return emit_cfg(regions, routes, active, _c(1), axes, emit_block, initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
+  return emit_cfg(regions, routes, active, _c(1), axes,
+                  functools.partial(emit_block, block_calls=block_calls, block_values=block_values, buffers=buffers,
+                                    route=route, n_waves=1, routed=routed), initialized).sink(VMEM, arg=KernelInfo(name, optimized=True))
 
 class X86Machine:
   """A decoded function lifted to one CPU program. Integer arguments use the SysV register ABI."""

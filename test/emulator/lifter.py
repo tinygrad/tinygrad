@@ -18,6 +18,23 @@ def instruction_block(instructions:list[UOp]) -> tuple[UOp, list[UOp]]:
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   return body, bufs
 
+def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...], *, block_calls:dict[int, UOp],
+               block_values:dict[int, dict[UOp, UOp]], buffers:dict[UOp, tuple[UOp, int]], route:UOp,
+               n_waves:int, routed:bool) -> UOp:
+  call = block_calls[block_pc]
+  bufs = call.src_without_body
+  values = block_values[block_pc]
+  args = [values.get(b, b) if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
+  args += [UOp.const(block_pc, route.dtype).after(end, *scopes)]
+  params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
+  params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
+  # add gates and wave range to the CALL
+  w = UOp.range(n_waves, 0, dtype=dtypes.int)
+  gates = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if routed else ()
+  call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
+               if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
+  return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
+
 @uopfunc
 def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
   w = UOp.range(waves, 0, dtype=dtypes.int)

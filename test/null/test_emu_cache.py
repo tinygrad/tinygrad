@@ -368,7 +368,7 @@ class TestCPUCache(unittest.TestCase):
   def test_register_rename_block_reuse(self):
     p1 = get_cpu_prg(["mov rbx, rax", "add rax, rbx", "ret"])
     p2 = get_cpu_prg(["mov rdx, rcx", "add rcx, rdx", "ret"])
-    self.assertEqual(len(dedup_body(get_calls(p1, "x86_block") + get_calls(p2, "x86_block"))), 1)
+    self.assertEqual(len(dedup_body(get_calls(p1, "emu_waves") + get_calls(p2, "emu_waves"))), 1)
 
 if __name__ == "__main__":
   unittest.main()
