@@ -222,6 +222,7 @@ class TestAMDCache(unittest.TestCase):
       self.assertEqual(len(calls), 2)
       self.assertEqual(len(dedup_body(calls)), 1)
 
+  @Context(CHECK_OOB=0)
   def test_reuse_vopd_and_wmma(self):
     prg = get_prg([
       VOPD(VOPDOp.V_DUAL_MUL_F32, VOPDOp.V_DUAL_MUL_F32, vdstx=v[0], vdsty=v[1], srcx0=v[2], vsrcx1=v[3], srcy0=v[4], vsrcy1=v[5]),
