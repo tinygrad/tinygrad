@@ -328,6 +328,10 @@ def _b_attn_res() -> UOp:
   return _amd._attn_res_mix_kernel(_p(0, (tok, nq, f), "f32"), _p(1, (tok, ns, f), "f32"), _p(2, (nq, f), "f32"), ns, nq, f,
                                    _t("normed", 0, 1), _t("round_w", 0, 1), _t("norm_eps", 0.0, 1.0, dtypes.float32), dpp=_t("arch", 9, 12) >= 11)
 
+def _b_topk_indices() -> UOp:
+  rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 21), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
+  return _amd._amd_topk_indices_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _p(2, (rows,), "i32"), k_out=k, dpp=dpp)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -337,6 +341,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
+  "amd_topk_indices": _b_topk_indices,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
