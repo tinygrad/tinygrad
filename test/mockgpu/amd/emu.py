@@ -50,14 +50,15 @@ class _MXCSRContext:
     if lib is None or not hasattr(self, '_saved'): return
     lib.set_fpcr(self._saved)
 
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite, PatternMatcher, UPat
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
-from tinygrad.helpers import Context, DEV, to_mv, ContextVar, dedup
+from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
+from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1780,16 +1781,6 @@ def emu_consts(sgpr:UOp, wave_size:int):
   init_floats = UOp.group(*[sgpr.index(i).store(_c(v)) for i,v in F32_INLINE.items()])
   return UOp.sink(init_ints, init_floats, *([sgpr.index(124).store(_c(0))] if wave_size == 32 else []))
 
-@uopfunc
-def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
-  w = UOp.range(waves, 0, dtype=dtypes.int)
-  return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
-
-def lower_body(sink:UOp) -> UOp:
-  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
-  body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
-  return body.call(*bufs)
-
 instruction_cache:dict[tuple[str, type[Inst]], list[tuple[int, int, tuple[UOp, UOp|None]]]] = {}
 
 def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
@@ -1810,56 +1801,6 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
   words = {_Ctx.inst_word(i):_c((bits >> (32*i)) & 0xffffffff) for i in range(inst.size()//4)}
   call = call.replace(src=(UOp.native(inst, call.body), *(words.get(b, b) for b in call.src[1:])))
   return call, cond.substitute(words) if cond is not None else None
-
-# a block has an empty body; a loop contains its header block and the rest of its iteration.
-CFGRegion = tuple[int, list["CFGRegion"]]
-
-def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
-  # number the reachable blocks in DFS postorder, without recursion on long instruction streams.
-  order:dict[int, int] = {}
-  seen, pending = set(), [(entry, False)]
-  while pending:
-    pc, visited = pending.pop()
-    if visited: order[pc] = len(order)
-    elif pc not in seen:
-      seen.add(pc)
-      pending.append((pc, True))
-      pending.extend((dst, False) for dst in sorted(paths[pc], reverse=True))
-  preds:dict[int, set[int]] = {pc:set() for pc in order}
-  for pc in order:
-    for dst in paths[pc]: preds[dst].add(pc)
-  def build(remaining:set[int]) -> list[CFGRegion]:
-    regions: list[CFGRegion] = []
-    # reverse postorder and predecessor walks partition this region into SCCs in execution order.
-    for pc in sorted(remaining, key=order.__getitem__, reverse=True):
-      if pc not in remaining: continue
-      component, todo = set(), [pc]
-      while todo:
-        if (dst:=todo.pop()) not in remaining: continue
-        remaining.remove(dst)
-        component.add(dst)
-        todo.extend(preds[dst])
-      body:list[CFGRegion] = []
-      if len(component) > 1 or pc in paths[pc]:
-        # Bourdoncle WTO: removing the max-postorder head exposes nested loops; the original DFS order still applies,
-        # and after one pass through body every wave still in component is guaranteed to be at pc.
-        body = [(pc, [])] + build(component - {pc})
-      regions.append((pc, body))
-    return regions
-  return build(set(order))
-
-def call_post_lift(call:UOp):
-  body = graph_rewrite(call.body, pm_post_lift, name="post lift", walk=True, init_ctx=itertools.count)
-  return call.replace(src=(body,)+call.src_without_body)
-
-pm_post_lift = PatternMatcher([
-  # remove NATIVE
-  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
-  # renumber ALLOC
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
-  # recursively call post lift
-  (UPat(Ops.CALL, name="call"), call_post_lift),
-])
 
 # instructions that directly read/write PC
 PC_INSTS = ("S_GETPC", "S_SETPC")
@@ -1906,20 +1847,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM])
-    params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
-    linear = list(UOp.sink(*params.values()).toposort())[:-1]
-    seen = set(linear)
-    for call in instructions:
-      args = [params.get(b, b) for b in call.src[1:]]
-      inputs = UOp.sink(*args)
-      nodes = inputs.toposort(lambda u:u not in seen)
-      nodes.pop(inputs)
-      seen.update(nodes)
-      linear.extend(nodes)
-      linear.append(call.replace(src=(call.body, *args)))
-    body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
-    block_calls[block_pc] = body.call(*bufs)
+    values = {_Ctx.scratch_stride:_c(scratch_size)}
+    if routed:
+      dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
+      values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
+                    else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
+    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)
@@ -1944,24 +1877,6 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   init = UOp.group(init_vgpr, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
-  def emit_block(block_pc:int, end:UOp, scopes:tuple[UOp, ...]) -> UOp:
-    call = block_calls[block_pc]
-    bufs = call.src_without_body
-    values = {_Ctx.scratch_stride:_c(scratch_size)}
-    if routed:
-      dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
-                    else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-    args = [values[b] if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
-    args += [_c(block_pc, dtypes.int).after(end, *scopes)]
-    params = [UOp.param(i, a.dtype, a.shape, name=b.arg.name, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
-    params.append(UOp.param(len(bufs), dtypes.int, addrspace=AddrSpace.ALU))
-    # add gates and wave range to the CALL
-    w = UOp.range(n_waves, 0, dtype=dtypes.int)
-    gates = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(dtypes.int), 1, dtype=dtypes.int),) if routed else ()
-    call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
-                 if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
-    return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:
       if body:
@@ -1972,7 +1887,8 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
       else:
         # complete the block for every participating wave before entering its successors, including barrier successors.
-        end = emit_block(pc, end, scopes)
+        call = block_calls[pc]
+        end = call.replace(src=(call.body, *call.src_without_body[:-1], _c(pc, dtypes.int).after(end, *scopes)))
     return end
 
   ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
@@ -1987,7 +1903,7 @@ REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
             scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
   """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
-  with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="",
+  with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)

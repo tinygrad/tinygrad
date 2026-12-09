@@ -41,7 +41,7 @@ class TestSchedule(unittest.TestCase):
 
   def test_value_order_dependency_requires_storage(self):
     c = Tensor([0], dtype=dtypes.int32).realize()
-    with self.assertRaisesRegex(RuntimeError, "kernel boundary requires storage"):
+    with self.assertRaisesRegex(RuntimeError, "UOp verification failed"):
       Tensor(UOp.const(1, dtypes.int32).after(c.uop.index(0).store(5))).item()
 
   def test_cumsum_parallel_reduce_fused(self):
@@ -94,7 +94,7 @@ class TestSchedule(unittest.TestCase):
     run_schedule(linear, externs)
     self.assertListEqual(a.tolist(), expected)
   def test_setitem_permuted_sched(self): self.test_setitem_sched(lambda x: x.T, 2)
-  def test_setitem_paddded_sched(self): self.test_setitem_sched(lambda x: x.shrink_to(4, 1).pad_to(4, 4), 1)
+  def test_setitem_padded_sched(self): self.test_setitem_sched(lambda x: x.shrink_to(4, 1).pad_to(4, 4), 2)
 
   def test_setitem_overlapping_slice_temp_size(self):
     a = Tensor.empty(128)
@@ -186,6 +186,11 @@ class TestLimitBufs(unittest.TestCase):
     with Context(MAX_KERNEL_BUFFERS=8):
       check_schedule(sum(Tensor.empty(4) for _ in range(16)), 3)  # at most seven inputs per kernel: three kernels sum sixteen buffers
     linear, _ = sum(Tensor.empty(4, device="WEBGPU:1") for _ in range(16)).linear_with_externs()  # WEBGPU:1 has the same 8 buffer cap as WEBGPU
+    self.assertLessEqual(max(len(call.src)-1 for call in linear.src if call.src[0].op is Ops.SINK), 8)
+
+  def test_limit_bufs_mixed_device(self):
+    # the cap follows each kernel's device
+    linear, _ = Tensor.linear_with_externs(Tensor.empty(4, device="CPU")+1, sum(Tensor.empty(4, device="WEBGPU:1") for _ in range(8)))
     self.assertLessEqual(max(len(call.src)-1 for call in linear.src if call.src[0].op is Ops.SINK), 8)
 
 class TestSwizzle(unittest.TestCase):

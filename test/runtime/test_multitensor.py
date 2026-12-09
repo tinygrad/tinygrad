@@ -3,6 +3,7 @@ import numpy as np
 from tinygrad import Tensor, Device, nn, GlobalCounters, TinyJit, dtypes, Variable, function, getenv
 from tinygrad.uop.ops import Ops, UOp, AxisType, graph_rewrite
 from tinygrad.helpers import Context
+from tinygrad.engine.jit import JitError
 from tinygrad.nn.state import get_parameters, get_state_dict
 from tinygrad.codegen.compile import lower_and_compile, pm_beam
 from test.helpers import needs_devices, check_schedule, assert_kernel_count, KernelCountException, run_schedule
@@ -366,6 +367,12 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual((y+x).tolist(), [[11, 32], [23, 44]])
     self.assertEqual(Tensor.stack(y, x).tolist(), [[[10, 30], [20, 40]], [[1, 2], [3, 4]]])
 
+  def test_assign_reversed_shard_coordinate(self):
+    rng = 1 - UOp.range(2, 0, AxisType.DEVICE)
+    dst = Tensor(Tensor.empty(2, device=devices_2, dtype=dtypes.int).uop.unshard(0, rng))
+    src = Tensor(Tensor([1, 2, 3, 4]).uop.copy_to_device(devices_2)._shard(0, rng).unshard(0, rng))
+    self.assertEqual(dst.assign(src).tolist(), [1, 2, 3, 4])
+
   def test_shard_reduce(self):
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=1), [3.,3.], n=6)
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=0), [2.,2.,2.], n=6)
@@ -472,6 +479,8 @@ class TestMultiTensor(unittest.TestCase):
       tt = Tensor.ones(2, 64).contiguous().realize().shard(devices_2, 0).realize()
       out = f(tt)
       np.testing.assert_allclose(out.numpy(), np.full(64, 2.0))
+    # the same local shards in another layout are another input
+    with self.assertRaises(JitError): f(Tensor.ones(1, 128).contiguous().realize().shard(devices_2, 1).realize())
 
   def _test_matmul_shard_axis(self, shard_x, shard_w, device):
     X = Tensor.kaiming_uniform(N, N).realize()
@@ -659,6 +668,13 @@ class TestMultiTensor(unittest.TestCase):
       out = f(a, b)
       np.testing.assert_allclose(out.numpy(), np.full((4, 4), i) + np.full((4, 4), i*2), atol=1e-4, rtol=1e-5)
 
+  def test_multitensor_jit_input_view(self):
+    @TinyJit
+    def f(a): return (a+1).realize()
+    for i in range(3):
+      a = Tensor([[i, 2], [3, i]]).realize().shard(devices_2, 0).realize()
+      np.testing.assert_equal(f(a.T).numpy(), [[i+1, 4], [3, i+1]])
+
   def test_flip(self):
     rng = Tensor.rand((10, 10, 10))
     t0 = rng.shard(devices_2, axis=1)
@@ -813,6 +829,14 @@ class Test2DShard(unittest.TestCase):
     t = self._shard_2d(ref)
     out = (t + 1).contiguous().realize()
     np.testing.assert_equal(out.numpy(), ref.numpy() + 1)
+
+  def test_2d_shard_elementwise_movement(self):
+    # the canonical device tuple keeps the 2-axis UNSHARD in the Tensor (no COPY to a replicated value)
+    ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()
+    t = Tensor(ref.uop.copy_to_device(devices_4)._shard(0, self.rng0)._shard(1, self.rng1).unshard((0, 1), (self.rng0, self.rng1)))
+    self.assertIs(t.uop.op, Ops.UNSHARD)
+    out = ((t + 1).permute(1, 0).reshape(2, 2, 4) * t.permute(1, 0).reshape(2, 2, 4)).numpy()
+    np.testing.assert_equal(out, ((ref.numpy() + 1) * ref.numpy()).T.reshape(2, 2, 4))
 
   def test_2d_shard_sum_all(self):
     ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()

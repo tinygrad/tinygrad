@@ -5,7 +5,7 @@ from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB,
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
-from tinygrad.helpers import MAX_KERNEL_BUFFERS
+from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
@@ -27,11 +27,10 @@ from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.indexing import _stack_select
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
-from tinygrad.codegen.rangeify import get_kernel_graph
+from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
 def do_number_param(ctx:tuple[int, dict[str, int]], x:UOp): # after the params, one slot per name
@@ -542,13 +541,6 @@ def _states(s: UOp) -> list[UOp]:
   assert s.op in GroupOp.Defines|{Ops.AFTER}, f"input to kernel must resolve to a buffer state, not {s.op}"
   return [s]
 
-def _split_after(after: UOp) -> tuple[tuple[UOp, ...], tuple[UOp, ...]]:
-  kernels, remaining = partition(after.src[1:], lambda s: s.op in {Ops.CALL, Ops.END})
-  deps, remaining = partition(remaining, lambda s: s.op is Ops.AFTER)
-  if invalid := [s for s in remaining if s.op is not Ops.STORE]:
-    raise AssertionError(f"AFTER source should be CALL, END, STORE, or AFTER, not {invalid[0].op}")
-  return tuple(kernels), tuple(deps)
-
 def create_schedule(sched_sink:UOp) -> UOp:
   with cpu_profile(TracingKey("toposort sched_sink")):
     # build dependency graph: kernels and buffer-state barriers
@@ -558,8 +550,9 @@ def create_schedule(sched_sink:UOp) -> UOp:
     reads: list[tuple[UOp, UOp, UOp]] = []  # (reader AFTER, reader kernel, buffer state read)
     for u in sched_sink.toposort(gate_kernel_sink):
       if u.op is not Ops.AFTER: continue
-      kernels, after_deps = _split_after(u)
-      read_states = {k:[st for s in (k.src[0].src[1:] if k.op is Ops.END else k.src[1:]) for st in _states(s)] for k in kernels}
+      kernels, after_deps = partition(u.src[1:], lambda s: s.op is Ops.CALL)
+      assert all(s.op is Ops.AFTER for s in after_deps), f"AFTER source should be CALL or AFTER, not {[s.op for s in after_deps]}"
+      read_states = {k:[st for s in k.src[1:] for st in _states(s)] for k in kernels}
       # the prior state is the first of its source and the same-buffer states its kernels read that is not superseded yet
       prior_states = [_unwrap_src(u.src[0]), *[st for k in kernels for st in read_states[k] if st.storage_base is u.storage_base]]
       prev_state = next((st for st in prior_states if st not in writes), prior_states[0])
@@ -574,7 +567,6 @@ def create_schedule(sched_sink:UOp) -> UOp:
         in_degree[u] += 1
       for k in kernels:
         in_degree.setdefault(k, 0)
-        if k.op is Ops.END: assert k.src[0].op is Ops.CALL, f"END src[0] should be KERNEL, not {k.src[0].op}"
         reads += [(u, k, st) for st in read_states[k]]
         # RAW deps: a kernel runs after the states it reads or joins
         for st in read_states[k] + [st for s in after_deps for st in _states(s)]:
@@ -596,11 +588,9 @@ def create_schedule(sched_sink:UOp) -> UOp:
     linearized: list[UOp] = []
     while len(queue):
       rk = queue.popleft()
-      if rk.op is not Ops.AFTER:
-        k = rk.src[0] if rk.op is Ops.END else rk
-        assert k.op is Ops.CALL, f"unexpected op in queue: {k.op}"
-        buf_uops = tuple(_unwrap_src(s).buf_uop for s in k.src[1:])
-        linearized.append(k.replace(src=(k.body, *buf_uops)))
+      if rk.op is Ops.CALL:
+        buf_uops = tuple(_unwrap_src(s).buf_uop for s in rk.src[1:])
+        linearized.append(rk.replace(src=(rk.body, *buf_uops)))
       for x in children.get(rk, []):
         in_degree[x] -= 1
         if in_degree[x] == 0: queue.append(x)
@@ -621,7 +611,7 @@ pm_resolve_linear_call = PatternMatcher([
 ])+pm_flatten_linear
 
 schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOAT, DEFAULT_INT, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS,
-                   MAX_KERNEL_BUFFERS)
+                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:

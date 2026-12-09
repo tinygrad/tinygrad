@@ -2646,6 +2646,7 @@ class TestOps(TensorTestCase):
       helper_test_op([(4,10)], lambda x: torch.nn.CrossEntropyLoss(reduction=r)(x, torch.tensor(classes)),
                                 lambda x: x.sparse_categorical_crossentropy(Tensor(classes), reduction=r))
 
+  @unittest.skipIf(Device.DEFAULT == "CL", "rusticl/llvmpipe bug: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/15667")
   def test_nll_loss_3d(self):
     target = np.random.randint(0, 10, (4,3,3,3), dtype=np.int32).tolist()
     helper_test_op([(4,10,3,3,3)],

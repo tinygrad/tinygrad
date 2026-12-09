@@ -2,7 +2,7 @@ from __future__ import annotations
 import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
 from typing import Any
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import HWQueue, patch, to_name, unwrap_view, make_submit, timeline, HCQInfo, lower_call
+from tinygrad.codegen.hcq2 import HWQueue, patch, to_name, make_submit, timeline, HCQInfo, lower_call
 from tinygrad.codegen.hcq2 import layout_args, make_program, ins, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
@@ -214,7 +214,7 @@ class NVCopyQueue(NVQueue):
 
 class NVEncDecQueue(NVQueue):
   def encdec(self, call:UOp, ast:UOp):
-    assert all(unwrap_view(b)[1] % 0x100 == 0 for b in get_call_arg_uops(call)), "all buffers must be 0x100 aligned"
+    assert all(b.buffer_view[1] % 0x100 == 0 for b in get_call_arg_uops(call)), "all buffers must be 0x100 aligned"
     # decoder offsets are in 256-byte units
     bufout, bufin, desc, *hist = [(b.getaddr(self.devs) >> 8).cast(dtypes.uint32) for b in get_call_arg_uops(call)]
     h, w, frame_pos = 2 * ast.src[0].src[1].val // 3, ast.src[0].src[2].val, ast.src[0].src[0].replace(op=Ops.PARAM).cast(dtypes.int32)
@@ -501,16 +501,15 @@ class NVKIface:
 
   def free(self, storage:BufferStorage):
     mem = storage.meta
-    if mem.hMemory > NVKIface.host_object_enumerator: # not a host object, clear phys mem.
-      made = nv_gpu.NVOS00_PARAMETERS(hRoot=self.root, hObjectParent=self.dev.nvdevice, hObjectOld=mem.hMemory)
-      nv_iowr(self.fd_ctl, nv_gpu.NV_ESC_RM_FREE, made)
-      if made.status != 0: raise RuntimeError(f"_gpu_free returned {get_error_str(made.status)}")
+    made = nv_gpu.NVOS00_PARAMETERS(hRoot=self.root, hObjectParent=self.dev.nvdevice, hObjectOld=mem.hMemory)
+    nv_iowr(self.fd_ctl, nv_gpu.NV_ESC_RM_FREE, made)
+    if made.status != 0: raise RuntimeError(f"_gpu_free returned {get_error_str(made.status)}")
     self.uvm(nv_gpu.UVM_FREE, nv_gpu.UVM_FREE_PARAMS(base=storage.buf, length=mem.length))
     if storage.host is not None: FileIOInterface.munmap(storage.buf, mem.length)
 
   def unmap(self, mapping:BufferStorage):
     mem, owns_range = mapping.meta
-    if owns_range: self.uvm(nv_gpu.UVM_FREE, nv_gpu.UVM_FREE_PARAMS(base=mapping.buf, length=mem.length))
+    if owns_range: self.free(replace(mapping, meta=mem, host=None))
 
   def _gpu_uvm_map(self, va_base, size, mem_handle, create_range=True, has_cpu_mapping=False) -> BufferStorage:
     if create_range:

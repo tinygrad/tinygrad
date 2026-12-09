@@ -195,8 +195,10 @@ jobs:
     - name: Run NULL backend tests
       run: SPEC=2 DEV=NULL python -m pytest -n=auto test/null/ --durations=20
     - name: Run targeted tests on NULL backend
+      shell: bash -e -o pipefail {0}
       run: |
         DEV=NULL VIZ=1 python3 -m pytest -n=auto test/null/test_viz.py
+        DEV=NULL VIZ=-1 python3 -c "from tinygrad import Tensor; Tensor.empty(4).add(2).sum().realize()"
         DEBUG=7 python -m tinygrad.viz.cli --json | jq empty
     # TODO: too slow
     # - name: Run SDXL on NULL backend
@@ -337,7 +339,7 @@ jobs:
           DEV: CL::IMAGE_PITCH_ALIGNMENT=64
         run: |
           IMAGE=1 FLOAT16=1 python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/driving_supercombo.onnx" /tmp/openpilot_image.pkl --benchmark-runs 1
-          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=44 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.pkl
+          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=40 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.pkl
       - name: Run process replay tests
         uses: ./.github/actions/process-replay
 
@@ -469,6 +471,7 @@ jobs:
           - 'CPU:LLVM'
           - 'CPU:LVP'
           - 'CPU:X86'
+          - 'MOCK+CPU:X86'
           - 'CL'
           - 'WEBGPU'
 
@@ -485,7 +488,7 @@ jobs:
       with:
         key: linux-${{ matrix.dev }}
         deps: "testing_unit${{ contains(matrix.dev, 'LVP') && ' mesa' || '' }}"
-        llvm: ${{ contains(matrix.dev, 'LLVM') || contains(matrix.dev, 'LVP') || contains(matrix.dev, 'CLANG') }}
+        llvm: ${{ contains(matrix.dev, 'LLVM') || contains(matrix.dev, 'LVP') || contains(matrix.dev, 'CLANG') || matrix.dev == 'MOCK+CPU:X86' }}
         webgpu: ${{ matrix.dev == 'WEBGPU' }}
         opencl: ${{ matrix.dev == 'CL' }}
     - name: Set env
@@ -494,7 +497,11 @@ jobs:
       run: |
         python -c "from tinygrad import Device; from tinygrad.helpers import Target; assert Device.DEFAULT == Target.parse('${{ matrix.dev }}').device"
         DEBUG=4 python test/test_tiny.py TestTiny.test_plus
+    - name: Run runtime tests (MOCK CPU)
+      if: matrix.dev == 'MOCK+CPU:X86'
+      run: python -m pytest -n=auto test/device/cpu test/test_tiny.py test/runtime/test_dtype.py test/runtime/test_dtype_alu.py test/runtime/test_ops.py --durations=20
     - name: Run runtime tests
+      if: matrix.dev != 'MOCK+CPU:X86'
       run: python -m pytest -n=auto test/runtime test/device/$(python -c 'from tinygrad import Device; print(Device.DEFAULT.lower())') --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
@@ -572,7 +579,7 @@ jobs:
       - name: Run test_hcq2 on MOCKPCI
         run: python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
       - name: Run test_hcq2 on MOCKPCI with LLVM
-        run: HCQ_RUNTIME_DEV=CPU:LLVM python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
+        run: DEV="MOCKPCI+AMD;CPU:::hcq=LLVM" python -m pytest test/null/test_hcq2.py test/runtime/test_hcq2.py
       - name: Run disk copy tests on MOCKPCI
         run: python -m pytest test/runtime/test_disk_tensor.py -k test_copy_from_disk
       - name: Run test_tiny on MOCKPCI over REMOTE

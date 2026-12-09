@@ -1,5 +1,5 @@
 import functools, itertools
-from tinygrad.helpers import all_int, prod, DEBUG, RING, ALL2ALL, NODE_NDEVS, getenv
+from tinygrad.helpers import all_int, prod, DEBUG, RING, ALL2ALL, NODE_NDEVS, RING_ALLREDUCE_THRESHOLD
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.dtype import AddrSpace
 
@@ -12,8 +12,8 @@ def handle_allreduce(buf:UOp, red:UOp) -> UOp|None:
   # ring allreduce doesn't provide a benefit with only 2 nodes or where number of elements is less than 256k (empirically)
   # fallback to naive allreduce to save on kernel dispatch, chunking and reassembling chunks.
   concrete = all_int(shape)
-  use_all2all = concrete and (ALL2ALL >= 2 or (ndev > 2 and numel > getenv("RING_ALLREDUCE_THRESHOLD", 256_000) and ALL2ALL >= 1))
-  use_ring = concrete and not use_all2all and (RING >= 2 or (ndev > 2 and numel > getenv("RING_ALLREDUCE_THRESHOLD", 256_000) and RING >= 1))
+  use_all2all = concrete and (ALL2ALL >= 2 or (ndev > 2 and numel > RING_ALLREDUCE_THRESHOLD.value and ALL2ALL >= 1))
+  use_ring = concrete and not use_all2all and (RING >= 2 or (ndev > 2 and numel > RING_ALLREDUCE_THRESHOLD.value and RING >= 1))
   if DEBUG >= 2: print(f"{'ALL2ALL' if use_all2all else 'RING' if use_ring else 'NAIVE'} ALLREDUCE {ndev}x{numel} | {buf.dtype}")
 
   buf = buf.pad_to(buf.max_shape)
