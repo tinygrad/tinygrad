@@ -27,7 +27,7 @@ def valid_device_range(device:str|tuple[str, ...]|None, src:tuple[UOp, ...]) -> 
   if not isinstance(device, tuple): return len(src) == 0
   if len(src) != 1: return False
   rng = src[0]
-  return rng.op is Ops.RANGE and rng.axis_type is AxisType.DEVICE and int(rng.vmax)+1 == len(device)
+  return rng.op is Ops.RANGE and rng.axis_type is AxisType.DEVICE and rng.shard_count == len(device)
 
 def type_verify(ast:UOp|list[UOp], check_spec:PatternMatcher, enter_calls=False):
   lst = list(ast.toposort(enter_calls=enter_calls)) if isinstance(ast, UOp) else ast

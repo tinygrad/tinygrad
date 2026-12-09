@@ -3,7 +3,7 @@ import unittest
 from tinygrad.function import function
 from tinygrad import Tensor, TinyJit, GlobalCounters, Device
 from tinygrad.dtype import AddrSpace, Invalid, dtypes
-from tinygrad.uop.ops import UOp, Ops, KernelInfo
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType
 from tinygrad.codegen import to_program
 from test.helpers import assert_kernel_count, KernelCountException
 
@@ -334,6 +334,12 @@ class TestFunctionMulti(unittest.TestCase):
     x = Tensor([4., 5., 6., 7.]).shard(self.devices_2, axis=None)
     f(x).sum().backward()
     np.testing.assert_allclose(w.grad.numpy(), [4., 5., 6., 7.])
+
+  def test_grad_local_fragment_copy(self):
+    # INDEX at the fragment's own shard consumes the LOCAL-sharded axis: x is an unsharded single-device value
+    rl = UOp.range(2, 0, AxisType.LOCAL)
+    x = Tensor(UOp.param(0, dtypes.float, 3).unshard(0, rl).index(3*rl).reshape(1).copy_to_device("CPU"))
+    self.assertEqual(function(lambda x: x+x)(x).sum().gradient(x)[0].tolist(), [2.0])
 
   def test_call_axis_shard_inside(self):
     @function

@@ -410,7 +410,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
           if len(ps) != len(self.marg) or not all(resolve(0<=o) and resolve(sz>=0) and resolve(o+sz<=s) for s,(o,sz) in zip(ps, self.marg)):
             raise ValueError(f"invalid shrink {self.marg} for {ps}")
           return tuple(sz for _,sz in self.marg)
-        case Ops.UNSHARD: return tuple(s*(int(self.src[1:][self.arg.index(a)].vmax)+1) if a in self.arg else s for a,s in enumerate(ps))
+        case Ops.UNSHARD: return tuple(s*self.src[1:][self.arg.index(a)].shard_count if a in self.arg else s for a,s in enumerate(ps))
         case Ops.REDUCE:
           num_axes = self.arg[1]
           if not isinstance(num_axes, int) or num_axes < 0 or num_axes > len(ps):
@@ -428,7 +428,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def shard_shape(self) -> tuple[sint, ...]:
     if not isinstance(self.device, tuple) or self.axis is None: return self.shape
-    dcount = int(self.src[1].vmax)+1 if self.op is Ops.UNSHARD else len(self.device)
+    dcount = self.src[1].shard_count if self.op is Ops.UNSHARD else len(self.device)
     return tuple(x//dcount if i == self.axis else x for i,x in enumerate(self.shape))
 
   @property
@@ -657,11 +657,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if isinstance(axis, int): axis = (axis,)
     if device_range is None:
       assert isinstance(self.device, tuple), f"multi device must be tuple, {self.device} isn't"
-      device_range = (UOp.range(len(self.device), 0, AxisType.DEVICE),)
+      device_range = UOp.device_range_src(self.device)
     if isinstance(device_range, UOp): device_range = (device_range,)
     assert isinstance(device_range, tuple) and len(axis) == len(device_range) and len(set(axis)) == len(axis)
     axis, device_range = map(tuple, zip(*sorted(zip(axis, device_range))))
     return UOp(Ops.UNSHARD, src=(self, *device_range), arg=axis)
+
+  @property
+  def shard_count(self) -> int: return int(self.vmax)+1
 
   @property
   def sharding(self) -> tuple[tuple[int, UOp], ...]:
@@ -682,7 +685,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     dcount = 1
     if self.op is Ops.RESHAPE:
       dcount = len(self.device) if isinstance(self.device, tuple) else \
-        int(next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.UNSHARD).vmax)+1
+        next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.UNSHARD).shard_count
     return self._axis_after(src_axis, dcount)
 
   def _axis_after(self, src_axis:int, dcount:int):
@@ -705,7 +708,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   def _shard(self, axis:int, rng:UOp) -> UOp:
     if len(self.shape) == 0: return self  # scalars broadcast, no sharding needed
-    dcount = int(rng.vmax)+1
+    dcount = rng.shard_count
     if self.shape[axis] % dcount != 0: raise RuntimeError(f"multi axis uneven: {self.shape[axis]=} {axis=} {dcount=}")
     sz = self.shape[axis] // dcount
     return self.shrink(tuple((0,s) if i != axis else (rng*sz,rng*sz+sz) for i,s in enumerate(self.shape)))
@@ -1209,7 +1212,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
-    if self.axis is not None and isinstance(self.device, tuple):
+    if isinstance(self.device, tuple) and self.axis is not None:
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
     return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:

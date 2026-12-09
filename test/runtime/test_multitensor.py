@@ -367,6 +367,12 @@ class TestMultiTensor(unittest.TestCase):
     self.assertEqual((y+x).tolist(), [[11, 32], [23, 44]])
     self.assertEqual(Tensor.stack(y, x).tolist(), [[[10, 30], [20, 40]], [[1, 2], [3, 4]]])
 
+  def test_assign_reversed_shard_coordinate(self):
+    rng = 1 - UOp.range(2, 0, AxisType.DEVICE)
+    dst = Tensor(Tensor.empty(2, device=devices_2, dtype=dtypes.int).uop.unshard(0, rng))
+    src = Tensor(Tensor([1, 2, 3, 4]).uop.copy_to_device(devices_2)._shard(0, rng).unshard(0, rng))
+    self.assertEqual(dst.assign(src).tolist(), [1, 2, 3, 4])
+
   def test_shard_reduce(self):
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=1), [3.,3.], n=6)
     self._test_shard_op(lambda t:t.reshape(2, 3).sum(axis=0), [2.,2.,2.], n=6)
@@ -823,6 +829,14 @@ class Test2DShard(unittest.TestCase):
     t = self._shard_2d(ref)
     out = (t + 1).contiguous().realize()
     np.testing.assert_equal(out.numpy(), ref.numpy() + 1)
+
+  def test_2d_shard_elementwise_movement(self):
+    # the canonical device tuple keeps the 2-axis UNSHARD in the Tensor (no COPY to a replicated value)
+    ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()
+    t = Tensor(ref.uop.copy_to_device(devices_4)._shard(0, self.rng0)._shard(1, self.rng1).unshard((0, 1), (self.rng0, self.rng1)))
+    self.assertIs(t.uop.op, Ops.UNSHARD)
+    out = ((t + 1).permute(1, 0).reshape(2, 2, 4) * t.permute(1, 0).reshape(2, 2, 4)).numpy()
+    np.testing.assert_equal(out, ((ref.numpy() + 1) * ref.numpy()).T.reshape(2, 2, 4))
 
   def test_2d_shard_sum_all(self):
     ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()

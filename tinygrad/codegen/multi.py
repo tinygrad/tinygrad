@@ -111,7 +111,7 @@ def reshape_multi(root:UOp, multi:UOp):
   # map every sharded axis through the reshape: the axis boundary must survive intact and stay divisible by its shard count
   new_counts = {}
   for ax, rng in multi.sharding:
-    count = int(rng.vmax)+1
+    count = rng.shard_count
     new_counts[root._axis_after(ax, count)] = count
   new_shape = tuple(s//new_counts.get(a, 1) for a,s in enumerate(new_shape))
   return multi.src[0].reshape(new_shape).unshard(tuple(new_counts), multi.src[1:])
@@ -136,7 +136,7 @@ def shrink_multi(root:UOp, multi:UOp):
     elif (s, l) != (0, multi.shape[ax]):
       # NOTE: otherwise a shrink on the shard axis is only allowed on the legacy device path, selecting a single
       # partition (which is copied to all the devices and optimized out later)
-      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(int(rng.vmax)+1))
+      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(rng.shard_count))
       if len(multi.sharding) != 1 or not isinstance(multi.device, tuple) or (s, l) not in part_bounds:
         raise RuntimeError(f"shrinking not supported for {root.marg=}")
       return multi.src[0].mselect(part_bounds.index((s, l))).copy_to_device(multi.device)._mop(Ops.SHRINK, tuple(local_marg))
@@ -191,7 +191,7 @@ def store_dest_multi(root:UOp, multi:UOp):
 
 def passthrough_multi(root:UOp, multi:UOp):
   new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src[1:])
-  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, int(rng.vmax)+1) for ax,rng in multi.sharding), multi.src[1:])
+  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, rng.shard_count) for ax,rng in multi.sharding), multi.src[1:])
 
 def rewrite_into_function(call:UOp):
   if not call.is_inline_call: return None
