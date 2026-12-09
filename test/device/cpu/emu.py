@@ -125,7 +125,6 @@ def decode(code:bytes, base:int=0) -> list[UOp]:
 
 instruction_cache:dict[tuple, tuple[UOp, UOp|None, dict[UOp, tuple]]] = {}
 dispatch_cache:dict[tuple, UOp] = {}
-dispatch_dynamic:dict[tuple, list[int]] = {}
 
 DYNAMIC_IMM = {"mov", "movabs", "add", "sub", "and", "or", "xor", "cmp", "test", "adc", "sbb", "imul", "push",
                "shl", "sal", "shr", "sar", "rol", "ror", "rorx", "bt", "bts", "btr", "btc"}
@@ -1528,7 +1527,7 @@ class _Instruction:
 
 COND_TAKEN, COND_NOT_TAKEN, UNCOND = range(3)
 
-def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|None=None) -> UOp:
+def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   """Lift decoded x86 CALLs into the routed CFG structure shared with the AMD emulator."""
   insts = {call.body.arg.code.address:call.body.arg.code for call in calls}
   leaders = {base}
@@ -1555,12 +1554,10 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
   routes = UOp.alloc((1,), dtypes.uint64, 6, AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, 7, AddrSpace.REG)
-  dynamic_values = [] if dynamic_values is None else dynamic_values
-  dynamic = UOp.param(5, dtypes.uint64, (1,), name="dynamic")
-  route = UOp.param(6, dtypes.uint64, (1,), name="route")
-  taken = UOp.param(7, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
-  fallthrough = UOp.param(8, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
-  buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, dynamic:dynamic, route:routes}
+  route = UOp.param(5, dtypes.uint64, (1,), name="route")
+  taken = UOp.param(6, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
+  fallthrough = UOp.param(7, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
+  buffers = {REGS:REGS, XMM:XMM, FLAGS:FLAGS, VMEM:VMEM, MASKS:MASKS, route:routes}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base))
   axes = itertools.count(10)
 
@@ -1579,17 +1576,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86", dynamic_values:list[int]|N
     values.update({taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2
                   else {taken:_c(next(iter(dsts.values()), -1))})
     instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("x86_branch"))))
-    loaded = []
-    for call in instructions:
-      args = []
-      for b in call.src[1:]:
-        if b.is_bound_var:
-          slot = len(dynamic_values)
-          dynamic_values.append(b.arg.val)
-          args.append(dynamic.index(_c(slot, dtypes.int)).load())
-        else: args.append(b)
-      loaded.append(call.replace(src=(call.body, *args)))
-    body, bufs = instruction_block(loaded)
+    body, bufs = instruction_block(instructions)
     args = [values.get(b, buffers.get(b, b)) for b in bufs]
     args += [_c(block_pc).after(end, *scopes)]
     params = [UOp.param(i, a.dtype, a.shape, addrspace=AddrSpace.ALU if i >= len(bufs) or bufs[i].addrspace is AddrSpace.ALU
@@ -1613,12 +1600,8 @@ class X86Machine:
       renderer = copy.copy(Device["CPU"].renderer)
       key = (code, base, type(renderer), renderer.target, *(x.value for x in to_program_config))
       if (cached:=dispatch_cache.get(key)) is None:
-        dynamic_values:list[int] = []
-        cached = dispatch_cache[key] = to_program(lift(self.calls, base, "x86_function", dynamic_values), renderer)
-        dispatch_dynamic[key] = dynamic_values
+        cached = dispatch_cache[key] = to_program(lift(self.calls, base, "x86_function"), renderer)
       self.prg = cached
-      values = dispatch_dynamic[key]
-      self._dynamic = (ctypes.c_uint64 * max(1, len(values)))(*values)
 
   @staticmethod
   def _is_branch(insn:CsInsn) -> bool:
@@ -1639,7 +1622,6 @@ class X86Machine:
       2:self._buffer(ctypes.addressof(self._flags), 6, dtypes.uint64),
       3:self._buffer(0, 1 << 48, dtypes.uint8),
       4:self._buffer(ctypes.addressof(self._masks), 8, dtypes.uint64),
-      5:self._buffer(ctypes.addressof(self._dynamic), len(self._dynamic), dtypes.uint64),
     }
 
   def run(self, *args:int) -> int:
@@ -1669,6 +1651,6 @@ class X86Machine:
   def _run(self) -> int:
     with Context(DEV="CPU", NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES=""):
       args = [self._state[3]] * (max(p.arg.slot for p in self.prg.kernel_params) + 1)
-      for p in self.prg.kernel_params: args[p.arg.slot] = self._state[p.arg.slot]
+      for p in self.prg.kernel_params: args[p.arg.slot] = p if p.addrspace is AddrSpace.ALU else self._state[p.arg.slot]
       run_linear(UOp(Ops.LINEAR, src=(self.prg.call(*args),)), input_uops=args, update_stats=False)
     return self._regs[0]
