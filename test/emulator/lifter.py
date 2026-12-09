@@ -25,13 +25,12 @@ def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
   args.append(block_pc)
   params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
   params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
-  # add gates and wave range to the CALL; the region walker binds the final block PC argument.
+  # add gate and wave range to the CALL; the region walker binds the final block PC argument.
   w = UOp.range(buffers[route][0].shape[0], 0, dtype=dtypes.int)
-  gates = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) \
-    if route in bufs else ()
-  call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gates, w).shrink(((w*s, (w+1)*s),))
-               if (s:=buffers[b][1]) else p.after(*gates, w) for b,p in zip(bufs, params)]
-  return UOp.group(call.body.call(*call_args), *gates, w).end(*gates).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
+  gate = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in bufs else ()
+  call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gate, w).shrink(((w*s, (w+1)*s),))
+               if (s:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(bufs, params)]
+  return UOp.group(call.body.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
 
 @uopfunc
 def loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):
