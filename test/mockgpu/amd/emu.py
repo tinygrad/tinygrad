@@ -1908,16 +1908,9 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
     bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
     params = {b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}
-    linear = list(UOp.sink(*params.values()).toposort())[:-1]
-    seen = set(linear)
+    linear = list(params.values())
     for call in instructions:
-      args = [params.get(b, b) for b in call.src[1:]]
-      inputs = UOp.sink(*args)
-      nodes = inputs.toposort(lambda u:u not in seen)
-      nodes.pop(inputs)
-      seen.update(nodes)
-      linear.extend(nodes)
-      linear.append(call.replace(src=(call.body, *args)))
+      linear.append(call.replace(src=(call.body, *(params[b] for b in call.src[1:]))))
     body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
     block_calls[block_pc] = body.call(*bufs)
   # set per wave registers
