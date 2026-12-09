@@ -16,7 +16,7 @@ def new_ranges(shape:tuple[sint, ...], rid=itertools.count(1)) -> tuple[UOp, ...
 
 def broadcast_ranges(x:UOp, s:UOp, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
   if x.op not in GroupOp.Broadcastable: return rngs
-  return tuple(UOp.const(0) if resolve(sz == 1, default=False) else r for sz,r in zip(s.shape, rngs[len(x.shape)-len(s.shape):]))
+  return tuple(UOp.const(0) if sz == 1 else r for sz,r in zip(s.shape, rngs[len(x.shape)-len(s.shape):]))
 
 pm_add_ranges = PatternMatcher([
   (UPat.var("dst").store(UPat.var("src")), lambda dst, src: dst.index(*(r:=new_ranges(dst.shape))).store(src.index(*r)).end(*r)),
@@ -84,7 +84,7 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
     if x.op is Ops.MSTACK or x.op is Ops.MSELECT or x.op is Ops.CALL and (x.body.op is Ops.PROGRAM or isinstance(x.body.arg, KernelInfo)):
       for s in x.src_without_body:
         if not (call_arg(a:=s if x.op is Ops.CALL else s.base) or a.op is Ops.CONST):
-          stages[a] = a.stage(arg=StageOpts(device=a.device or tsink.device, removable=False))
+          stages[a] = a.stage(arg=StageOpts(device=a.device or tsink.device))
   return {k:v for k,v in stages.items() if not v.arg.removable or k.ndim > 0}
 
 pm_insert_stages = PatternMatcher([
@@ -93,14 +93,9 @@ pm_insert_stages = PatternMatcher([
 
 def split_graph(src:UOp, device=None) -> UOp:
   src_ranges = [r for r in src.ranges if r.axis_type is not AxisType.DEVICE]
-  src_shape = tuple(s if (r.op is Ops.RANGE and (s:=r.src[0]).op is not Ops.CONST) else int(r.vmax+1) for r in src_ranges)
-  st = src.substitute(dict(zip(src_ranges, rngs:=new_ranges(src_shape))), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
+  rngs = new_ranges(tuple(r.src[0] for r in src_ranges))
+  st = src.substitute(dict(zip(src_ranges, rngs)), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
   return st.index(*src_ranges)
-
-@dataclass
-class BufferCtx:
-  info: dict[UOp, tuple[list[UOp], bool]] = field(default_factory=dict)
-  has_limit: bool = False
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
@@ -108,17 +103,17 @@ def count_srcs(ctx, op, src):
   buffers, reduce = [], False
   for s in src:
     if kernel_boundary(s) or s.is_variable: buffers.append(s)
-    else: buffers, reduce = buffers + ctx.info[s][0], reduce or ctx.info[s][1]
+    else: buffers, reduce = buffers + ctx[s][0], reduce or ctx[s][1]
   return dedup(buffers), reduce or (op is Ops.REDUCE and buffers)
 
 def count_buffers(ctx, x:UOp):
   buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
-  if x.op is Ops.STAGE and (x.arg is not None and (not x.arg.removable or len(buffers) > 3 or reduce)):
+  if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
     x = x.replace(arg=replace(x.arg, removable=False))
-  if ctx.has_limit and x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
+  if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
     buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
-  ctx.info[x] = (buffers, reduce)
+  ctx[x] = (buffers, reduce)
   return x
 
 pm_count_buffers = PatternMatcher([(UPat(GroupOp.All, name="x"), count_buffers)])
@@ -201,8 +196,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
-  ctx = BufferCtx(has_limit=bool(buffer_limit(tsink.device)))
-  tsink = graph_rewrite(tsink, pm_count_buffers, ctx=ctx, walk=True, name="count buffers")
+  tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 
