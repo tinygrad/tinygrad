@@ -33,7 +33,7 @@ def instruction_block(instructions:list[UOp], ordering_buffers:tuple[UOp, ...]=(
 @uopfunc
 def emu_loop_active(routes:UOp, active:UOp, header:UOp, waves:UOp):
   w = UOp.range(waves, 0, dtype=dtypes.int)
-  return active[0].store(routes[w].load().eq(header).cast(dtypes.uint32).reduce(w, arg=Ops.MAX).ne(0)).sink()
+  return active[0].store(routes[w].load().eq(header).cast(dtypes.u32).reduce(w, arg=Ops.MAX).ne(0)).sink()
 
 def emit_cfg(regions:list["CFGRegion"], routes:UOp, active:UOp, waves:UOp, axes:Iterator[int],
              emit_block:Callable[[int, UOp, tuple[UOp, ...]], UOp], end:UOp, scopes:tuple[UOp, ...]=()) -> UOp:
@@ -58,6 +58,7 @@ CFGRegion = tuple[int, list["CFGRegion"]]
 
 def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
   """Partition a reducible CFG into sequential regions and nested loops in execution order."""
+  # number the reachable blocks in DFS postorder, without recursion on long instruction streams.
   order:dict[int, int] = {}
   seen, pending = set(), [(entry, False)]
   while pending:
@@ -72,6 +73,7 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
     for dst in paths[pc]: preds[dst].add(pc)
   def build(remaining:set[int]) -> list[CFGRegion]:
     regions:list[CFGRegion] = []
+    # reverse postorder and predecessor walks partition this region into SCCs in execution order.
     for pc in sorted(remaining, key=order.__getitem__, reverse=True):
       if pc not in remaining: continue
       component, todo = set(), [pc]
@@ -81,7 +83,10 @@ def cfg_regions(paths:dict[int, dict[int, int]], entry:int) -> list[CFGRegion]:
         component.add(dst)
         todo.extend(preds[dst])
       body:list[CFGRegion] = []
-      if len(component) > 1 or pc in paths[pc]: body = [(pc, [])] + build(component - {pc})
+      if len(component) > 1 or pc in paths[pc]:
+        # Bourdoncle WTO: removing the max-postorder head exposes nested loops; the original DFS order still applies,
+        # and after one pass through body every wave still in component is guaranteed to be at pc.
+        body = [(pc, [])] + build(component - {pc})
       regions.append((pc, body))
     return regions
   return build(set(order))
