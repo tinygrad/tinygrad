@@ -46,7 +46,6 @@ class KernelCountException(Exception):
 def bound_schedule(*ts:Tensor) -> UOp: return link_linear(*Tensor.linear_with_externs(*ts))
 
 def run_schedule(linear:UOp, externs:tuple[UOp, ...]=(), var_vals:dict[str, int]|None=None, update_stats=True, wait=False) -> None:
-  var_vals = {**{f"e{i}": x.arg.val for i,x in enumerate(externs) if x.is_bound_var}, **(var_vals or {})}
   linked = link_linear(compile_linear(linear, validate=VALIDATE_WITH_CPU), list(externs))
   run_linear(linked, var_vals, externs, update_stats=update_stats, wait=wait)
 

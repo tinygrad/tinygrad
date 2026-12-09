@@ -223,7 +223,7 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
   mappable = {"CPU", "PYTHON"} | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
   if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
-    stage = UOp.alloc(src.max_shape, src.dtype, int.from_bytes(call.key[:8], "little"), device=host)
+    stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
   if Device.target_for(device).get("copy", 1): return None
