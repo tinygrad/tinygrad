@@ -1,7 +1,7 @@
 from __future__ import annotations
 import platform, ctypes, struct, json
 from typing import Any
-from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, Target, select_first_inited
+from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited
 from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.support.c import DLL
@@ -71,7 +71,7 @@ class CPUDevice(Compiled):
     if len(parts:=device.split(':')) == 3:
       self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
-    host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, Target("CPU", arch=arch))
+    host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
     super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": renderer_name(type(host), "CPU")})
     if self.remote is not None: self.peer_group = self.remote.peer_group
 
