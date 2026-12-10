@@ -227,7 +227,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self._require_amd()
     from tinygrad.llm.model import AttentionResidual, TransformerConfig
     rng = np.random.default_rng(35)
-    for D, N, Q, T, normed, lazy in ((128, 2, 4, 1, True, True), (2304, 4, 3, 2, True, True), (2304, 11, 1, 1, False, False)):
+    for D, N, Q, T, normed, lazy in ((128, 2, 4, 1, True, True), (2304, 4, 2, 2, True, True), (2304, 16, 1, 1, False, False)):
       ar = AttentionResidual(TransformerConfig(1, D, D, 4, 4, 1e-6, 32, 32, 10000.0, 32, 32, attn_res_block_size=2, attn_res_normed=normed),
                              queries=Q if Q > 1 else None)
       w = _rt(rng.normal(0, 0.3, (Q, D) if Q > 1 else (D,)).astype(np.float32))

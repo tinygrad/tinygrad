@@ -1299,10 +1299,11 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
 
 def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp, dpp:bool|UOp=False) -> UOp:
   n_v4, df, is_n = f // 4, f.cast(dtypes.float32), normed.eq(1)
-  th = (waves := (n_v4 % 288).eq(0).where(9, (n_v4 >= 512).where(16, 8))) * 32
+  n_it = ((w_tot := (n_v4 + 31) // 32) + 15) // 16
+  th, lds_r = (waves := (w_tot + n_it - 1) // n_it) * 32, UOp.alloc((ns, 2, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
   tok, q = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(nq, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
-  tid, n_it, lds_r = wave * 32 + lane, (n_v4 + th - 1) // th, UOp.alloc((ns, 2, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  tid = wave * 32 + lane
   use_1p, (it, n, u) = ns * n_it <= 24, (UOp.range(n_it, 4), UOp.range(ns, 3), UOp.range(4, 17, AxisType.UPCAST))
   xr, acc = UOp.alloc((use_1p.where(ns, 1), use_1p.where(n_it, 1), 4), dtypes.float32, addrspace=AddrSpace.REG), _reg((ns, 2), 0.0)
   ok, d0 = (i4 := tid + it * th) < n_v4, i4.minimum(n_v4 - 1) * 4
