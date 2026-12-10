@@ -1329,7 +1329,7 @@ def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:U
 # ******** row-wise radix top-k indices (4-pass 8-bit) ********
 
 @functools.cache
-def _amd_topk_indices_kernel(out_idx:UOp, scores:UOp, row_lens:UOp, *, k_out:int|UOp, dpp:bool|UOp=True) -> UOp:
+def _amd_topk_indices_kernel(out_idx:UOp, scores:UOp, row_lens:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
   rows, max_cols, blk_t = out_idx.shape[0], scores.shape[1], 512
   row, wave, lane = UOp.range(rows, 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid, vc, k_u = wave * 32 + lane, row_lens[row].load().cast(dtypes.weakint).minimum(max_cols).maximum(0), k_out.cast(dtypes.uint32)
