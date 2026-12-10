@@ -338,7 +338,6 @@ class NVAllocator(Allocator['NVDevice']):
     self.dev.iface.free(storage)
   def _map(self, buf:Buffer) -> BufferStorage: return self.dev.iface.map(buf)
   def _unmap(self, mapping:BufferStorage): self.dev.iface.unmap(mapping)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 # *****************
 # device

@@ -85,7 +85,6 @@ class CUDAAllocator(Allocator['CUDADevice']):
     return BufferStorage(addr, status == cuda.CUDA_SUCCESS)
   def _unmap(self, mapping:BufferStorage):
     if mapping.meta: check(self.dev.api.cuMemHostUnregister(unwrap(mapping.host).addr))
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 class CUDADevice(Compiled):
   api:Any = cuda

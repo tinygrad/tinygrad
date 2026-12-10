@@ -186,7 +186,6 @@ class MetalAllocator(Allocator['MetalDevice']):
     self.dev.synchronize()
     self.dev.mark_resident(storage.meta, False)
     storage.meta.release()
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("metal_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), lambda s: MetalQueue(s).encode()),

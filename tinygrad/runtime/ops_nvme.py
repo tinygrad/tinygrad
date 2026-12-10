@@ -89,7 +89,6 @@ class NVMEAllocator(Allocator['NVMEDevice']):
     super().__init__(dev)
     self.prp_tables:dict[int, Buffer] = {}
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: return BufferStorage(0)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
   def _map(self, buf:Buffer) -> BufferStorage:
     iface = getattr(Device[buf.device], "iface", None)
     if not isinstance(iface, PCIIfaceBase) or iface.peer_group != self.dev.peer_group: raise RuntimeError(f"NVME can't reach {buf.device}")
