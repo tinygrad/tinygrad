@@ -23,7 +23,7 @@ DLL("CoreGraphics", "CoreGraphics")
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
-  if err.value is not None: raise RuntimeError(bytes(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription())).decode())
+  if err.value is not None: raise RuntimeError(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription()).decode())
   return ret
 
 class MetalCompiler(Compiler):
