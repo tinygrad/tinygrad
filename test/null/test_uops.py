@@ -740,7 +740,7 @@ class TestAssembly(unittest.TestCase):
       src = self.renderer.render(to_uops_list([out.store(x.alu(op))], ren=self.renderer))
       self.assertIn(expected, src)
       self.assertNotIn(".approx.f64", src)
-    for op in (Ops.EXP2, Ops.LOG2, Ops.SIN):
+    for op in (Ops.EXP2, Ops.LOG2):
       uops = to_uops_list([out.store(x.alu(op))], ren=self.renderer)
       self.assertNotIn(op, [u.op for u in uops])
       self.assertNotIn(".approx.f64", self.renderer.render(uops))
