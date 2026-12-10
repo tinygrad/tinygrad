@@ -94,7 +94,7 @@ def disk_read(file:UOp, srcs:UOp, ready:UOp, fd:UOp, rings:UOp, sqes:UOp, first_
   src_va, nbytes = srcs[(copy:=UOp.range(srcs.max_numel() // 2, 0, dtype=dtypes.uint64)) * 2], srcs[copy * 2 + 1]
 
   # for each chunk: wait for the gpu to clear this slot before reusing it
-  slot = slot_cursor.after(chunk:=UOp.range(ceildiv(nbytes, CHUNK_SZ), 1, dtype=dtypes.uint64))[0]
+  slot = slot_cursor.after(chunk:=UOp.range(ceildiv(nbytes, CHUNK_SZ), 1, dtype=dtypes.uint64))[0] % SLOTS
   free = (busy:=ready.after(loop:=UOp.loop(3))[slot]).backedge(loop, busy.ne(0))
   pos = src_va + chunk * CHUNK_SZ - file[1]
   span = (pos % 4096 + (nbytes - chunk * CHUNK_SZ).minimum(CHUNK_SZ) + 4095) // 4096 * 4096
@@ -109,7 +109,7 @@ def disk_read(file:UOp, srcs:UOp, ready:UOp, fd:UOp, rings:UOp, sqes:UOp, first_
   to_submit = nreads.cast(dtypes.int).after(rings.after(queued)[p.sq_off.tail // 4].store((tail + nreads).cast(dtypes.uint32)))
   done = ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
   reaped = rings.after(done)[p.cq_off.head // 4].store(rings.after(done)[p.cq_off.tail // 4])
-  return UOp.group(ready.after(reaped)[slot].store(1), slot_cursor[0].store((slot + 1) % SLOTS)).end(chunk).end(copy).sink()
+  return UOp.group(ready.after(reaped)[slot].store(1), slot_cursor[0].store(slot + 1)).end(chunk).end(copy).sink()
 
 # *****************
 # 2. rewriter
