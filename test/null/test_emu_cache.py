@@ -63,7 +63,7 @@ class TestAMDCache(unittest.TestCase):
       s_endpgm()])
     assert_reuse(prg, "v_mov")
 
-  def test_reuse_reg_imm(self):
+  def test_reuse_reg_and_imm(self):
     prg = get_prg([
       v_mov_b32_e32(v[4], 10),
       v_mov_b32_e32(v[4], v[3]),
@@ -181,7 +181,7 @@ class TestAMDCache(unittest.TestCase):
     p1, p2 = get_prg(k1), get_prg(k2)
     assert_reuse([p1, p2], "v_mov")
 
-  def test_reuse_different_operands(self):
+  def test_reuse_different_operand_shape(self):
     prg = get_prg([
       v_mov_b32_e32(v[0], s[4]),
       v_mov_b32_e32(v[1], 10),
