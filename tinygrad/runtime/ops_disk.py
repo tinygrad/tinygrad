@@ -4,7 +4,7 @@ from typing import cast
 from tinygrad.helpers import OSX, mv_address, flatten, to_tuple, unwrap, ceildiv
 from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, Buffer, BufferSpec, Device, host_of
 from tinygrad.device import is_iface_usb
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, uopfunc
 from tinygrad.codegen.hcq2 import ccall, ins, patch
 with contextlib.suppress(ImportError):
@@ -82,33 +82,34 @@ class DiskAllocator(Allocator):
 # UOps implementation
 
 CHUNK_SZ, READ_SZ, SLOTS, RING_ENTRIES = 64 << 20, 1 << 20, 2, 256
-SLOT_SZ, STAGE_SZ = CHUNK_SZ + 4096, 4096 + SLOTS * (CHUNK_SZ + 4096) # +4096: reads are page aligned. stage: a page of counts, then the slots
+SLOT_SZ, STAGE_SZ = CHUNK_SZ + 4096, 4096 + SLOTS * (CHUNK_SZ + 4096) # +4096: reads are page aligned. stage: a page of ready flags, then the slots
 
 @uopfunc
-def disk_read(file:UOp, srcs:UOp, counts:UOp, fd:UOp, rings:UOp, sqes:UOp) -> UOp: # srcs: [address in the file's mmap, bytes] per copy
+def disk_read(file:UOp, srcs:UOp, ready:UOp, fd:UOp, rings:UOp, sqes:UOp, first_slot:UOp) -> UOp: # srcs: [mmap address, bytes] per copy
   p = unwrap(uring())[1]
-  file, srcs, counts, rings, sqes = (b.replace(arg=replace(b.arg, volatile=True, device=None)) for b in (file, srcs, counts, rings, sqes))
+  file, srcs, ready, rings, sqes = (b.replace(arg=replace(b.arg, volatile=True, device=None)) for b in (file, srcs, ready, rings, sqes))
+  slot_cursor = (r:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(r[0].store(first_slot))
 
   # for each copy
   src_va, nbytes = srcs[(copy:=UOp.range(srcs.max_numel() // 2, 0, dtype=dtypes.uint64)) * 2], srcs[copy * 2 + 1]
 
-  # for each chunk: the next chunk n waits for the gpu to free its slot
-  n = counts.after(chunk:=UOp.range(ceildiv(nbytes, CHUNK_SZ), 1, dtype=dtypes.uint64))[0]
-  free = (copied:=counts.after(n, loop:=UOp.loop(3))[1]).backedge(loop, copied + SLOTS <= n)
+  # for each chunk: wait for the gpu to clear this slot before reusing it
+  slot = slot_cursor.after(chunk:=UOp.range(ceildiv(nbytes, CHUNK_SZ), 1, dtype=dtypes.uint64))[0]
+  free = (busy:=ready.after(loop:=UOp.loop(3))[slot]).backedge(loop, busy.ne(0))
   pos = src_va + chunk * CHUNK_SZ - file[1]
   span = (pos % 4096 + (nbytes - chunk * CHUNK_SZ).minimum(CHUNK_SZ) + 4095) // 4096 * 4096
 
   # for each read: queues READ_SZ of the chunk's pages. an sqe is 8 words: fd << 32 | flags << 8 | opcode, file offset, address, bytes
   tail, read = rings.after(free)[p.sq_off.tail // 4].cast(dtypes.uint64), UOp.range(nreads:=ceildiv(span, READ_SZ), 2, dtype=dtypes.uint64)
   sqe = [file[0] << 32 | io_uring.IOSQE_ASYNC << 8 | io_uring.IORING_OP_READ, pos - pos % 4096 + read * READ_SZ,
-         counts.getaddr(host_of()) + 4096 + n % SLOTS * SLOT_SZ + read * READ_SZ, (span - read * READ_SZ).minimum(READ_SZ)]
+         ready.getaddr(host_of()) + 4096 + slot * SLOT_SZ + read * READ_SZ, (span - read * READ_SZ).minimum(READ_SZ)]
   queued = UOp.group(*[sqes[(tail + read) % RING_ENTRIES * 8 + j].store(v) for j, v in enumerate(sqe)]).end(read)
 
   # submits the reads, waits for all, marks the chunk read
   to_submit = nreads.cast(dtypes.int).after(rings.after(queued)[p.sq_off.tail // 4].store((tail + nreads).cast(dtypes.uint32)))
   done = ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
   reaped = rings.after(done)[p.cq_off.head // 4].store(rings.after(done)[p.cq_off.tail // 4])
-  return counts.after(reaped)[0].store(n + 1).end(chunk).end(copy).sink()
+  return UOp.group(ready.after(reaped)[slot].store(1), slot_cursor[0].store((slot + 1) % SLOTS)).end(chunk).end(copy).sink()
 
 # *****************
 # 2. rewriter
@@ -130,23 +131,21 @@ def disk_copy_rewriter(s:UOp) -> UOp|None:
   table = UOp.alloc((8 * len(words),), dtypes.uint8, device=host_of())
   srcs = patch(table, [(8 * i, w) for i, w in enumerate(words)]).bitcast(dtypes.uint64)
 
-  # [chunks read, chunks copied] at the start of the gpu's stage
+  # per-slot ready flags (0 = free, 1 = filled) at the start of the gpu's stage
   dev = s.without_after.src[1].device
-  counts = UOp.extern((STAGE_SZ,), dtypes.uint8, dev, "disk_stage")[:16].bitcast(dtypes.uint64)
+  ready = UOp.extern((STAGE_SZ,), dtypes.uint8, dev, "disk_stage")[:SLOTS * 8].bitcast(dtypes.uint64)
 
-  # cpu part
-  done, off, gpu_ops = s, 0, collections.defaultdict[UOp, list[UOp]](list)
+  # per file group: one cpu disk_read starting at chunk_idx % SLOTS, then gpu wait/copy/clear per chunk
+  done, chunk_idx, gpu_ops = s, 0, collections.defaultdict[UOp, list[UOp]](list)
   for disk, grp in itertools.groupby(range(len(copies)), lambda k: to_tuple(copies[k].src[2].device)[0]):
     file, ks = UOp.extern((2,), dtypes.uint64, disk, "disk_info"), list(grp)
-    done = disk_read(file, srcs[2 * ks[0]:2 * ks[-1] + 2], counts.after(done), fd, rings, sqes)
-
-  # gpu part
-  for k, c in enumerate(copies):
-    first, slots = counts.index(0).load() + off, counts.getaddr(dev) + 4096 + srcs.index(2 * k).load() % 4096
-    off += ceildiv(c.src[2].nbytes(), CHUNK_SZ)
-    for chunk in range(ceildiv(c.src[2].nbytes(), CHUNK_SZ)):
-      n, dst, nb = first + chunk, c.src[1].getaddr() + chunk * CHUNK_SZ, min(CHUNK_SZ, c.src[2].nbytes() - chunk * CHUNK_SZ)
-      gpu_ops[c] += [ins("wait", counts, n + 1), ins("copy", dst, slots + n % SLOTS * SLOT_SZ, nb), ins("store", counts[1:], n + 1)]
+    done = disk_read(file, srcs[2 * ks[0]:2 * ks[-1] + 2], ready.after(done), fd, rings, sqes, UOp.const(chunk_idx % SLOTS, dtypes.uint64))
+    for k in ks:
+      c, slot_base = copies[k], ready.getaddr(dev) + 4096 + words[2 * k] % 4096
+      for chunk in range(ceildiv(c.src[2].nbytes(), CHUNK_SZ)):
+        slot, dst, nb = chunk_idx % SLOTS, c.src[1].getaddr() + chunk * CHUNK_SZ, min(CHUNK_SZ, c.src[2].nbytes() - chunk * CHUNK_SZ)
+        gpu_ops[c] += [ins("wait", ready[slot:], 1), ins("copy", dst, slot_base + slot * SLOT_SZ, nb), ins("store", ready[slot:], 0)]
+        chunk_idx += 1
   return done.substitute({lin: lin.replace(src=tuple(flatten(gpu_ops.get(c, [c]) for c in lin.src)))}, enter_calls=True)
 Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),
   disk_copy_rewriter)]) + Compiled.pm_encode
