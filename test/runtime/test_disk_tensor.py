@@ -388,6 +388,7 @@ class TestDiskTensor(TempDirTestCase):
       t = Tensor.empty(256*1024, device=f"disk:{self.tmp('dt_copy_from_disk_offset')}", dtype=dtypes.uint8)[off:]
       on_dev = t.to(Device.DEFAULT).realize()
       np.testing.assert_equal(on_dev.numpy(), t.numpy())
+      np.testing.assert_equal(t.detach().to(Device.DEFAULT).numpy(), t.numpy())
 
   def test_shard_copy_from_disk_slice(self):
     fn = pathlib.Path(self.tmp("dt_shard_copy_from_disk_slice"))

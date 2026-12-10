@@ -47,6 +47,7 @@ pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),
   (UPat(Ops.ALLOC, name="b"), canonicalize_alloc),
   (UPat(Ops.CALL, name="c"), export_call),
+  (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), name="x"), lambda x: x.src[0]),
 ])
 
 # *** all in scope Tensors are here. this gets relevant UOps ***
