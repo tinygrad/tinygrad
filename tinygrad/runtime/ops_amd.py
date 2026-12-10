@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import cast
 import os, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import HWQueue, encode_cmdbuf, to_name, patch, layout_args, pack_args, make_program, ccall
+from tinygrad.codegen.hcq2 import HWQueue, encode_cmdbuf, to_name, patch, layout_args, pack_args, make_program, ccall, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
@@ -18,7 +18,6 @@ from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devi
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
-from tinygrad.codegen.hcq2 import get_call_kernel_args
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 SQTT = ContextVar("SQTT", abs(VIZ.value)>=2)
