@@ -1299,29 +1299,22 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
 
 def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp, dpp:bool|UOp=False) -> UOp:
   n_v4, df, is_n = f // 4, f.cast(dtypes.float32), normed.eq(1)
-  waves = (n_v4 % 288).eq(0).where(9, (n_v4 >= 512).where(16, 8))
-  th = waves * 32
+  th = (waves := (n_v4 % 288).eq(0).where(9, (n_v4 >= 512).where(16, 8))) * 32
   tok, q = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(nq, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid, n_it, lds_r = wave * 32 + lane, (n_v4 + th - 1) // th, UOp.alloc((ns, 2, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
-  use_1p = (ns * n_it <= 24)
+  use_1p, (it, n, u) = ns * n_it <= 24, (UOp.range(n_it, 4), UOp.range(ns, 3), UOp.range(4, 17, AxisType.UPCAST))
   xr, acc = UOp.alloc((use_1p.where(ns, 1), use_1p.where(n_it, 1), 4), dtypes.float32, addrspace=AddrSpace.REG), _reg((ns, 2), 0.0)
-  it, n, u = UOp.range(n_it, 4), UOp.range(ns, 3), UOp.range(4, 17, AxisType.UPCAST)
   ok, d0 = (i4 := tid + it * th) < n_v4, i4.minimum(n_v4 - 1) * 4
   w0, xv = w[q, d0 + u].load(), xs[tok, n, d0 + u].load()
   wv, xo = round_w.eq(1).where(w0.cast(dtypes.half).float(), w0), ok.where(xv, 0.0)
-  st_all = UOp.group(
-    xr[use_1p.where(n, 0).valid(use_1p), use_1p.where(it, 0), u].store(xv).end(u),
-    acc[n, 0].store(acc.after(it)[n, 0].load() + (xo * xo).reduce(u, arg=(Ops.ADD, 0))),
-    acc[n, 1].store(acc.after(it)[n, 1].load() + (xo * wv).reduce(u, arg=(Ops.ADD, 0)))).end(n, it)
-  nr = UOp.range(ns, 5)
-  b1 = UOp.group(
-    lds_r[nr, 0, wave.valid(lane.eq(0))].store(warp_reduce(acc.after(st_all)[nr, 0].load(), full_wave=True, dpp=dpp)),
-    lds_r[nr, 1, wave.valid(lane.eq(0))].store(warp_reduce(acc.after(st_all)[nr, 1].load(), full_wave=True, dpp=dpp))).end(nr).barrier()
-  ok_n, ns_i, wk1, wk2 = lane < ns, lane.minimum(ns - 1), UOp.range(waves, 7), UOp.range(waves, 8)
-  lr = lds_r.after(b1)
-  rms = (lr[ns_i, 0, wk1].load().reduce(wk1, arg=(Ops.ADD, 0)) / df + norm_eps).rsqrt()
-  sc = ok_n.where(lr[ns_i, 1, wk2].load().reduce(wk2, arg=(Ops.ADD, 0)) * rms * is_n.where(df.rsqrt(), 1.0), -math.inf)
+  st_all = UOp.group(xr[use_1p.where(n, 0).valid(use_1p), use_1p.where(it, 0), u].store(xv).end(u),
+    *(acc[n, j].store(acc.after(it)[n, j].load() + (xo * y).reduce(u, arg=(Ops.ADD, 0))) for j, y in ((0, xo), (1, wv)))).end(n, it)
+  nr, ok_n, ns_i = UOp.range(ns, 5), lane < ns, lane.minimum(ns - 1)
+  lr = lds_r.after(b1 := UOp.group(*(lds_r[nr, j, wave.valid(lane.eq(0))].store(
+    warp_reduce(acc.after(st_all)[nr, j].load(), full_wave=True, dpp=dpp)) for j in (0, 1))).end(nr).barrier())
+  rms = (lr[ns_i, 0, wk1 := UOp.range(waves, 7)].load().reduce(wk1, arg=(Ops.ADD, 0)) / df + norm_eps).rsqrt()
+  sc = ok_n.where(lr[ns_i, 1, wk2 := UOp.range(waves, 8)].load().reduce(wk2, arg=(Ops.ADD, 0)) * rms * is_n.where(df.rsqrt(), 1.0), -math.inf)
   e_n = ok_n.where(_fast_exp2((sc - warp_reduce(sc, Ops.MAX)) * LOG2E), 0.0)
   c_n = e_n * warp_reduce(e_n, Ops.ADD).reciprocal() * is_n.where(rms, 1.0)
   it2, n2, ko = UOp.range(n_it, 14), UOp.range(ns, 16), UOp.range(4, 20, AxisType.UPCAST)
