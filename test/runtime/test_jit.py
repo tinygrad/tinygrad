@@ -124,6 +124,7 @@ class TestJit(unittest.TestCase):
       xc = jf(a)
       np.testing.assert_allclose(a.numpy().sum(axis=(1,)) + 5, xc.numpy().view(np.float32), atol=1e-4, rtol=5e-5)
 
+  @Context(SCACHE=1)
   def test_jitbeam_triggers_beam(self):
     from unittest.mock import patch
     from tinygrad.helpers import getenv as _getenv
@@ -227,6 +228,7 @@ class TestJit(unittest.TestCase):
     for i in range(5):
       np.testing.assert_allclose(f(a, Tensor([i])).numpy(), (a+i).numpy(), atol=1e-4, rtol=1e-5)
     assert_jit_cache_len(f, 1)
+    with self.assertRaises(JitError): f(Tensor([1, 2, 3, 4]), Tensor([0]))
 
   def test_jit_v_nojit_random_regen(self):
     def f(a, b):
@@ -309,7 +311,7 @@ class TestJit(unittest.TestCase):
     # scalar const input is not allowed
     with self.assertRaises(JitError):
       f(Tensor(2.0)).item()
-    # self.assertEqual(f(Tensor([2.0])).item(), 1.0) # TODO: wrong output, should be 3.0. currently depends on empty value
+    self.assertEqual(f(Tensor([2.0])).item(), 3.0)
 
   def test_jit_const_input(self):
     @TinyJit
@@ -329,8 +331,8 @@ class TestJit(unittest.TestCase):
     for i in range(4):
       a = Tensor([i])
       b = Tensor.empty_like(a)
-      c = f(a, b)
-      self.assertEqual(c.item(), i+1)
+      f(a, b)
+      self.assertEqual(b.item(), i+1)
 
   def test_jit_lazy_grad_after_replay(self):
     # the lazy .grad created during capture is read outside the JIT, the memory planner must not suballocate its buffers (issue #16571)

@@ -100,33 +100,28 @@ def _f16_extract(v): return (v & _u32(0xFFFF)).cast(dtypes.uint16).bitcast(dtype
 
 # ═════ FP8 (E4M3) and BF8 (E5M2) conversion helpers ═════
 # f2f flushes denormals to zero, but AMD FP8 conversions preserve subnormals in both directions.
-def _fp8_to_f32(v: UOp) -> UOp:
+def _fp8_to_f32(v: UOp, dt=dtypes.fp8e4m3) -> UOp:
+  ebits, mbits = dtypes.finfo(dt)
   b = (v.cast(dtypes.uint32) & _u32(0xFF)).cast(dtypes.uint8)
-  # E4M3 subnormal: exp==0, mant!=0 -> (-1)^sign * 2^(1-7) * (mant/8) = (-1)^sign * mant * 2^(-9)
+  # subnormal: exp==0, mant!=0 -> (-1)^sign * 2^(1-bias) * (mant / 2^mbits)
   bu = b.cast(dtypes.uint32)
-  sign, exp, mant = (bu >> _u32(7)) << _u32(31), (bu >> _u32(3)) & _u32(0xF), bu & _u32(0x7)
+  sign, exp, mant = (bu >> _u32(7)) << _u32(31), (bu >> _u32(mbits)) & _u32((1 << ebits) - 1), bu & _u32((1 << mbits) - 1)
   is_sub = exp.eq(_u32(0)) & mant.ne(_u32(0))
-  sub_f32 = (mant.cast(dtypes.float32) * _const(dtypes.float32, 1.0/512.0)).bitcast(dtypes.uint32) | sign
-  normal = f2f(b, dtypes.fp8e4m3, dtypes.float32)
-  return is_sub.where(sub_f32.bitcast(dtypes.float32), normal)
-
-def _bf8_to_f32(v: UOp) -> UOp:
-  b = (v.cast(dtypes.uint32) & _u32(0xFF)).cast(dtypes.uint8)
-  # E5M2 subnormal: exp==0, mant!=0 -> (-1)^sign * 2^(1-15) * (mant/4) = (-1)^sign * mant * 2^(-16)
-  bu = b.cast(dtypes.uint32)
-  sign, exp, mant = (bu >> _u32(7)) << _u32(31), (bu >> _u32(2)) & _u32(0x1F), bu & _u32(0x3)
-  is_sub = exp.eq(_u32(0)) & mant.ne(_u32(0))
-  sub_f32 = (mant.cast(dtypes.float32) * _const(dtypes.float32, 1.0/65536.0)).bitcast(dtypes.uint32) | sign
-  normal = f2f(b, dtypes.fp8e5m2, dtypes.float32)
-  return is_sub.where(sub_f32.bitcast(dtypes.float32), normal)
+  sub_f32 = (mant.cast(dtypes.float32) * _const(dtypes.float32, 2.0**(1 - exponent_bias(dt) - mbits))).bitcast(dtypes.uint32) | sign
+  ret = is_sub.where(sub_f32, f2f(b, dt, dtypes.float32).bitcast(dtypes.uint32))
+  if dt in dtypes.fp8_fnuz: ret = bu.eq(_u32(0x80)).where(_u32(0xffc00000), ret)  # FNUZ NaN converts to -NaN
+  return ret.bitcast(dtypes.float32)
+def _bf8_to_f32(v: UOp) -> UOp: return _fp8_to_f32(v, dtypes.fp8e5m2)
 
 def _f32_to_fp8(v: UOp, dt=dtypes.fp8e4m3) -> UOp:
   bits = v.bitcast(dtypes.uint32)
   magnitude = bits & _u32(0x7FFFFFFF)
   # Adding this power of two rounds to the subnormal spacing with round-to-nearest-even.
   magic = _const(dtypes.float32, 2.0**(24 - exponent_bias(dt) - dtypes.finfo(dt)[1]))
-  sub = (magnitude.bitcast(dtypes.float32) + magic).bitcast(dtypes.uint32) - magic.bitcast(dtypes.uint32)
-  sub = (sub | ((bits >> _u32(24)) & _u32(0x80))).cast(dtypes.uint8)
+  sub_mag = (magnitude.bitcast(dtypes.float32) + magic).bitcast(dtypes.uint32) - magic.bitcast(dtypes.uint32)
+  sub_sign = (bits >> _u32(24)) & _u32(0x80)
+  if dt in dtypes.fp8_fnuz: sub_sign = sub_mag.ne(_u32(0)).where(sub_sign, _u32(0))
+  sub = (sub_mag | sub_sign).cast(dtypes.uint8)
   is_sub = magnitude < _const(dtypes.float32, 2.0**(1 - exponent_bias(dt))).bitcast(dtypes.uint32)
   return is_sub.where(sub, f2f(bits, dtypes.float32, dt, sat=False))
 def _f32_to_bf8(v: UOp) -> UOp:
@@ -429,6 +424,11 @@ _FUNCS: dict[str, Callable[..., UOp]] = {
   # FP8/BF8/BF16 conversion functions
   'fp8_to_f32': _fp8_to_f32, 'bf8_to_f32': _bf8_to_f32, 'f32_to_fp8': _f32_to_fp8, 'f32_to_bf8': _f32_to_bf8,
   'f32_to_bf16': _f32_to_bf16, 'f32_to_bf16_SR': _f32_to_bf16_sr, 'f32_to_bf16_sr': _f32_to_bf16_sr,
+}
+# gfx942 (cdna3) fp8/bf8 are FNUZ
+_FP8_FNUZ_FUNCS: dict[str, Callable[..., UOp]] = {
+  'fp8_to_f32': lambda v: _fp8_to_f32(v, dtypes.fp8e4m3fnuz), 'bf8_to_f32': lambda v: _fp8_to_f32(v, dtypes.fp8e5m2fnuz),
+  'f32_to_fp8': lambda v: _f32_to_fp8(v, dtypes.fp8e4m3fnuz), 'f32_to_bf8': lambda v: _f32_to_fp8(v, dtypes.fp8e5m2fnuz),
 }
 # min/max family: min/max + 3-input (x3), IEEE num variants (f16/f32 only), and long names minimum/maximum (f16/f32 only)
 for is_max, name, full in [(False, 'min', 'minimum'), (True, 'max', 'maximum')]:
@@ -1428,6 +1428,7 @@ def parse_expr(expr: str, env: dict[str, VarVal], funcs: dict | None = None) -> 
 
 def parse_pcode(pcode: str, srcs: dict[str, UOp | int] | None = None, funcs: dict | None = None) -> tuple[dict, list]:
   env: dict = srcs.copy() if srcs else {}
+  if env.get('_fp8_fnuz'): funcs = {**_FP8_FNUZ_FUNCS, **(funcs or {})}
   assigns: list[tuple[str, UOp]] = []
   lines: list[str] = []
   blocks: list[str] = []

@@ -218,9 +218,10 @@ class TestAssign(unittest.TestCase):
     r1 = (a1 - b0.contiguous()).sum(1)
     b0.assign(r0 * b0)
     b1.assign(r1 * b1)
-    Tensor.realize(b0, b1)
-    np.testing.assert_equal(b0.numpy(), 128)
-    np.testing.assert_equal(b1.numpy(), 608)
+    with self.assertRaisesRegex(RuntimeError, "cycle"):
+      Tensor.realize(b0, b1)
+      np.testing.assert_equal(b0.numpy(), 128)
+      np.testing.assert_equal(b1.numpy(), 608)
 
   def test_assign_reads_behind_other_after(self):
     a = Tensor([1, 2]).contiguous().realize()
@@ -376,6 +377,10 @@ class TestAssign(unittest.TestCase):
     a = Tensor([0, 1, 2, 3, 4, 5]).realize()
     a[1:] += a[:-1].contiguous()
     self.assertEqual(a.tolist(), [0, 1, 3, 5, 7, 9])
+
+  def test_overlapping_unfold_assignment(self):
+    v = Tensor([0, 1, 2]).realize().unfold(0, 2, 1)
+    with self.assertRaises(RuntimeError): v.assign(v + 1)
 
   @needs_devices(2)
   def test_copy_then_assign(self):

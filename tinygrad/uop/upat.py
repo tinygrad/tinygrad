@@ -11,6 +11,8 @@ class UPatCompileError(Exception): pass
 #           PYLITERAL (Python literal for NATIVE operands), AND/OR (clause combininers).
 
 def _get_clause(self:UPat, base:UOp, depth=0) -> UOp:
+  # an any with no alternatives never matches
+  if self.is_any and not self.src[0]: return UOp(Ops.AND, src=(UOp.native("False", fmt=True).call(inline=True),))
   # build the and_clause for acceptance
   and_clause:list[UOp] = []
   if self.op is not None:

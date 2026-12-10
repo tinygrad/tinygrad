@@ -20,7 +20,7 @@ except ValueError as error:
   print(error, file=sys.stderr, flush=True)
   os._exit(1)
 '''
-    env = {**os.environ, "DEV": "MOCKKFD+AMD", "HCQ_RUNTIME_DEV": dev}
+    env = {**os.environ, "DEV": f"MOCKKFD+AMD;{dev}"}
     result = subprocess.run([sys.executable, "-c", test_code], env=env, capture_output=True, text=True, timeout=9)
     self.assertEqual(result.returncode, 1)
     self.assertIn("unknown rdna3 format word=0x7e01fe00", result.stderr)

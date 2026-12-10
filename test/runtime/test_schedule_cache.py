@@ -1,6 +1,6 @@
 import unittest
 import functools
-from tinygrad import Tensor, Variable, UOp, function
+from tinygrad import Tensor, Variable, UOp, function, Context
 from tinygrad.uop.ops import KernelInfo
 from tinygrad.codegen import schedule_cache
 
@@ -70,6 +70,7 @@ class TestScheduleCache(unittest.TestCase):
       print(num)
     self.assertEqual(len(schedule_cache), start_len_schedule_cache)
 
+  @Context(SCACHE=1)
   def test_chained_functions_with_local_allocations_reuse_cache(self):
     @function(precompile=True)
     def f(x:Tensor): return (x + 1).clone() + (x + 2).clone()

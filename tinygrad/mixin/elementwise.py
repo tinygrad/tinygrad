@@ -1,6 +1,6 @@
 import math, functools, operator
 from typing import TYPE_CHECKING, Literal, Self
-from tinygrad.uop import Ops
+from tinygrad.uop.ops import Ops, StageOpts
 from tinygrad.dtype import dtypes, ConstType, DType, PyConst, least_upper_dtype, least_upper_float, weak_dtype
 from tinygrad.helpers import argfix, polyN
 from tinygrad.mixin.creation import CreationMixin
@@ -28,7 +28,7 @@ class ElementwiseMixin(CreationMixin):
   # great functions you get!
   def ufix(self, x: 'Self|ConstType|UOp') -> Self:
     # a python const or a bare UOp becomes Self, a Tensor (a mixin wrapping a UOp) passes through so it lifts self
-    return x if isinstance(x, ElementwiseMixin) and x._uop is not x else type(self).const(x)  # type: ignore[return-value]
+    return x if isinstance(x, ElementwiseMixin) and x._uop is not x else self.const(x)  # type: ignore[return-value]
 
   def _broadcasted(self, y: 'Self|ConstType|UOp', reverse: bool = False) -> tuple[Self, Self]:
     y = self.ufix(y)
@@ -67,7 +67,7 @@ class ElementwiseMixin(CreationMixin):
     """
     uop = self._uop
     if self.dtype in dtypes.weaks or uop.op is Ops.STAGE or self.device is None or uop.has_buffer_identity(): return self
-    return self._wrap_uop(uop.stage())
+    return self._wrap_uop(uop.stage(arg=StageOpts(self.device)))
 
   def contiguous_backward(self) -> Self:
     """

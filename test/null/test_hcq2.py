@@ -56,11 +56,11 @@ def ins_name(c:UOp) -> str|None: return c.body.arg.code if c.op is Ops.CALL and 
 def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL and ins_name(c) is None]
 def devices_of(call:UOp) -> set[str]: return {to_tuple(a.device)[0] for a in get_call_arg_uops(call)}
 
-def is_slots(buf:UOp) -> bool: return (b:=hcq2.unwrap_view(buf)[0]).op is Ops.ALLOC and b.arg.name == "slots"
+def is_slots(buf:UOp) -> bool: return (b:=buf.storage_base).op is Ops.ALLOC and b.arg.name == "slots"
 
 def word(u:UOp) -> tuple[UOp, int]:
-  if u.op is Ops.INDEX: return (v:=hcq2.unwrap_view(u.src[0]))[0], v[1] + u.src[1].val * u.dtype.itemsize
-  return hcq2.unwrap_view(u)
+  if u.op is Ops.INDEX: return (v:=u.src[0].buffer_view)[0], v[1] + u.src[1].val * u.dtype.itemsize
+  return u.buffer_view
 
 T = 5 # the timeline value the last submitted batch of every device signals
 def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[list, dict, dict]:
@@ -170,6 +170,12 @@ class TestHCQ2Schedule(unittest.TestCase):
     self.assertEqual(self.kernels(self.batch(chain(self.x, 3))), ["kernel", "exec_barrier", "kernel", "exec_barrier", "kernel"])
     a = (self.x + 1).contiguous()
     self.assertEqual(self.kernels(self.batch((a + 1).contiguous(), (a + 2).contiguous())), ["kernel", "exec_barrier", "kernel", "kernel"])
+
+  def test_exec_barrier_after_native_write(self):
+    # D's store keeps outs from defaulting to every buffer
+    def kernel(C:UOp, D:UOp) -> UOp: return UOp.group(UOp.native("{0}[0] += 1;", fmt=True).call(C), D[0].store(1)).sink(arg=KernelInfo())
+    c, d = Tensor.custom_kernel(Tensor.zeros(1).contiguous(), Tensor.empty(1), fxn=kernel)[:2]
+    self.assertEqual(self.kernels(self.batch((c + 1).contiguous(), d)), ["kernel", "exec_barrier", "kernel", "exec_barrier", "kernel"])
 
   def test_a_copy_waits_for_the_kernel_when_the_scalar_is_first(self):
     n, B = Tensor(Variable("n", 0, 10, dtypes.int).bind(5)), Tensor.ones(4, dtype=dtypes.int).contiguous().realize()

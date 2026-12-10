@@ -53,7 +53,7 @@ class ParamArg:
 class StageOpts:
   device: str|tuple[str, ...]|None
   addrspace: AddrSpace = AddrSpace.GLOBAL
-  removable: bool = True
+  removable: bool = False
 
 axis_letters = {AxisType.DEVICE: "d", AxisType.GLOBAL: "g", AxisType.LOCAL: "l", AxisType.WARP: "w", AxisType.WEAK: "L",
                 AxisType.LOOP: "L", AxisType.UPCAST: "u"}
@@ -141,7 +141,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
       # always void
       return dtypes.void
     case Ops.CALL:
-      # a call has the dtype of its body, void for opaque bodies
+      # a call has the dtype of its body
       return src[0].dtype
     case Ops.NATIVE:
       return src[0].dtype if src else dtypes.void
@@ -201,7 +201,7 @@ class UOpMetaClass(type):
       if SPEC > 2:
         # SPEC=3 checks the shape
         _ = created._shape
-      with Context(CHECK_OOB=0): fret = spec_full.rewrite(created)
+      fret = spec_full.rewrite(created)
       if fret is not True: raise RuntimeError(f"SPEC ISSUE {fret}: {created}")
     return created
 
@@ -329,7 +329,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       assert len(self.src) == 1, "unary ops must have 1 src"
       return self.src[0]._shape
 
-    # elementwise ops keep the shape the same. all inputs with shape must match
     if self.op in GroupOp.Broadcastable:
       input_shapes = [x._shape for x in self.src]
       assert len(self.src) > 0 and all(x is not None for x in input_shapes), f"None input shape not supported for {self.op}"
@@ -343,10 +342,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       case Ops.IF | Ops.BARRIER | Ops.SINK | Ops.REWRITE_ERROR | Ops.ENDIF | Ops.BACKEDGE | \
            Ops.LINEAR | Ops.PROGRAM | Ops.SOURCE | Ops.NOOP:
         return None
-
-      # special (terrible) case for RESHAPE on NOOP
-      case Ops.RESHAPE:
-        if self.src[0].op is Ops.NOOP: return self.marg
 
       case Ops.INDEX:
         return tuple(d for s in self.src[1:] for d in s.shape) + self.src[0].shape[len(self.src)-1:]
@@ -367,10 +362,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return self.src[0].as_shape
       case Ops.PYLITERAL: return None
       case Ops.STAGE:
-        # STAGE adds the existing shape to the front, opposite of INDEX
+        # STAGE adds its range extents to the front, opposite of INDEX
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
-      # wmma output shape = accumulator shape (src[2])
       case Ops.WMMA:
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
@@ -416,7 +410,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
           if len(ps) != len(self.marg) or not all(resolve(0<=o) and resolve(sz>=0) and resolve(o+sz<=s) for s,(o,sz) in zip(ps, self.marg)):
             raise ValueError(f"invalid shrink {self.marg} for {ps}")
           return tuple(sz for _,sz in self.marg)
-        case Ops.UNSHARD: return tuple(s*(int(self.src[1:][self.arg.index(a)].vmax)+1) if a in self.arg else s for a,s in enumerate(ps))
+        case Ops.UNSHARD: return tuple(s*self.src[1:][self.arg.index(a)].shard_count if a in self.arg else s for a,s in enumerate(ps))
         case Ops.REDUCE:
           num_axes = self.arg[1]
           if not isinstance(num_axes, int) or num_axes < 0 or num_axes > len(ps):
@@ -434,7 +428,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def shard_shape(self) -> tuple[sint, ...]:
     if not isinstance(self.device, tuple) or self.axis is None: return self.shape
-    dcount = int(self.src[1].vmax)+1 if self.op is Ops.UNSHARD else len(self.device)
+    dcount = self.src[1].shard_count if self.op is Ops.UNSHARD else len(self.device)
     return tuple(x//dcount if i == self.axis else x for i,x in enumerate(self.shape))
 
   @property
@@ -447,7 +441,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in range_start: return self.src[range_start[self.op]:]
     if self.op is Ops.AFTER: return tuple(flatten([x.ended_ranges for x in self.src[1:]]))
     if self.op is Ops.BARRIER: return tuple(flatten([x.ended_ranges for x in self.src]))
-    # UNSHARD ends the DEVICE range: its src is per-device index math, the device axis is carried by the axis metadata
+    # UNSHARD ends its sharding ranges
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
@@ -458,7 +452,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def _ranges(self) -> dict[UOp, None]:
     ret: dict[UOp, None] = {}
     for s in self.src: ret.update(s.ranges)
-    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre pm_add_control_flow)
+    # an ended RANGE ends itself, anything else ends the ranges it carries (same as not flowing through it, pre add_control_flow)
     for er in self.ended_ranges:
       for r in ((er,) if er.op is Ops.RANGE else er.ranges): ret.pop(r, None)
     return ret
@@ -588,9 +582,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
-    params = [UOp.param(r.arg.slot, dtype, name=r.arg.name, addrspace=AddrSpace.REG) if r.op is Ops.BUFFER else r for r in regs]
-    native_src = params[0].after(*params[1:]) if params else UOp.param(-1, dtype)
-    return UOp.native(op, native_src).call(*src)
+    native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
+    return native.call(*src)
   def contract(self, *rngs:UOp):
     assert all(x.axis_type == AxisType.UPCAST for x in rngs), "all contract ranges must be upcast"
     return UOp.stack(*[self.substitute(dict(zip(rngs, [r.const_like(i) for r,i in zip(rngs, idx)])))
@@ -664,11 +657,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if isinstance(axis, int): axis = (axis,)
     if device_range is None:
       assert isinstance(self.device, tuple), f"multi device must be tuple, {self.device} isn't"
-      device_range = (UOp.range(len(self.device), 0, AxisType.DEVICE),)
+      device_range = UOp.device_range_src(self.device)
     if isinstance(device_range, UOp): device_range = (device_range,)
     assert isinstance(device_range, tuple) and len(axis) == len(device_range) and len(set(axis)) == len(axis)
     axis, device_range = map(tuple, zip(*sorted(zip(axis, device_range))))
     return UOp(Ops.UNSHARD, src=(self, *device_range), arg=axis)
+
+  @property
+  def shard_count(self) -> int: return int(self.vmax)+1
 
   @property
   def sharding(self) -> tuple[tuple[int, UOp], ...]:
@@ -682,14 +678,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD:
       if len(self.arg) != 1: raise RuntimeError(f"UOp is sharded on multiple axes {self.arg}, use .sharding")
       return self.arg[0]
-    # NOTE: they all have to share an axis, we always choose [-1]. src axes are right-aligned into the output shape
+    # NOTE: we always choose [-1]. src axes are right-aligned into the output shape
     if self.op in GroupOp.ALU.union({Ops.STACK}):
       return axes[-1] if (axes := dedup([x.axis+len(self.shape)-len(x.shape) for x in self.src if x.axis is not None])) else None
     if len(self.src) == 0 or (src_axis := self.src[0].axis) is None: return None
     dcount = 1
     if self.op is Ops.RESHAPE:
       dcount = len(self.device) if isinstance(self.device, tuple) else \
-        int(next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.UNSHARD).vmax)+1
+        next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.UNSHARD).shard_count
     return self._axis_after(src_axis, dcount)
 
   def _axis_after(self, src_axis:int, dcount:int):
@@ -712,7 +708,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   def _shard(self, axis:int, rng:UOp) -> UOp:
     if len(self.shape) == 0: return self  # scalars broadcast, no sharding needed
-    dcount = int(rng.vmax)+1
+    dcount = rng.shard_count
     if self.shape[axis] % dcount != 0: raise RuntimeError(f"multi axis uneven: {self.shape[axis]=} {axis=} {dcount=}")
     sz = self.shape[axis] // dcount
     return self.shrink(tuple((0,s) if i != axis else (rng*sz,rng*sz+sz) for i,s in enumerate(self.shape)))
@@ -884,7 +880,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def buf_uop(self) -> UOp:
     if self.op is Ops.MSELECT: return self.src[0].buf_uop.mselect(self.arg)
     if self.op is Ops.MSTACK: return UOp(Ops.MSTACK, src=tuple(x.buf_uop for x in self.src))
-    if self.base.op is Ops.AFTER: return self.base.src[0].buf_uop.base
+    if self.base.op is Ops.AFTER: return self.base.src[0].buf_uop
     s = self
     while len(s.src) and s.op not in GroupOp.Defines|{Ops.STAGE, Ops.MSTACK}: s = s.src[0]
     return s
@@ -918,9 +914,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if after_ok and self.op == Ops.AFTER: return self.src[0].has_buffer_identity(after_ok)
     return self.op in GroupOp.Defines and self.addrspace is not AddrSpace.ALU
 
-  @functools.cached_property
-  def _buffer_view(self) -> tuple[UOp, int]:
-    # Cache only the UOp and byte offset, never an allocated Buffer view.
+  @property
+  def buffer_view(self) -> tuple[UOp, int]:
+    if self.op in {Ops.BITCAST, Ops.AFTER}: return self.src[0].buffer_view
+    if self is self.base: return self, 0
+    if self.op is Ops.SHRINK and self.src[1].op is Ops.CONST: return (v:=self.src[0].buffer_view)[0], v[1] + self.src[1].arg*self.dtype.itemsize
     if (cv := self.contiguous_view()) is None: raise RuntimeError(f"non-contiguous view is not supported for {self.device} buffer")
     return cv[0], cv[1]*cv[0].dtype.itemsize
 
@@ -933,7 +931,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # this buffer can process disk tensors and simple movement ops.
     # NOTE: the view Buffer returned here is transient (short-lived), it only wraps an offset into the base BUFFER's storage
     if self is not self.base:
-      src, offset = self._buffer_view
+      src, offset = self.buffer_view
       if isinstance(buf:=src.buffer, MultiBuffer):
         mbuf = MultiBuffer.__new__(MultiBuffer)
         mbuf.bufs = [x.view(prod(self.max_shape) * self.dtype.itemsize, offset) for x in buf.bufs]
@@ -959,7 +957,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.BUFFER and self.addrspace in (AddrSpace.LOCAL, AddrSpace.REG): return None
     # an ALLOC (directly or as an MSTACK source) is not realized
     if self.op_in_backward_slice_with_self(Ops.ALLOC): return None
-    # NOTE: this is used by the JIT to determine which inputs we capture
     return self.buffer if self.buffer.is_allocated() else None
   @property
   def is_realized(self) -> bool: return self.base.realized is not None
@@ -981,7 +978,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def expr(self) -> str:
     assert self.op in {Ops.PARAM, Ops.BUFFER, Ops.EXTERN}
-    # EXTERNs have no name, they are identified by their unique slot
     return f"e{self.arg.slot}" if self.op is Ops.EXTERN else (self.arg.name or f"p{self.arg.slot}")
   def bind(self, val:int|UOp):
     # EXTERNs have no runtime state, their values are bound at the call site
@@ -1117,7 +1113,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       if dtypes.is_int(self.dtype) and self.src[0].op is Ops.CMPLT and self.src[0].src == self.src[1:]:
         return min(self.src[1].vmin, self.src[2].vmin), min(self.src[1].vmax, self.src[2].vmax)
       return rounded(self.dtype, min(self.src[1].vmin, self.src[2].vmin), max(self.src[1].vmax, self.src[2].vmax))
-    # NOTE: returned UOp is assumed to be CONST
     if self.op in GroupOp.Defines and self.arg.vmin_vmax is not None: return self.arg.vmin_vmax
     if self.op in (Ops.RANGE, Ops.SPECIAL) and self.dtype is not dtypes.void: return 0, (self.src[0]-1).vmax
     if self.op is Ops.STACK: return min(x.vmin for x in self.src), max(x.vmax for x in self.src)
@@ -1219,7 +1214,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
-    if self.axis is not None and isinstance(self.device, tuple):
+    if isinstance(self.device, tuple) and self.axis is not None:
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
     return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
@@ -1369,6 +1364,8 @@ class ProgramInfo:
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
+      # a callee is opaque, its buffer args count as written
+      if u.op is Ops.CALL: outs += [s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM]
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),
@@ -1509,6 +1506,7 @@ class UPat(Mixin):
     if dtype is not None and self.match_dtype == (dtype,): return self
     return UPat(Ops.CAST, dtype, (self,), **kwargs)
   def bitcast(self, dtype=None): return UPat(Ops.BITCAST, dtype, (self,))
+  def stage(self, *src:UPat, **kwargs): return UPat(Ops.STAGE, src=(self,)+src, **kwargs)
   def load(self, *src:UPat, **kwargs): return UPat(Ops.LOAD, src=(self,)+src, **kwargs)
   def store(self, *src:UPat, **kwargs): return UPat(Ops.STORE, src=(self,)+src, **kwargs)
   def reduce(self, *src:UPat, arg=None, **kwargs):
@@ -1896,10 +1894,13 @@ pm_flatten_linear = PatternMatcher([
 ])
 
 def resolve_returned_after(r:UOp, t:UOp) -> UOp|None:
-  """Extract a call output's matching store, preserving writes to the enclosing scope's storage (PARAMs and EXTERNs)."""
+  """A call output is its target after the matching store, or the stored value if that store writes all of a private target in order."""
   stores = [st for st in t.src if st.op is Ops.STORE and st.src[0].unsharded_base is r.unsharded_base]
   if len(stores) != 1: return None
-  return r.after(stores[0]) if r.unsharded_base.op in {Ops.PARAM, Ops.EXTERN} else stores[0].src[1]
+  dst = stores[0].src[0]
+  while dst.op is Ops.RESHAPE: dst = dst.src[0]  # storage is flat, its shaped views are reshapes of it
+  if dst is r and r.storage_base.op not in {Ops.PARAM, Ops.EXTERN}: return stores[0].src[1].reshape(r.shape)
+  return r.after(stores[0])
 
 # a store's storage keeps the views and drops AFTERs (they only sequence stores)
 pm_drop_after = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a: a.src[0])])

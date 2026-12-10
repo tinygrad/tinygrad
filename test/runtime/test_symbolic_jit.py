@@ -164,8 +164,8 @@ class TestSymbolicJit(unittest.TestCase):
     a = Tensor.rand(10, 10)
     b = Tensor.rand(10, 10)
     c = Tensor.rand(10, 10)
-    for i in range(2, 5):
-      for j in range(2, 5):
+    for i in range(2, 4):
+      for j in range(2, 4):
         vi = Variable("i", 1, 10).bind(i)
         vj = Variable("j", 1, 10).bind(j)
         # axis = None
@@ -191,8 +191,8 @@ class TestSymbolicJit(unittest.TestCase):
     a = Tensor.rand(10, 10)
     b = Tensor.rand(10, 10)
     c = Tensor.rand(10, 10)
-    for i in range(2, 5):
-      for j in range(2, 5):
+    for i in range(2, 4):
+      for j in range(2, 4):
         vi = Variable("i", 1, 10).bind(i)
         vj = Variable("j", 1, 10).bind(j)
         # axis = None

@@ -88,11 +88,6 @@ class TestHelpers(unittest.TestCase):
         np.testing.assert_equal(dt.min, False)
         np.testing.assert_equal(dt.max, True)
 
-  def test_dtype_range_vec(self):
-    for dt in core_dtypes:
-      self.assertEqual(dt.min, dt.min)
-      self.assertEqual(dt.max, dt.max)
-
   def test_float_to_fp16(self):
     self.assertEqual(float_to_fp16(1), 1)
     self.assertEqual(float_to_fp16(65504), 65504)

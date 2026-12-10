@@ -14,7 +14,7 @@ if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
 from tinygrad.codegen.compile import compile_linear, hcq_compile
-from tinygrad.device import DEV, HCQ_RUNTIME_DEV, Buffer
+from tinygrad.device import DEV, host_of, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
@@ -359,14 +359,14 @@ def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any
   key, ast, ren, ctx = task
   with Context(**{**ctx, "ALLOW_DEVICE_USAGE": 0}): return key, to_program(ast, ren)
 
-def _worker_hcq_compile(task:tuple[int, UOp, str, str, dict[str, Any]]) -> tuple[int, UOp]:
-  idx, lin_compiled, dev_str, hcq_dev_str, ctx = task
-  with Context(**{**ctx, "DEV": dev_str, "HCQ_RUNTIME_DEV": hcq_dev_str, "ALLOW_DEVICE_USAGE": 0}):
+def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int, UOp]:
+  idx, lin_compiled, dev_str, ctx = task
+  with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
     import tinygrad.runtime.ops_amd, tinygrad.runtime.support.usb  # noqa: F401, E401
     return idx, hcq_compile(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
-  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), NO_MEMORY_PLANNER.value,
           *[x.value for x in to_program_config])
 
 def _sub_programs(linear:UOp, ren:Renderer) -> UOp:
@@ -427,8 +427,7 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
   """Deduplicate and compile all unique KernelInfo ASTs + HCQ graphs for a batch of linears into tinygrad caches."""
   if not linears: return 0, 0.0
   t0, ren, ctx = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
-  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(HCQ_RUNTIME_DEV.device))]))
-  hcq_dev_str = str(Device.target_for(HCQ_RUNTIME_DEV.device, HCQ_RUNTIME_DEV))
+  dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for(host_of()))]))
   unique_asts: dict[Any, UOp] = {}
   for lin in linears:
     for c in lin.toposort():
@@ -442,7 +441,7 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
       tasks = sorted(((k, a, ren, ctx) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
       for key, prg in _run(_worker_compile, tasks): to_program_cache[key] = prg
     pri = priorities if priorities is not None else list(range(len(linears)))
-    hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for i, lin in enumerate(linears)
+    hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, ctx) for i, lin in enumerate(linears)
                         if _compile_cache_key(lin) not in schedule_cache), key=lambda x: (pri[x[0]], x[0]))
     for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (max(1, n_w) * 4))):
       schedule_cache[_compile_cache_key(linears[i])] = hcq_lin
@@ -620,7 +619,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_dense(w_dt:DType, m:int, n:int, k:int) -> None:
     vc = 4 if k % 128 == 0 else 1
-    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc)
+    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc, arch=target[0])
     spec = KernelSpec(f"amd_gemv_{w_dt.name}_f32", (m, n), (((n, k), w_dt), ((m, k), dtypes.float32)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       w, x = ws.nonuniform((n, k), w_dt, scale=0.25, freq=0.019, phase=0.3), ws.nonuniform((m, k), dtypes.float32, scale=0.5, freq=0.023, phase=0.3)
@@ -700,7 +699,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = (ctx - valid_kv_offset) if valid_len is None else valid_len
     eff_vlen, c_val = vlen_arg + valid_kv_offset, min(max(8, 64 // (b * fhkv)), 64, ceildiv(ctx, 64))
     v_hi = max(ctx, vlen_arg, 1)
-    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset)
+    kw: dict[str, int | float] = dict(B=b, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, C=c_val, valid_kv_offset=valid_kv_offset,
+                                      arch=target[0], window=0, T=1, causal=1)
     spec = KernelSpec("amd_flash_decode", (b, fh, 1, fd),
                       (((b, fh, 1, fd), dtypes.float16), ((2, b, fhkv, ctx, fd), dtypes.float16), ("valid_kv_len", 0, v_hi)),
                       tuple(sorted(kw.items())))
@@ -721,21 +721,22 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          f"{f'_off{valid_kv_offset}' if valid_kv_offset else ''}{'_nantail' if (nan_tail and eff_vlen < ctx) else ''}",
          b * (2 * fhkv * eff_vlen * fd * 2 + fh * fd * 6), 4 * b * fh * eff_vlen * fd, _setup, spec)
 
-  def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int) -> None:
-    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64,
-                                      C=min(max(8, 64 // fhkv), 64, ceildiv(ctx, 64)), valid_kv_offset=1, window=window, extent=ext)
-    spec = KernelSpec("amd_flash_decode_rel", (1, fh, 1, fd), (((1, fh, 1, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
-                      ((1, fh, 1, ext), dtypes.float32), ((1, fh, 1), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
+  def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int, T:int=1) -> None:
+    c = min(max(1, max(8, 64 // fhkv) // T), 64, ceildiv(window, 256) if window and T > 1 else ceildiv(ctx, 64))
+    kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
+                                      C=c, valid_kv_offset=1, window=window, extent=ext, T=T)
+    spec = KernelSpec("amd_flash_decode_rel", (1, fh, T, fd), (((1, fh, T, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
+                      ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
     nkv = min(vlen, window) if window else vlen
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
-      rng_r = np.random.default_rng(137 + ctx + window)
-      q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, 1, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
-      rel_np, sink_np = rng_r.normal(0, 1, (1, fh, 1, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, 1)).astype(np.float32)
+      rng_r = np.random.default_rng(137 + ctx + window + T)
+      q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, T, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
+      rel_np, sink_np = rng_r.normal(0, 1, (1, fh, T, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, T)).astype(np.float32)
       args = tuple(Tensor(a, device=dev).realize() for a in (q_np, kv_np, rel_np, sink_np))
       return (*args, UOp.variable("valid_kv_len", 0, ctx).bind(vlen - 1)), lambda out: _assert_close(
         out.numpy(), _rel_attn_ref(q_np, kv_np, rel_np, sink_np, vlen - 1, window), 5e-3, 5e-3)
-    _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}",
-         2 * fhkv * nkv * fd * 2 + fh * (fd * 6 + ext * 4), 4 * fh * nkv * fd, _setup, spec)
+    _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}{f'_T{T}' if T > 1 else ''}",
+         2 * fhkv * nkv * fd * 2 + T * fh * (fd * 6 + ext * 4), 4 * T * fh * nkv * fd, _setup, spec)
 
   def _add_gd(gh:int, gt:int, gd_k:int, ak:int, *, b:int=1, gd_v:int|None=None, start_pos:int=1, wide_alpha:bool=False) -> None:
     gv = gd_k if gd_v is None else gd_v
@@ -776,7 +777,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          b * gh * (2 * gv * gd_k + gt * (2 * gd_k + 2 * gv + ak + 1)) * 4, b * gh * gt * 6 * gv * gd_k, _setup, spec)
 
   def _add_hc(t_h:int, feats:int, iters:int, *, zero_flat:bool=False, large_mix:bool=False) -> None:
-    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6)
+    kw: dict[str, int | float] = dict(tokens=t_h, features=feats, iters=iters, eps=1e-6, norm_eps=1e-6, arch=target[0])
     spec = KernelSpec("amd_hc_coeffs", (t_h, 24),
                       (((t_h, 24), dtypes.float32), ((t_h, feats), dtypes.float32), ((24,), dtypes.float32), ((3,), dtypes.float32)),
                       tuple(sorted(kw.items())))
@@ -875,6 +876,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     ("Q4_K", 64, 8, 1024, 2048, 512, False), ("Q4_K", 64, 8, 2048, 1024, 128, True), ("Q4_K", 128, 8, 768, 2048, 128, False),
     ("Q4_K", 256, 8, 1024, 2048, 64, False), ("IQ3_XXS", 384, 8, 1024, 2048, 64, False), ("Q4_K", 512, 8, 512, 1024, 32, False),
     ("Q8_0", 64, 8, 1024, 384, 64, False), ("MXFP4", 64, 8, 1024, 640, 64, False), ("MXFP4", 32, 4, 2880, 2880, 64, False),
+    ("NVFP4", 64, 8, 1024, 1152, 64, False),
     ("Q4_K", 8, 2, 70, 512, 16, False), ("Q4_K", 8, 2, 77, 512, 16, False),
   ): _add_moe(qn, ne, tk, mn, mk, t_tok=t_t, down_proj=dn)
   _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="skewed")
@@ -939,9 +941,10 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     (15, 3, 1024, 128, 3, 777, 0), (32, 8, 2048, 128, 4, None, 0), (32, 8, 2048, 128, 8, None, 0), (16, 4, 1024, 128, 16, None, 0),
     (8, 1, 4096, 128, 1, None, 0),
   ): _add_fa_dec(fh, fhkv, ctx, fd, b=b, valid_len=vl, valid_kv_offset=voff, nan_tail=(vl is not None and (vl + voff) < ctx and ctx <= 2048))
-  # relative attention decode (Inkling: sliding window layers and global layers with sink)
-  for fh, fhkv, ctx, fd, vl, win, ext in ((24, 8, 16384, 128, 10000, 1024, 1024), (24, 8, 16384, 128, 10000, 0, 1024),
-                                          (24, 8, 2048, 128, 1000, 1024, 1024)): _add_fa_dec_rel(fh, fhkv, ctx, fd, vl, win, ext)
+  # relative attention decode & prefill (Inkling: sliding window layers and global layers with sink)
+  for fh, fhkv, ctx, fd, vl, win, ext, T in (
+    (24, 8, 16384, 128, 10000, 1024, 1024, 1), (24, 8, 16384, 128, 10000, 0, 1024, 1), (24, 8, 2048, 128, 1000, 1024, 1024, 1),
+    (24, 8, 16384, 128, 10000, 1024, 1024, 32), (24, 8, 16384, 128, 10000, 0, 1024, 32)): _add_fa_dec_rel(fh, fhkv, ctx, fd, vl, win, ext, T)
 
   # ---- 6. Gated Delta Net & KDA (scalar + WMMA, sp=0 NaN state reset, partial super-chunks, wide alpha) ----
   for gh, gt, gk, gv, ak, b, sp in (

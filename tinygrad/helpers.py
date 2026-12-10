@@ -5,7 +5,7 @@ import os, functools, re, contextlib, operator, hashlib, pickle, sqlite3, tempfi
 from collections import defaultdict
 import shutil, math, types, copyreg, inspect, importlib, decimal, itertools, difflib
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, Generator, cast, overload, TYPE_CHECKING
+from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, Generator, overload, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 
 T = TypeVar("T")
@@ -125,13 +125,9 @@ def pad_bytes(b:bytes, align:int) -> bytes: return b + b'\x00' * ((align - (len(
 def panic(e:type[Exception]|None=None, *arg): raise e(*arg) if e is not None else RuntimeError("PANIC!")
 
 @functools.cache
-def canonicalize_strides(shape:tuple[T, ...], strides:tuple[T, ...]) -> tuple[T, ...]:
-  return tuple(cast(T, 0) if s == 1 else st for s, st in zip(shape, strides))
-
-@functools.cache
-def strides_for_shape(shape:tuple[T, ...]) -> tuple[T, ...]:
+def strides_for_shape(shape:tuple[T, ...]) -> tuple[T|int, ...]:
   strides = tuple(itertools.accumulate(reversed(shape[1:]), operator.mul, initial=1))[::-1]
-  return canonicalize_strides(shape, strides)
+  return tuple(0 if s == 1 else st for s, st in zip(shape, strides))
 
 def suppress_finalizing(func):
   def wrapper(*args, **kwargs):
@@ -172,8 +168,6 @@ def getenv(key:str, default:Any=0): return type(default)(os.getenv(key, default)
 
 def temp(x:str, append_user:bool=False) -> str:
   return (pathlib.Path(tempfile.gettempdir()) / (f"{x}.{getpass.getuser()}" if append_user else x)).as_posix()
-
-def _has_lib(nm:str): return os.getenv(f"{nm.upper()}_PATH") or any(os.path.isfile(f"/usr/{d}/lib{nm}.so") for d in ("lib", "lib64", "local/lib"))
 
 def stderr_log(msg:str): print(msg, end='', file=sys.stderr, flush=True)
 
@@ -257,11 +251,12 @@ TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 0), ContextVar("TC_MIN_GLOBALS", 0)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
+REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
 RING, ALL2ALL, ALLREDUCE_CAST = ContextVar("RING", 1), ContextVar("ALL2ALL", 0), ContextVar("ALLREDUCE_CAST", 1)
+RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE = ContextVar("RING_ALLREDUCE_THRESHOLD", 256_000), ContextVar("LATE_ALLREDUCE", 1)
 NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k to gpu k
 CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
 VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
-HCQ_RUNTIME_DEV = _DEV("HCQ_RUNTIME_DEV", "CPU:TCC" if sys.platform == "linux" and _has_lib("tcc") else "CPU:LLVM")
 # TODO: this is broken for some indexing
 DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
 FUSE_OPTIM = ContextVar("FUSE_OPTIM", 0)
@@ -293,14 +288,12 @@ PROFILE = ContextVar("PROFILE", abs(VIZ.value))
 SPEC = ContextVar("SPEC", 1)
 # TODO: disable by default due to speed
 CHECK_OOB = ContextVar("CHECK_OOB", 0)
-# set to 1, this uses tuplize in the linearizer sort order
-TUPLE_ORDER = ContextVar("TUPLE_ORDER", 1)
 # set to 0 to disable the compiler cache
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
-SCACHE = ContextVar("SCACHE", 1)
+SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
 USE_ATOMICS = ContextVar("USE_ATOMICS", 0)
 # don't allow broadcast
@@ -324,7 +317,9 @@ class GlobalCounters:
 
 class Timing(contextlib.ContextDecorator):
   def __init__(self, prefix="", on_exit=None, enabled=True): self.prefix, self.on_exit, self.enabled = prefix, on_exit, enabled
-  def __enter__(self): self.st = time.perf_counter_ns()
+  def __enter__(self):
+    self.st = time.perf_counter_ns()
+    return self
   def __exit__(self, *exc):
     self.et = time.perf_counter_ns() - self.st
     if self.enabled: print(f"{self.prefix}{self.et*1e-6:6.2f} ms"+(self.on_exit(self.et) if self.on_exit else ""))
@@ -454,6 +449,10 @@ def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
   conn.commit()
   cur.close()
   return val
+
+source_key = functools.cache(lambda: hashlib.sha256(repr(sorted((str(p), p.stat().st_mtime_ns) for p in BASEDIR.rglob("*.py"))).encode()).hexdigest())
+def srccache_get(table:str, key:dict|str|int): return hit[-1] if (hit:=diskcache_get(table, key)) and hit[0] == source_key() else None
+def srccache_put(table:str, key:dict|str|int, val:Any): return diskcache_put(table, key, (source_key(), [*val.toposort(enter_calls=True)], val))[-1]
 
 def diskcache(func:Callable[..., T]):
   def wrapper(*args, **kwargs) -> T:

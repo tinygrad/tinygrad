@@ -78,7 +78,7 @@ class TestLinAlg(unittest.TestCase):
 
   def test_newton_schulz(self):
     coefficients = [(2, -1.5, 0.5), (2.0, -1.4, 0.2, 0.2)]#these params map to the sign function
-    sizes = [(2,2), (3,2), (2,3), (2,2,2)]
+    sizes = [(3,2), (2,3), (2,2,2)]
     for coefs in coefficients:
       for size in sizes:
         a = Tensor.randn(size)

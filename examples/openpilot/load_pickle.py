@@ -1,5 +1,4 @@
 import argparse, time
-from contextlib import nullcontext
 import numpy as np
 from tinygrad import Device
 from tinygrad.codegen.compile import lower_and_compile
@@ -42,12 +41,11 @@ if __name__ == '__main__':
     inputs = make_inputs(artifact)
     times = []
     for _ in range(args.runs or 20):
-      start = time.perf_counter()
-      with WallTimeEvent(BenchEvent.STEP) if getenv('BENCHMARK_LOG', '') else nullcontext():
+      with WallTimeEvent(BenchEvent.STEP) as wte:
         output = artifact['run'](**inputs)
         enqueued = time.perf_counter()
         for device in {tensor.device for tensor in get_parameters((inputs, output))}: Device[device].synchronize()
-      times.append((time.perf_counter() - start) * 1e3)
-      print(f"enqueue {(enqueued-start)*1e3:6.2f} ms -- total run {times[-1]:6.2f} ms")
+      times.append(wte.time * 1e3)
+      print(f"enqueue {(enqueued-wte.start)*1e3:6.2f} ms -- total run {times[-1]:6.2f} ms")
     if (limit := getenv("ASSERT_MIN_STEP_TIME", 0.0)):
       assert min(times) < limit, f"Speed regression, expected < {limit} ms but took {min(times)} ms"

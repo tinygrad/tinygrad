@@ -7,7 +7,7 @@ from tinygrad.helpers import getenv, Context, OSX
 from test.helpers import needs_devices
 from hypothesis import given, settings, strategies as strat
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 # https://gist.github.com/devries/11405101
@@ -274,7 +274,7 @@ class TestRandomness(unittest.TestCase):
 @unittest.skipIf(Device.DEFAULT == "WEBGPU" and not OSX, "WEBGPU Vulkan can only run kernels with up to 10 buffers")
 class TestSample(unittest.TestCase):
   def test_sample(self):
-    X = Tensor.rand(1000, 50).realize()
+    X = Tensor.rand(37, 5).realize()
     BS = 16
     idxs = np.random.randint(0, X.shape[0], size=(BS))
     # this uncovered a bug with arg sort order

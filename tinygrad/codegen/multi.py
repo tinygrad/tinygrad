@@ -1,4 +1,4 @@
-from tinygrad.helpers import all_same, prod, getenv, ALLREDUCE_CAST
+from tinygrad.helpers import all_same, prod, LATE_ALLREDUCE, ALLREDUCE_CAST
 from tinygrad.uop.ops import Ops, UOp, PatternMatcher, UPat, GroupOp, AxisType, graph_rewrite, broadcast_axes, sint_to_uop
 from tinygrad.dtype import dtypes
 from tinygrad.codegen.allreduce import handle_allreduce
@@ -50,7 +50,7 @@ replace_allreduce = PatternMatcher([
 _early_allreduce = PatternMatcher([
   (UPat(Ops.ALLREDUCE, src=(UPat.var("buf"),), name="red"), handle_allreduce),
 ])
-if not getenv("LATE_ALLREDUCE", 1): replace_allreduce = _early_allreduce + replace_allreduce
+if not LATE_ALLREDUCE: replace_allreduce = _early_allreduce + replace_allreduce
 
 # ***** multi functions *****
 
@@ -111,7 +111,7 @@ def reshape_multi(root:UOp, multi:UOp):
   # map every sharded axis through the reshape: the axis boundary must survive intact and stay divisible by its shard count
   new_counts = {}
   for ax, rng in multi.sharding:
-    count = int(rng.vmax)+1
+    count = rng.shard_count
     new_counts[root._axis_after(ax, count)] = count
   new_shape = tuple(s//new_counts.get(a, 1) for a,s in enumerate(new_shape))
   return multi.src[0].reshape(new_shape).unshard(tuple(new_counts), multi.src[1:])
@@ -136,7 +136,7 @@ def shrink_multi(root:UOp, multi:UOp):
     elif (s, l) != (0, multi.shape[ax]):
       # NOTE: otherwise a shrink on the shard axis is only allowed on the legacy device path, selecting a single
       # partition (which is copied to all the devices and optimized out later)
-      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(int(rng.vmax)+1))
+      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(rng.shard_count))
       if len(multi.sharding) != 1 or not isinstance(multi.device, tuple) or (s, l) not in part_bounds:
         raise RuntimeError(f"shrinking not supported for {root.marg=}")
       return multi.src[0].mselect(part_bounds.index((s, l))).copy_to_device(multi.device)._mop(Ops.SHRINK, tuple(local_marg))
@@ -167,7 +167,7 @@ def copy_multi(multi:UOp, device:str | tuple[str, ...]):
     for ax in reversed(multi.arg):
       groups: dict[tuple, list[UOp]] = {}
       for idxs, p in pieces: groups.setdefault(idxs[:-1], []).append(p)
-      pieces = [(key, grp[0].cat(*grp[1:], dim=ax)) for key, grp in groups.items()]
+      pieces = [(key, UOp.cat(*grp, dim=ax)) for key, grp in groups.items()]
     return pieces[0][1]
   # multi-device target: unshard all axes and allreduce
   val = multi.src[0]
@@ -191,7 +191,7 @@ def store_dest_multi(root:UOp, multi:UOp):
 
 def passthrough_multi(root:UOp, multi:UOp):
   new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src[1:])
-  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, int(rng.vmax)+1) for ax,rng in multi.sharding), multi.src[1:])
+  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, rng.shard_count) for ax,rng in multi.sharding), multi.src[1:])
 
 def rewrite_into_function(call:UOp):
   if not call.is_inline_call: return None

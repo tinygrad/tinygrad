@@ -26,5 +26,6 @@ jobs:
         TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
         TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
       run: |
+        DEV=NULL python -m slopkernels
         python -m build
         twine upload dist/*

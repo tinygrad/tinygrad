@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import cast
 import os, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import HWQueue, encode_cmdbuf, to_name, patch, unwrap_view, layout_args, pack_args, make_program, ccall
+from tinygrad.codegen.hcq2 import HWQueue, encode_cmdbuf, to_name, patch, layout_args, pack_args, make_program, ccall
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
@@ -201,7 +201,7 @@ class AMDComputeQueue(HWQueue):
   def prof_start(self, info:ProgramInfo, lib:UOp) -> UOp:
     log = self.prof_buf("prof_log", dtypes.uint64, 1 + self.slots)
     slot = (log.index(0).load() + len(self.profiled)) % self.slots
-    self.profiled.append(log.index(1 + slot.cast(dtypes.int)).store(UOp.const(unwrap_view(lib)[0].arg.slot, dtypes.uint64)))
+    self.profiled.append(log.index(1 + slot.cast(dtypes.int)).store(UOp.const(lib.storage_base.arg.slot, dtypes.uint64)))
     if self.sqtt:
       self.sqtt_start(slot)
       self.sqtt_setup_exec(info)
@@ -397,6 +397,8 @@ class AMDComputeQueue(HWQueue):
 
     self.set_grbm()
     if self.gc.version[0] != 9: self.spi_config(tracing=False)
+    if SQTT_LIMIT_SE: # the cu masks stick, turn every cu back on
+      for i in range(8 if self.gc.version[0] != 9 else 4): self.wreg(getattr(self.gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{i}'), 0xffffffff)
     self.memory_barrier()
 
   ### exec
@@ -448,6 +450,7 @@ class AMDComputeQueue(HWQueue):
       barrier = UOp.extern((0x1000,), dtypes.uint8, self.devs[0], "xcc_barrier_prog").getaddr(self.devs)
       self.wreg(self.gc.regCOMPUTE_PGM_LO, (barrier + 256) >> 8)
       self.wreg(self.gc.regCOMPUTE_PGM_RSRC1, 0, self.gc.regCOMPUTE_PGM_RSRC2.encode(user_sgpr=2))
+      self.wreg(self.gc.regCOMPUTE_PGM_RSRC3, 0)
       self.wreg(self.gc.regCOMPUTE_USER_DATA_0, barrier)
       self.wreg(self.gc.regCOMPUTE_START_X, 0, 0, 0, 1, 1, 1, 0, 0)
       dispatch_init = self.gc.regCOMPUTE_DISPATCH_INITIATOR.encode(force_start_at_000=1, compute_shader_en=1)
@@ -469,10 +472,9 @@ class AMDComputeQueue(HWQueue):
                        self.pm4.int_sel__mec_release_mem__send_interrupt_after_write_confirm, cache_flush=True)
 
   def submit(self, cmdbuf:UOp) -> UOp: # the ring gets an indirect buffer packet: 4 dwords, put stays aligned so it never wraps mid packet
-    base, off = unwrap_view(cmdbuf)
     blob = struct.pack("IIII", self.pm4.PACKET3(self.pm4.PACKET3_INDIRECT_BUFFER, 2), 0, 0, cmdbuf.max_numel() // 4 | self.pm4.INDIRECT_BUFFER_VALID)
     ib = UOp.alloc((16,), dtypes.uint8, device=host_of(self.devs[0]), name=to_name("ib", self.queue))
-    return amd_push(self.prof_bump(cmdbuf), patch(ib, [(4, base.getaddr(self.devs) + off)], blob), *_queue_args(self))
+    return amd_push(self.prof_bump(cmdbuf), patch(ib, [(4, cmdbuf.storage_base.getaddr(self.devs))], blob), *_queue_args(self))
 
 # *****************
 # SDMA
@@ -780,7 +782,7 @@ class PCIIface(PCIIfaceBase):
 
   def sleep(self, timeout):
     if hasattr(self.pci_dev, 'irq_poller') and self.pci_dev.irq_poller is not None and (events_cnt:=len(self.pci_dev.irq_poller.poll(timeout))):
-      self.pci_dev.irq_fd.read(8 * events_cnt)
+      self.pci_dev.irq_fd.read(8 * events_cnt, binary=True)
     self._collect_interrupts()
     if self.dev_impl.is_err_state: raise RuntimeError("Device is in error state")
 

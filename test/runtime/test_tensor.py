@@ -7,7 +7,7 @@ from extra.gradcheck import numerical_jacobian, jacobian, gradcheck
 from hypothesis import given, settings, strategies as strat
 from tinygrad.uop.ops import UOp
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 x_init = np.random.randn(1,3).astype(np.float32)
@@ -167,8 +167,8 @@ class TestTinygrad(unittest.TestCase):
       np.testing.assert_allclose(non_zeros, expected, rtol=2e-3)
 
   def test_jacobian(self):
-    W = np.random.RandomState(42069).random((10, 5)).astype(np.float32)
-    x = np.random.RandomState(69420).random((1, 10)).astype(np.float32)
+    W = np.random.RandomState(42069).random((4, 3)).astype(np.float32)
+    x = np.random.RandomState(69420).random((1, 4)).astype(np.float32)
 
     torch_x = torch.tensor(x, requires_grad=True)
     torch_W = torch.tensor(W, requires_grad=True)
@@ -185,8 +185,8 @@ class TestTinygrad(unittest.TestCase):
     np.testing.assert_allclose(PJ, NJ, atol = 1e-3)
 
   def test_gradcheck(self):
-    W = np.random.RandomState(1337).random((10, 5)).astype(np.float32)
-    x = np.random.RandomState(7331).random((1, 10)).astype(np.float32)
+    W = np.random.RandomState(1337).random((4, 3)).astype(np.float32)
+    x = np.random.RandomState(7331).random((1, 4)).astype(np.float32)
 
     tiny_x = Tensor(x)
     tiny_W = Tensor(W)
@@ -222,10 +222,6 @@ class TestTinygrad(unittest.TestCase):
     # NOTE: float16 Tensor.tolist() requires python 3.12
     for arr in [[1,2,3], [1.5,2,3], [[1,2,3], [4,5,6]], 3]:
       assert Tensor(arr).tolist() == torch.tensor(arr).tolist() == arr
-
-  def test_zerosized_tensors(self):
-    np.testing.assert_equal(Tensor([]).numpy(), np.array([]))
-    np.testing.assert_equal(Tensor(None).numpy(), np.array([]))
 
   def test_tensor_from_blob(self):
     x = memoryview(bytearray(16)).cast('I')

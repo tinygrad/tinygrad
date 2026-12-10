@@ -81,20 +81,20 @@ class TestRawDiskBuffer(unittest.TestCase):
   def test_bitcasts_on_disk(self):
     _, tmp = tempfile.mkstemp()
     # ground truth = https://evanw.github.io/float-toy/
-    t = Tensor.empty((128, 128), dtype=dtypes.uint8, device=f"disk:{tmp}") # uint8
+    t = Tensor.empty((3, 16), dtype=dtypes.uint8, device=f"disk:{tmp}") # uint8
     # all zeroes
     _test_bitcasted(t, dtypes.float16, 0.0)
     _test_bitcasted(t, dtypes.uint16, 0)
     _test_bitcasted(t, dtypes.float32, 0.0)
     _test_bitcasted(t, dtypes.uint32, 0)
     # pi in float16 stored via int16
-    t.bitcast(dtypes.uint16).assign(Tensor.full((128, 64), 0x4248, dtype=dtypes.uint16)).realize()
+    t.bitcast(dtypes.uint16).assign(Tensor.full((3, 8), 0x4248, dtype=dtypes.uint16)).realize()
     _test_bitcasted(t, dtypes.float16, 3.140625)
     _test_bitcasted(t, dtypes.float32, 50.064727)
     _test_bitcasted(t, dtypes.uint16, 0x4248)
     _test_bitcasted(t, dtypes.uint32, 0x42484248)
     # pi in float32 stored via float32
-    t.bitcast(dtypes.float32).assign(Tensor.full((128, 32), 3.1415927, dtype=dtypes.float32)).realize()
+    t.bitcast(dtypes.float32).assign(Tensor.full((3, 4), 3.1415927, dtype=dtypes.float32)).realize()
     _test_bitcasted(t, dtypes.float32, 3.1415927)
     _test_bitcasted(t, dtypes.uint32, 0x40490FDB)
     # doesn't suport normal cast

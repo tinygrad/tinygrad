@@ -25,9 +25,8 @@ def rintk(d:UOp) -> UOp:
   return (d + (d<0.0).where(d.const_like(-0.5), d.const_like(0.5))).cast(out_dtype)
 
 def pow2if(q:UOp, float_dtype:DType):
-  """cast(2^q, float_dtype) where q is any integer in the range of [-126, 127]"""
-  out_dtype = {dtypes.int64: dtypes.float64, dtypes.int32: dtypes.float32, dtypes.int16: float_dtype}[q.dtype]
-  return shl(q + exponent_bias(out_dtype), mantissa_bits(out_dtype)).bitcast(out_dtype)
+  """cast(2^q, float_dtype) where q is an integer of the same width as float_dtype, in the range of [-126, 127]"""
+  return shl(q + exponent_bias(float_dtype), mantissa_bits(float_dtype)).bitcast(float_dtype)
 
 def ilogb2k(d:UOp) -> UOp:
   """calculate the integer part of log2(d), where d is normalized fp value in the range of [0, +inf)."""
