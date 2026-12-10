@@ -1,10 +1,10 @@
 import os, pathlib, tempfile, unittest
 import multiprocessing.shared_memory as shared_memory
 import numpy as np
-from tinygrad import Tensor, Device, dtypes
+from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.dtype import DType, DTYPES_DICT
 from tinygrad.nn.state import safe_load, safe_save, get_state_dict, torch_load
-from tinygrad.helpers import Timing, fetch, OSX, dedup, Context
+from tinygrad.helpers import Timing, fetch, OSX, dedup, Context, DEV
 
 class TempDirTestCase(unittest.TestCase):
   def setUp(self):
@@ -414,6 +414,40 @@ class TestDiskTensor(TempDirTestCase):
       t = Tensor.empty(size, device=f"disk:{self.tmp('dt_copy_from_disk_huge')}", dtype=dtypes.uint8)[off:]
       on_dev = t.to(Device.DEFAULT).realize()
       np.testing.assert_equal(on_dev.numpy(), t.numpy())
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "large disk transfer on a mock GPU")
+  def test_copy_from_disk_multi_chunk(self):
+    from tinygrad.runtime.ops_disk import CHUNK_SZ
+    fn = pathlib.Path(self.tmp("dt_copy_from_disk_multi_chunk"))
+    size = 2 * CHUNK_SZ + 4096  # the partial third chunk reuses the first slot
+    fn.write_bytes(np.random.bytes(size))
+
+    t = Tensor.empty(size, device=f"disk:{fn}", dtype=dtypes.uint8)[123:]
+    on_dev = t.to(Device.DEFAULT).realize()
+    np.testing.assert_equal(on_dev.numpy(), t.numpy())
+
+  def test_copy_from_disk_multi_file(self):
+    fn1, fn2 = pathlib.Path(self.tmp("dt_multi_file_1")), pathlib.Path(self.tmp("dt_multi_file_2"))
+    for fn in (fn1, fn2): fn.write_bytes(np.random.bytes(4096))
+
+    t1 = Tensor.empty(4096, device=f"disk:{fn1}", dtype=dtypes.uint8)
+    t2 = Tensor.empty(4096, device=f"disk:{fn2}", dtype=dtypes.uint8)
+    srcs = [t1[123:], t2[456:], t2[:1000]]  # the second reader starts at slot 1 and wraps between copies
+    outs = [t.to(Device.DEFAULT) for t in srcs]
+    Tensor.realize(*outs)
+    for out, src in zip(outs, srcs): np.testing.assert_equal(out.numpy(), src.numpy())
+
+  def test_copy_from_disk_jit(self):
+    fn = pathlib.Path(self.tmp("dt_copy_from_disk_jit"))
+    fn.write_bytes(bytes(256))
+    t = Tensor.empty(256, device=f"disk:{fn}", dtype=dtypes.uint8)[7:]
+
+    @TinyJit
+    def copy(x:Tensor): return x.to(Device.DEFAULT).realize()
+    for _ in range(4):
+      data = np.random.bytes(256)
+      with fn.open("r+b") as f: f.write(data)
+      np.testing.assert_equal(copy(t).numpy(), np.frombuffer(data, np.uint8)[7:])
 
   @unittest.skip("this allocates a lot of RAM")
   @unittest.skipUnless(OSX, "seems to only be an issue on macOS with file size >2 GiB")
