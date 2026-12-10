@@ -440,6 +440,8 @@ class TestAssign(unittest.TestCase):
     a = Tensor([0]*8, dtype=dtypes.uint8).realize()
     a.bitcast(dtypes.int64).assign(Tensor([12345], dtype=dtypes.int64)).realize()
     np.testing.assert_equal(a.numpy(), [57, 48, 0, 0, 0, 0, 0, 0])
+    a.bitcast(dtypes.int64).detach().assign(Tensor([12346], dtype=dtypes.int64)).realize()
+    np.testing.assert_equal(a.numpy(), [58, 48, 0, 0, 0, 0, 0, 0])
 
   def test_assign_shape_broadcast_2d(self):
     # broadcast (1, 5) to (3, 5)

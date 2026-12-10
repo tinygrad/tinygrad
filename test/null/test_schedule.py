@@ -1812,6 +1812,7 @@ class TestCopyFolding(unittest.TestCase):
   def test_clone(self):
     a = Tensor.empty(4)
     check_schedule(a.clone(), 1, filter_sink=False)
+    check_schedule(Tensor([1]).contiguous_backward().clone(), 1, filter_sink=False)
 
   def test_forward_call_outputs_reshaped(self):
     from tinygrad.codegen.prepare import forward_call_outputs
