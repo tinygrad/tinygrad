@@ -812,7 +812,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
          t_h * feats * 4, 0, _setup, spec)
 
   def _add_attn_res(tok:int, ns:int, nq:int, d:int, normed:int=1, round_w:int=1) -> None:
-    kw: dict[str, int | float] = dict(tokens=tok, n_streams=ns, n_queries=nq, features=d, normed=normed, round_w=round_w, norm_eps=1e-6)
+    kw: dict[str, int | float] = dict(tokens=tok, n_streams=ns, n_queries=nq, features=d, normed=normed, round_w=round_w, norm_eps=1e-6,
+                                      arch=target[0])
     spec = KernelSpec("amd_attn_res_mix", (tok, nq, d), (((tok, ns, d), dtypes.float32), ((nq, d), dtypes.float32)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       xs, w = ws.nonuniform((tok, ns, d), dtypes.float32, 0.5, 0.067), ws.nonuniform((nq, d), dtypes.float32, 0.3, 0.071)
