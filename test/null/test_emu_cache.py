@@ -27,6 +27,18 @@ def get_calls(prg:UOp, name_prefix:str) -> list[UOp]:
       if DEBUG >= 4: print(u.body.src[2].arg)
   return ret
 
+def assert_reuse(prg:UOp|list[UOp], name_prefix:str):
+  prgs = prg if isinstance(prg, list) else [prg]
+  calls = [call for p in prgs for call in get_calls(p, name_prefix)]
+  assert len(calls) > 1
+  assert len(dedup_body(calls)) == 1, "found different CALL bodies " + "\n".join(c.render_uir() for c in calls)
+
+def assert_no_reuse(prg:UOp|list[UOp], name_prefix:str):
+  prgs = prg if isinstance(prg, list) else [prg]
+  calls = [call for p in prgs for call in get_calls(p, name_prefix)]
+  assert len(calls) > 1
+  assert len(dedup_body(calls)) == len(calls), "found same CALL bodies " + "\n".join(c.render_uir() for c in calls)
+
 # ** AMD emulator CALL cache spec
 
 def get_prg(insts, n_waves:int=1) -> UOp:
@@ -112,10 +124,8 @@ class TestAMDCache(unittest.TestCase):
       v_add_f32_e32(v[5], v[5], v[2]),
       v_add_f32_e32(v[2], v[0], v[1]),
       s_endpgm()])
-    v_add_calls = get_calls(prg, "v_add")
-    self.assertEqual(len(v_add_calls), 3)
-    self.assertEqual(len(dedup_body(v_add_calls[:2])), 1)
-    self.assertEqual(len(dedup_body(v_add_calls)), 1)
+    self.assertEqual(len(get_calls(prg, "v_add")), 3)
+    assert_reuse(prg, "v_add")
 
   def test_block_and_waves_reuse(self):
     k1 = [
@@ -169,7 +179,7 @@ class TestAMDCache(unittest.TestCase):
       s_endpgm()]
 
     p1, p2 = get_prg(k1), get_prg(k2)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_mov") + get_calls(p2, "v_mov"))), 1)
+    assert_reuse([p1, p2], "v_mov")
 
   def test_reuse_different_operands(self):
     prg = get_prg([
@@ -183,7 +193,7 @@ class TestAMDCache(unittest.TestCase):
     # sgpr operands are indexed differently in the AMD emulator
     # VGPR mov is (32,) = (32,). SGPR mov is (32,) = (1,) broadcasted
     self.assertEqual(len(dedup_body(get_calls(prg, "v_mov"))), 2)
-    self.assertEqual(len(dedup_body(get_calls(prg, "s_add"))), 1)
+    assert_reuse(prg, "s_add")
 
   # complex instruction bodies still get reused
   def test_reuse_ds_swizzle_and_permute(self):
@@ -195,10 +205,7 @@ class TestAMDCache(unittest.TestCase):
       ds_permute_b32(vdst=v[10], addr=v[11], data0=v[12], offset0=0),
       ds_permute_b32(vdst=v[13], addr=v[14], data0=v[15], offset0=16),
       s_endpgm()])
-    for prefix in ("ds_swizzle", "ds_bpermute", "ds_permute"):
-      calls = get_calls(prg, prefix)
-      self.assertEqual(len(calls), 2)
-      self.assertEqual(len(dedup_body(calls)), 1)
+    for prefix in ("ds_swizzle", "ds_bpermute", "ds_permute"): assert_reuse(prg, prefix)
     self.assertEqual(self.icache_size(), 4)
 
   @Context(CHECK_OOB=0)
@@ -216,9 +223,7 @@ class TestAMDCache(unittest.TestCase):
       scratch_store_b32(addr=v[33], data=v[32], saddr=NULL, offset=16, sve=1),
       s_endpgm()])
     for prefix in ("ds_load_b128", "global_load_b128", "global_store_b32", "scratch_load_b32", "scratch_store_b32"):
-      calls = get_calls(prg, prefix)
-      self.assertEqual(len(calls), 2)
-      self.assertEqual(len(dedup_body(calls)), 1)
+      assert_reuse(prg, prefix)
 
   @Context(CHECK_OOB=0)
   def test_reuse_vopd_and_wmma(self):
@@ -228,10 +233,7 @@ class TestAMDCache(unittest.TestCase):
       v_wmma_f32_16x16x16_f16(v[16:23], v[24:31], v[32:39], v[40:47]),
       v_wmma_f32_16x16x16_f16(v[48:55], v[56:63], v[64:71], v[72:79]),
       s_endpgm()])
-    for prefix in ("v_dual_mul", "v_wmma"):
-      calls = get_calls(prg, prefix)
-      self.assertEqual(len(calls), 2)
-      self.assertEqual(len(dedup_body(calls)), 1)
+    for prefix in ("v_dual_mul", "v_wmma"): assert_reuse(prg, prefix)
 
   def test_instruction_cache_different_regs(self):
     _ = get_prg([
@@ -303,9 +305,7 @@ class TestCPUCache(unittest.TestCase):
       "mov rbx, rax",
       "mov rdx, rcx",
       "ret"])
-    calls = get_calls(prg, "x86_mov")
-    self.assertEqual(len(calls), 2)
-    self.assertEqual(len(dedup_body(calls)), 1)
+    assert_reuse(prg, "x86_mov")
     lowered = [x86_instruction_call(call)[0] for call in x86_decode(x86_asm(["mov rbx, rax", "mov rdx, rcx"]))]
     self.assertEqual([[u.vmin for u in call.src[1:] if u.op in (Ops.CONST, Ops.CAST)] for call in lowered], [[3,0], [2,1]])
 
@@ -314,27 +314,21 @@ class TestCPUCache(unittest.TestCase):
       "mov rax, qword ptr [rdi]",
       "mov rdx, qword ptr [rdi + 0x10]",
       "ret"])
-    calls = get_calls(prg, "x86_mov")
-    self.assertEqual(len(calls), 2)
-    self.assertEqual(len(dedup_body(calls)), 1)
+    assert_reuse(prg, "x86_mov")
 
   def test_reuse_imm(self):
     prg = get_cpu_prg([
       "mov eax, 1",
       "mov eax, 2",
       "ret"])
-    calls = get_calls(prg, "x86_mov")
-    self.assertEqual(len(calls), 2)
-    self.assertEqual(len(dedup_body(calls)), 1)
+    assert_reuse(prg, "x86_mov")
 
   def test_reuse_address_registers(self):
     prg = get_cpu_prg([
       "mov rax, qword ptr [rdi + rsi*4 + 0x10]",
       "mov rdx, qword ptr [rdi + rdx*4 + 0x20]",
       "ret"])
-    calls = get_calls(prg, "x86_mov")
-    self.assertEqual(len(calls), 2)
-    self.assertEqual(len(dedup_body(calls)), 1)
+    assert_reuse(prg, "x86_mov")
 
   def test_instruction_cache_hit(self):
     instructions = ["mov rbx, rax", "ret"]
@@ -344,24 +338,24 @@ class TestCPUCache(unittest.TestCase):
     self.assertEqual(len(cpu_instruction_cache), n)
     p2 = get_cpu_prg(["mov rdx, rcx", "ret"])
     self.assertEqual(len(cpu_instruction_cache), n)
-    self.assertEqual(len(dedup_body(get_calls(p1, "x86_mov") + get_calls(p2, "x86_mov"))), 1)
+    assert_reuse([p1, p2], "x86_mov")
 
   def test_different_widths_do_not_share(self):
     prg = get_cpu_prg([
       "mov eax, ebx",
       "mov rax, rbx",
       "ret"])
-    self.assertEqual(len(dedup_body(get_calls(prg, "x86_mov"))), 2)
+    assert_no_reuse(prg, "x86_mov")
 
   def test_reuse_order_independent(self):
     p1 = get_cpu_prg(["mov rbx, rax", "mov rdx, rcx", "ret"])
     p2 = get_cpu_prg(["mov rdx, rcx", "mov rbx, rax", "ret"])
-    self.assertEqual(len(dedup_body(get_calls(p1, "x86_mov") + get_calls(p2, "x86_mov"))), 1)
+    assert_reuse([p1, p2], "x86_mov")
 
   def test_register_rename_block_reuse(self):
     p1 = get_cpu_prg(["mov rbx, rax", "add rax, rbx", "ret"])
     p2 = get_cpu_prg(["mov rdx, rcx", "add rcx, rdx", "ret"])
-    self.assertEqual(len(dedup_body(get_calls(p1, "emu_waves") + get_calls(p2, "emu_waves"))), 1)
+    assert_reuse([p1, p2], "emu_waves")
 
 if __name__ == "__main__":
   unittest.main()
