@@ -310,8 +310,8 @@ def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).l
 
 def _amd_argmax(x:Tensor, keepdim:bool=False) -> Tensor:
   if (_amd_target(x.device) and x.dtype == dtypes.float32 and x.uop.axis is None and isinstance(x.numel(), int)
-      and 1 <= (b := int(prod(x.shape[:-1]))) <= 64 and (o := _run_kernel("amd_argmax", (b, 1), x.device,
-      x.contiguous().reshape(b, v := int(x.shape[-1])), dtype=dtypes.int32, batch=b, vocab=v)) is not None):
+      and 1 <= (b := int(prod(x.shape[:-1]))) <= 64 and (v := int(x.shape[-1])) <= (1 << 20)
+      and (o := _run_kernel("amd_argmax", (b, 1), x.device, x.contiguous().reshape(b, v), dtype=dtypes.int32, batch=b, vocab=v)) is not None):
     return o.reshape(*x.shape[:-1], *((1,) if keepdim else ()))
   return x.argmax(-1, keepdim=keepdim)
 

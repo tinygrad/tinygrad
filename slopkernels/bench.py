@@ -181,11 +181,11 @@ class _BenchWorkspace:
     self._src_cache: dict[tuple[str, int], Tensor] = {}
 
   def out_tensor(self, shape:tuple[int, ...], dtype:DType=dtypes.float32) -> Tensor:
-    need = prod(shape)
+    need = ((need_b := prod(shape) * dtype.itemsize) + 3) // 4
     if self._out_pool is None or self._out_cap < need:
       self._out_cap = max(need, 8 * 1024 * 1024)
       self._out_pool = Tensor.empty(self._out_cap, dtype=dtypes.float32, device=self.dev).realize()
-    return Tensor(UOp.from_buffer(_buf(self._out_pool).view(need * dtype.itemsize, 0).ensure_allocated(), dtype, self.dev)).reshape(shape)
+    return Tensor(UOp.from_buffer(_buf(self._out_pool).view(need_b, 0).ensure_allocated(), dtype, self.dev)).reshape(shape)
 
   def _ensure_tiler(self, need_bytes:int) -> None:
     if need_bytes <= self._packed_cap and self._tiler_linked is not None: return
@@ -835,7 +835,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       return (ws.nonuniform((ba, vo), dtypes.float32, 5.0, 0.061),), lambda out: np.testing.assert_array_equal(
         out.numpy(), _eval_nonuniform_np(0, ba * vo, dtypes.float32, 5.0, 0.061).reshape(ba, vo).argmax(-1, keepdims=True))
-    _add(f"argmax_{ba}x{vo}", (ba * vo + ba) * 4, ba * vo, _setup, spec)
+    _add(f"argmax_{ba}x{vo}", (ba * vo + ba) * 4, 0, _setup, spec)
 
   # ---- 1. Quant GEMV / Grouped / SDOT4 / GEMM ----
   for qn in _ALL_QUANTS: _add_qlinear(qn, 1, 4096, 4096, dtypes.float32)
