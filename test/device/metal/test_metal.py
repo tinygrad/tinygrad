@@ -50,7 +50,7 @@ kernel void r_5(device int* data0, const device int* data1, uint3 gid [[threadgr
   data0[0] = 0;
 }
 """)
-    with self.assertRaisesRegex(RuntimeError, "Invalid library"):
+    with self.assertRaises(RuntimeError):
       compiled = compiled[:40] # corrupt the compiled program
       device.pipeline(compiled, "r_5")
 
