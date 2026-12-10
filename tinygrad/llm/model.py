@@ -589,9 +589,9 @@ class LoopCtrl:
   def __init__(self, config:TransformerConfig):
     D, R, self.msg_query = config.dim, unwrap(config.loop).gate_rank, AttentionResidual(config, queries=4)
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
-  def __call__(self, prev_pass:Tensor, h:Tensor, n:str) -> Tensor:
+  def __call__(self, msgs:Tensor, h:Tensor, n:str) -> Tensor:
     i = ("q", "k", "v", "ffn").index(n)
-    m, h = self.msg_query.mix(prev_pass)[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
+    m, h = msgs[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
@@ -694,8 +694,9 @@ class FFNBlock:
     @function(precompile=True, allow_implicit=True)
     def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None):
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
-      def attn_in(h): return h if prev_pass is None else Tensor.stack(*(self.loop_ctrl(prev_pass, h, n) for n in "qkv"), dim=2)
-      def ffn_in(h): return h if prev_pass is None else self.loop_ctrl(prev_pass, h, "ffn")
+      msgs = None if prev_pass is None else self.loop_ctrl.msg_query.mix(prev_pass)
+      def attn_in(h): return h if msgs is None else Tensor.stack(*(self.loop_ctrl(msgs, h, n) for n in "qkv"), dim=2)
+      def ffn_in(h): return h if msgs is None else self.loop_ctrl(msgs, h, "ffn")
       res_attn = res_ffn = lambda xs, sublayer, pre: (xs + (ret:=sublayer(xs))[0], ret[1], pre)
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size: res_attn, res_ffn = self.attn_res_score, self.ffn_res_score
