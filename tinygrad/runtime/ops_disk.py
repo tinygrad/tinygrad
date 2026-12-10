@@ -1,4 +1,4 @@
-import os, sys, mmap, io, ctypes, contextlib, pathlib, functools, collections, struct, itertools, errno
+import os, sys, mmap, io, ctypes, contextlib, pathlib, functools, collections, struct, itertools
 from dataclasses import replace
 from typing import cast
 from tinygrad.helpers import OSX, mv_address, flatten, to_tuple, unwrap, ceildiv
@@ -31,8 +31,8 @@ class DiskDevice(Compiled):
       self.mem = mmap.mmap(fd, size, mmap.MAP_SHARED | MAP_POPULATE | MAP_LOCKED)
       os.close(fd)
     else:
-      try: self.fd = os.open(filename, os.O_RDWR|os.O_CREAT), False
-      except OSError as e: self.fd = os.open(filename, os.O_RDONLY)
+      try: self.fd, rdonly = os.open(filename, os.O_RDWR|os.O_CREAT), False
+      except OSError: self.fd, rdonly = os.open(filename, os.O_RDONLY), True
       if (o_direct:=getattr(os, "O_DIRECT", 0)):
         with contextlib.suppress(OSError): fcntl.fcntl(self.fd, fcntl.F_SETFL, fcntl.fcntl(self.fd, fcntl.F_GETFL) | o_direct)
       if not pathlib.Path(filename).is_block_device() and os.fstat(self.fd).st_size < size: os.ftruncate(self.fd, size)
