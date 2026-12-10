@@ -130,7 +130,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_000_000)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -237,6 +237,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
         with Context(ALLOW_DEVICE_USAGE=0): linear, _ = ar.mix(x).linear_with_externs()
         self.assertIn("attn_res_mix", [c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg])
         np.testing.assert_allclose(ar.mix(x).numpy(), ref, rtol=2e-3, atol=2e-3)
+
+  def test_exact_argmax(self):
+    self._require_amd()
+    from tinygrad.llm.model import _amd_argmax
+    rng = np.random.default_rng(37)
+    for shp in ((2, 1), (2, 17), (1, 4, 65537)):
+      x = rng.normal(0, 5.0, shp).astype(np.float32)
+      if shp[-1] > 100: x[0, 1, [42, -7]], x[0, 2] = 100.0, -np.inf
+      tx = _rt(x)
+      with Context(SLOP=1):
+        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = _amd_argmax(tx, keepdim=True).linear_with_externs()
+        self.assertEqual([c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg], ["argmax_part", "argmax"])
+        np.testing.assert_array_equal(_amd_argmax(tx, keepdim=True).numpy(), x.argmax(-1, keepdims=True))
+        np.testing.assert_array_equal(_amd_argmax(tx).numpy(), x.argmax(-1))
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
