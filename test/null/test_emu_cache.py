@@ -42,27 +42,21 @@ class TestAMDCache(unittest.TestCase):
       v_mov_b32_e32(v[3], v[4]),
       v_mov_b32_e32(v[5], v[6]),
       s_endpgm()])
-    v_mov_calls = get_calls(prg, "v_mov")
-    self.assertEqual(len(v_mov_calls), 2)
-    self.assertEqual(len(dedup_body(v_mov_calls)), 1)
+    assert_reuse(prg, "v_mov")
 
   def test_reuse_imm(self):
     prg = get_prg([
       v_mov_b32_e32(v[4], 10),
       v_mov_b32_e32(v[4], 11),
       s_endpgm()])
-    v_mov_calls = get_calls(prg, "v_mov")
-    self.assertEqual(len(v_mov_calls), 2)
-    self.assertEqual(len(dedup_body(v_mov_calls)), 1)
+    assert_reuse(prg, "v_mov")
 
   def test_reuse_reg_imm(self):
     prg = get_prg([
       v_mov_b32_e32(v[4], 10),
       v_mov_b32_e32(v[4], v[3]),
       s_endpgm()])
-    v_mov_calls = get_calls(prg, "v_mov")
-    self.assertEqual(len(v_mov_calls), 2)
-    self.assertEqual(len(dedup_body(v_mov_calls)), 1)
+    assert_reuse(prg, "v_mov")
 
   def test_instruction_cache_hit(self):
     k1 = [v_mov_b32_e32(v[3], v[4]), s_endpgm()]
@@ -72,7 +66,7 @@ class TestAMDCache(unittest.TestCase):
     self.assertEqual(self.icache_size(), n)
     p2 = get_prg([v_mov_b32_e32(v[5], v[6]), s_endpgm()])
     self.assertEqual(self.icache_size(), n)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_mov") + get_calls(p2, "v_mov"))), 1)
+    assert_reuse([p1, p2], "v_mov")
 
   def test_instruction_cache_literal(self):
     p1 = get_prg([v_mov_b32_e32(v[4], 10), s_endpgm()])
@@ -81,14 +75,14 @@ class TestAMDCache(unittest.TestCase):
       v_mov_b32_e32(v[3], 0x12345678),
       s_endpgm()])
     self.assertEqual(self.icache_size(), n + 1)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_mov") + get_calls(p2, "v_mov"))), 2)
+    assert_no_reuse([p1, p2], "v_mov")
 
   def test_reuse_imm_literal(self):
     p = get_prg([
       v_mov_b32_e32(v[4], 0xdeadbeef),
       v_mov_b32_e32(v[3], 1),
       s_endpgm()])
-    self.assertEqual(len(dedup_body(get_calls(p, "v_mov"))), 2)
+    assert_no_reuse(p, "v_mov")
 
   def test_instruction_cache_modifiers(self):
     p1 = get_prg([v_add_f32_e64(v[0], v[1], v[2], neg=1), s_endpgm()])
@@ -97,8 +91,8 @@ class TestAMDCache(unittest.TestCase):
     self.assertEqual(self.icache_size(), n)
     p3 = get_prg([v_add_f32_e64(v[0], v[1], v[2]), s_endpgm()])
     self.assertEqual(self.icache_size(), n + 1)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_add") + get_calls(p2, "v_add"))), 1)
-    self.assertEqual(len(dedup_body(get_calls(p1, "v_add") + get_calls(p3, "v_add"))), 2)
+    assert_reuse([p1, p2], "v_add")
+    assert_no_reuse([p1, p3], "v_add")
 
   @Context(CHECK_OOB=0)
   def test_false_miss(self):
@@ -110,7 +104,7 @@ class TestAMDCache(unittest.TestCase):
     self.assertEqual(sink1.src, sink2.src)
     # these generate different kernels just because of the slc flag, this is an amd emulator limitation
     self.assertNotEqual(sink1.arg.name, sink2.arg.name)
-    self.assertEqual(len(dedup_body(get_calls(p1, "global_load") + get_calls(p2, "global_load"))), 2)
+    assert_no_reuse([p1, p2], "global_load")
 
   def test_reuse_aliasing(self):
     prg = get_prg([
@@ -138,8 +132,8 @@ class TestAMDCache(unittest.TestCase):
 
     for n_waves in (1, 2):
       p1, p2 = get_prg(k1, n_waves=n_waves), get_prg(k2, n_waves=n_waves)
-      self.assertEqual(len(dedup_body(get_calls(p1, "emu_block") + get_calls(p2, "emu_block"))), 1)
-      self.assertEqual(len(dedup_body(get_calls(p1, "emu_waves") + get_calls(p2, "emu_waves"))), 1)
+      assert_reuse([p1, p2], "emu_block")
+      assert_reuse([p1, p2], "emu_waves")
 
   def test_register_rename_method_cache(self):
     k1 = [v_add_f32_e32(v[2], v[0], v[1]), s_endpgm()]
