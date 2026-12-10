@@ -52,7 +52,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
   "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
-  "amd_attn_res_mix": 6,
+  "amd_attn_res_mix": 6, "amd_argmax": 6,
 }
 
 @dataclass(frozen=True)
@@ -64,6 +64,7 @@ ArgSpec = tuple[tuple[int, ...], DType] | int | tuple[str, int, int]
 @dataclass(frozen=True)
 class KernelSpec:
   kname: str; out_shape: tuple[int, ...]; arg_specs: tuple[ArgSpec, ...]; kw: tuple[tuple[str, int | float], ...]  # noqa: E702
+  out_dtype: DType = dtypes.float32
 
 VerifyFn = Callable[[Tensor], None]
 FastSetupFn = Callable[[], tuple[tuple[Tensor | UOp, ...], VerifyFn]]
@@ -179,12 +180,12 @@ class _BenchWorkspace:
     self._packed_state: tuple[str, int] | None = None
     self._src_cache: dict[tuple[str, int], Tensor] = {}
 
-  def out_tensor(self, shape:tuple[int, ...]) -> Tensor:
+  def out_tensor(self, shape:tuple[int, ...], dtype:DType=dtypes.float32) -> Tensor:
     need = prod(shape)
     if self._out_pool is None or self._out_cap < need:
       self._out_cap = max(need, 8 * 1024 * 1024)
       self._out_pool = Tensor.empty(self._out_cap, dtype=dtypes.float32, device=self.dev).realize()
-    return Tensor(UOp.from_buffer(_buf(self._out_pool).view(need * 4, 0).ensure_allocated(), dtypes.float32, self.dev)).reshape(shape)
+    return Tensor(UOp.from_buffer(_buf(self._out_pool).view(need * dtype.itemsize, 0).ensure_allocated(), dtype, self.dev)).reshape(shape)
 
   def _ensure_tiler(self, need_bytes:int) -> None:
     if need_bytes <= self._packed_cap and self._tiler_linked is not None: return
@@ -261,11 +262,12 @@ def _bind_alloc_device(k:UOp, dev:str|tuple[str, ...]) -> UOp:
                          for b in k.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
   return k
 
-def _krun(name:str, shp:tuple[int, ...], dev:str|tuple[str, ...], *args:Tensor|UOp, axis:int|None=None, **kw:int|float) -> Tensor:
+def _krun(name:str, shp:tuple[int, ...], dev:str|tuple[str, ...], *args:Tensor|UOp, axis:int|None=None,
+          dtype:DType=dtypes.float32, **kw:int|float) -> Tensor:
   kw_key = tuple(sorted(kw.items()))
   if (k := _SPECIALIZED_CACHE.get((name, kw_key))) is None:
     k = _SPECIALIZED_CACHE[(name, kw_key)] = unwrap(slopkernels.get(name)).specialize(**kw)
-  k, o = _bind_alloc_device(k, dev), UOp.alloc(shp, dtypes.float32, device=dev, axis=axis)
+  k, o = _bind_alloc_device(k, dev), UOp.alloc(shp, dtype, device=dev, axis=axis)
   used = {p.arg.slot for p in k.toposort() if p.op is Ops.PARAM}
   return Tensor(o.after(k.call(o, *(UOp.const(0) if i not in used else (a.uop if isinstance(a, Tensor) else a) for i, a in enumerate(args, 1)))))
 
@@ -311,12 +313,12 @@ def _time_spec(spec:KernelSpec, raw_args:tuple[Tensor | UOp, ...], verify:Verify
   Device[dev].synchronize()
   if (pre := _PRECOMPILED_HCQ.get((dev, spec))) is not None:
     hcq_lin, ext_slots = pre
-    out = ws.out_tensor(spec.out_shape)
+    out = ws.out_tensor(spec.out_shape, spec.out_dtype)
     externs = [out.uop.base if s == 0 else (a.uop.base if isinstance(a := raw_args[s - 1], Tensor) else (a if a.is_bound_var else a.base))
                for s in ext_slots]
     linked = link_linear(hcq_lin, externs)
   else:
-    out = _krun(spec.kname, spec.out_shape, dev, *raw_args, axis=None, **dict(spec.kw))
+    out = _krun(spec.kname, spec.out_shape, dev, *raw_args, axis=None, dtype=spec.out_dtype, **dict(spec.kw))
     linear, exts = out.linear_with_externs()
     externs = list(exts)
     linked = link_linear(compile_linear(linear, beam=0, profile=True, cache=True), externs)
@@ -344,7 +346,7 @@ def _worker_specialize(task:tuple[int, KernelSpec, str, dict[str, Any]]) -> tupl
     if (uir := _WORKER_UIRS.get(spec.kname)) is None:
       uir = _WORKER_UIRS[spec.kname] = parse_uir((slopkernels.UIR_DIR / f"{spec.kname}.uir").read_text(encoding="utf-8"))
     k = uir.specialize(**dict(spec.kw))
-    k_dev, o = _bind_alloc_device(k, dev), UOp.alloc(spec.out_shape, dtypes.float32, device=dev)
+    k_dev, o = _bind_alloc_device(k, dev), UOp.alloc(spec.out_shape, spec.out_dtype, device=dev)
     used = {p.arg.slot for p in k_dev.toposort() if p.op is Ops.PARAM}
     d_args: list[UOp] = []
     for i, a in enumerate(spec.arg_specs, 1):
@@ -828,6 +830,13 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     _add(f"attn_res_mix_{tok}x{ns}x{nq}x{d}", (tok * ns * d + nq * d + tok * nq * d) * 4,
          tok * (ns * d * 2 + nq * ns * d * 4), _setup, spec)
 
+  def _add_argmax(ba:int, vo:int) -> None:
+    spec = KernelSpec("amd_argmax", (ba, 1), (((ba, vo), dtypes.float32),), (("batch", ba), ("vocab", vo)), dtypes.int32)
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      return (ws.nonuniform((ba, vo), dtypes.float32, 5.0, 0.061),), lambda out: np.testing.assert_array_equal(
+        out.numpy(), _eval_nonuniform_np(0, ba * vo, dtypes.float32, 5.0, 0.061).reshape(ba, vo).argmax(-1, keepdims=True))
+    _add(f"argmax_{ba}x{vo}", (ba * vo + ba) * 4, ba * vo, _setup, spec)
+
   # ---- 1. Quant GEMV / Grouped / SDOT4 / GEMM ----
   for qn in _ALL_QUANTS: _add_qlinear(qn, 1, 4096, 4096, dtypes.float32)
   for qn, m, n, k in (
@@ -990,6 +999,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   # ---- 8. Attention Residual Mix ----
   for cfg in ((1, 5, 4, 2304, 1, 1), (32, 8, 3, 2304, 1, 1), (32, 11, 1, 2304, 1, 0), (4, 6, 2, 4096, 0, 1)): _add_attn_res(*cfg)
+  for ba, vo in ((1, 128256), (1, 201024), (1, 248320), (4, 201024)): _add_argmax(ba, vo)
   return entries
 
 # ******** real tinygrad/llm/model.py end-to-end layers (dispatch, fusion, L2/L3 & barrier coverage) ********
@@ -1154,7 +1164,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
 # ******** summary speed report ********
 
 _CATS: tuple[str, ...] = ("llm_e2e", "quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
-                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix")
+                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax")
 
 _CORE_LLM_OPS: frozenset[str] = frozenset((
   "quant_gemv_Q4_K_1x4096x4096", "quant_gemv_Q4_K_1x14336x4096", "quant_gemv_Q4_K_1x4096x14336",
@@ -1177,6 +1187,7 @@ _CORE_LLM_OPS: frozenset[str] = frozenset((
   "flash_attn_decode_H32_KV8_N32768_D128", "flash_attn_decode_H24_KV4_N8192_D256",
   "gated_delta_H32_T1_D128", "gated_delta_H48_T128_D128", "gated_delta_kda_H32_T128_D128_sp0",
   "hc_coeffs_1x16384", "hc_coeffs_128x16384_it5", "attn_res_mix_1x5x4x2304", "attn_res_mix_32x8x3x2304",
+  "argmax_1x201024", "argmax_1x248320",
 ))
 
 def _is_core_llm(name:str) -> bool: return name.startswith("llm_e2e_") or name in _CORE_LLM_OPS
@@ -1187,7 +1198,7 @@ def _op_category(name:str) -> str:
   for pfx, cat in (("llm_e2e_", "llm_e2e"), ("quant_gquant_", "quant_gemv_decode"), ("quant_gemm_", "quant_gemm_prefill"),
                    ("moe_gemv_", "moe_decode"), ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"),
                    ("flash_attn_prefill_", "flash_attn_prefill"), ("flash_attn_decode_", "flash_attn_decode"),
-                   ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix")):
+                   ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix"), ("argmax_", "argmax")):
     if name.startswith(pfx): return cat
   return "other"
 
