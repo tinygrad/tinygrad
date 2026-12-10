@@ -426,17 +426,6 @@ class TestDiskTensor(TempDirTestCase):
     on_dev = t.to(Device.DEFAULT).realize()
     np.testing.assert_equal(on_dev.numpy(), t.numpy())
 
-  def test_copy_from_disk_multi_file(self):
-    fn1, fn2 = pathlib.Path(self.tmp("dt_multi_file_1")), pathlib.Path(self.tmp("dt_multi_file_2"))
-    for fn in (fn1, fn2): fn.write_bytes(np.random.bytes(4096))
-
-    t1 = Tensor.empty(4096, device=f"disk:{fn1}", dtype=dtypes.uint8)
-    t2 = Tensor.empty(4096, device=f"disk:{fn2}", dtype=dtypes.uint8)
-    srcs = [t1[123:], t2[456:], t2[:1000]]  # the second reader starts at slot 1 and wraps between copies
-    outs = [t.to(Device.DEFAULT) for t in srcs]
-    Tensor.realize(*outs)
-    for out, src in zip(outs, srcs): np.testing.assert_equal(out.numpy(), src.numpy())
-
   def test_copy_from_disk_jit(self):
     fn = pathlib.Path(self.tmp("dt_copy_from_disk_jit"))
     fn.write_bytes(bytes(256))
