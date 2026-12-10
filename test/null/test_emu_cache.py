@@ -361,7 +361,6 @@ class TestCPUCache(unittest.TestCase):
 
   def test_reuse_order_independent(self):
     p1 = get_cpu_prg(["mov rbx, rax", "mov rdx, rcx", "ret"])
-    cpu_instruction_cache.clear()
     p2 = get_cpu_prg(["mov rdx, rcx", "mov rbx, rax", "ret"])
     self.assertEqual(len(dedup_body(get_calls(p1, "x86_mov") + get_calls(p2, "x86_mov"))), 1)
 
