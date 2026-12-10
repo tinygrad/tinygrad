@@ -1297,7 +1297,7 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
 
-def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp) -> UOp:
+def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp, dpp:bool|UOp=False) -> UOp:
   n_v4, df, is_n = f // 4, f.cast(dtypes.float32), normed.eq(1)
   waves = (n_v4 % 288).eq(0).where(9, 8)
   th = waves * 32
@@ -1321,14 +1321,14 @@ def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:U
     sr[0].store(sr.after(it)[0].load() + ok.where(xv * xv, 0.0).reduce(u, arg=(Ops.ADD, 0))),
     dr[0].store(dr.after(it)[0].load() + ok.where(xv * wv, 0.0).reduce(u, arg=(Ops.ADD, 0)))).end(it)
   b1 = UOp.group(
-    lds_r[n, 0, wave.valid(lane.eq(0))].store(warp_reduce(sr.after(st_it)[0].load(), full_wave=True, dpp=True)),
-    lds_r[n, 1, wave.valid(lane.eq(0))].store(warp_reduce(dr.after(st_it)[0].load(), full_wave=True, dpp=True))).end(n).barrier()
+    lds_r[n, 0, wave.valid(lane.eq(0))].store(warp_reduce(sr.after(st_it)[0].load(), full_wave=True, dpp=dpp)),
+    lds_r[n, 1, wave.valid(lane.eq(0))].store(warp_reduce(dr.after(st_it)[0].load(), full_wave=True, dpp=dpp))).end(n).barrier()
   ok_n, ns_i, wk1, wk2 = lane < ns, lane.minimum(ns - 1), UOp.range(waves, 7), UOp.range(waves, 8)
   lr = lds_r.after(b1)
   rms = (lr[ns_i, 0, wk1].load().reduce(wk1, arg=(Ops.ADD, 0)) * df.reciprocal() + norm_eps).rsqrt()
   sc = ok_n.where(lr[ns_i, 1, wk2].load().reduce(wk2, arg=(Ops.ADD, 0)) * rms * is_n.where(df.rsqrt(), 1.0), -math.inf)
-  e_n = ok_n.where(_fast_exp2((sc - warp_reduce(sc, Ops.MAX, dpp=True)) * LOG2E), 0.0)
-  c_n = e_n * warp_reduce(e_n, Ops.ADD, dpp=True).reciprocal() * is_n.where(rms, 1.0)
+  e_n = ok_n.where(_fast_exp2((sc - warp_reduce(sc, Ops.MAX, dpp=dpp)) * LOG2E), 0.0)
+  c_n = e_n * warp_reduce(e_n, Ops.ADD, dpp=dpp).reciprocal() * is_n.where(rms, 1.0)
   it2, n2, ko = UOp.range(n_it, 14), UOp.range(ns, 16), UOp.range(4, 20, AxisType.UPCAST)
   ok2, d0_2 = (i4_2 := tid + it2 * th) < n_v4, i4_2.minimum(n_v4 - 1) * 4
   x2 = use_1p.where(xr.after(b1)[use_1p.where(n2, 0), use_1p.where(it2, 0), ko].load(), xs[tok, n2, d0_2 + ko].load())

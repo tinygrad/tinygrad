@@ -988,8 +988,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   _add_hc(4, 4100, 5, large_mix=True)
 
   # ---- 8. Attention Residual Mix ----
-  if target[0] >= 11:
-    for cfg in ((1, 5, 4, 2304, 1, 1), (32, 8, 3, 2304, 1, 1), (32, 11, 1, 2304, 1, 0), (4, 6, 2, 4096, 0, 1)): _add_attn_res(*cfg)
+  for cfg in ((1, 5, 4, 2304, 1, 1), (32, 8, 3, 2304, 1, 1), (32, 11, 1, 2304, 1, 0), (4, 6, 2, 4096, 0, 1)): _add_attn_res(*cfg)
   return entries
 
 # ******** real tinygrad/llm/model.py end-to-end layers (dispatch, fusion, L2/L3 & barrier coverage) ********

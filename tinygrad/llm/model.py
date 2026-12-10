@@ -498,7 +498,7 @@ class AttentionResidual:
     self.norm_eps, self.new_block, self.normed = config.norm_eps, new_block, config.attn_res_normed
 
   def mix(self, xs:Tensor) -> Tensor:  # xs: (B, T, N, D) streams -> (B, T, D), or (B, T, Q, D) with Q queries
-    if ((target := _amd_target(xs.device)) is not None and target[0] >= 11 and xs.dtype == dtypes.float32 and xs.uop.axis is None
+    if (_amd_target(xs.device) is not None and xs.dtype == dtypes.float32 and xs.uop.axis is None
         and (w := self.weight.uop).axis is None and int(xs.shape[-1]) % 4 == 0 and int(xs.shape[2]) <= 16
         and (Q := int(self.weight.shape[0]) if self.weight.ndim > 1 else 1) <= 16):
       B, Tm, N, D = map(int, (xp := xs.pad_to(xs.max_shape)).shape)

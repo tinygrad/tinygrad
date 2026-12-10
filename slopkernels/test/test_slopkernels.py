@@ -233,7 +233,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
       w = _rt(rng.normal(0, 0.3, (Q, D) if Q > 1 else (D,)).astype(np.float32))
       ar.weight, x = (w.cast(dtypes.float16) if lazy else w), _rt(rng.normal(0, 0.5, (1, T, N, D)).astype(np.float32))
       with Context(SLOP=0): ref = ar.mix(x).numpy()
-      with Context(SLOP=1): np.testing.assert_allclose(ar.mix(x).numpy(), ref, rtol=2e-3, atol=2e-3)
+      with Context(SLOP=1):
+        out = ar.mix(x)
+        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = out.linear_with_externs()
+        self.assertIn("attn_res_mix", [c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg])
+        np.testing.assert_allclose(out.numpy(), ref, rtol=2e-3, atol=2e-3)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
