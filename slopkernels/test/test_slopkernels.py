@@ -241,16 +241,16 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_topk_indices(self):
     dev, tgt = self._require_amd()
     rng = np.random.default_rng(43)
-    sc_t = rng.standard_normal((5, 2048)).astype(np.float32)
-    sc_t[1, 3:7], sc_t[2, 10:20], sc_t[3, ::3] = -np.inf, 1.5, -np.inf
-    lens_t = np.array([0, 12, 500, 1500, 2048], dtype=np.int32)
-    kern = unwrap(slopkernels.get("amd_topk_indices")).specialize(rows=5, N=2048, k=32, arch=tgt[0])
-    out = UOp.alloc((5, 32), dtypes.int32, device=dev)
-    tk_got = Tensor(out.after(kern.call(out, _rt(sc_t).uop, _rt(lens_t).uop))).numpy()
-    for r, rl in enumerate(lens_t):
-      vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :rl]))
-      self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))
-      if len(vg): np.testing.assert_allclose(sc_t[r, vg].sum(), np.sort(sc_t[r, fin])[-len(vg):].sum(), rtol=1e-5, atol=1e-5)
+    sc_t = rng.standard_normal((4, 2048)).astype(np.float32)
+    sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3] = -np.inf, 1.5, -np.inf
+    kern = unwrap(slopkernels.get("amd_topk_indices")).specialize(rows=4, N=2048, k=32, arch=tgt[0])
+    for n_cols in (0, 12, 500, 2048):
+      out = UOp.alloc((4, 32), dtypes.int32, device=dev)
+      tk_got = Tensor(out.after(kern.call(out, _rt(sc_t).uop, UOp.const(n_cols)))).numpy()
+      for r in range(4):
+        vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :n_cols]))
+        self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))
+        if len(vg): np.testing.assert_allclose(sc_t[r, vg].sum(), np.sort(sc_t[r, fin])[-len(vg):].sum(), rtol=1e-5, atol=1e-5)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

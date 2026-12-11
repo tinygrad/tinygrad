@@ -46,15 +46,13 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp|int, axis:int|None=None, out_dtype=dtypes.float32, **params:int|float) -> Tensor|None:
+                *args:Tensor|UOp, axis:int|None=None, out_dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
   out, used = UOp.alloc(out_shape, out_dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  a_u = tuple(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
-              for i, a in enumerate(args, 1))
-  return Tensor(out.after(kern.call(out, *a_u)))
+  return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
 
 @functools.cache
 def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:
@@ -299,21 +297,15 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
-def topk_indices(x:Tensor, k:int, row_lens:Tensor|None=None) -> Tensor:
+def topk_mask(x:Tensor, k:int) -> Tensor:
   if (tgt := _amd_target(x.device)) is not None and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
-    ms = tuple(int(s) for s in x.max_shape)
-    rows, N = math.prod(ms[:-1]), ms[-1]
-    rl_e = (Tensor.full((rows,), x.shape[-1], dtype=dtypes.int32) if row_lens is None else
-            row_lens.pad_to(ms[:-1] + (1,), value=0).cast(dtypes.int32).reshape(rows))
-    rl = Tensor.empty(rows, dtype=dtypes.int32, device=x.device).assign(rl_e)
-    if (idx := _run_kernel("amd_topk_indices", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(), rl,
-                           out_dtype=dtypes.int32, rows=rows, N=N, k=k, arch=tgt[0])) is not None:
-      return idx[tuple(slice(None, s) for s in x.shape[:-1]) + (slice(None),)]
-  return x.topk(k)[1]
-
-def topk_mask(x:Tensor, k:int, row_lens:Tensor|None=None) -> Tensor:
-  idx, M = topk_indices(x, k, row_lens), x.shape[-1]
-  return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
+    ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
+    if (idx := _run_kernel("amd_topk_indices", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
+                           M if isinstance(M, UOp) else UOp.const(M), out_dtype=dtypes.int32,
+                           rows=math.prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
+      idx = idx[tuple(slice(None, s) for s in x.shape[:-1]) + (slice(None),)]
+      return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
+  return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
@@ -1012,19 +1004,16 @@ class Indexer:
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
       if cand is not None: scores = cand.where(scores, -math.inf)
-      nv = ((q_pos + 1) // idx.kpool).clip(0, scores.shape[-1])
-      picked = topk_mask(scores, idx.top_k // idx.kpool, nv) & (scores > -math.inf)
+      picked = topk_mask(scores, idx.top_k // idx.kpool) & (scores > -math.inf)
       if cand is not None: return picked.cat(cand, dim=1)
       if idx.candidates is None: return picked
       top_k_blocks, block_size, n = idx.candidates.top_k_blocks, idx.candidates.block_size, scores.shape[-1]
       blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
       blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
-      bnv = ((nv + block_size - 1) // block_size).clip(0, blocks.shape[-1])
-      return picked.cat(topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1])), bnv).repeat_interleave(block_size, dim=-1)[..., :n], dim=1)
+      return picked.cat(topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1]))).repeat_interleave(block_size, dim=-1)[..., :n], dim=1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)
     # selected incomplete pools add only tail/future tokens, handled by the final tail and causal mask
-    picked = topk_mask(scores, idx.top_k // idx.kpool, (q_pos // idx.kpool + 1).clip(0, scores.shape[-1]))
-    picked = picked.repeat_interleave(idx.kpool, dim=-1)[..., :S]
+    picked = topk_mask(scores, idx.top_k // idx.kpool).repeat_interleave(idx.kpool, dim=-1)[..., :S]
     return ((picked | (k_pos >= (q_pos + 1) // idx.kpool * idx.kpool)) & (k_pos <= q_pos)).where(0.0, -math.inf).cast(x.dtype)
 
 class Compressor:
