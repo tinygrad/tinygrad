@@ -231,6 +231,7 @@ class TestAMDCache(unittest.TestCase):
     p1 = get_prg(insts, n_waves=2, rsrc2=0x819c, scratch_size=16)
     p2 = get_prg(insts, n_waves=2, rsrc2=0x819c, scratch_size=32)
     assert_reuse([p1, p2], "emu_block")
+    for prefix in ("ds_load", "scratch_load"): assert_reuse([p1, p2], prefix)
 
   @Context(CHECK_OOB=0)
   def test_reuse_vopd_and_wmma(self):
