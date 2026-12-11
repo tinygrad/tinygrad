@@ -650,32 +650,33 @@ def assert_all_same_devices(ast:UOp):
   devices = dedup([x.device for x in ast.toposort() if x.op is Ops.PARAM and x.device is not None])
   if len(devices) >= 2: raise RuntimeError(f"all buffers must be on the same device: {devices}")
 
-def copy_kernel_to_store(call:UOp, dst:UOp, src:UOp, n:UOp, r:UOp|None=None):
-  if dst.device == src.device and not dst.on_disk(): return None
-  return call.replace(src=(dst.store(src),) + call.src[1:])
+def copy_kernel_to_store(ctx:UOp, dst:UOp, src:UOp, i:UOp, j:UOp, r:UOp|None=None):
+  # dst[r+a] = src[r+b] for every r in range(n) is a bulk STORE from src[b:b+n] into dst[a:a+n], indexed in PARAM dtype
+  n, a, b = (1, i, j) if r is None else (r.src[0].arg, i-r, j-r)
+  if not all_int(offsets:=(a.ssimplify(), b.ssimplify())): return None
+  views = [ctx.src[1+p.arg.slot].bitcast(p.dtype).shrink(((o, o+n),)) for p,o in zip((dst, src), offsets)]
+  # a SHRINK is a view of part of an arg, which contiguous_view refuses on devices that do not support views
+  if any(v.op is Ops.SHRINK and v.contiguous_view() is None for v in views): return None
+  return ctx.replace(src=views[0].store_call(views[1]).src)
 
 def simplify_copy_kernel(call:UOp, ast:UOp, dst:UOp, src:UOp):
   # NOTE: this is a codegen for SDMA devices
   if dst.is_virtual or src.is_virtual or (dst.device == src.device and not dst.on_disk()): return None
   sink = graph_rewrite(ast, sym+pm_mops+pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges in copy")
-  # the simplified body is kept only if it is a copy, any other kernel goes to codegen unchanged
-  return pm_copy_kernel.rewrite(call.replace(src=(sink,) + call.src[1:]))
+  # a kernel whose simplified body is not a copy goes to codegen unchanged
+  return pm_copy_kernel.rewrite(sink, ctx=call)
 
-def copy_pat(n:UPat, i:UPat) -> UPat:
-  # dst[i] = src[i] for two n-element buffers
-  return UPat(Ops.PARAM, src=(n,), name="dst").index(i).store(UPat(Ops.PARAM, src=(n,), name="src").index(i))
-
-# a bulk STORE copies whole buffers, so lower only kernels that copy every i in range(n). a size 1 copy has its range folded to 0
+copy_body = UPat(Ops.PARAM, name="dst").index(UPat.var("i")).store(UPat(Ops.PARAM, name="src").index(UPat.var("j")))
 pm_copy_kernel = PatternMatcher([
-  (UPat(Ops.CALL, src=(copy_pat(UPat.cvar("n", arg=1), UPat.cvar(arg=0)).sink(),), name="call", allow_any_len=True), copy_kernel_to_store),
-  (UPat(Ops.CALL, src=(copy_pat(UPat.var("n"), UPat(Ops.RANGE, src=(UPat.var("n"),), name="r")).end(UPat(Ops.RANGE, name="r")).sink(),),
-        name="call", allow_any_len=True), copy_kernel_to_store),
+  # a size 1 copy has its range folded to a constant index
+  (copy_body.sink(), copy_kernel_to_store),
+  # a bulk STORE copies the max_numel of its views (a jit replays a symbolic size at its max), so only a range of constant size is a copy
+  (copy_body.end(UPat(Ops.RANGE, src=(UPat.cvar(),), name="r")).sink(), copy_kernel_to_store),
 ])
 
 pm_copy_from_store = PatternMatcher([
   # simplify copy kernels
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"), UPat.var("dst"), UPat.var("src")), name="call"), simplify_copy_kernel),
-])+pm_copy_kernel+PatternMatcher([
   # if it wasn't copy, it currently can't be cross device
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"),), allow_any_len=True), assert_all_same_devices),
 ])
