@@ -129,8 +129,8 @@ def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], li
   for active, run in itertools.groupby(range(len(lin.src)), lambda i: i in keys):
     if not active: out += [lin.src[i] for i in run]
     else:
-      streams:dict[Any, list[tuple]] = defaultdict(list)
-      for i in run: streams[keys[i]].extend(copies[i])
+      streams:dict[Any, list[tuple]] = {}
+      for i in run: streams.setdefault(keys[i], []).extend(copies[i])
       out += lockstep(list(streams.values()))
   return call.replace(src=(lin.replace(src=tuple(out)), queue)).after(*deps)
 
@@ -258,7 +258,6 @@ class DepsTracker:
 class BatchCtx:
   batch:list[tuple[UOp, str, str]] # (call, device, queue) per enqueued call
   profile:bool
-  queue_of:list[tuple[str, str]] = field(init=False) # the (device, queue) of each call by tag
   queues:dict[str, list[str]] = field(init=False) # per device, its queues in first-use order: none for a peer without calls of its own
   calls:dict[tuple[str, str], list[int]] = field(init=False) # per queue, the tags of its calls in order
   peers:dict[tuple[str, str], set[str]] = field(init=False) # the other devices whose memory a queue touches
@@ -272,14 +271,13 @@ class BatchCtx:
     touched = [{x for x in xs if x.split(":")[0] in r} - {d} for xs, r, (_, d, _) in zip(arg_devs, reach, self.batch)]
 
     # queues and devices in first-use order, a call's own device then the peers it touches
-    self.queue_of = [(d, q) for _, d, q in self.batch]
-    used = dedup(self.queue_of)
-    devs = dedup([x for (d, _), t in zip(self.queue_of, touched) for x in [d, *sorted(t)]])
+    used = dedup(keys:=[(d, q) for _, d, q in self.batch])
+    devs = dedup([x for (d, _), t in zip(keys, touched) for x in [d, *sorted(t)]])
     self.queues = {dev: [q for d, q in used if d == dev] for dev in devs}
 
     # the tags of a queue in order, and the devices its calls touch
     self.calls = {k: [] for k in used}
-    for tag, k in enumerate(self.queue_of): self.calls[k].append(tag)
+    for tag, k in enumerate(keys): self.calls[k].append(tag)
     self.peers = {k: {d for tag in tags for d in touched[tag]} for k, tags in self.calls.items()}
 
     # a slot is [signal][timestamp], 16 bytes: the queue signals, the timeline, then two per call if profiling
@@ -297,34 +295,35 @@ def _start_ins(ctx:BatchCtx, dev:str, queue:str) -> list[UOp]:
   return [ins("wait", timeline(d), timeline_value(d)) for d in [dev, *sorted(ctx.peers.get((dev, queue), ()))]] + [ins("memory_barrier")]
 
 def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
+  queue_of = [(dev, queue) for _, dev, queue in ctx.batch] # the (device, queue) of each call by tag
+
   # calc deps for each tag
-  tracker, dep_tags = DepsTracker(ctx.queue_of), list[list[int]]()
-  for tag, (c, _, _) in enumerate(ctx.batch):
-    outs = set(get_call_outs_ins(c)[0])
-    dep_tags.append(tracker.access_resources([(s, k in outs) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag))
+  tracker = DepsTracker(queue_of)
+  accs = [[(s, k in get_call_outs_ins(c)[0]) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU] for c, _, _ in ctx.batch]
+  dep_tags:list[list[int]] = [tracker.access_resources(acc, tag) for tag, acc in enumerate(accs)]
 
   # add barriers when a call deps on another call of its queue
   barriers, last_barrier = set[int](), dict[tuple[str, str], int]()
-  for tag, (deps, queue) in enumerate(zip(dep_tags, ctx.queue_of)):
-    if any(ctx.queue_of[t] == queue and t >= last_barrier.get(queue, 0) for t in deps):
+  for tag, (deps, queue) in enumerate(zip(dep_tags, queue_of)):
+    if any(queue_of[t] == queue and t >= last_barrier.get(queue, 0) for t in deps):
       barriers.add(tag)
       last_barrier[queue] = tag
 
   # keep only latest tags to wait for each queue
-  call_waits = [{ctx.queue_of[t]: t for t in sorted(deps) if ctx.queue_of[t] != ctx.queue_of[tag]} for tag, deps in enumerate(dep_tags)]
+  call_waits = [{queue_of[t]: t for t in sorted(deps) if queue_of[t] != queue_of[tag]} for tag, deps in enumerate(dep_tags)]
 
   # NV waits break QMD chaining, so a call on an NV compute queue that waits also waits for the previous launch there
   # TODO: can we handle that better for nv?
   nv_compute = [queue for queue in ctx.calls if queue[0].split(":")[0] == "NV" and queue[1].startswith("COMPUTE")]
   prev = {tag: p for queue in nv_compute for p, tag in itertools.pairwise(ctx.calls[queue])}
-  call_waits = [waits | {ctx.queue_of[tag]: prev[tag]} if waits and tag in prev else waits for tag, waits in enumerate(call_waits)]
+  call_waits = [waits | {queue_of[tag]: prev[tag]} if waits and tag in prev else waits for tag, waits in enumerate(call_waits)]
 
   # for each device collect what queues it depends on (i.e. which queues touch its memory)
   dev_users = {dev: sorted(queue for queue, peers in ctx.peers.items() if dev == queue[0] or dev in peers) for dev in ctx.queues}
 
   # to finalize device, closer waits for other users to complete
-  closers = {dev: dev_users[dev][0] if dev.split(":")[0] in HOST_DEVS else
-             (dev, "COMPUTE:0" if "COMPUTE:0" in queues or not queues else queues[0]) for dev, queues in ctx.queues.items()}
+  own_closers = {dev: (dev, queues[0] if len(queues) == 1 else "COMPUTE:0") for dev, queues in ctx.queues.items()}
+  closers = {dev: dev_users[dev][0] if dev.split(":")[0] in HOST_DEVS else own_closers[dev] for dev in ctx.queues}
   close_waits = {dev: {queue: ctx.calls[queue][-1] for queue in dev_users[dev] if queue != closers[dev]} for dev in ctx.queues}
 
   # all tags that should signal
@@ -337,8 +336,8 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
     return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
 
   # wait for timeline accessing devices for the first time
-  queues = {queue: _start_ins(ctx, *queue) + flatten(ins_for_call(tag) for tag in ctx.calls.get(queue, []))
-            for queue in dedup(ctx.queue_of + list(closers.values()))}
+  queues = {q: (_start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else []) + flatten(ins_for_call(t) for t in ctx.calls.get(q, []))
+            for q in dedup(queue_of + list(closers.values()))}
   # closers advance device timelines
   for dev in ctx.queues:
     queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
@@ -503,20 +502,16 @@ def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
   body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
   nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
   leaves = dedup([u for u in nodes if _needs_arg(u, root)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
-  slot_of = {u: i for i, u in reversed(list(enumerate(args)))}
-  new = [u for u in leaves if u not in slot_of]
-  slot_of |= {u: len(args) + i for i, u in enumerate(new)}
-  body = body.substitute({u: _param_for(u, slot_of[u]) for u in leaves}, walk=True)
+  slots = args + (new:=[u for u in leaves if u not in args])
+  body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
 
   # new args in the caller
-  if root or not new: return call.replace(src=(body, *args, *new))
-  ns = UOp.sink(*new)
-  own = {p: args[p.arg.slot].without_after for p in ns.toposort() if p.op is Ops.PARAM and p.arg.name and not p.is_variable}
-  return call.replace(src=(body, *args, *ns.substitute(own, walk=True).src))
+  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and p.arg.name and not _needs_arg(p, root)}
+  return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
 
 pm_lift = PatternMatcher([
   # a param of a lowered function
-  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None and u.arg.device is not None else None),
+  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
 
