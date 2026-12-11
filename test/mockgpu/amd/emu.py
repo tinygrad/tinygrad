@@ -1847,11 +1847,10 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    values = {_Ctx.scratch_stride:_c(scratch_size)}
+    values = {_Ctx.scratch_stride:scratch_size}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
-                    else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
+      values.update({taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)})
     block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)

@@ -759,13 +759,12 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
       call, branch_cond = instruction_call(by_address[pc])
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
-    values = {}
+    values:dict[UOp, int] = {}
     if routed:
       dsts = {kind:dst for dst,kind in paths[block_pc].items()}
       target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-      values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
-        else {taken:_c(next(iter(dsts.values()), -1))}
+      values = {taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)}
     block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
 
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:

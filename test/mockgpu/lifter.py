@@ -10,14 +10,14 @@ def lower_body(sink:UOp) -> UOp:
   body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
-def instruction_block(instructions:list[UOp], values:dict[UOp, UOp]) -> UOp:
+def instruction_block(instructions:list[UOp], values:dict[UOp, int]) -> UOp:
   """Compose instruction CALLs into one basic block CALL."""
   bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
   params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
   linear = list(params.values())
   for call in instructions: linear.append(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))))
   body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
-  return body.call(*[values.get(b, b) if b.addrspace is AddrSpace.ALU else b for b in bufs])
+  return body.call(*[UOp.const(values[b], b.dtype) if b.op is Ops.PARAM and b.addrspace is AddrSpace.ALU else b for b in bufs])
 
 def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
   """Emit a basic block CALL for each independent execution currently at that block."""
