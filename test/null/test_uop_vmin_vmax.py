@@ -32,6 +32,25 @@ class TestVminVmaxProperties(unittest.TestCase):
     test_bool(uop != 43, True)
     test_bool(uop != 41, True)
 
+  @unittest.expectedFailure
+  def test_vmin_vmax_bool_addition(self):
+    bool_values = (False, True)
+    for lhs_value in bool_values:
+      for rhs_value in bool_values:
+        result_uop = UOp.const(lhs_value) + UOp.const(rhs_value)
+
+        # expect closure for addition, even for dtypes.bool
+        self.assertEqual(result_uop.dtype, dtypes.bool)
+
+        # result_uop bounds should not extend beyond the result_uop.dtype's bounds
+        self.assertLessEqual(result_uop.dtype.min, result_uop.vmin)
+        self.assertGreaterEqual(result_uop.dtype.max, result_uop.vmax)
+
+        # result_value should be within result_uop bounds
+        result_value = result_uop.simplify().arg
+        self.assertLessEqual(result_uop.vmin, result_value)
+        self.assertGreaterEqual(result_uop.vmax, result_value)
+
   def test_vmin_vmax_addition_with_variable(self):
     # vmin and vmax for addition with a variable
     x = UOp.variable('x', 10, 20)
