@@ -27,9 +27,8 @@ def save(name, fn):
 if __name__ == "__main__":
   fn = _ensure_downloads_dir() / f"{sys.argv[1]}.{Device.DEFAULT}.safetensors"
   if not fn.is_file(): sys.exit(save(sys.argv[1], fn))
-  meta = safe_load_metadata(fn)[2]["__metadata__"]
   Tensor.realize(*(saved:=[v.to(k.partition(":")[2]) for k,v in safe_load(fn).items()]))
-  bufs = [v.uop.base for v in saved]
+  meta, bufs = safe_load_metadata(fn)[2]["__metadata__"], [v.uop.base for v in saved]
   prefill, rollout = (Tensor.link(Tensor.compile(parse_uir(meta[p])), bufs) for p in ("prefill", "rollout"))
   print(f"ready in {time.perf_counter()-START:.2f} s")
   st, got = time.perf_counter(), []
@@ -38,5 +37,5 @@ if __name__ == "__main__":
     run_linear(prefill, {"start_pos": pos, "toks": len(chunk)}, input_uops=bufs)
   for pos in range(len(CHECK), len(CHECK)+len(expect:=json.loads(meta["expect"]))):
     got.append(saved[1].item())
-    run_linear(rollout, {"start_pos": pos}, input_uops=bufs)
+    if len(got) < len(expect): run_linear(rollout, {"start_pos": pos}, input_uops=bufs)
   print(f"{len(got)} tokens in {time.perf_counter()-st:.2f} s, {'MATCH' if got == expect else f'MISMATCH {got}'}")
