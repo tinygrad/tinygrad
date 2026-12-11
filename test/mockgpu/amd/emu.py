@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, emit_instruction, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1794,7 +1794,7 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
     sink = _get_handler(inst)(inst, ctx)
     base, mask = ctx.canonical_mask(inst_bytes)
     name = f"{_op_name(inst).lower()}_{base.to_bytes(len(inst_bytes), 'little').hex()}"
-    call = lower_body(sink.replace(arg=KernelInfo(name)))
+    call = emit_instruction(sink.replace(arg=KernelInfo(name)))
     ret = call, ctx.branch_cond
     entries.append((base, mask, ret))
   call, cond = ret
@@ -1846,12 +1846,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       instructions.append(call)
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
-      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+      instructions.append(emit_instruction(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
     values = {_Ctx.scratch_stride:scratch_size}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
       values.update({taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)})
-    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
+    block_calls[block_pc] = emit_block(instructions, values, buffers, route)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)

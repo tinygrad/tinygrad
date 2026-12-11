@@ -4,34 +4,31 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import dedup
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, graph_rewrite, PatternMatcher, UPat, AxisType
 
-def lower_body(sink:UOp) -> UOp:
-  """Package a sink as a CALL with renumbered local PARAM slots."""
-  bufs = [u for u in sink.toposort() if u.op is Ops.PARAM]
-  body = sink.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
+def emit_instruction(impl:UOp) -> UOp:
+  """Emit an instruction impl as a CALL with renumbered local PARAM slots."""
+  bufs = [u for u in impl.toposort() if u.op is Ops.PARAM]
+  body = impl.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
-def instruction_block(instructions:list[UOp], values:dict[UOp, int]) -> UOp:
-  """Compose instruction CALLs into one basic block CALL."""
+def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
+  """Emit instruction CALLs as one basic block in a masked parallel range."""
   bufs = dedup([b for call in instructions for b in call.src[1:] if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
-  params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
-  linear = list(params.values())
-  for call in instructions: linear.append(call.replace(src=(call.body, *(params[b] for b in call.src_without_body))))
-  body = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
-  return body.call(*[UOp.const(values[b], b.dtype) if b.op is Ops.PARAM and b.addrspace is AddrSpace.ALU else b for b in bufs])
-
-def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
-  """.... TODO: document proper"""
-  bufs = call.src_without_body
-  args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
-  args.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
-  params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
-  params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
+  block_params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
+  linear = list(block_params.values())
+  for call in instructions: linear.append(call.replace(src=(call.body, *(block_params[b] for b in call.src_without_body))))
+  block = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
+  block_args = [UOp.const(values[b], b.dtype) if b.op is Ops.PARAM and b.addrspace is AddrSpace.ALU else b for b in bufs]
+  bufs = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in block_args]
+  bufs.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
+  params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(bufs, block_args))]
+  params.append(UOp.param(len(block_args), route.dtype, addrspace=AddrSpace.ALU))
   # add gate and parallel range to the CALL; the region walker binds the final block PC argument.
   w = UOp.range(buffers[route][0].shape[0], 0, AxisType.WEAK, dtype=dtypes.int)
-  gate = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in bufs else ()
+  gate = (UOp.range(params[block_args.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in block_args else ()
   call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gate, w).shrink(((w*s, (w+1)*s),))
-               if (s:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(bufs, params)]
-  return UOp.group(call.body.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves")).call(*args)
+               if (s:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(block_args, params)]
+  body = UOp.group(block.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves"))
+  return body.call(*bufs)
 
 @uopfunc
 def emu_loop_active(routes:UOp, active:UOp, header:UOp, count:UOp):

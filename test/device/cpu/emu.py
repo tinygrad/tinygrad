@@ -13,7 +13,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, DEV
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, graph_rewrite
-from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, emit_instruction, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 
 REGS = UOp.param(-1, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(-1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -168,7 +168,7 @@ def instruction_call(call:UOp) -> tuple[UOp, UOp|None]:
   if (cached:=instruction_cache.get(key)) is None:
     compiler = _Instruction(insn)
     body = compiler.compile()
-    cached = lower_body(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
+    cached = emit_instruction(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
   lowered, branch_cond, dynamic = cached
   values = {param:_c(_dynamic_value(insn, kind)) for param,kind in dynamic.items()}
@@ -763,9 +763,9 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
     if routed:
       dsts = {kind:dst for dst,kind in paths[block_pc].items()}
       target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
-      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+      instructions.append(emit_instruction(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
       values = {taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)}
-    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
+    block_calls[block_pc] = emit_block(instructions, values, buffers, route)
 
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:
