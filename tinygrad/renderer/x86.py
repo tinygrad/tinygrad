@@ -21,9 +21,9 @@ def regs(u:UOp) -> tuple[UOp, ...]:
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  operands = regs(u)
-  if operands and operands[0].op is Ops.AFTER: return operands[0].src[1]
-  return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
+  if not (operands:=regs(u)): return None
+  r = operands[0]
+  return r.src[1] if r.op is Ops.AFTER else r if r.addrspace is AddrSpace.REG else None
 
 def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
@@ -308,8 +308,7 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
     # constrained definitions need virtual registers with their requested physical register choices
     if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
     # no destination was specified, allocate a virtual one in the appropriate register class
-    elif vdef(x) is None:
-      defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
+    elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
