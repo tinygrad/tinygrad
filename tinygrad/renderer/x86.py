@@ -15,7 +15,7 @@ def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  ret = src.src if src.op is Ops.AFTER and src.src[0].op is Ops.CAST else (src,)
+  ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
   return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
