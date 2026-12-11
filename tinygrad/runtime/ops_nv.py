@@ -7,7 +7,7 @@ from tinygrad.codegen.hcq2 import layout_args, make_program, ins, get_call_kerne
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.engine.realize import run_linear, hcq_link
+from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
@@ -701,7 +701,7 @@ class NVDevice(Compiled):
                          dev=self.device, queue=queue, deps=(tl,))
     call = UOp.sink(tl.after(submit).index(1).store(value + 1), arg=KernelInfo("nv_setup")).call(hcq=HCQInfo((self.device,)))
     linear = lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))
-    run_linear(hcq_link(linear), jit=True, update_stats=False, wait=True)
+    run_linear(link_linear(linear), jit=True, update_stats=False, wait=True)
 
   def _ensure_buf(self, name:str, sz:int) -> Buffer:
     if name not in self.bufs or self.bufs[name].nbytes < sz:

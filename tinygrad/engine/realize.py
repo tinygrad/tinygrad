@@ -212,17 +212,14 @@ pm_resolve_link = PatternMatcher([
 ])
 
 @rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
-def hcq_link(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+  # link opens the devices the linear uses, opening a device registers its link buffers and rules
+  for d in devices_of(linear): Device[d]
   linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
   ctx = LinkCtx(input_uops or [])
   linked = graph_rewrite(linked, pm_resolve_link+Compiled.pm_link, ctx=ctx, walk=True, name="link")
   if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear
   return linked
-
-def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
-  # link opens the devices the linear uses, opening a device registers its link buffers and rules
-  for d in devices_of(linear): Device[d]
-  return hcq_link(linear, input_uops=input_uops)
 
 def run_linear(linear:UOp, var_vals:dict[str, int]|None=None, input_uops:Sequence[UOp]=(), update_stats=True, jit=False, wait=False):
   assert linear.op is Ops.LINEAR, f"run_linear calls on {linear.op}"
