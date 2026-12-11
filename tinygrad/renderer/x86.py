@@ -428,8 +428,8 @@ isel_matcher = PatternMatcher([
   (UPat(dtype=dtypes.float32).bitcast(dtypes.int32s).named("x"), lambda x: UOp.ins(X86Ops.VMOVDm, x.src, x.dtype)),
   (UPat(dtype=dtypes.float64).bitcast(dtypes.int64s).named("x"), lambda x: UOp.ins(X86Ops.VMOVQm, x.src, x.dtype)),
   (UPat.var("a").store(UPat.var("val")), lambda a,val:
-    UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, *regbuf_reg(buf.without_after)))
-    if (buf := a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
+   UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, *regbuf_reg(buf.without_after)))
+   if (buf := a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   (UPat.var("a").load().named("x"), lambda a,x:
    UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if (buf:=a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   # index on a buffer (or the stack pointer) computes an address, addresses are 64bit values
