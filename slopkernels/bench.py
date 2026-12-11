@@ -286,7 +286,7 @@ def _exec_span_s(linked:UOp, ctx:ExecContext) -> float:
     c = raw.without_after
     ets = pm_exec.rewrite(c, ctx)
     if (info := c.arg.hcq) is not None:
-      slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, c.src[1:])} if any(k[3] for k in info.kernels) else {}
+      slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, c.src[1:])} if info.kernels and info.kernels[0][3] else {}
       st_en = [(slots[d].host.view(fmt="Q")[p[0]], slots[d].host.view(fmt="Q")[p[1]], Device[d].timestamp_divider)
                for d, _, _, p, *_ in info.kernels if p]
       if st_en: tot += float(max(en for _, en, _ in st_en) - min(st for st, _, _ in st_en)) / st_en[0][2] / 1e6
