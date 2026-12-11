@@ -336,11 +336,10 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
     return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
 
   # wait for timeline accessing devices for the first time
-  queues = {q: (_start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else []) + flatten(ins_for_call(t) for t in ctx.calls.get(q, []))
-            for q in dedup(queue_of + list(closers.values()))}
+  queues = {q: _start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else [] for q in dedup(queue_of + list(closers.values()))}
+  for q, tags in ctx.calls.items(): queues[q] += flatten(ins_for_call(t) for t in tags)
   # closers advance device timelines
-  for dev in ctx.queues:
-    queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
+  for dev in ctx.queues: queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
   return queues
 
 def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
