@@ -26,17 +26,16 @@ def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
 
 first_run_cache:set[bytes] = set()
 def track_stats(ctx:ExecContext, call:UOp, st:decimal.Decimal, ets:list[float|None]):
-  kernels:list[tuple[str, tuple|None]]|None = None
   if ctx.update_stats:
     is_hcq = call.arg.hcq is not None
-    estimates, n = estimate_uop(call), 1 if is_hcq else len(kernels:=get_call_kernels(call))
+    estimates, n = estimate_uop(call), 1 if is_hcq else len(get_call_kernels(call))
     GlobalCounters.kernel_count += len(call.arg.hcq.kernels) if is_hcq else n
     GlobalCounters.global_ops += n*sym_infer(estimates.ops, ctx.var_vals)
     GlobalCounters.global_mem += n*sym_infer(estimates.mem, ctx.var_vals)
     GlobalCounters.time_sum_s += sum(et for et in ets if et is not None)
   if DEBUG < 2 and not PROFILE: return
 
-  if kernels is None: kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
+  kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
   args = [] if call.arg.hcq is not None else get_call_arg_uops(call)
   if args and call.body.op is Ops.PROGRAM: args = [call.src[1+g] for g in call.body.arg.globals]
   for i, (device, stats) in enumerate(kernels):
