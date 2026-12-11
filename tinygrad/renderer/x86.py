@@ -21,8 +21,8 @@ def regs(u:UOp) -> tuple[UOp, ...]:
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  if not (operands:=regs(u)): return None
-  r = operands[0]
+  if not (defs:=regs(u)): return None
+  r = defs[0]
   return r.src[1] if r.op is Ops.AFTER else r if r.addrspace is AddrSpace.REG else None
 
 def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
