@@ -213,7 +213,7 @@ class _Instruction:
     elif m in ("vpextrw", "vpextrd"): self._extract_int(m)
     elif m in ("vblendvps", "vblendvpd"): self._blend_variable(m)
     elif m in ("vsqrtss", "vsqrtsd"): self._sqrt_vector(m)
-    elif m == "vroundss": self._round_vector(m)
+    elif m in ("vroundss", "vroundsd"): self._round_vector(m)
     elif m == "vpsrldq": self._shift_bytes(m)
     elif m in ("vcvtph2ps", "vcvtps2ph", "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss"): self._convert(m)
     elif m in ("vmovd", "vmovq"): self._move_between_gpr_xmm(m)
