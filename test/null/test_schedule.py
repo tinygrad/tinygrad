@@ -739,25 +739,53 @@ class TestSchedule(unittest.TestCase):
     c = a+b
     with self.assertRaisesRegex(RuntimeError, "all buffers must be on the same device"): check_schedule(c, 2)
 
-  def _lower_copy_kernel(self, fxn):
-    dst, src = Tensor.empty(8, dtype=dtypes.int, device="NULL"), Tensor.empty(8, dtype=dtypes.int, device="NULL:1")
+  def _lower_copy_kernel(self, fxn, dst_device="NULL"):
+    dst, src = Tensor.empty(8, dtype=dtypes.int, device=dst_device), Tensor.empty(8, dtype=dtypes.int, device="NULL:1")
     ast = fxn(dst.uop.param_like(0), src.uop.param_like(1)).sink(arg=KernelInfo(opts_to_apply=()))
     return pm_copy_from_store.rewrite(ast.call(dst.uop, src.uop))
 
-  # a kernel that copies part of a buffer is not a whole-buffer copy, so the cross-device kernel is rejected
-  def test_error_on_partial_copy(self):
+  # a kernel that copies a contiguous range of each buffer is a bulk STORE between views of those ranges
+  def test_partial_copy(self):
     r = UOp.range(4, 0)
-    with self.assertRaisesRegex(RuntimeError, "same device"):
-      self._lower_copy_kernel(lambda p,q: p.index(r).store(q.index(r)).end(r))
+    dst, src = self._lower_copy_kernel(lambda p,q: p.index(r+4).store(q.index(r+1)).end(r)).src[1:]
+    self.assertEqual((dst.device, src.device), ("NULL", "NULL:1"))
+    self.assertIs(dst, dst.src[0].shrink(((4, 8),)))
+    self.assertIs(src, src.src[0].shrink(((1, 5),)))
 
+  # a size 1 copy has its range folded to a constant index
+  def test_partial_copy_size_1(self):
+    dst, src = self._lower_copy_kernel(lambda p,q: p.index(0).store(q.index(0))).src[1:]
+    self.assertIs(dst, dst.src[0].shrink(((0, 1),)))
+    self.assertIs(src, src.src[0].shrink(((0, 1),)))
+
+  # an index counts elements of its PARAM: int offsets 2 and 1 are offsets 8 and 4 of the uint8 args
+  def test_partial_copy_param_view(self):
+    dst, src = UOp.new_buffer("NULL", 16, dtypes.uint8), UOp.new_buffer("NULL:1", 16, dtypes.uint8)
+    p, q, r = UOp.param(0, dtypes.int, 4, "NULL"), UOp.param(1, dtypes.int, 4, "NULL:1"), UOp.range(2, 0)
+    call = pm_copy_from_store.rewrite(p.index(r+2).store(q.index(r+1)).end(r).sink(arg=KernelInfo(opts_to_apply=())).call(dst, src))
+    self.assertEqual([(v.dtype, v.contiguous_view()) for v in call.src[1:]], [(dtypes.int, (dst, 8)), (dtypes.int, (src, 4))])
+
+  # CL does not support views, so a copy into part of one is rejected and a whole-buffer copy is a bulk STORE
+  def test_partial_copy_no_views(self):
+    r4, r8 = UOp.range(4, 0), UOp.range(8, 0)
+    self.assertIs(self._lower_copy_kernel(lambda p,q: p.index(r8).store(q.index(r8)).end(r8), "CL").src[0].op, Ops.STORE)
+    with self.assertRaisesRegex(RuntimeError, "same device"): self._lower_copy_kernel(lambda p,q: p.index(r4).store(q.index(r4)).end(r4), "CL")
+
+  def test_error_on_partial_copy_out_of_bounds(self):
+    r = UOp.range(2, 0)
+    with self.assertRaisesRegex(ValueError, "invalid shrink"): self._lower_copy_kernel(lambda p,q: p.index(r+7).store(q.index(r+7)).end(r))
+
+  # a kernel that skips an element of the range is not a copy, so the cross-device kernel is rejected
   def test_error_on_partial_copy_gated(self):
     r = UOp.range(8, 0)
     with self.assertRaisesRegex(RuntimeError, "same device"):
-      self._lower_copy_kernel(lambda p,q: p.index(r.valid(r<4)).store(q.index(r)).end(r))
+      self._lower_copy_kernel(lambda p,q: p.index(r.valid(r.ne(3))).store(q.index(r)).end(r))
 
-  def test_error_on_partial_copy_zero(self):
+  # a bulk STORE copies the max_numel of its views, so a copy of a symbolic size is rejected
+  def test_error_on_partial_copy_symbolic(self):
+    r = UOp.range(Variable("n", 1, 8), 0)
     with self.assertRaisesRegex(RuntimeError, "same device"):
-      self._lower_copy_kernel(lambda p,q: p.index(0).store(q.index(0)))
+      self._lower_copy_kernel(lambda p,q: p.index(r).store(q.index(r)).end(r))
 
   def test_rand(self):
     x = Tensor.rand(32)
@@ -1812,6 +1840,7 @@ class TestCopyFolding(unittest.TestCase):
   def test_clone(self):
     a = Tensor.empty(4)
     check_schedule(a.clone(), 1, filter_sink=False)
+    check_schedule(Tensor([1]).contiguous_backward().clone(), 1, filter_sink=False)
 
   def test_forward_call_outputs_reshaped(self):
     from tinygrad.codegen.prepare import forward_call_outputs

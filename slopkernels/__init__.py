@@ -328,6 +328,14 @@ def _b_attn_res() -> UOp:
   return _amd._attn_res_mix_kernel(_p(0, (tok, nq, f), "f32"), _p(1, (tok, ns, f), "f32"), _p(2, (nq, f), "f32"), ns, nq, f,
                                    _t("normed", 0, 1), _t("round_w", 0, 1), _t("norm_eps", 0.0, 1.0, dtypes.float32), dpp=_t("arch", 9, 12) >= 11)
 
+def _b_argmax() -> UOp:
+  ba, vo, C = _t("batch", 1, 64), _t("vocab", 1), 128
+  po, px = _p(0, (ba, 1), "i32"), _p(1, (ba, vo), "f32")
+  pv, pi = UOp.alloc((ba, C), dtypes.float32, slot=0), UOp.alloc((ba, C), dtypes.int32, slot=1)
+  kp = _amd._argmax_kernel(_p(0, (ba, C), "i32"), _p(1, (ba, C), "f32"), _p(2, (ba, vo), "f32"), None, vo, C, 8)
+  kc = _amd._argmax_kernel(po, None, _p(1, (ba, C), "f32"), _p(2, (ba, C), "i32"), UOp.const(C, dtypes.weakint), 1, C // 32)
+  return UOp.sink(kc.call(po, pv.after(cp := kp.call(pi, pv, px)), pi.after(cp)))
+
 def _b_topk_indices() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._amd_topk_indices_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
@@ -341,6 +349,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
+  "amd_argmax": _b_argmax,
   "amd_topk_indices": _b_topk_indices,
 }
 

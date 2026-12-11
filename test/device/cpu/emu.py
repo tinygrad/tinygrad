@@ -13,7 +13,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import Context, DEV
 from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, graph_rewrite
-from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, emit_instruction, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 
 REGS = UOp.param(-1, dtypes.uint64, 16, name="regs")
 XMM = UOp.param(-1, dtypes.uint64, 256, name="xmm")  # 32 vector registers, up to 64 bytes each
@@ -168,7 +168,7 @@ def instruction_call(call:UOp) -> tuple[UOp, UOp|None]:
   if (cached:=instruction_cache.get(key)) is None:
     compiler = _Instruction(insn)
     body = compiler.compile()
-    cached = lower_body(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
+    cached = emit_instruction(UOp.sink(body).replace(arg=KernelInfo(name))), compiler.branch_cond, compiler.dynamic
     instruction_cache[key] = cached
   lowered, branch_cond, dynamic = cached
   values = {param:_c(_dynamic_value(insn, kind)) for param,kind in dynamic.items()}
@@ -193,8 +193,8 @@ class _Instruction:
   def compile(self) -> UOp:
     m = self.insn.mnemonic
     if m in ("ret", "jmp"): return UOp.sink()
-    if m == "jge":
-      self.branch_cond = self._condition("ge")
+    if m in ("jge", "jne"):
+      self.branch_cond = self._condition("ge" if m == "jge" else "ne")
       return UOp.sink()
     if m in ("mov", "movabs"): self._mov()
     elif m == "lea": self._write_operand(self.insn.operands[0], self._address(self.insn.operands[1].mem))
@@ -213,7 +213,7 @@ class _Instruction:
     elif m in ("vpextrw", "vpextrd"): self._extract_int(m)
     elif m in ("vblendvps", "vblendvpd"): self._blend_variable(m)
     elif m in ("vsqrtss", "vsqrtsd"): self._sqrt_vector(m)
-    elif m == "vroundss": self._round_vector(m)
+    elif m in ("vroundss", "vroundsd"): self._round_vector(m)
     elif m == "vpsrldq": self._shift_bytes(m)
     elif m in ("vcvtph2ps", "vcvtps2ph", "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss"): self._convert(m)
     elif m in ("vmovd", "vmovq"): self._move_between_gpr_xmm(m)
@@ -743,10 +743,10 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
   routes = UOp.alloc((1,), dtypes.uint64, addrspace=AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
-  route = UOp.param(-1, dtypes.uint64, (1,), name="route")
+  route = UOp.param(-1, dtypes.uint64, (1,), name="route", addrspace=AddrSpace.REG)
   taken = UOp.param(-1, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
   fallthrough = UOp.param(-1, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
-  buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
+  buffers = {b:b for b in STATE} | {route:routes}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base)) if routed else UOp.group()
   by_address = {call.body.arg.code.address:call for call in calls}
   axes = itertools.count(10)
@@ -759,14 +759,13 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
       call, branch_cond = instruction_call(by_address[pc])
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
-    values = {}
+    values:dict[UOp, int] = {}
     if routed:
       dsts = {kind:dst for dst,kind in paths[block_pc].items()}
       target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
-      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-      values = {taken:_c(dsts[COND_TAKEN]), fallthrough:_c(dsts[COND_NOT_TAKEN])} if len(dsts) == 2 \
-        else {taken:_c(next(iter(dsts.values()), -1))}
-    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
+      instructions.append(emit_instruction(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+      values = {taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)}
+    block_calls[block_pc] = emit_block(instructions, values, buffers, route)
 
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:

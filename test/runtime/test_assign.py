@@ -54,6 +54,12 @@ class TestAssign(unittest.TestCase):
     self.assertListEqual(c.tolist(), [1.,2,3])
     assert_kernel_count(1)
 
+  def test_assign_slice_cross_device(self):
+    a = Tensor([[1.,2,3],[4,5,6]], device="CPU").contiguous().realize()
+    a[1].assign(Tensor([7.,8,9], device="CPU:1").realize())
+    a[0, 1].assign(Tensor([10.], device="CPU:1").realize()[0])
+    self.assertListEqual(a.tolist(), [[1.,10,3],[7,8,9]])
+
   def test_assign_slice(self):
     X = Tensor([1,2,3,4]).realize()
     xs = X[2:4]
@@ -440,6 +446,8 @@ class TestAssign(unittest.TestCase):
     a = Tensor([0]*8, dtype=dtypes.uint8).realize()
     a.bitcast(dtypes.int64).assign(Tensor([12345], dtype=dtypes.int64)).realize()
     np.testing.assert_equal(a.numpy(), [57, 48, 0, 0, 0, 0, 0, 0])
+    a.bitcast(dtypes.int64).detach().assign(Tensor([12346], dtype=dtypes.int64)).realize()
+    np.testing.assert_equal(a.numpy(), [58, 48, 0, 0, 0, 0, 0, 0])
 
   def test_assign_shape_broadcast_2d(self):
     # broadcast (1, 5) to (3, 5)
