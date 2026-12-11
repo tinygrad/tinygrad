@@ -5,31 +5,34 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
-from tinygrad.helpers import unwrap, Target, flatten
+from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, UOp]:
-  return UOp.param(slot, dtype, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
+  return UOp(Ops.STACK, src=choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  ret = src.src if src.op is Ops.AFTER else (src,)
+  ret = src.src if src.op is Ops.AFTER and src.src[0].op is Ops.CAST else (src,)
   return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
   operands = regs(u)
+  if operands and operands[0].op is Ops.AFTER: return operands[0].src[1]
   return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
 
 def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
-  operands = regs(u)
-  return {p:(p,) if p in physical_regs else operands[i+1].src
-          for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
+  ret = {}
+  for r in regs(u):
+    if r.op is Ops.AFTER: ret[r.src[1]] = r.src[0].src
+    elif r in physical_regs: ret[r] = (r,)
+  return ret
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
@@ -210,7 +213,7 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 # a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
   if x in physical_regs: return (x,)
-  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+  return (vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR),)
 
 def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
 # a value moved into a register constrained to cons
@@ -305,10 +308,10 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   defs = list(regs(x))
   if x.dtype is not dtypes.void:
     # constrained definitions need virtual registers with their requested physical register choices
-    if defs[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in defs)
+    if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
     # no destination was specified, allocate a virtual one in the appropriate register class
-    elif defs[0].addrspace is not AddrSpace.REG:
-      defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
+    elif vdef(x) is None:
+      defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
@@ -481,7 +484,7 @@ class X86LinearContext(LinearContext):
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):
   dst = vreg(next(ctx.vregs), dtypes.uint64, WGPR)
-  nx = UOp.ins(X86Ops.LEA, fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), dtypes.uint64, *dst)
+  nx = UOp.ins(X86Ops.LEA, fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), dtypes.uint64, dst)
   ctx.stack_size += x.max_numel() * x.dtype.itemsize
   return nx, [RSP, nx]
 
@@ -494,7 +497,7 @@ def label(x:UOp) -> UOp: return UOp.ins(X86Ops.LABEL, (x,), dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
+  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, vreg(next(ctx.vregs), x.dtype, WGPR))
   return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx < bound), UOp.ins(X86Ops.JGE, (start, c), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
