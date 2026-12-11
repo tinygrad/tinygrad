@@ -746,7 +746,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   route = UOp.param(-1, dtypes.uint64, (1,), name="route", addrspace=AddrSpace.REG)
   taken = UOp.param(-1, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
   fallthrough = UOp.param(-1, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
-  buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
+  buffers = {b:b for b in STATE} | {route:routes}
   initialized = routes.index(_c(0, dtypes.int)).store(_c(base)) if routed else UOp.group()
   by_address = {call.body.arg.code.address:call for call in calls}
   axes = itertools.count(10)

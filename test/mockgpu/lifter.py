@@ -10,12 +10,11 @@ def emit_instruction(impl:UOp) -> UOp:
   body = impl.substitute({b:UOp.param(i, b.dtype, b.shape, name=b.arg.name, addrspace=b.addrspace) for i,b in enumerate(bufs)}, walk=True)
   return body.call(*bufs)
 
-def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
+def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, UOp], route:UOp) -> UOp:
   """Emit instruction CALLs as one basic block in a masked parallel loop.
 
   vals: maps ALU params to compile time constants.
-  bufs: maps GLOBAL params to stride in one loop iteration instance.
-  A nonzero stride selects each wave's private slice; a zero stride shares the whole storage buffer across all waves.
+  bufs: maps GLOBAL params to storage. Equal shapes share storage; different shapes split storage evenly across parallel loop iterations.
   """
   bufs = dedup([b for call in instructions for b in call.src_without_body if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
   block_params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
@@ -23,15 +22,17 @@ def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, 
   for call in instructions: linear.append(call.replace(src=(call.body, *(block_params[b] for b in call.src_without_body))))
   block = UOp(Ops.PROGRAM, src=(sink:=UOp.sink(*linear, arg=KernelInfo("emu_block")), UOp(Ops.LINEAR, src=(*linear, sink))))
   block_args = [UOp.const(values[b], b.dtype) if b.op is Ops.PARAM and b.addrspace is AddrSpace.ALU else b for b in bufs]
-  bufs = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in block_args]+[]
+  bufs = [b if b.addrspace is AddrSpace.ALU else buffers[b] for b in block_args]
   bufs.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
   params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(bufs, block_args))]
   params.append(UOp.param(len(block_args), route.dtype, addrspace=AddrSpace.ALU))
   # add gate and parallel range to the CALL; the region walker binds the final block PC argument.
-  w = UOp.range(buffers[route][0].shape[0], 0, AxisType.WEAK, dtype=dtypes.int)
+  n_waves = buffers[route].shape[0]
+  w = UOp.range(n_waves, 0, AxisType.WEAK, dtype=dtypes.int)
   gate = (UOp.range(params[block_args.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in block_args else ()
   call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gate, w).shrink(((w*stride, (w+1)*stride),))
-               if (stride:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(block_args, params)]
+               if (stride:=0 if b.shape == buffers[b].shape else buffers[b].shape[0]//n_waves) else p.after(*gate, w)
+               for b,p in zip(block_args, params)]
   body = UOp.group(block.call(*call_args), *gate, w).end(*gate).end(w).sink(arg=KernelInfo("emu_waves"))
   return body.call(*bufs)
 
