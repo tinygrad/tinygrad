@@ -370,10 +370,11 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
 
 @rewrite_group(new_ctx=False)
 def sched_batches(l:UOp, profile:bool) -> UOp:
-  ring = sorted({Device.canonicalize(d) for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE
-                 for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS}) if ALL2ALL >= 1 else []
-  copy_of = {(dst, src): (i - j - 1) % len(ring) % min(len(ring), 8)
-             for i, dst in enumerate(ring) for j, src in enumerate(ring)} if len(ring) > 1 and {d.split(":")[0] for d in ring} == {"AMD"} else {}
+  copies = [c for c in l.src if c.body.op is Ops.STORE]
+  ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
+  # TODO: handle max queue amt better
+  num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
+  copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
 
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
