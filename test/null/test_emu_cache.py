@@ -41,9 +41,9 @@ def assert_no_reuse(prg:UOp|list[UOp], name_prefix:str):
 
 # ** AMD emulator CALL cache spec
 
-def get_prg(insts, n_waves:int=1) -> UOp:
+def get_prg(insts, n_waves:int=1, rsrc2:int=0x19c, scratch_size:int=0) -> UOp:
   renderer = Device["NULL"].renderer
-  return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
+  return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, rsrc2, scratch_size), "test_emu"), renderer)
 
 class TestAMDCache(unittest.TestCase):
   def setUp(self): amd_instruction_cache.clear()
@@ -224,6 +224,14 @@ class TestAMDCache(unittest.TestCase):
       s_endpgm()])
     for prefix in ("ds_load_b128", "global_load_b128", "global_store_b32", "scratch_load_b32", "scratch_store_b32"):
       assert_reuse(prg, prefix)
+
+  @Context(CHECK_OOB=0)
+  def test_different_mem_size(self):
+    insts = [ds_load_b32(vdst=v[0], addr=v[1]), scratch_load_b32(vdst=v[2], addr=v[3], saddr=NULL, sve=1), s_endpgm()]
+    p1 = get_prg(insts, n_waves=2, rsrc2=0x819c, scratch_size=16)
+    p2 = get_prg(insts, n_waves=2, rsrc2=0x819c, scratch_size=32)
+    assert_reuse([p1, p2], "emu_block")
+    for prefix in ("ds_load", "scratch_load"): assert_reuse([p1, p2], prefix)
 
   @Context(CHECK_OOB=0)
   def test_reuse_vopd_and_wmma(self):
