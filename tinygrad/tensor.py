@@ -546,7 +546,9 @@ class Tensor(Mixin):
     is_disk = self.uop.on_disk()
     advanced = any(isinstance(i, (Tensor, list, tuple)) for i in idx)
     realized = is_disk or self.uop.base.op in {Ops.BUFFER, Ops.ALLOC} or self.uop.base.without_after.is_realized
-    if not realized and (self.is_floating_point() or not advanced):
+    # a view shares its base with the tensor it came from, so replacing the view would drop the write: assign through it instead
+    view = not realized and any(t is not self and t.uop.base is self.uop.base for tref in list(all_tensors) if (t:=tref()) is not None)
+    if not realized and not view and (self.is_floating_point() or not advanced):
       if not isinstance(v, Tensor): v = Tensor(v, device=self.device, dtype=self.dtype)
       self.replace(self._getitem(indices, v))
     elif advanced: # advanced setitem

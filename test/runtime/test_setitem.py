@@ -177,6 +177,22 @@ class TestSetitem(unittest.TestCase):
     v[0] = 5
     self.assertEqual(t.tolist(), [1, 5, 1, 1])
 
+  def test_setitem_view_of_unrealized(self):
+    for dtype in (dtypes.float, dtypes.int):
+      t = Tensor([[0, 1, 2], [3, 4, 5]], dtype=dtype)
+      t[1][1:] = 9
+      self.assertEqual(t.tolist(), [[0, 1, 2], [3, 9, 9]])
+      v = t[:, 1:]
+      v[0, 0] = 7
+      self.assertEqual(t.tolist(), [[0, 7, 2], [3, 9, 9]])
+      self.assertEqual(v.tolist(), [[7, 2], [9, 9]])
+
+  def test_setitem_unrealized_twins_stay_independent(self):
+    a, b = Tensor.zeros(2, 3), Tensor.zeros(2, 3)
+    a[1][1:] = 1
+    self.assertEqual(a.tolist(), [[0, 0, 0], [0, 1, 1]])
+    self.assertEqual(b.tolist(), [[0, 0, 0], [0, 0, 0]])
+
   def test_setitem_overlapping_inplace1(self):
     t = Tensor([[3.0], [2.0], [1.0]]).contiguous()
     t[1:] = t[:-1]
