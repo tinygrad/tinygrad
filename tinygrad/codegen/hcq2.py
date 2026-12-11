@@ -122,19 +122,21 @@ def lockstep(streams:list[list[tuple]]) -> list[UOp]: # a step issues the next (
 
 def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], list[list[tuple]]]) -> UOp|None:
   if not keys: return None
-  lin, queue = s.without_after.body, s.without_after.src[1]
+  call, *deps = s.src
+  lin, queue = call.body, call.src[1]
   # a stream (a drive, a qp) encodes all its copies of the submit at once, they share its slots
-  ids = {key: [i for i in keys if keys[i] == key] for key in keys.values()}
+  ids:dict[Any, list[int]] = defaultdict(list)
+  for i, key in keys.items(): ids[key].append(i)
   copies = {i: cmds for idx in ids.values() for i, cmds in zip(idx, encode(queue, [lin.src[i] for i in idx]))}
   # copies next to each other in the linear overlap, anything between them (a barrier, a wait, a stamp) keeps them apart
   out:list[UOp] = []
   for active, run in itertools.groupby(range(len(lin.src)), lambda i: i in keys):
     if not active: out += [lin.src[i] for i in run]
     else:
-      streams:dict[Any, list[tuple]] = {}
-      for i in run: streams.setdefault(keys[i], []).extend(copies[i])
+      streams:dict[Any, list[tuple]] = defaultdict(list)
+      for i in run: streams[keys[i]].extend(copies[i])
       out += lockstep(list(streams.values()))
-  return s.without_after.replace(src=(lin.replace(src=tuple(out)), queue)).after(*s.src[1:])
+  return call.replace(src=(lin.replace(src=tuple(out)), queue)).after(*deps)
 
 # **** patchers
 
@@ -147,13 +149,13 @@ def _is_link_patch(w:UOp) -> bool:
 
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
-  keys = [(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges)) for o, w in rows]
-  groups = [(key, [row for row, k in zip(rows, keys) if k == key]) for key in dedup(keys)]
+  groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
+  for o, w in rows: groups[(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges))].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
   dep = [buf.without_after.store(UOp(Ops.BINARY, arg=blob).bitcast(buf.dtype))] if blob is not None else []
   base, stores = buf.after(*dep), []
-  for (dt, phase, link, rngs), grp in groups:
+  for (dt, phase, link, rngs), grp in groups.items():
     view = (buf.without_after.after(*dep) if link else base)[phase:phase + (buf.max_numel() - phase) // dt.itemsize * dt.itemsize].bitcast(dt)
     offs = [UOp.const(i) if isinstance(i:=(o - phase) // dt.itemsize, int) else i for o, _ in grp]
     stores.append(view.index(UOp.stack(*offs)).store(UOp.stack(*[w for _, w in grp])).end(*rngs))
@@ -506,16 +508,20 @@ def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
   body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
   nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
   leaves = dedup([u for u in nodes if _needs_arg(u, root)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
-  slots = args + (new:=[u for u in leaves if u not in args])
-  body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
+  slot_of = {u: i for i, u in reversed(list(enumerate(args)))}
+  new = [u for u in leaves if u not in slot_of]
+  slot_of |= {u: len(args) + i for i, u in enumerate(new)}
+  body = body.substitute({u: _param_for(u, slot_of[u]) for u in leaves}, walk=True)
 
   # new args in the caller
-  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and p.arg.name and not _needs_arg(p, root)}
-  return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
+  if root or not new: return call.replace(src=(body, *args, *new))
+  ns = UOp.sink(*new)
+  own = {p: args[p.arg.slot].without_after for p in ns.toposort() if p.op is Ops.PARAM and p.arg.name and not p.is_variable}
+  return call.replace(src=(body, *args, *ns.substitute(own, walk=True).src))
 
 pm_lift = PatternMatcher([
   # a param of a lowered function
-  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
+  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None and u.arg.device is not None else None),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
 
