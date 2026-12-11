@@ -14,37 +14,38 @@ from tinygrad.codegen.hcq2 import unwrap_lane, get_call_arg_uops, get_call_outs_
 
 # **************** Helpers ****************
 
-def get_call_kernels(call:UOp) -> list[tuple[str, UOp, tuple|None]]:
+def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
   if call.arg.hcq is not None: # the submitter itself, then every kernel it enqueues
-    kernels:list[tuple[str, UOp, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, call, None)]
-    return kernels + [(d, call, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
+    kernels:list[tuple[str, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, None)]
+    return kernels + [(d, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
   if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
-  return [(d, call, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
+  return [(d, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
 
 # **************** Stat ****************
 
 first_run_cache:set[bytes] = set()
 def track_stats(ctx:ExecContext, call:UOp, st:decimal.Decimal, ets:list[float|None]):
+  kernels:list[tuple[str, tuple|None]]|None = None
   if ctx.update_stats:
     is_hcq = call.arg.hcq is not None
-    estimates, n = estimate_uop(call), 1 if is_hcq else len(get_call_kernels(call))
+    estimates, n = estimate_uop(call), 1 if is_hcq else len(kernels:=get_call_kernels(call))
     GlobalCounters.kernel_count += len(call.arg.hcq.kernels) if is_hcq else n
     GlobalCounters.global_ops += n*sym_infer(estimates.ops, ctx.var_vals)
     GlobalCounters.global_mem += n*sym_infer(estimates.mem, ctx.var_vals)
     GlobalCounters.time_sum_s += sum(et for et in ets if et is not None)
   if DEBUG < 2 and not PROFILE: return
 
-  kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
+  if kernels is None: kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
   args = [] if call.arg.hcq is not None else get_call_arg_uops(call)
   if args and call.body.op is Ops.PROGRAM: args = [call.src[1+g] for g in call.body.arg.globals]
-  for i, (device, kcall, stats) in enumerate(kernels):
+  for i, (device, stats) in enumerate(kernels):
     et = ets[i] if i < len(ets) else None
     bufs = [_buffer(b, ctx.input_uops) for b in args] if stats is None else [cast(Buffer, ctx.input_uops[s].buffer) for s in stats[3]]
-    display_name, estimates, key = (get_call_name(kcall, bufs, ctx.var_vals), estimate_uop(kcall), kcall.body.key) if stats is None else stats[:3]
+    display_name, estimates, key = (get_call_name(call, ctx.var_vals), estimate_uop(call), call.body.key) if stats is None else stats[:3]
     op_est, mem_est, lds_est = (sym_infer(x, ctx.var_vals) for x in (estimates.ops, estimates.mem, estimates.lds))
     if PROFILE: # backdate the event to the start of the call, the viz matches a device range with the exec event before it
-      outputs, inputs = get_call_outs_ins(kcall) if stats is None else stats[4]
+      outputs, inputs = get_call_outs_ins(call) if stats is None else stats[4]
       cpu_events.append(ProfilePointEvent(device, "exec", len(cpu_events), {"program": key, "estimates": (op_est, mem_est, lds_est),
         "bufs": [b.trace_num for b in bufs], "name": display_name, "outputs": outputs, "inputs": inputs}, ts=st))
     if DEBUG < (3 if stats is None and call.arg.hcq is not None else 2) or not ctx.update_stats: continue
