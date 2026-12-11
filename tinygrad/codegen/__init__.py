@@ -217,6 +217,11 @@ def is_shape_changing_bitcast(u:UOp): return u.op is Ops.BITCAST and u.shape != 
 def in_memory(u:UOp): return u.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.REG)
 def maybe_load(u:UOp): return u.load() if in_memory(u) else u
 pm_add_loads = PatternMatcher([
+  # a BITCAST of memory reinterprets the storage, for loads and stores alike; bool storage is uint8
+  (UPat.var("x", dtypes.bool).bitcast().named("b"), lambda x,b: with_storage(x, dtypes.uint8).bitcast(b.dtype) if in_memory(x) else None),
+  # a store dest shows up as BITCAST(LOAD(x)) because the elementwise rule below has already loaded under it
+  (UPat(Ops.STORE, src=(UPat.var("x").load().bitcast(), UPat.var("v")), allow_any_len=True, name="s"),
+   lambda s,x,v: s.replace(src=(x, maybe_load(v).bitcast(x.dtype))+s.src[2:])),
   (UPat(GroupOp.Elementwise|{Ops.WMMA,Ops.STACK}, name="x"),
    lambda x: None if is_shape_changing_bitcast(x) else x.replace(src=tuple(map(maybe_load, x.src)))),
   (UPat(Ops.STORE, name="x"), lambda x: x.replace(src=(x.src[0], maybe_load(x.src[1]))+x.src[2:])),

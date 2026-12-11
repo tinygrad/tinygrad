@@ -232,9 +232,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # store a buffer's own current contents back into itself: TestAssign.test_assign_from_alias
   (UPat.var("buf").after(UPat.var("buf").store(UPat.var("buf").after(UPat.var("buf").store(UPat()), name="a1"))), lambda buf,a1:a1),
 
-  # move bitcast from store dest to source: TestAssign.test_assign_bitcast
-  (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),)), UPat(name="src"))),
-   lambda target, src: target.store(src.bitcast(target.dtype))),
+  # a width-changing bitcast dest moves to the source, where expand_bitcast lowers it; a same-size one is a storage view lowered in codegen
+  (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),), name="bc"), UPat(name="src"))),
+   lambda target,src,bc: target.store(src.bitcast(target.dtype)) if bc.dtype.itemsize != target.dtype.itemsize else None),
 
   (UPat(Ops.BITCAST, name="bc"), expand_bitcast),
 

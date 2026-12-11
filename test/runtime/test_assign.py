@@ -441,6 +441,21 @@ class TestAssign(unittest.TestCase):
     c[0:2].bitcast(dtypes.uint32).assign(Tensor(self.REVERSED[:2], dtype=dtypes.uint32)).realize()
     np.testing.assert_allclose(c.numpy(), [4.0, 3.0, 3.0, 4.0])
 
+  def test_assign_bitcast_then_shrink(self):
+    a = Tensor.zeros(4, dtype=dtypes.uint8).contiguous().realize()
+    a.bitcast(dtypes.bool)[2:4].assign(Tensor([True, True])).realize()
+    np.testing.assert_equal(a.numpy(), [0, 0, 1, 1])
+
+  def test_assign_bool_storage_bitcast_then_shrink(self):
+    # a store through a bitcast of bool storage writes the raw bytes
+    a = Tensor(bytes(4), dtype=dtypes.bool).realize()
+    a.bitcast(dtypes.uint8)[2:4].assign(Tensor([2, 255], dtype=dtypes.uint8)).realize()
+    self.assertEqual(a.bitcast(dtypes.uint8).tolist(), [0, 0, 2, 255])
+    # a stored bool value is canonical
+    u = Tensor([9, 9, 9, 9], dtype=dtypes.uint8).realize()
+    u.bitcast(dtypes.bool)[1:3].assign(Tensor(bytes([2, 0]), dtype=dtypes.bool).realize()).realize()
+    self.assertEqual(u.tolist(), [9, 1, 0, 9])
+
   def test_assign_bitcast_different_size(self):
     # assign to a shape-changing bitcast view
     a = Tensor([0]*8, dtype=dtypes.uint8).realize()
