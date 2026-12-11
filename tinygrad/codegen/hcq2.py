@@ -3,7 +3,7 @@ import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
-from tinygrad.device import Device, Buffer, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
+from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
@@ -20,11 +20,7 @@ class HCQInfo:
   kernels:tuple[tuple, ...] = () # (device, name, estimates, timestamp slots, profile key, input slots of the buffers, (outs, ins))
   estimates:Estimates = Estimates()
 
-  slots:tuple[tuple[str, int], ...] = () # per device, the position of its batch slots in the args
-
   skip_wait:bool = False # TODO: remove. an rdma copy between nodes is two batches, so waiting on the first alone deadlocks
-
-def all_devices_in(d:Any, c:frozenset[str]) -> bool: return {x.split(":")[0] for x in to_tuple(d)} <= c
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
@@ -36,14 +32,14 @@ def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
   return (), ()
 
-def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|None=None) -> str:
+def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
   def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(prod(uop.shape) * uop.dtype.itemsize, var_vals or {}))
-  def _dev_str(buf:Buffer|UOp) -> str: return ', '.join(d[:7] for d in to_tuple(buf.device))
+  def _dev_str(uop:UOp) -> str: return ', '.join(d[:7] for d in to_tuple(uop.device))
 
-  ast, arg_uops = call.body, get_call_arg_uops(call)
+  ast, args = call.body, get_call_arg_uops(call)
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
-  if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(arg_uops[0]):>10}, {_dev_str(bufs[0]):>7s} <- {_dev_str(bufs[1]):7s}", "yellow")
-  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(arg_uops[0])}", "yellow")
+  if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(args[0]):>10}, {_dev_str(args[0]):>7s} <- {_dev_str(args[1]):7s}", "yellow")
+  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(args[0])}", "yellow")
   raise NotImplementedError("get_call_name is not implemented")
 
 def estimate_uop(call:UOp) -> Estimates:
@@ -54,12 +50,12 @@ def estimate_uop(call:UOp) -> Estimates:
     return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
   return Estimates()
 
-def get_enqueue_devs(call:UOp) -> tuple[str, ...]:
-  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return ()
-  runs_on = call.device if call.body.op is Ops.STORE and all_devices_in(call.device, HCQ_DEVS - UVM_DEVS) else get_call_arg_uops(call)[0].device
-  devs = tuple(Device.canonicalize(d) for d in to_tuple(runs_on))
-  if not all_devices_in(devs, HCQ_DEVS) or (call.body.op is Ops.STORE and all_devices_in(devs, UVM_DEVS)): return ()
-  return devs
+def get_enqueue_dev(call:UOp) -> str|None:
+  if call.op is not Ops.CALL or call.arg.hcq is not None: return None
+  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
+  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
+  dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
+  return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
@@ -89,15 +85,15 @@ def do_get_time_ms(ms:UOp) -> UOp:
 def get_time_ms(dep:UOp) -> UOp: return (ms:=UOp.placeholder((1,), dtypes.u64, addrspace=AddrSpace.REG)).after(do_get_time_ms(ms.after(dep)))[0]
 
 @uopfunc
-def hcq_fence(slots:UOp, tl:UOp, last:int) -> UOp: # wait for the previous run of this schedule
+def hcq_fence(slot:UOp, tl:UOp) -> UOp: # wait for the previous run of this schedule
   tl = tl.replace(arg=replace(tl.arg, volatile=True)) # make it volatile, since it's polled
 
-  loop = UOp.range(UOp(Ops.NOOP).after(start:=get_time_ms(target:=slots.index(last).load())), next(UOp.unique_num), dtype=dtypes.void)
+  loop = UOp.range(UOp(Ops.NOOP).after(start:=get_time_ms(target:=slot.index(0).load())), next(UOp.unique_num), dtype=dtypes.void)
   done = tl.after(target, loop).index(0).load()
   return done.backedge(loop, (done < target) & (get_time_ms(done) - start < int(Compiled.wait_timeout_ms))).sink()
 
 def make_fence(slots:dict[str, UOp], num_queues:dict[str, int]) -> UOp:
-  fences = [hcq_fence(patch(b, [], bytes(b.nbytes())), timeline(dev), 2 * num_queues[dev], name=to_name("fence", dev)) for dev, b in slots.items()]
+  fences = [hcq_fence(patch(b, [], bytes(b.nbytes())).shrink(((i:=2 * num_queues[dev], i + 1),)), timeline(dev)) for dev, b in slots.items()]
   rearmed = [slots[dev].after(*fences).index(2 * i).store(0) for dev, n in num_queues.items() for i in range(n)]
   return UOp.group(*rearmed).barrier()
 
@@ -210,14 +206,13 @@ def split_rdma(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   return UOp(Ops.LINEAR, src=(send, call.replace(src=dst.store_call(wires[0]).src)))
 
 def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
-  devs = [to_tuple(b.device)[0] for b in (dst, src)]
+  devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
   if any(d.startswith("RDMA") for d in devs): return None # over the nic
-  if not (enqueued:=get_enqueue_devs(call)): return None
-  device = enqueued[0]
+  if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
   host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
-  mappable = {"CPU", "PYTHON"} | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
+  mappable = HOST_DEVS | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
   if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
@@ -226,9 +221,9 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
   push = device != devs[0]
   args = (src, dst) if push else (dst, src)
-  out = UOp.param(1 if push else 0, dtypes.u8, dst.nbytes(), device=device)
-  inp = UOp.param(0 if push else 1, dtypes.u8, src.nbytes(), device=device)
-  ast = out.index(r:=UOp.range(src.nbytes(), 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
+  out = UOp.param(1 if push else 0, dtypes.u8, dst.max_numel() * dst.dtype.itemsize, device=device)
+  inp = UOp.param(0 if push else 1, dtypes.u8, sz:=src.max_numel() * src.dtype.itemsize, device=device)
+  ast = out.index(r:=UOp.range(sz, 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
   return call.replace(src=(ast, *args))
 
 pm_insert_copy_staging = PatternMatcher([
@@ -272,8 +267,9 @@ class BatchCtx:
   def __post_init__(self):
     # the other devices whose memory a call touches: a usb gpu can't reach host memory
     usb = {d: is_iface_usb(d) for d in {d for _, d, _ in self.batch}}
-    touched = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)
-                if x.split(":")[0] in (HCQ_DEVS if usb[d] else HCQ_DEVS | HOST_DEVS)} - {d} for c, d, _ in self.batch]
+    reach = [HCQ_DEVS if usb[d] else HCQ_DEVS | HOST_DEVS for _, d, _ in self.batch]
+    arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)} for c, _, _ in self.batch]
+    touched = [{x for x in xs if x.split(":")[0] in r} - {d} for xs, r, (_, d, _) in zip(arg_devs, reach, self.batch)]
 
     # queues and devices in first-use order, a call's own device then the peers it touches
     self.queue_of = [(d, q) for _, d, q in self.batch]
@@ -358,22 +354,21 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
   sink = UOp.sink(submits[-1], *announce(ctx.slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
 
   # per call metadata
-  names = [get_call_name(c, get_call_arg_uops(c)) for c, _, _ in ctx.batch]
+  names = [get_call_name(c) for c, _, _ in ctx.batch]
   estimates = [estimate_uop(c) for c, _, _ in ctx.batch]
   stamps = [tuple(2 * s + 1 for s in ctx.stamps(d, tag)) for tag, (_, d, _) in enumerate(ctx.batch)]
   profile_keys = [c.body.key if c.body.op is Ops.PROGRAM else None for c, _, _ in ctx.batch]
   args = [[c.src[1 + g].storage_base for g in getattr(c.body.arg, "globals", range(len(c.src) - 1))] for c, _, _ in ctx.batch]
   bufs = [tuple(b.arg.slot for b in a) if all(b.op in (Ops.PARAM, Ops.EXTERN) for b in a) else () for a in args]
   kerns = tuple(zip([d for _, d, _ in ctx.batch], names, estimates, stamps, profile_keys, bufs, [get_call_outs_ins(c) for c, _, _ in ctx.batch]))
-  slots = ctx.slots if ctx.profile else {} # profiling reads them
-  info = HCQInfo(tuple(ctx.queues), skip_wait=skip_wait, kernels=kerns, slots=tuple((d, i) for i, d in enumerate(slots)),
+  info = HCQInfo(tuple(ctx.queues), skip_wait=skip_wait, kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  return sink.call(*slots.values(), hcq=info)
+  return sink.call(*(ctx.slots.values() if ctx.profile else ()), hcq=info)
 
 @rewrite_group(new_ctx=False)
 def sched_batches(l:UOp, profile:bool) -> UOp:
   copies = [c for c in l.src if c.body.op is Ops.STORE]
-  ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if all_devices_in(d, HCQ_DEVS)})
+  ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
   copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
@@ -381,16 +376,16 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
-    return f"COPY:{copy_of.get((c.src[1].device, c.src[2].device), 0)}"
+    return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
-  devs = [get_enqueue_devs(c) for c in l.src]
   srcs:list[UOp] = []
-  for hcq, grp in itertools.groupby(zip(l.src, devs), key=lambda e: bool(e[1])):
-    run = list(grp)
-    peers = {d: peer_group(d) for d in dedup(d[0] for _, d in run if d)}
-    batches = [[(c, d[0], queue_for(c)) for c, d in run if peers[d[0]] == pg] for pg in dedup(peers.values())]
-    if hcq: srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]
-    else: srcs += [c for c, _ in run]
+  for hcq, grp in itertools.groupby(((c, get_enqueue_dev(c)) for c in l.src), key=lambda e: e[1] is not None):
+    if not hcq: srcs += [c for c, _ in grp]
+    else:
+      run = [(c, unwrap(d)) for c, d in grp]
+      peers = {d: peer_group(d) for d in dedup(d for _, d in run)}
+      batches = [[(c, d, queue_for(c)) for c, d in run if peers[d] == pg] for pg in dedup(peers.values())]
+      srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]
   return l.replace(src=tuple(srcs))
 
 # **** encode: queue programs become cmdbufs

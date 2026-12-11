@@ -362,6 +362,12 @@ class TestBitCast(unittest.TestCase):
     b = a.bitcast(dtypes.int32)
     assert b.numpy()[0] == 0x3f800000
 
+  def test_bitcast_int8_to_bool(self):
+    # a bool is x != 0, so 2 is True
+    a = Tensor([0, 2, -1], dtype=dtypes.int8).bitcast(dtypes.bool)
+    self.assertEqual(a.logical_not().bitcast(dtypes.uint8).tolist(), [1, 0, 0])
+    self.assertEqual(Tensor(2, dtype=dtypes.uint8).bitcast(dtypes.bool).where(1, 0).item(), 1)
+
   def test_bitcast_upcasted(self):
     a = Tensor.zeros(100, 4, dtype=dtypes.int32).contiguous() + 0x3f800000
     b = a.bitcast(dtypes.float32)
