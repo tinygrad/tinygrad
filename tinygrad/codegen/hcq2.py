@@ -261,6 +261,7 @@ class DepsTracker:
 class BatchCtx:
   batch:list[tuple[UOp, str, str]] # (call, device, queue) per enqueued call
   profile:bool
+  queue_of:list[tuple[str, str]] = field(init=False) # the (device, queue) of each call by tag
   queues:dict[str, list[str]] = field(init=False) # per device, its queues in first-use order: none for a peer without calls of its own
   calls:dict[tuple[str, str], list[int]] = field(init=False) # per queue, the tags of its calls in order
   peers:dict[tuple[str, str], set[str]] = field(init=False) # the other devices whose memory a queue touches
@@ -269,17 +270,18 @@ class BatchCtx:
   def __post_init__(self):
     # the other devices whose memory a call touches: a usb gpu can't reach host memory
     usb = {d: is_iface_usb(d) for d in {d for _, d, _ in self.batch}}
-    reach = [HCQ_DEVS if usb[d] else HCQ_DEVS | HOST_DEVS for _, d, _ in self.batch]
-    arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)} for c, _, _ in self.batch]
-    touched = [{x for x in xs if all_devices_in(x, r)} - {d} for xs, r, (_, d, _) in zip(arg_devs, reach, self.batch)]
+    touched = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)
+                if x.split(":")[0] in (HCQ_DEVS if usb[d] else HCQ_DEVS | HOST_DEVS)} - {d} for c, d, _ in self.batch]
 
     # queues and devices in first-use order, a call's own device then the peers it touches
-    used = dedup(keys:=[(d, q) for _, d, q in self.batch])
-    devs = dedup([x for (d, _), t in zip(keys, touched) for x in [d, *sorted(t)]])
+    self.queue_of = [(d, q) for _, d, q in self.batch]
+    used = dedup(self.queue_of)
+    devs = dedup([x for (d, _), t in zip(self.queue_of, touched) for x in [d, *sorted(t)]])
     self.queues = {dev: [q for d, q in used if d == dev] for dev in devs}
 
     # the tags of a queue in order, and the devices its calls touch
-    self.calls = {k: [tag for _, tag in grp] for k, grp in itertools.groupby(sorted((key, tag) for tag, key in enumerate(keys)), key=lambda e: e[0])}
+    self.calls = {k: [] for k in used}
+    for tag, k in enumerate(self.queue_of): self.calls[k].append(tag)
     self.peers = {k: {d for tag in tags for d in touched[tag]} for k, tags in self.calls.items()}
 
     # a slot is [signal][timestamp], 16 bytes: the queue signals, the timeline, then two per call if profiling
@@ -297,57 +299,52 @@ def _start_ins(ctx:BatchCtx, dev:str, queue:str) -> list[UOp]:
   return [ins("wait", timeline(d), timeline_value(d)) for d in [dev, *sorted(ctx.peers.get((dev, queue), ()))]] + [ins("memory_barrier")]
 
 def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
-  queue_of = [(dev, queue) for _, dev, queue in ctx.batch] # the (device, queue) of each call by tag
-
   # calc deps for each tag
-  tracker = DepsTracker(queue_of)
-  accs = [[(s, k in get_call_outs_ins(c)[0]) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU] for c, _, _ in ctx.batch]
-  dep_tags:list[list[int]] = [tracker.access_resources(acc, tag) for tag, acc in enumerate(accs)]
+  tracker, dep_tags = DepsTracker(ctx.queue_of), list[list[int]]()
+  for tag, (c, _, _) in enumerate(ctx.batch):
+    outs = set(get_call_outs_ins(c)[0])
+    dep_tags.append(tracker.access_resources([(s, k in outs) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag))
 
   # add barriers when a call deps on another call of its queue
   barriers, last_barrier = set[int](), dict[tuple[str, str], int]()
-  for tag, (deps, queue) in enumerate(zip(dep_tags, queue_of)):
-    if any(queue_of[t] == queue and t >= last_barrier.get(queue, 0) for t in deps):
+  for tag, (deps, queue) in enumerate(zip(dep_tags, ctx.queue_of)):
+    if any(ctx.queue_of[t] == queue and t >= last_barrier.get(queue, 0) for t in deps):
       barriers.add(tag)
       last_barrier[queue] = tag
 
   # keep only latest tags to wait for each queue
-  call_waits = [{queue_of[t]: t for t in sorted(deps) if queue_of[t] != queue_of[tag]} for tag, deps in enumerate(dep_tags)]
+  call_waits = [{ctx.queue_of[t]: t for t in sorted(deps) if ctx.queue_of[t] != ctx.queue_of[tag]} for tag, deps in enumerate(dep_tags)]
 
   # NV waits break QMD chaining, so a call on an NV compute queue that waits also waits for the previous launch there
   # TODO: can we handle that better for nv?
   nv_compute = [queue for queue in ctx.calls if queue[0].split(":")[0] == "NV" and queue[1].startswith("COMPUTE")]
   prev = {tag: p for queue in nv_compute for p, tag in itertools.pairwise(ctx.calls[queue])}
-  call_waits = [waits | {queue_of[tag]: prev[tag]} if waits and tag in prev else waits for tag, waits in enumerate(call_waits)]
+  call_waits = [waits | {ctx.queue_of[tag]: prev[tag]} if waits and tag in prev else waits for tag, waits in enumerate(call_waits)]
 
   # for each device collect what queues it depends on (i.e. which queues touch its memory)
   dev_users = {dev: sorted(queue for queue, peers in ctx.peers.items() if dev == queue[0] or dev in peers) for dev in ctx.queues}
 
   # to finalize device, closer waits for other users to complete
-  own_closers = {dev: (dev, queues[0] if len(queues) == 1 else "COMPUTE:0") for dev, queues in ctx.queues.items()}
-  closers = {dev: dev_users[dev][0] if dev.split(":")[0] in HOST_DEVS else own_closers[dev] for dev in ctx.queues}
+  closers = {dev: dev_users[dev][0] if dev.split(":")[0] in HOST_DEVS else
+             (dev, "COMPUTE:0" if "COMPUTE:0" in queues or not queues else queues[0]) for dev, queues in ctx.queues.items()}
   close_waits = {dev: {queue: ctx.calls[queue][-1] for queue in dev_users[dev] if queue != closers[dev]} for dev in ctx.queues}
 
   # all tags that should signal
   signal_tags = {tag for waits in [*call_waits, *close_waits.values()] for tag in waits.values()}
 
-  def ins_for_call(tag:int) -> tuple[list[UOp], list[UOp]]: # the commands before and after a call
-    (_, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
+  def ins_for_call(tag:int) -> list[UOp]:
+    (call, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
     stamps = [ins("timestamp", ctx.slot(dev, i)) for i in ctx.stamps(dev, tag)]
     signal = [ins("store", ctx.queue_signal(dev, queue), UOp.const(tag + 1, dtypes.u64))] if tag in signal_tags else []
-    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1], stamps[1:] + signal
-
-  # closers advance device timelines
-  close_cmds = {dev: _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)] for dev in ctx.queues}
+    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
 
   # wait for timeline accessing devices for the first time
-  order = dedup(queue_of + list(closers.values()))
-  open_cmds = {queue: _start_ins(ctx, *queue) if queue in ctx.calls or not ctx.queues[queue[0]] else [] for queue in order}
-
-  programs = {queue: [cmd for tag in ctx.calls.get(queue, []) for pre, post in [ins_for_call(tag)] for cmd in pre + [ctx.batch[tag][0]] + post]
-              for queue in order}
-  closings = {queue: [cmd for dev in ctx.queues if closers[dev] == queue for cmd in close_cmds[dev]] for queue in order}
-  return {queue: open_cmds[queue] + programs[queue] + closings[queue] for queue in order}
+  queues = {queue: _start_ins(ctx, *queue) + flatten(ins_for_call(tag) for tag in ctx.calls.get(queue, []))
+            for queue in dedup(ctx.queue_of + list(closers.values()))}
+  # closers advance device timelines
+  for dev in ctx.queues:
+    queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
+  return queues
 
 def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
   queues = _build_queues(ctx)
