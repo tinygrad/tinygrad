@@ -21,18 +21,15 @@ def regs(u:UOp) -> tuple[UOp, ...]:
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  if not (defs:=regs(u)): return None
-  r = defs[0]
-  return r.src[1] if r.op is Ops.AFTER else r if r.addrspace is AddrSpace.REG else None
+  if not (operands:=regs(u)): return None
+  return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
 
 def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
-  ret = {}
-  for r in regs(u):
-    if r.op is Ops.AFTER: ret[r.src[1]] = r.src[0].src
-    elif r in physical_regs: ret[r] = (r,)
-  return ret
+  operands = regs(u)
+  return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
+          for p in operands if p.op is Ops.AFTER or p in physical_regs}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
