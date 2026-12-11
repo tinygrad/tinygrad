@@ -45,9 +45,9 @@ class MetalCompiler(Compiler):
     def callback(blockptr, error, dataPtr, dataLen, errorMessage):
       nonlocal ret
       if error == 0:
-        reply = bytes(to_mv(dataPtr, dataLen))
+        reply = to_mv(dataPtr, dataLen)
         # offset from beginning to data = header size + warning size
-        ret = reply[sum(struct.unpack('<LL', reply[8:16])):]
+        ret = bytes(reply[sum(struct.unpack('<LL', reply[8:16])):])
       else:
         ret = CompileError(errorMessage.decode())
 
