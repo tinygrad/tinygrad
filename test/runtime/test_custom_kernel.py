@@ -161,6 +161,15 @@ class TestCustomKernel(unittest.TestCase):
       return C[i].store(i.cast(C.dtype)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.empty(4, dtype=dtypes.int32).custom_kernel(fxn=custom_arange_i64_kernel)[0].tolist(), [0, 1, 2, 3])
 
+  def test_bitcast_bool(self):
+    # a bitcast of bool storage reads its bytes, a bitcast of a bool value (loaded, or computed from lanes) reads the value
+    for src, want in ((lambda S,i: S.bitcast(dtypes.uint8)[i], [2, 0, 254, 4]),
+                      (lambda S,i: S.index().load().index(i).bitcast(dtypes.uint8), [1, 0, 1, 1]),
+                      (lambda S,i: UOp.stack(S[3], S[2], S[1], S[0]).index(i).bitcast(dtypes.uint8), [1, 1, 0, 1])):
+      def fxn(D:UOp, S:UOp, src=src) -> UOp: return D[i:=UOp.range(4, 0)].store(src(S, i)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+      s = Tensor(bytes([2, 0, 254, 4]), dtype=dtypes.bool).realize()
+      self.assertEqual(Tensor.custom_kernel(Tensor.empty(4, dtype=dtypes.uint8), s, fxn=fxn)[0].tolist(), want)
+
   def test_eye(self):
     ref = Tensor.eye(256).clone().realize()
     tst = Tensor.empty_like(ref)

@@ -379,6 +379,11 @@ class TestAssign(unittest.TestCase):
     a[1:] = a[:-1]
     self.assertEqual(a.tolist(), [1, 1, 2, 3, 4, 5])
 
+  def test_overlapping_shrink_assignment_bitcast(self):
+    a = Tensor(list(range(8)), dtype=dtypes.uint8).realize()
+    a.bitcast(dtypes.int8)[1:].assign(a[:-1].bitcast(dtypes.int8)).realize()
+    self.assertEqual(a.tolist(), [0, 0, 1, 2, 3, 4, 5, 6])
+
   def test_overlapping_shrink_assignment_contiguous(self):
     a = Tensor([0, 1, 2, 3, 4, 5]).realize()
     a[1:] += a[:-1].contiguous()
@@ -441,6 +446,28 @@ class TestAssign(unittest.TestCase):
     c[0:2].bitcast(dtypes.uint32).assign(Tensor(self.REVERSED[:2], dtype=dtypes.uint32)).realize()
     np.testing.assert_allclose(c.numpy(), [4.0, 3.0, 3.0, 4.0])
 
+  def test_assign_bitcast_then_shrink(self):
+    a = Tensor.zeros(4, dtype=dtypes.uint8).contiguous().realize()
+    a.bitcast(dtypes.bool)[2:4].assign(Tensor([True, True])).realize()
+    np.testing.assert_equal(a.numpy(), [0, 0, 1, 1])
+    b = Tensor([1, 2, 3, 4], dtype=dtypes.uint8).realize()
+    b.pad((1, 1)).bitcast(dtypes.int8).assign(Tensor([0, 5, 6, 7, 8, 9], dtype=dtypes.int8)).realize()
+    np.testing.assert_equal(b.numpy(), [5, 6, 7, 8])
+
+  def test_assign_bool_storage_bitcast_then_shrink(self):
+    # a store through a bitcast of bool storage writes the raw bytes
+    a = Tensor(bytes(4), dtype=dtypes.bool).realize()
+    a.bitcast(dtypes.uint8)[2:4].assign(Tensor([2, 255], dtype=dtypes.uint8)).realize()
+    self.assertEqual(a.bitcast(dtypes.uint8).tolist(), [0, 0, 2, 255])
+    # a stored bool value is canonical
+    u = Tensor([9, 9, 9, 9], dtype=dtypes.uint8).realize()
+    u.bitcast(dtypes.bool)[1:3].assign(Tensor(bytes([2, 0]), dtype=dtypes.bool).realize()).realize()
+    self.assertEqual(u.tolist(), [9, 1, 0, 9])
+    s = Tensor([2, 5, 255, 5], dtype=dtypes.uint8).realize()
+    for sl,want in ((slice(0, 2), [1, 1, 9, 9]), (slice(None, None, 2), [1, 9, 1, 9])):
+      (u:=Tensor([9]*4, dtype=dtypes.uint8).realize()).bitcast(dtypes.bool)[sl].assign(s[sl].bitcast(dtypes.bool)).realize()
+      self.assertEqual(u.tolist(), want)
+
   def test_assign_bitcast_different_size(self):
     # assign to a shape-changing bitcast view
     a = Tensor([0]*8, dtype=dtypes.uint8).realize()
@@ -448,6 +475,10 @@ class TestAssign(unittest.TestCase):
     np.testing.assert_equal(a.numpy(), [57, 48, 0, 0, 0, 0, 0, 0])
     a.bitcast(dtypes.int64).detach().assign(Tensor([12346], dtype=dtypes.int64)).realize()
     np.testing.assert_equal(a.numpy(), [58, 48, 0, 0, 0, 0, 0, 0])
+    # a non-contiguous dest is not a buffer view, the store is lowered in the kernel
+    b = Tensor.arange(16, dtype=dtypes.uint8).reshape(4, 4).contiguous().realize()
+    b.T.bitcast(dtypes.uint16).assign(Tensor.full((4, 2), 0x0102, dtype=dtypes.uint16)).realize()
+    self.assertEqual(b.tolist(), [[2]*4, [1]*4, [2]*4, [1]*4])
 
   def test_assign_shape_broadcast_2d(self):
     # broadcast (1, 5) to (3, 5)
