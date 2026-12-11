@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import cast, Iterator, Any, Sequence
 import decimal, struct
 from dataclasses import dataclass, replace, field
-from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, panic, to_name
+from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
 from tinygrad.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
 from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
@@ -14,13 +14,13 @@ from tinygrad.codegen.hcq2 import unwrap_lane, get_call_arg_uops, get_call_outs_
 
 # **************** Helpers ****************
 
-def get_call_kernels(call:UOp) -> list[tuple[str, UOp, tuple|None]]:
+def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
   if call.arg.hcq is not None: # the submitter itself, then every kernel it enqueues
-    kernels:list[tuple[str, UOp, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, call, None)]
-    return kernels + [(d, call, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
+    kernels:list[tuple[str, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, None)]
+    return kernels + [(d, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
   if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
-  return [(d, call, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
+  return [(d, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
 
 # **************** Stat ****************
 
@@ -38,13 +38,13 @@ def track_stats(ctx:ExecContext, call:UOp, st:decimal.Decimal, ets:list[float|No
   kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
   args = [] if call.arg.hcq is not None else get_call_arg_uops(call)
   if args and call.body.op is Ops.PROGRAM: args = [call.src[1+g] for g in call.body.arg.globals]
-  for i, (device, kcall, stats) in enumerate(kernels):
+  for i, (device, stats) in enumerate(kernels):
     et = ets[i] if i < len(ets) else None
     bufs = [_buffer(b, ctx.input_uops) for b in args] if stats is None else [cast(Buffer, ctx.input_uops[s].buffer) for s in stats[3]]
-    display_name, estimates, key = (get_call_name(kcall, bufs, ctx.var_vals), estimate_uop(kcall), kcall.body.key) if stats is None else stats[:3]
+    display_name, estimates, key = (get_call_name(call, ctx.var_vals), estimate_uop(call), call.body.key) if stats is None else stats[:3]
     op_est, mem_est, lds_est = (sym_infer(x, ctx.var_vals) for x in (estimates.ops, estimates.mem, estimates.lds))
     if PROFILE: # backdate the event to the start of the call, the viz matches a device range with the exec event before it
-      outputs, inputs = get_call_outs_ins(kcall) if stats is None else stats[4]
+      outputs, inputs = get_call_outs_ins(call) if stats is None else stats[4]
       cpu_events.append(ProfilePointEvent(device, "exec", len(cpu_events), {"program": key, "estimates": (op_est, mem_est, lds_est),
         "bufs": [b.trace_num for b in bufs], "name": display_name, "outputs": outputs, "inputs": inputs}, ts=st))
     if DEBUG < (3 if stats is None and call.arg.hcq is not None else 2) or not ctx.update_stats: continue
@@ -135,7 +135,7 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   info = call.arg.hcq
   ctx = replace(ctx, wait=ctx.wait and not info.skip_wait,
                 var_vals={**ctx.var_vals, **{k: v for d in info.device for k, v in Device[d].var_vals.items()}})
-  slots = {d: cast(Buffer, call.src[1 + i].buffer) for d, i in info.slots}
+  slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, call.src[1:])} if info.kernels and info.kernels[0][3] else {}
   if PROFILE:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
   ets = exec_kernel(ctx, call, ast, device=Device[info.device[0]].host)
@@ -143,12 +143,10 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
 
   for d, name, _, prof, pkey, *_ in info.kernels:
     if prof: Device[d].prof_ents[(slots[d], prof[0])] = ProfileGraphEntry(d, name, prof[0], prof[1], pkey)
-  if ctx.wait:
-    for device in info.device: Device[device].synchronize(timeout=ctx.timeout)
-  def _prof_tm(device:str, prof:tuple[int, ...]) -> float:
-    st, en = (slots[device].host.view(fmt='Q')[x] for x in prof)
-    return float(en-st) / Device[device].timestamp_divider / 1e6
-  return ets + [_prof_tm(d, prof) if ctx.wait else None for d, _, _, prof, *_ in info.kernels if prof]
+  if not ctx.wait: return ets + [None for k in info.kernels if k[3]]
+  for device in info.device: Device[device].synchronize(timeout=ctx.timeout)
+  mvs = {d: b.host.view(fmt='Q') for d, b in slots.items()}
+  return ets + [float(mvs[d][prof[1]] - mvs[d][prof[0]]) / Device[d].timestamp_divider / 1e6 for d, _, _, prof, *_ in info.kernels if prof]
 
 pm_exec = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="ast"),), name="call", allow_any_len=True), exec_copy),
@@ -180,9 +178,9 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
   return UOp.from_buffer(owned if isinstance(owned, Buffer) else owned(b), b.dtype, host_of())
 
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
-  if unwrap_lane(buf:=(v:=g.src[0].buffer_view)[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
-  ctx.refs.append(buf) # add to refs
-  return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
+  if (base:=unwrap_lane(g.src[0])[0]).op is not Ops.BUFFER: return None # input address, resolved per run
+  ctx.refs.append(base) # add to refs
+  return UOp.const(g.val, dtypes.u64)
 
 def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
   base, off = buf.buffer_view
@@ -193,9 +191,15 @@ def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
 def fold_words(buf:UOp, offs:UOp, ws:UOp) -> UOp:
   return _write_host(buf, [(o.val * w.dtype.itemsize, struct.pack(w.dtype.fmt, truncate[w.dtype](w.val))) for o, w in zip(offs.src, ws.src)])
 
+def resolve_after(a:UOp) -> UOp:
+  if a.without_after.op is Ops.CALL: return a.src[0].after(*(s for s in a.src[1:] if s.op is not Ops.NOOP))
+  if all(s.op is Ops.NOOP for s in a.src[1:]): return a.src[0]
+  raise RuntimeError(f"unresolved link words on {a.src[0].op}")
+
 pm_resolve_link = PatternMatcher([
   # collapse committed const conversions
-  (UPat(Ops.CAST, src=(UPat(Ops.CAST, src=(UPat.cvar(),), name="inner"),), name="c"), lambda c, inner: inner.src[0].cast(c.dtype)),
+  (UPat(Ops.CAST, src=(UPat(Ops.CAST, src=(UPat.cvar(),), name="inner"),), name="c"),
+   lambda c, inner: UOp.const(inner.dtype.const(inner.src[0].val), c.dtype)),
   # an alloc and an extern become buffers
   (UPat(Ops.ALLOC, name="b"), bufferize_buf),
   (UPat(Ops.EXTERN, name="b"), resolve_extern),
@@ -208,23 +212,18 @@ pm_resolve_link = PatternMatcher([
   (UPat(name="buf").index(UPat(Ops.STACK, src=UPat.cvar(), name="offs")).store(UPat(Ops.STACK, src=UPat.cvar().or_casted(), name="ws")), fold_words),
   (UPat(name="buf").index(UPat.cvar("off")).store(UPat.cvar().or_casted("w")), lambda buf, off, w: fold_words(buf, UOp.stack(off), UOp.stack(w))),
   # a call keeps the deps that are not written yet
-  (UPat(Ops.AFTER, src=(UPat(Ops.CALL),), allow_any_len=True, name="a"), lambda a: a.src[0].after(*(s for s in a.src[1:] if s.op is not Ops.NOOP))),
-  (UPat(Ops.AFTER, name="a"), lambda a: None if a.without_after.op is Ops.CALL else
-   a.src[0] if all(s.op is Ops.NOOP for s in a.src[1:]) else panic(RuntimeError, f"unresolved link words on {a.src[0].op}")),
+  (UPat(Ops.AFTER, name="a"), resolve_after),
 ])
 
 @rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
-def hcq_link(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+  # link opens the devices the linear uses, opening a device registers its link buffers and rules
+  for d in devices_of(linear): Device[d]
   linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
   ctx = LinkCtx(input_uops or [])
   linked = graph_rewrite(linked, pm_resolve_link+Compiled.pm_link, ctx=ctx, walk=True, name="link")
   if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear
   return linked
-
-def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
-  # link opens the devices the linear uses, opening a device registers its link buffers and rules
-  for d in devices_of(linear): Device[d]
-  return hcq_link(linear, input_uops=input_uops)
 
 def run_linear(linear:UOp, var_vals:dict[str, int]|None=None, input_uops:Sequence[UOp]=(), update_stats=True, jit=False, wait=False):
   assert linear.op is Ops.LINEAR, f"run_linear calls on {linear.op}"
