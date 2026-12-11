@@ -54,6 +54,12 @@ class TestAssign(unittest.TestCase):
     self.assertListEqual(c.tolist(), [1.,2,3])
     assert_kernel_count(1)
 
+  def test_assign_slice_cross_device(self):
+    a = Tensor([[1.,2,3],[4,5,6]], device="CPU").contiguous().realize()
+    a[1].assign(Tensor([7.,8,9], device="CPU:1").realize())
+    a[0, 1].assign(Tensor([10.], device="CPU:1").realize()[0])
+    self.assertListEqual(a.tolist(), [[1.,10,3],[7,8,9]])
+
   def test_assign_slice(self):
     X = Tensor([1,2,3,4]).realize()
     xs = X[2:4]
