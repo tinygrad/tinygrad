@@ -13,13 +13,13 @@ from tinygrad.renderer.llvmir import LLVMRenderer
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.c import init_c_struct_t
 import tinygrad.codegen.hcq2 as hcq2
-from tinygrad.codegen.hcq2 import HCQ_DEVS, all_devices_in
+from tinygrad.codegen.hcq2 import HCQ_DEVS
 from test.null.test_hcq2 import compiled_chain, lower_hcq
 from test.helpers import run_schedule
 
 def cpu_buf(size:int=1, dtype=dtypes.uint8, **kwargs) -> UOp: return UOp.alloc((size,), dtype, device="CPU", **kwargs)
 
-@unittest.skipUnless(all_devices_in(Device.DEFAULT, HCQ_DEVS) and not Device.DEFAULT.startswith("NULL"), "hcq2 device required")
+@unittest.skipUnless(Device.DEFAULT.split(":")[0] in HCQ_DEVS - {"NULL"}, "hcq2 device required")
 class TestHCQ2Schedule(unittest.TestCase):
   def test_compile_and_link_are_idempotent(self):
     for jit in (False, True):
