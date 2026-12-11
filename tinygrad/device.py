@@ -360,13 +360,12 @@ class Compiled:
   wait_timeout_ms: float = 30000.0
   sleep_timeout_ms: int|None = None
   can_recover:bool = False
-  var_vals: dict[str, int] = {}
 
   # hcq2
   pm_encode:PatternMatcher = PatternMatcher([])
   pm_lower:PatternMatcher = PatternMatcher([])
   pm_link:PatternMatcher = PatternMatcher([])
-  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {"timeline": lambda b: Device[b.device].timeline}
+  link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
