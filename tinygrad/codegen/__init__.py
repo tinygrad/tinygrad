@@ -237,6 +237,12 @@ pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
   # buffer and alloc are treated the same way, cannocalize to one op
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
+  # an access through a BITCAST view of memory (a buffer or an index into one, not a value computed from it) uses the view's dtype:
+  # a load reads the storage bytes (bool storage is uint8), a store writes the value's storage bytes (a bool value's are its canonical uint8)
+  (UPat(GroupOp.Defines|{Ops.INDEX}, dtypes.bool, name="x").bitcast().named("b"),
+   lambda x,b: with_storage(x, dtypes.uint8).bitcast(b.dtype) if (x.src[0] if x.op is Ops.INDEX else x).storage_base.has_buffer_identity() else None),
+  (UPat.var("x").bitcast().store(UPat.var("v"), allow_any_len=True, name="s"),
+   lambda s,x,v: s.replace(src=(x, (v.cast(dtypes.uint8) if v.dtype == dtypes.bool else v).bitcast(x.dtype), *s.src[2:]))),
 ])+pm_mops
 
 # float ALUs need a float operand

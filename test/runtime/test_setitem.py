@@ -287,6 +287,9 @@ class TestAssignBitcast(unittest.TestCase):
     a = Tensor.full((4,), 1.0, dtype=dtypes.float32).contiguous()
     a.bitcast(dtypes.uint32).assign(Tensor([0x40800000, 0x40400000, 0x40000000, 0x3f800000], dtype=dtypes.uint32)).realize()
     np.testing.assert_allclose(a.numpy(), [4.0, 3.0, 2.0, 1.0])
+    b = Tensor([0, 1, 0, 1]).cast(dtypes.bool).contiguous()
+    b.bitcast(dtypes.uint8).assign(Tensor([2, 255, 0, 3], dtype=dtypes.uint8)).realize()
+    self.assertEqual(b.bitcast(dtypes.uint8).tolist(), [2, 255, 0, 3])
 
   @unittest.expectedFailure
   def test_setitem_through_bitcast(self):

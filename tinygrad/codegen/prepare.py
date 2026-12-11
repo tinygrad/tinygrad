@@ -87,8 +87,8 @@ pm_views = PatternMatcher([
   # A store through a padded view gates the destination index, not its loaded value.
   (UPat.var("a").where(UPat.var("b").where(UPat.var("dst"), 0), UPat.var("pad")).store(UPat.var("val")),
    lambda a,b,dst,pad,val: (a&b).where(dst, 0).store(val) if pad.is_invalid else None),
-  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")), 0).store(UPat.var("val")),
-   lambda cond,buf,idx,val: buf.index(idx.valid(cond)).store(val)),
+  (UPat.any(gated:=UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")), 0), gated.bitcast()).store(UPat.var("val"), name="s"),
+   lambda cond,buf,idx,val,s: buf.index(idx.valid(cond)).bitcast(s.src[0].dtype).store(val)),
   # storage moves movement ops and INDEX after AFTER
   (UPat(GroupOp.Movement|{Ops.INDEX}, name="r").after(name="a", allow_any_len=True),
    lambda r,a: UOp(r.op, src=(a.replace(src=(r.src[0],)+a.src[1:]),)+r.src[1:], arg=r.arg) if r.addrspace is not AddrSpace.ALU else None),
@@ -232,9 +232,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # store a buffer's own current contents back into itself: TestAssign.test_assign_from_alias
   (UPat.var("buf").after(UPat.var("buf").store(UPat.var("buf").after(UPat.var("buf").store(UPat()), name="a1"))), lambda buf,a1:a1),
 
-  # move bitcast from store dest to source: TestAssign.test_assign_bitcast
-  (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),)), UPat(name="src"))),
-   lambda target, src: target.store(src.bitcast(target.dtype))),
+  # a width-changing bitcast dest moves to the source, where expand_bitcast lowers it; a same-size one is a storage view lowered in codegen
+  (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),), name="bc"), UPat(name="src"))),
+   lambda target,src,bc: target.store(src.bitcast(target.dtype)) if bc.dtype.itemsize != target.dtype.itemsize else None),
 
   (UPat(Ops.BITCAST, name="bc"), expand_bitcast),
 

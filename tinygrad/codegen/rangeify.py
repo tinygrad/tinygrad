@@ -129,17 +129,17 @@ def stage_to_store(st:UOp) -> UOp|None:
   alloc = UOp.alloc(st.shape, st.dtype, device=st.arg.device)
   return alloc.base.after(alloc.index(*(r:=st.src[1:])).store(st.src[0]).end(*r)).view_as(st.shape) if not st.src[0].is_invalid else alloc
 
-def fix_store_hazard(ctx:int, ind:UOp, dst:UOp, src:UOp) -> UOp|None:
+def fix_store_hazard(ctx:int, ind:UOp, dst:UOp, src:UOp, store:UOp) -> UOp|None:
   # Fresh ALLOCs inserted via rangeify are never store hazards.  Global STAGES are always inlined or lowered, so we can skip them initially.
   if (alloc:=dst.base).op is Ops.ALLOC and alloc.arg.slot >= ctx: return None
   reads = []
   for r in src.toposort(gate=lambda x: not ((x.op is Ops.STAGE and x.arg is not None and x.arg.addrspace is AddrSpace.GLOBAL) or kernel_boundary(x))):
     if r.op is Ops.INDEX and r.buf_uop is dst.buf_uop: reads.append(r)
-  return None if all(r.src[1].get_idx() is ind.src[1].get_idx() for r in reads) else ind.store(split_graph(src, dst.device))
+  return None if all(r.src[1].get_idx() is ind.src[1].get_idx() for r in reads) else store.src[0].store(split_graph(src, dst.device))
 
 pm_stage_to_store = PatternMatcher([
   (UPat(Ops.STAGE, name="st"), stage_to_store),
-  (UPat.var("dst").index(name="ind", allow_any_len=True).store(UPat.var("src")), fix_store_hazard),
+  (UPat.var("dst").index(name="ind", allow_any_len=True).or_bitcasted().store(UPat.var("src"), name="store"), fix_store_hazard),
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True),
   lambda ind, st, x: x.substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges) if st.arg is None or st.arg.removable else ind),
   (UPat(Ops.MSELECT, src=(UPat(Ops.MSTACK, name="mstk"),), name="msel"), lambda msel, mstk: mstk.src[msel.arg]),
