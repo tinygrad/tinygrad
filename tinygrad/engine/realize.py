@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import cast, Iterator, Any, Sequence
 import decimal, struct
 from dataclasses import dataclass, replace, field
-from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, panic, to_name
+from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
 from tinygrad.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
 from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
@@ -178,9 +178,9 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
   return UOp.from_buffer(owned if isinstance(owned, Buffer) else owned(b), b.dtype, host_of())
 
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
-  if unwrap_lane(buf:=(v:=g.src[0].buffer_view)[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
-  ctx.refs.append(buf) # add to refs
-  return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
+  if (base:=unwrap_lane(g.src[0])[0]).op is not Ops.BUFFER: return None # input address, resolved per run
+  ctx.refs.append(base) # add to refs
+  return UOp.const(g.val, dtypes.u64)
 
 def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
   base, off = buf.buffer_view
@@ -191,9 +191,15 @@ def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
 def fold_words(buf:UOp, offs:UOp, ws:UOp) -> UOp:
   return _write_host(buf, [(o.val * w.dtype.itemsize, struct.pack(w.dtype.fmt, truncate[w.dtype](w.val))) for o, w in zip(offs.src, ws.src)])
 
+def resolve_after(a:UOp) -> UOp:
+  if a.without_after.op is Ops.CALL: return a.src[0].after(*(s for s in a.src[1:] if s.op is not Ops.NOOP))
+  if all(s.op is Ops.NOOP for s in a.src[1:]): return a.src[0]
+  raise RuntimeError(f"unresolved link words on {a.src[0].op}")
+
 pm_resolve_link = PatternMatcher([
   # collapse committed const conversions
-  (UPat(Ops.CAST, src=(UPat(Ops.CAST, src=(UPat.cvar(),), name="inner"),), name="c"), lambda c, inner: inner.src[0].cast(c.dtype)),
+  (UPat(Ops.CAST, src=(UPat(Ops.CAST, src=(UPat.cvar(),), name="inner"),), name="c"),
+   lambda c, inner: UOp.const(inner.dtype.const(inner.src[0].val), c.dtype)),
   # an alloc and an extern become buffers
   (UPat(Ops.ALLOC, name="b"), bufferize_buf),
   (UPat(Ops.EXTERN, name="b"), resolve_extern),
@@ -206,9 +212,7 @@ pm_resolve_link = PatternMatcher([
   (UPat(name="buf").index(UPat(Ops.STACK, src=UPat.cvar(), name="offs")).store(UPat(Ops.STACK, src=UPat.cvar().or_casted(), name="ws")), fold_words),
   (UPat(name="buf").index(UPat.cvar("off")).store(UPat.cvar().or_casted("w")), lambda buf, off, w: fold_words(buf, UOp.stack(off), UOp.stack(w))),
   # a call keeps the deps that are not written yet
-  (UPat(Ops.AFTER, src=(UPat(Ops.CALL),), allow_any_len=True, name="a"), lambda a: a.src[0].after(*(s for s in a.src[1:] if s.op is not Ops.NOOP))),
-  (UPat(Ops.AFTER, name="a"), lambda a: None if a.without_after.op is Ops.CALL else
-   a.src[0] if all(s.op is Ops.NOOP for s in a.src[1:]) else panic(RuntimeError, f"unresolved link words on {a.src[0].op}")),
+  (UPat(Ops.AFTER, name="a"), resolve_after),
 ])
 
 @rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
