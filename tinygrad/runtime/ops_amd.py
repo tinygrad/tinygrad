@@ -756,7 +756,7 @@ class PCIIface(PCIIfaceBase):
       doorbell_index = self.dev_impl.gfx.setup_ring(*(rcvr_params:=(ring._buf, ring.nbytes, gart._buf+rptr,
         gart._buf+wptr, eop_buffer._buf, eop_buffer.nbytes, idx)))
 
-    put_value = Buffer(host:=self.dev.host, 8, initial_value=bytes(8))
+    put_value = Buffer(host:=host_of(self.dev.device), 8, initial_value=bytes(8))
     doorbell = Buffer(host, 8, options=BufferSpec(external_ptr=self.dev_impl.doorbell64.addr + doorbell_index*8), preallocate=True)
     return AMDQueueDesc(ring=ring, doorbell=doorbell, read_ptr=gart.view(8, rptr).ensure_allocated(),
       write_ptr=gart.view(8, wptr).ensure_allocated(), put_value=put_value, eop_buffer=eop_buffer, params=rcvr_params)
@@ -770,7 +770,7 @@ class PCIIface(PCIIfaceBase):
         for b in (q.put_value, q.read_ptr, q.write_ptr): b.host.view(fmt='Q')[0] = 0
         ip.setup_ring(*q.params)
       if d.xccs > 1: d.xcc_barrier_prog.host.view(fmt='I')[0] = 0
-      for tl in (x.timeline.host.view(fmt='Q') for x in (d, Device[d.host])): tl[0] = tl[1] # the host waits on this device too
+      for tl in (x.timeline.host.view(fmt='Q') for x in (d, Device[host_of(d.device)])): tl[0] = tl[1] # the host waits on this device too
       d.error_state.host.view(fmt='q')[0] = 0
       if d.is_usb: usb_reset(d)
 
