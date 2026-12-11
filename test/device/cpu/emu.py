@@ -743,7 +743,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   # One route slot is the x86 RIP. AMD uses the same structure with one route per wave.
   routes = UOp.alloc((1,), dtypes.uint64, addrspace=AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
-  route = UOp.param(-1, dtypes.uint64, (1,), name="route")
+  route = UOp.param(-1, dtypes.uint64, (1,), name="route", addrspace=AddrSpace.REG)
   taken = UOp.param(-1, dtypes.uint64, name="taken", addrspace=AddrSpace.ALU)
   fallthrough = UOp.param(-1, dtypes.uint64, name="fallthrough", addrspace=AddrSpace.ALU)
   buffers = {REGS:(REGS, 0), XMM:(XMM, 0), FLAGS:(FLAGS, 0), VMEM:(VMEM, 0), MASKS:(MASKS, 0), route:(routes, 1)}
