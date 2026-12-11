@@ -14,7 +14,7 @@ def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, 
   """Emit instruction CALLs as one basic block in a masked parallel loop.
 
   vals: maps ALU params to compile time constants.
-  bufs: maps GLOBAL params to storage. Equal shapes share storage; different shapes split storage evenly across parallel loop iterations.
+  bufs: maps GLOBAL params to storage. Equal shapes share storage, different shapes split storage evenly across parallel loop iterations.
   """
   bufs = dedup([b for call in instructions for b in call.src_without_body if b.op is Ops.PARAM or b.addrspace is AddrSpace.ALU])
   block_params = {b:UOp.param(i, b.dtype, b.shape, addrspace=b.addrspace) for i,b in enumerate(bufs)}
