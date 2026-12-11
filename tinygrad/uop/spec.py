@@ -197,6 +197,8 @@ spec_tensor = PatternMatcher([
 
 # these ops can exist in programs but not the tensor spec. example: LOAD
 spec_program = PatternMatcher([
+  # a bool is x != 0 and bool storage can hold any byte, so a program holds bool storage as uint8: nothing in memory is a bool
+  (UPat(GroupOp.All, dtypes.bool, name="x"), lambda x: False if x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.REG) else None),
   # a bare CONST only appears under its width CAST or as a PARAM/BUFFER/ALLOC size
   (UPat(GroupOp.All-GroupOp.Defines, name="x"), lambda x: False if x.op is not Ops.CAST and any(s.op is Ops.CONST for s in x.src) else None),
   (UPat(GroupOp.All-{Ops.CONST}, dtypes.weaks), lambda: False),
