@@ -370,8 +370,7 @@ class Compiled:
 
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
-    self.device_id, self.arch, self.props = (int(idx) if ":" in device and (idx:=device.split(":")[1]).isdigit() else 0), arch, props or {}
-    self.peer_group = getattr(getattr(self, 'iface', None), 'peer_group', device.split(":")[0])
+    self.arch, self.props = arch, props or {}
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
@@ -430,14 +429,14 @@ class Compiled:
   # helpers
 
   def _select_iface(self, device:str):
-    self.device_id = int(device.split(":")[1]) if ":" in device else 0
+    device_id = int(device.split(":")[1]) if ":" in device else 0
     assert (v:=getenv(k:=f'{type(self).__name__[:-6].upper()}_IFACE', "")) == "",  \
       f"{k}={v} is deprecated, use DEV={replace(DEV.target(type(self).__name__[:-6]), interface=v)} instead"
     t = DEV.target(dev:=type(self).__name__[:-6])
     filtered = select_by_name(self.ifaces, lambda i: i.__name__[:-5], t.interface, f"{dev} has no interface {t.interface!r}")
     filtered = [i for i in filtered if t.interface.startswith("MOCK") or not i.__name__[:-5].startswith("MOCK")] # never fallback to mock ifaces
-    return select_first_inited([functools.partial(iface, self, self.device_id) for iface in filtered],
-                               f"No interface for {dev}:{self.device_id} is available")
+    return select_first_inited([functools.partial(iface, self, device_id) for iface in filtered],
+                               f"No interface for {dev}:{device_id} is available")
 
   # profiling
 
