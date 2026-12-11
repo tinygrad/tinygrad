@@ -304,10 +304,11 @@ def _xmm_sz(x: UOp) -> X86Ops:
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
   defs = list(regs(x))
+  # non void CALLs need an output REG
   if x.dtype is not dtypes.void:
-    # constrained definitions need virtual registers with their requested physical register choices
+    # constrained definitions need virtual registers with their requested physical register choices in STACK
     if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
-    # no destination was specified, allocate a virtual one in the appropriate register class
+    # no explicit REG dst was specified, allocate a virtual one
     elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
