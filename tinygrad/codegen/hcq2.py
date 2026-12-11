@@ -118,9 +118,11 @@ def lockstep(streams:list[list[tuple]]) -> list[UOp]: # a step issues the next (
 
 def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], list[list[tuple]]]) -> UOp|None:
   if not keys: return None
-  lin, queue = s.without_after.body, s.without_after.src[1]
+  call, *deps = s.src
+  lin, queue = call.body, call.src[1]
   # a stream (a drive, a qp) encodes all its copies of the submit at once, they share its slots
-  ids = {key: [i for i in keys if keys[i] == key] for key in keys.values()}
+  ids:dict[Any, list[int]] = defaultdict(list)
+  for i, key in keys.items(): ids[key].append(i)
   copies = {i: cmds for idx in ids.values() for i, cmds in zip(idx, encode(queue, [lin.src[i] for i in idx]))}
   # copies next to each other in the linear overlap, anything between them (a barrier, a wait, a stamp) keeps them apart
   out:list[UOp] = []
@@ -130,7 +132,7 @@ def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], li
       streams:dict[Any, list[tuple]] = {}
       for i in run: streams.setdefault(keys[i], []).extend(copies[i])
       out += lockstep(list(streams.values()))
-  return s.without_after.replace(src=(lin.replace(src=tuple(out)), queue)).after(*s.src[1:])
+  return call.replace(src=(lin.replace(src=tuple(out)), queue)).after(*deps)
 
 # **** patchers
 
@@ -143,13 +145,13 @@ def _is_link_patch(w:UOp) -> bool:
 
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
-  keys = [(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges)) for o, w in rows]
-  groups = [(key, [row for row, k in zip(rows, keys) if k == key]) for key in dedup(keys)]
+  groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
+  for o, w in rows: groups[(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges))].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
   dep = [buf.without_after.store(UOp(Ops.BINARY, arg=blob).bitcast(buf.dtype))] if blob is not None else []
   base, stores = buf.after(*dep), []
-  for (dt, phase, link, rngs), grp in groups:
+  for (dt, phase, link, rngs), grp in groups.items():
     view = (buf.without_after.after(*dep) if link else base)[phase:phase + (buf.max_numel() - phase) // dt.itemsize * dt.itemsize].bitcast(dt)
     offs = [UOp.const(i) if isinstance(i:=(o - phase) // dt.itemsize, int) else i for o, _ in grp]
     stores.append(view.index(UOp.stack(*offs)).store(UOp.stack(*[w for _, w in grp])).end(*rngs))
@@ -274,7 +276,8 @@ class BatchCtx:
     self.queues = {dev: [q for d, q in used if d == dev] for dev in devs}
 
     # the tags of a queue in order, and the devices its calls touch
-    self.calls = {k: [tag for _, tag in grp] for k, grp in itertools.groupby(sorted((key, tag) for tag, key in enumerate(keys)), key=lambda e: e[0])}
+    self.calls = {k: [] for k in used}
+    for tag, k in enumerate(keys): self.calls[k].append(tag)
     self.peers = {k: {d for tag in tags for d in touched[tag]} for k, tags in self.calls.items()}
 
     # a slot is [signal][timestamp], 16 bytes: the queue signals, the timeline, then two per call if profiling
@@ -326,23 +329,18 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
   # all tags that should signal
   signal_tags = {tag for waits in [*call_waits, *close_waits.values()] for tag in waits.values()}
 
-  def ins_for_call(tag:int) -> tuple[list[UOp], list[UOp]]: # the commands before and after a call
-    (_, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
+  def ins_for_call(tag:int) -> list[UOp]:
+    (call, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
     stamps = [ins("timestamp", ctx.slot(dev, i)) for i in ctx.stamps(dev, tag)]
     signal = [ins("store", ctx.queue_signal(dev, queue), UOp.const(tag + 1, dtypes.u64))] if tag in signal_tags else []
-    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1], stamps[1:] + signal
-
-  # closers advance device timelines
-  close_cmds = {dev: _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)] for dev in ctx.queues}
+    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
 
   # wait for timeline accessing devices for the first time
-  order = dedup(queue_of + list(closers.values()))
-  open_cmds = {queue: _start_ins(ctx, *queue) if queue in ctx.calls or not ctx.queues[queue[0]] else [] for queue in order}
-
-  programs = {queue: [cmd for tag in ctx.calls.get(queue, []) for pre, post in [ins_for_call(tag)] for cmd in pre + [ctx.batch[tag][0]] + post]
-              for queue in order}
-  closings = {queue: [cmd for dev in ctx.queues if closers[dev] == queue for cmd in close_cmds[dev]] for queue in order}
-  return {queue: open_cmds[queue] + programs[queue] + closings[queue] for queue in order}
+  queues = {q: _start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else [] for q in dedup(queue_of + list(closers.values()))}
+  for q, tags in ctx.calls.items(): queues[q] += flatten(ins_for_call(t) for t in tags)
+  # closers advance device timelines
+  for dev in ctx.queues: queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
+  return queues
 
 def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
   queues = _build_queues(ctx)
