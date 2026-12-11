@@ -416,9 +416,9 @@ class QCOMDevice(Compiled):
     # the cache flush target, and zeros: the samplers clamp to a black border
     dummy = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), preallocate=True, allocator=self.allocator)
     border_color = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), initial_value=bytes(0x1000), allocator=self.allocator)
-    Compiled.link_bufs |= {to_name(device, "fd"): self.iface.fd.fd, to_name(device, "ctx"): self.iface.ctx,
-                           to_name(device, "dummy"): dummy, to_name(device, "border_color"): border_color,
-                           to_name(device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
+    Compiled.link_bufs |= {to_name(self.device, "fd"): self.iface.fd.fd, to_name(self.device, "ctx"): self.iface.ctx,
+                           to_name(self.device, "dummy"): dummy, to_name(self.device, "border_color"): border_color,
+                           to_name(self.device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     if sig[0] < value: self.iface.sleep(int(timeout or self.wait_timeout_ms))

@@ -127,9 +127,9 @@ class NVQueue(HWQueue):
 
   def submit(self, cmdbuf:UOp) -> UOp:
     dev = self.devs[0]
-    args = (("ring", (GPFIFO_ENTRIES,), dtypes.u64, dev), ("gpput", (1,), dtypes.u32, dev), ("doorbell", (1,), dtypes.u32, dev),
+    bufs = (("ring", (GPFIFO_ENTRIES,), dtypes.u64, dev), ("gpput", (1,), dtypes.u32, dev), ("doorbell", (1,), dtypes.u32, dev),
             ("put_value", (1,), dtypes.u64, host_of(dev)), ("token", (), dtypes.u32, None))
-    return nv_submit(cmdbuf, *[UOp.extern(s, dt, d, to_name(dev, n, self.queue)) for n, s, dt, d in args])
+    return nv_submit(cmdbuf, *[UOp.extern(s, dt, d, to_name(dev, n, self.queue)) for n, s, dt, d in bufs])
 
 class NVComputeQueue(NVQueue):
   def __init__(self, submit):

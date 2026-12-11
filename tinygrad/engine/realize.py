@@ -173,9 +173,10 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
     if (i:=b.arg.slot) >= len(ctx.inputs) or (a:=ctx.inputs[i]).as_extern(i) is not b:
       raise RuntimeError(f"extern {i} must match its EXTERN, {b.dtype} {b.shape} on {b.device}, got {ctx.inputs[i:i+1] or 'nothing'}")
     return UOp.const(a.arg.val, b.dtype) if a.is_bound_var else a
-  owned = Compiled.link_bufs[b.arg.name if b.device is None or b.arg.name in Compiled.link_bufs else to_name(b.device, b.arg.name)]
-  v = owned(b) if callable(owned) else owned
-  return UOp.const(v, b.dtype) if isinstance(v, int) else UOp.from_buffer(v, b.dtype, host_of())
+
+  if (owned:=Compiled.link_bufs.get(b.arg.name)) is None: owned = Compiled.link_bufs[to_name(b.device, b.arg.name)]
+  if callable(owned): owned = owned(b)
+  return UOp.const(owned, b.dtype) if isinstance(owned, int) else UOp.from_buffer(owned, b.dtype, host_of())
 
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
   if (base:=unwrap_lane(g.src[0])[0]).op is not Ops.BUFFER: return None # input address, resolved per run
