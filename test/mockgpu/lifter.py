@@ -2,7 +2,7 @@
 import itertools
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import dedup
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, graph_rewrite, PatternMatcher, UPat
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, graph_rewrite, PatternMatcher, UPat, AxisType
 
 def lower_body(sink:UOp) -> UOp:
   """Package a sink as a CALL with renumbered local PARAM slots."""
@@ -20,14 +20,14 @@ def instruction_block(instructions:list[UOp], values:dict[UOp, int]) -> UOp:
   return body.call(*[UOp.const(values[b], b.dtype) if b.op is Ops.PARAM and b.addrspace is AddrSpace.ALU else b for b in bufs])
 
 def emit_block(call:UOp, buffers:dict[UOp, tuple[UOp, int]], route:UOp) -> UOp:
-  """Emit a basic block CALL for each independent execution currently at that block."""
+  """.... TODO: document proper"""
   bufs = call.src_without_body
   args = [b if b.addrspace is AddrSpace.ALU else buffers[b][0] for b in bufs]
   args.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
   params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(args, bufs))]
   params.append(UOp.param(len(bufs), route.dtype, addrspace=AddrSpace.ALU))
-  # add gate and wave range to the CALL; the region walker binds the final block PC argument.
-  w = UOp.range(buffers[route][0].shape[0], 0, dtype=dtypes.int)
+  # add gate and parallel range to the CALL; the region walker binds the final block PC argument.
+  w = UOp.range(buffers[route][0].shape[0], 0, AxisType.WEAK, dtype=dtypes.int)
   gate = (UOp.range(params[bufs.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in bufs else ()
   call_args = [p if b.addrspace is AddrSpace.ALU else p.after(*gate, w).shrink(((w*s, (w+1)*s),))
                if (s:=buffers[b][1]) else p.after(*gate, w) for b,p in zip(bufs, params)]
