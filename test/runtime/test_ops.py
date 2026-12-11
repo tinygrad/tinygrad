@@ -1384,6 +1384,7 @@ class TestOps(TensorTestCase):
       helper_test_op([(45,3)], lambda x: x.sum(dtype=torch.float64), lambda x: x.sum(dtype=dtypes.float64))
 
     with self.assertRaises(AttributeError): Tensor([1.0, 2.0]).sum(dtype="")
+    helper_test_op(None, lambda x: x.sum(dtype=torch.bool), lambda x: x.sum(dtype=dtypes.bool), vals=[[True, True]], forward_only=True)
 
   def test_sum_with_zeros_shape(self):
     helper_test_op([(4, 0)], lambda x: x.sum(axis=(0,)))
