@@ -92,7 +92,7 @@ class NVMEAllocator(Allocator['NVMEDevice']):
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
   def _map(self, buf:Buffer) -> BufferStorage:
     iface = getattr(Device[buf.device], "iface", None)
-    if not isinstance(iface, PCIIfaceBase) or iface.peer_group != self.dev.peer_group: raise RuntimeError(f"NVME can't reach {buf.device}")
+    if not isinstance(iface, PCIIfaceBase) or iface.peer_group != self.dev.iface.peer_group: raise RuntimeError(f"NVME can't reach {buf.device}")
     mapping = buf.meta.mapping
     paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(iface, mapping.paddrs)[0]
     table = self.dev.iface.buffer(*prp_table(self.dev.nvme, [p + off for p, size in paddrs for off in range(0, size, 0x1000)]))
