@@ -26,7 +26,7 @@ def emit_block(instructions:list[UOp], values:dict[UOp, int], buffers:dict[UOp, 
   bufs.append(UOp.param(-1, route.dtype, addrspace=AddrSpace.ALU))
   params = [UOp.param(i, a.dtype, a.shape, addrspace=b.addrspace) for i,(a,b) in enumerate(zip(bufs, block_args))]
   params.append(UOp.param(len(block_args), route.dtype, addrspace=AddrSpace.ALU))
-  # add gate and parallel range to the CALL; the region walker binds the final block PC argument.
+  # add gate and parallel range to the basic block CALL; downstream emit_dispatch binds the final block PC argument.
   n_waves = buffers[route].shape[0]
   w = UOp.range(n_waves, 0, AxisType.WEAK, dtype=dtypes.int)
   gate = (UOp.range(params[block_args.index(route)][w].load().eq(params[-1]).cast(route.dtype), 1, dtype=dtypes.int),) if route in block_args else ()
