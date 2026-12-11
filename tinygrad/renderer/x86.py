@@ -184,13 +184,10 @@ def gated_store(ctx:itertools.count, addr:UOp, gate:UOp, val:UOp):
   sel = gate.where(addr, local.index(UOp.cconst(0, dtypes.int32)))
   return sel.store(val)
 
-def buf_to_reg(ctx:itertools.count, x:UOp) -> UOp|None:
-  # scalar BUFFERs become virtual registers
-  return UOp.placeholder((1,), x.dtype, next(ctx), AddrSpace.REG) if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None
-
 # legalize the new style graph for isel. NOTE: this runs after the spec is verified, some of these rewrites violate it
 pre_isel_matcher = PatternMatcher([
-  (UPat(Ops.BUFFER, name="x"), buf_to_reg),
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: UOp.placeholder(x.shape, x.dtype, next(ctx), AddrSpace.REG)
+   if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").store(UPat.var("val"), UPat.var("gate")), gated_store),
