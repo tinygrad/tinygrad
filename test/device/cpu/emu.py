@@ -193,8 +193,8 @@ class _Instruction:
   def compile(self) -> UOp:
     m = self.insn.mnemonic
     if m in ("ret", "jmp"): return UOp.sink()
-    if m == "jge":
-      self.branch_cond = self._condition("ge")
+    if m in ("jge", "jne"):
+      self.branch_cond = self._condition("ge" if m == "jge" else "ne")
       return UOp.sink()
     if m in ("mov", "movabs"): self._mov()
     elif m == "lea": self._write_operand(self.insn.operands[0], self._address(self.insn.operands[1].mem))
@@ -213,7 +213,7 @@ class _Instruction:
     elif m in ("vpextrw", "vpextrd"): self._extract_int(m)
     elif m in ("vblendvps", "vblendvpd"): self._blend_variable(m)
     elif m in ("vsqrtss", "vsqrtsd"): self._sqrt_vector(m)
-    elif m == "vroundss": self._round_vector(m)
+    elif m in ("vroundss", "vroundsd"): self._round_vector(m)
     elif m == "vpsrldq": self._shift_bytes(m)
     elif m in ("vcvtph2ps", "vcvtps2ph", "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss"): self._convert(m)
     elif m in ("vmovd", "vmovq"): self._move_between_gpr_xmm(m)
