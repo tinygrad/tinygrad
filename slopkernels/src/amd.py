@@ -1392,7 +1392,7 @@ def _loop_ctrl_update_kernel(out:UOp, h:UOp, m:UOp, z:UOp, w_f:UOp, w_g:UOp, *, 
     h[t_so, h_off, d_s].load() * (1.0 - fv) + m[t_so, m_off, d_s].load() * gv).end(tr, lane, wave, tb, dg).sink(
     arg=KernelInfo(name="loop_ctrl_update", opts_to_apply=()))
 
-def _amd_topk_indices_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
+def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
   row, wave, lane = UOp.range(out_idx.shape[0], 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid, vc, k_u = wave * 32 + lane, n_cols.cast(dtypes.weakint).minimum(scores.shape[1]).maximum(0), k_out.cast(dtypes.uint32)
   need_sort, n_steps = vc > k_out, (vc + 511) // 512
@@ -1446,4 +1446,4 @@ def _amd_topk_indices_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, 
   cr_e, ck = cnt_r.after(em_done), UOp.range((k_out + 511) // 512, 16)
   cnt, j = (cr_e[0].load() + cr_e[1].load().minimum(rem_fin)).cast(dtypes.weakint), tid + ck * 512
   return out_idx.after(em_done)[row, j.valid((j >= cnt) & (j < k_out))].store(UOp.const(-1, dtypes.int32)).end(ck, lane, wave, row).sink(
-    arg=KernelInfo(name="amd_topk_indices", opts_to_apply=()))
+    arg=KernelInfo(name="amd_indexer_topk", opts_to_apply=()))

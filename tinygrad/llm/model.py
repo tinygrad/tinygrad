@@ -300,7 +300,7 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
 def topk_mask(x:Tensor, k:int) -> Tensor:
   if (tgt := _amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
     ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
-    if (idx := _run_kernel("amd_topk_indices", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
+    if (idx := _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
         M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
         rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
       idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
