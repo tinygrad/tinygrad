@@ -425,6 +425,9 @@ class TestAssign(unittest.TestCase):
     a = Tensor([1.0, 2.0, 3.0, 4.0], dtype=dtypes.float32).realize()
     a.bitcast(dtypes.uint32).assign(Tensor(self.REVERSED, dtype=dtypes.uint32)).realize()
     np.testing.assert_allclose(a.numpy(), [4.0, 3.0, 2.0, 1.0])
+    # adding 1<<23 to the bits doubles a float
+    a.bitcast(dtypes.uint32).reshape(2, 2).assign(Tensor(self.REVERSED, dtype=dtypes.uint32).reshape(2, 2) + (1<<23)).realize()
+    np.testing.assert_allclose(a.numpy(), [8.0, 6.0, 4.0, 2.0])
 
   def test_assign_bitcast_unrealized(self):
     a = Tensor([1.0, 2.0, 3.0, 4.0], dtype=dtypes.float32).realize()
@@ -448,6 +451,10 @@ class TestAssign(unittest.TestCase):
     np.testing.assert_equal(a.numpy(), [57, 48, 0, 0, 0, 0, 0, 0])
     a.bitcast(dtypes.int64).detach().assign(Tensor([12346], dtype=dtypes.int64)).realize()
     np.testing.assert_equal(a.numpy(), [58, 48, 0, 0, 0, 0, 0, 0])
+    a[4:].bitcast(dtypes.int32).reshape(1, 1).assign(Tensor([[7]], dtype=dtypes.int32)).realize()
+    np.testing.assert_equal(a.numpy(), [58, 48, 0, 0, 7, 0, 0, 0])
+    a.bitcast(dtypes.int32).reshape(1, 2).reshape(2, 1).assign(Tensor([[3], [4]], dtype=dtypes.int32)).realize()
+    np.testing.assert_equal(a.numpy(), [3, 0, 0, 0, 4, 0, 0, 0])
 
   def test_assign_shape_broadcast_2d(self):
     # broadcast (1, 5) to (3, 5)
