@@ -159,6 +159,14 @@ class TestHCQ2FFI(unittest.TestCase):
     self.assertEqual(list(next(b for b in bufs if b.dtype is dtypes.uint32).buffer.host.view(fmt='I')), [42, 42])
   def test_nested_ffi_call_python(self): self.test_nested_ffi_call("PYTHON")
 
+  def test_python_native_call_multi_workgroup(self):
+    def kernel(out:UOp) -> UOp:
+      g = UOp.special(2, "gidx0")
+      return hcq2.ccall(libc.memset, out.index(g), g + 1, 1).sink(arg=KernelInfo("py_memset", optimized=True))
+    with Context(DEV="PYTHON"):
+      out = Tensor.custom_kernel(Tensor.empty(2, dtype=dtypes.uint8), fxn=kernel)[0].realize()
+      self.assertEqual(out.tolist(), [1, 2])
+
   def test_ffi_cstruct(self):
     struct_t = init_c_struct_t(16, (("u8", ctypes.c_uint8, 0), ("u16", ctypes.c_uint16, 2),
                                   ("u32", ctypes.c_uint32, 4), ("u64", ctypes.c_uint64, 8)))
