@@ -56,6 +56,12 @@ class TestAfterCounterexamples(unittest.TestCase):
     y.assign(3)  # overwriting with a constant makes y independent of x
     self.assertEqual(y.sum().gradient(x)[0].tolist(), [0.])
 
+  def test_reshaped_overwrite_cuts_gradient(self):
+    x = Tensor([0., 0.])
+    y = x.sqrt().clone()
+    y.reshape(2, 1).assign(3)  # a full overwrite through a view, sqrt has an inf gradient at 0
+    self.assertEqual(y.sum().gradient(x)[0].tolist(), [0., 0.])
+
   def test_shared_state_readers(self):
     x = Tensor([2.]).clone()
     x.assign(x + 1)
