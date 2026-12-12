@@ -203,9 +203,10 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # a copy to the same device as the source is not allowed: it is a no-op, STAGE materializes on the same device
   (UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="copy"), lambda x,copy: x if x.device == copy.device else None),
 
-  # a COPY in src[1] of a plain STORE can just be removed: a STORE to a buffer on a different device is a COPY
+  # a COPY in src[1] of a plain STORE can just be removed: a STORE to a buffer or a contiguous range of it on a different device is a COPY
   (UPat(Ops.STORE, src=(UPat.var("dst"), UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="cpy"))),
-   lambda dst,x,cpy: dst.store(x) if dst.device == cpy.device and dst.has_buffer_identity(after_ok=True) else None),
+   lambda dst,x,cpy: dst.store(x) if dst.device == cpy.device and (dst.has_buffer_identity(after_ok=True) or
+     (all_int(dst.shape) and dst.contiguous_view() is not None)) else None),
 
   # a bare COPY is an anonymous store: realize it as a STORE into a fresh call-local buffer on the copy device
   (UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="copy"), copy_to_anon_store),

@@ -416,14 +416,20 @@ class TestSetitemInto(unittest.TestCase):
 
   @unittest.skipUnless(Device.DEFAULT != "CPU", "source must be on another device")
   def test_setitem_slice_assign_from_other_device(self):
-    # Copy and assign; CL and WEBGPU also need a kernel to materialize the source slice (no buffer views).
+    # One copy into the slice; CL and WEBGPU also need a kernel to materialize the source slice (no buffer views).
     a = Tensor.ones(20, device="CPU")
     b = Tensor.arange(20).float().clone()
     Tensor.realize(a, b)
     GlobalCounters.reset()
     a[10:12].assign(b[13:15].to(a.device)).realize()
-    assert_kernel_count(3 if Device.DEFAULT in {"CL", "WEBGPU"} else 2)
+    assert_kernel_count(2 if Device.DEFAULT in {"CL", "WEBGPU"} else 1)
     self.assertListEqual(a.tolist(), [1.0]*10 + [13.0, 14.0] + [1.0]*8)
+
+  def test_setitem_symbolic_slice_assign_from_other_device(self):
+    a = Tensor.zeros(8, device="CPU:1").contiguous().realize()
+    v = Variable("v", 1, 8).bind(3)
+    a[0:v].assign(Tensor([0.0, 1, 2, 3, 4, 5, 6, 7], device="CPU")[5:5+v]).realize()
+    self.assertListEqual(a.tolist(), [5.0, 6.0, 7.0] + [0.0]*5)
 
 if __name__ == '__main__':
   unittest.main()
