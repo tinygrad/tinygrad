@@ -76,7 +76,7 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
     if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not x.is_virtual:
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
-    if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
+    if x in stages or kernel_boundary(x) or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
     for s in x.src:
       src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel() else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
