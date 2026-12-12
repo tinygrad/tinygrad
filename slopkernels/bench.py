@@ -52,7 +52,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
   "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
-  "amd_attn_res_mix": 6, "amd_argmax": 6,
+  "amd_attn_res_mix": 6, "amd_argmax": 6, "amd_topk_indices": 6,
 }
 
 @dataclass(frozen=True)
@@ -837,6 +837,19 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         out.numpy(), _eval_nonuniform_np(0, ba * vo, dtypes.float32, 5.0, 0.061).reshape(ba, vo).argmax(-1, keepdims=True))
     _add(f"argmax_{ba}x{vo}", (ba * vo + ba) * 4, 0, _setup, spec)
 
+  def _add_topk(rows:int, n:int, k:int) -> None:
+    spec = KernelSpec("amd_topk_indices", (rows, k), (((rows, n), dtypes.float32), ("n_cols", 0, n)),
+                      (("N", n), ("arch", target[0]), ("k", k), ("rows", rows)), dtypes.int32)
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      sc = ws.nonuniform((rows, n), dtypes.float32, 5.0, 0.061)
+      def _verify(out:Tensor) -> None:
+        idx, x_np = out.numpy(), _eval_nonuniform_np(0, rows * n, dtypes.float32, 5.0, 0.061).reshape(rows, n)
+        for r in dict.fromkeys((0, rows - 1)):
+          if len(set(idx[r].tolist())) != k or int(idx[r].min()) < 0 or int(idx[r].max()) >= n: raise AssertionError(f"bad topk row {r}")
+          _assert_close(np.array([x_np[r, idx[r]].sum()]), np.array([np.partition(x_np[r], -k)[-k:].sum()]), 1e-4, 1e-4)
+      return (sc, UOp.variable("n_cols", 0, n).bind(n)), _verify
+    _add(f"topk_{rows}x{n}_k{k}", rows * (n + k) * 4, 0, _setup, spec)
+
   # ---- 1. Quant GEMV / Grouped / SDOT4 / GEMM ----
   for qn in _ALL_QUANTS: _add_qlinear(qn, 1, 4096, 4096, dtypes.float32)
   for qn, m, n, k in (
@@ -1000,6 +1013,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   # ---- 8. Attention Residual Mix ----
   for cfg in ((1, 5, 4, 2304, 1, 1), (32, 8, 3, 2304, 1, 1), (32, 11, 1, 2304, 1, 0), (4, 6, 2, 4096, 0, 1)): _add_attn_res(*cfg)
   for ba, vo in ((1, 128256), (1, 201024), (1, 248320), (4, 201024)): _add_argmax(ba, vo)
+  for rows, n, k in ((1, 4096, 2048), (1, 16384, 2048), (64, 4096, 2048), (64, 16384, 2048)): _add_topk(rows, n, k)
   return entries
 
 # ******** real tinygrad/llm/model.py end-to-end layers (dispatch, fusion, L2/L3 & barrier coverage) ********
@@ -1164,7 +1178,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
 # ******** summary speed report ********
 
 _CATS: tuple[str, ...] = ("llm_e2e", "quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
-                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax")
+                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax", "topk")
 
 _CORE_LLM_OPS: frozenset[str] = frozenset((
   "quant_gemv_Q4_K_1x4096x4096", "quant_gemv_Q4_K_1x14336x4096", "quant_gemv_Q4_K_1x4096x14336",
@@ -1187,7 +1201,7 @@ _CORE_LLM_OPS: frozenset[str] = frozenset((
   "flash_attn_decode_H32_KV8_N32768_D128", "flash_attn_decode_H24_KV4_N8192_D256",
   "gated_delta_H32_T1_D128", "gated_delta_H48_T128_D128", "gated_delta_kda_H32_T128_D128_sp0",
   "hc_coeffs_1x16384", "hc_coeffs_128x16384_it5", "attn_res_mix_1x5x4x2304", "attn_res_mix_32x8x3x2304",
-  "argmax_1x201024", "argmax_1x248320",
+  "argmax_1x201024", "argmax_1x248320", "topk_1x16384_k2048", "topk_64x4096_k2048",
 ))
 
 def _is_core_llm(name:str) -> bool: return name.startswith("llm_e2e_") or name in _CORE_LLM_OPS
@@ -1198,7 +1212,8 @@ def _op_category(name:str) -> str:
   for pfx, cat in (("llm_e2e_", "llm_e2e"), ("quant_gquant_", "quant_gemv_decode"), ("quant_gemm_", "quant_gemm_prefill"),
                    ("moe_gemv_", "moe_decode"), ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"),
                    ("flash_attn_prefill_", "flash_attn_prefill"), ("flash_attn_decode_", "flash_attn_decode"),
-                   ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix"), ("argmax_", "argmax")):
+                   ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix"), ("argmax_", "argmax"),
+                   ("topk_", "topk")):
     if name.startswith(pfx): return cat
   return "other"
 
