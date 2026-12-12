@@ -207,20 +207,15 @@ class TestHCQ2Schedule(unittest.TestCase):
     copy, = calls(b)
     self.assertIn(copy, queues(b)[("NULL", "COMPUTE:0")])
 
-  def test_cond_exec_and_copy_u32(self):
-    flag, dst, src = (Tensor.empty(1, dtype=dtypes.uint32).realize() for _ in range(3))
+  def test_memory_barrier(self):
     y = (self.x + 1).contiguous()
-    b0 = flag.uop.after(UOp.native("cond_begin").call(flag.uop, y.uop))
-    c0 = dst.uop.after(UOp.native("copy_u32").call(dst.uop, src.uop, b0))
-    m0 = c0.after(UOp.native("memory_barrier").call(c0))
-    e0 = b0.after(UOp.native("cond_end").call(b0, m0))
-    b = self.batch(Tensor(e0))
-    ops = [c for c in queues(b)[("NULL", "COMPUTE:0")] if ins_name(c) in ("cond_begin", "copy_u32", "memory_barrier", "cond_end")][-4:]
-    self.assertEqual([ins_name(c) for c in ops], ["cond_begin", "copy_u32", "memory_barrier", "cond_end"])
-    q = SimpleNamespace(log=[], cond_begin=lambda f: q.log.append(("cond_begin", f)), cond_end=lambda: q.log.append(("cond_end",)),
-                        copy_u32=lambda d, s: q.log.append(("copy_u32", d, s)), memory_barrier=lambda: q.log.append(("memory_barrier",)))
-    for c in ops: hcq2.HWQueue.q_rewrite.rewrite(c, ctx=q)
-    self.assertEqual([x[0] for x in q.log], ["cond_begin", "copy_u32", "memory_barrier", "cond_end"])
+    m0 = y.uop.after(UOp.native("memory_barrier").call(y.uop))
+    b = self.batch(Tensor(m0))
+    ops = [c for c in queues(b)[("NULL", "COMPUTE:0")] if ins_name(c) == "memory_barrier"]
+    self.assertGreaterEqual(len(ops), 1)
+    q = SimpleNamespace(log=[], memory_barrier=lambda: q.log.append("memory_barrier"))
+    hcq2.HWQueue.q_rewrite.rewrite(ops[-1], ctx=q)
+    self.assertEqual(q.log, ["memory_barrier"])
 
   def test_a_host_kernel_splits_the_batch(self):
     self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)

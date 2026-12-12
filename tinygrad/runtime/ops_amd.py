@@ -117,7 +117,6 @@ class AMDComputeQueue(HWQueue):
     self.pm4, self.gc, self.xccs = pm4_for(self.devs[0]), gc_for(self.devs[0]), xccs_for(self.devs[0])
     self.soc = import_soc(self.gc.version)
     self.profiled:list[UOp] = []
-    self._cond_stack:list[int] = []
     self.pmc, self.sqtt, self.slots = PROFILE > 0 and PMC > 0, PROFILE > 0 and SQTT > 0, getenv("PROF_SLOTS", 32)
     if self.sqtt: self.se_cnt = se_for(self.devs[0])
     self.pmc_sched = self.pmc_schedule(self.devs[0]) if self.pmc else []
@@ -196,19 +195,6 @@ class AMDComputeQueue(HWQueue):
     req, done = hdp_flush_for(self.devs[0])
     self.wait_reg_mem(reg=req.addr[0], reg_done=done.addr[0], value=(m:=req.fields_mask('cp2')), mask=m, op=WAIT_REG_MEM_FUNCTION_EQ)
     self.acquire_mem()
-
-  def cond_begin(self, flag:UOp):
-    self.exec_barrier()
-    self.acquire_mem(gli=0, glk=0, glv=0, gl1=0, gl2=1, gl2_inv=0)
-    self.pkt3(self.pm4.PACKET3_COND_EXEC, flag.getaddr(self.devs), 0, 0)
-    self._cond_stack.append(len(self.blob))
-
-  def cond_end(self):
-    start = self._cond_stack.pop()
-    self.blob[start-4:start] = struct.pack("I", (len(self.blob) - start) // 4)
-
-  def copy_u32(self, dst:UOp, src:UOp):
-    self.pkt3(self.pm4.PACKET3_COPY_DATA, (1 << 20) | (2 << 8) | 2, src.getaddr(self.devs), dst.getaddr(self.devs))
 
   def spi_config(self, tracing:bool):
     self.wreg(self.gc.regSPI_CONFIG_CNTL, ps_pkr_priority_cntl=3, exp_priority_order=3, gpr_write_priority=0x2c688,

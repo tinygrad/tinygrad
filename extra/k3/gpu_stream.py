@@ -3,8 +3,8 @@
 #   1. 1-wave GPU kernel `gpu_plan` routes replicated scores, picks exact LFU victims,
 #      writes NVMe SQEs directly into ops_nvme.py's GPU-mapped queues, rings sq_db directly, and fills part1/part2.
 #   2. part1 GEMV + shared expert run overlapped with NVMe P2P DMA.
-#   3. Inside PACKET3_COND_EXEC(miss_part2), GPU polls CQ + rings cq_db directly, memory_barrier invalidates GL2,
-#      runs part2 GEMV, and merges into y1. On all-hit layers, the entire miss block is skipped in <1 us.
+#   3. GPU polls CQ + rings cq_db directly (early-exits when 0 misses), memory_barrier invalidates GL2,
+#      and part2 GEMV merges misses into y1 (early-exits when umap2[0] == 0). Zero MEC COND_EXEC or COPY_DATA!
 from __future__ import annotations
 import functools
 from dataclasses import replace
@@ -22,19 +22,11 @@ ROUTE_CAP = 64
 PF_INFLIGHT_CAP = 32
 NV_STRIDE = 6  # per-drive state words: [tail, phase, wait_slot, wait_phase, has_miss, n_sqes]
 
-def cond_begin(state:UOp, flag:UOp, *deps:UOp) -> UOp: return state.after(UOp.native("cond_begin").call(flag, *deps))
-def cond_end(out:UOp, *deps:UOp) -> UOp: return out.after(UOp.native("cond_end").call(out, *deps))
-
 def _mb_uop(bufs:list[Buffer], dtype:DType, devs:tuple[str, ...]) -> UOp:
   if len(devs) == 1: return UOp.from_buffer(bufs[0].ensure_allocated(), dtype, devs[0])
   mb = MultiBuffer.__new__(MultiBuffer)
   mb.bufs = [b.ensure_allocated() for b in bufs]
   return UOp.from_buffer(mb, dtype, devs)
-
-def _view_u32(t:Tensor, elem_off:int, devs:tuple[str, ...]) -> Tensor:
-  b = t.uop.base.buffer
-  bufs = [x.ensure_allocated().view(4, elem_off * 4) for x in (b.bufs if isinstance(b, MultiBuffer) else [b])]
-  return Tensor(_mb_uop(bufs, dtypes.uint32, devs))
 
 def _copyin(b:Buffer, arr:np.ndarray):
   raw = np.ascontiguousarray(arr).view(np.uint8)
@@ -1220,6 +1212,7 @@ def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_
     unsigned long long *stats = (unsigned long long *)(@{5 + 2 * ND}@);
     unsigned int *any_miss = (unsigned int *)(@{6 + 2 * ND}@);
     int li = ((const int *)(@li@))[0];
+    if (any_miss[1] != 0u) {{
     for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
     int cnt = miss_q[{2 * N}], rem_cnt = 0;
     for (int m = 0; m < cnt; m++) {{
@@ -1302,6 +1295,7 @@ def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     miss_q[{2 * N}] = rem_cnt;
     any_miss[1] = (rem_cnt > 0) ? 1u : 0u;
+    }}
     0;
   }})""")
 
@@ -1349,6 +1343,68 @@ def _make_wave2_fxn(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int):
     fmt_code = code.replace("{li}", f"{{{len(bufs)}}}")
     r = UOp.native(fmt_code, shape=(), dtype=dtypes.int32, fmt=True).call(*[b.index(0) for b in bufs], li.index(0), inline=False)
     return UOp.sink(tok.index(0).store(r), arg=KernelInfo(name=f"gpu_wave2_N{ND}", opts_to_apply=()))
+  return fxn
+
+@functools.cache
+def _make_wait_both_fxn(ND:int):
+  def fxn(pf_nv:UOp, pf_miss:UOp, nv:UOp, *cqs_and_dbs:UOp) -> UOp:
+    pf_cqs, pf_cq_dbs = cqs_and_dbs[:ND], cqs_and_dbs[ND:2 * ND]
+    cqs, cq_dbs = cqs_and_dbs[2 * ND:3 * ND], cqs_and_dbs[3 * ND:4 * ND]
+    d_r = UOp.range(ND, 0, AxisType.LOCAL)
+    tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    decls = ("".join(f"volatile unsigned int *pf_cq_{k} = (volatile unsigned int *)(@{3 + k}@); " for k in range(ND)) +
+             "".join(f"volatile unsigned int *pf_cq_db_{k} = (volatile unsigned int *)(@{3 + ND + k}@); " for k in range(ND)) +
+             "".join(f"volatile unsigned int *cq_{k} = (volatile unsigned int *)(@{3 + 2 * ND + k}@); " for k in range(ND)) +
+             "".join(f"volatile unsigned int *cq_db_{k} = (volatile unsigned int *)(@{3 + 3 * ND + k}@); " for k in range(ND)))
+    pf_cq_sel, pf_db_sel, cq_sel, cq_db_sel = f"pf_cq_{ND - 1}", f"pf_cq_db_{ND - 1}", f"cq_{ND - 1}", f"cq_db_{ND - 1}"
+    for k in range(ND - 2, -1, -1):
+      pf_cq_sel = f"(d == {k} ? pf_cq_{k} : {pf_cq_sel})"
+      pf_db_sel = f"(d == {k} ? pf_cq_db_{k} : {pf_db_sel})"
+      cq_sel = f"(d == {k} ? cq_{k} : {cq_sel})"
+      cq_db_sel = f"(d == {k} ? cq_db_{k} : {cq_db_sel})"
+    code = _fmt_c(f"""({{
+      unsigned int *pf_nv = (unsigned int *)(@0@);
+      const unsigned int *pf_miss = (const unsigned int *)(@1@);
+      unsigned int *nv = (unsigned int *)(@2@);
+      {decls}
+      int d = @d@;
+      if (pf_miss[1] != 0u) {{
+        if (pf_nv[d * {NV_STRIDE} + 4] != 0u) {{
+          unsigned int slot = pf_nv[d * {NV_STRIDE} + 2];
+          unsigned int ph = pf_nv[d * {NV_STRIDE} + 3];
+          unsigned int *cqp = (unsigned int *)(({pf_cq_sel}) + slot * 4 + 3);
+          for (unsigned int it = 0u; it < 50000000u; it++) {{
+            unsigned int dw3 = __hip_atomic_load(cqp, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (((dw3 >> 16) & 1u) == ph) break;
+            __builtin_amdgcn_s_sleep(2);
+          }}
+          *({pf_db_sel}) = pf_nv[d * {NV_STRIDE} + 0];
+          __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+          pf_nv[d * {NV_STRIDE} + 4] = 0u;
+        }}
+        pf_nv[d * {NV_STRIDE} + 5] = 0u;
+      }}
+      if (nv[d * {NV_STRIDE} + 4] != 0u) {{
+        unsigned int slot = nv[d * {NV_STRIDE} + 2];
+        unsigned int ph = nv[d * {NV_STRIDE} + 3];
+        unsigned int *cqp = (unsigned int *)(({cq_sel}) + slot * 4 + 3);
+        for (unsigned int it = 0u; it < 50000000u; it++) {{
+          unsigned int dw3 = __hip_atomic_load(cqp, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+          if (((dw3 >> 16) & 1u) == ph) break;
+          __builtin_amdgcn_s_sleep(2);
+        }}
+        *({cq_db_sel}) = nv[d * {NV_STRIDE} + 0];
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        nv[d * {NV_STRIDE} + 4] = 0u;
+      }}
+      nv[d * {NV_STRIDE} + 5] = 0u;
+      0;
+    }})""").replace("{d}", f"{{{3 + 4 * ND}}}")
+    r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(
+      pf_nv.index(0), pf_miss.index(0), nv.index(0),
+      *(c.index(0) for c in pf_cqs), *(db.index(0) for db in pf_cq_dbs),
+      *(c.index(0) for c in cqs), *(db.index(0) for db in cq_dbs), d_r, inline=False)
+    return UOp.sink(tok.index(0).store(r).end(d_r), arg=KernelInfo(name=f"gpu_nvme_wait_both_N{ND}", opts_to_apply=()))
   return fxn
 
 @functools.cache
@@ -1443,12 +1499,9 @@ class GPUStream:
     self.umap1 = _replicated_tensor(np.zeros(2 + 7 * N, np.int32), devs, dtypes.int32)
     self.umap2 = _replicated_tensor(np.zeros(2 + 7 * N, np.int32), devs, dtypes.int32)
     self.any_miss = _replicated_tensor(np.zeros(3, np.uint32), devs, dtypes.uint32)
-    self.miss_w2 = _view_u32(self.any_miss, 1, devs)
-    self.miss_part2 = _view_u32(self.any_miss, 2, devs)
     self.nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
     # Prefetch (qid=2) state buffers: drained after part1+shared (~540us overlap!), re-issued right after part2
     self.pf_any_miss = _replicated_tensor(np.zeros(2, np.uint32), devs, dtypes.uint32)
-    self.pf_need_wait = _view_u32(self.pf_any_miss, 1, devs)
     self.pf_inflight = _replicated_tensor(np.zeros(1 + 3 * max(PF_INFLIGHT_CAP, N), np.int32), devs, dtypes.int32)
     self.skip_buf = _replicated_tensor(np.zeros(1 + N, np.int32), devs, dtypes.int32)
     self.pf_nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
@@ -1619,9 +1672,9 @@ class GPUStream:
 
   def wait_and_run_part2(self, li:int, T:int, y1:Tensor, run_part2, *overlap_deps:Tensor,
                          y1_inplace:bool=False, inplace_part2:bool=False) -> Tensor:
-    """After part1 + shared: (1) inside COND_EXEC(pf_need_wait) drain prev-layer prefetch (qid=2) + GL2 invalidate;
-    (2) inside COND_EXEC(miss_part2) drain demand misses (qid=1) + GL2 invalidate + run part2 GEMV;
-    (3) enqueue next-layer background prefetch (qid=2) with direct in-kernel doorbells."""
+    """After part1 + shared: (1) single merged wait drains prev-layer prefetch (qid=2, when pf_need_wait) + demand misses (qid=1)
+    with direct in-kernel CQ doorbells; (2) GL2 invalidate + part2 GEMV (early-exits when umap2[0]==0);
+    (3) enqueue next-layer background prefetch (qid=2) with direct in-kernel SQ doorbells."""
     ch, ND = self._chain, self.nd
     if ND == 0 or not self.is_amd: return y1
     assert self.y_buf_uop is not None and self.y_buf_raw is not None
@@ -1632,22 +1685,14 @@ class GPUStream:
       yb = Tensor(self.y_buf_uop)[:, :N] if len(self.devs) > 1 else Tensor(self.y_buf_uop)[:N]
       if y1.shape != yb.shape: yb = yb.reshape(y1.shape)
       y1_w = yb.assign(y1.cast(yb.dtype))
-    # 1) Drain previous layers' background prefetch (qid=2) ONLY when needed (pf_hit > 0, ring >= 16, or last layer)
-    ch["pf_miss"] = cond_begin(ch["pf_miss"], self.pf_need_wait.uop, ch["pf_miss"], y1_w.uop, *(d.uop for d in overlap_deps))
-    pw_outs = UOp.custom_kernel(ch["pf_nv"], ch["pf_miss"], *(c.uop for c in self.pf_cqs),
-                                *(ch[f"pf_cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
-    ch["pf_nv"] = pw_outs[0]
-    for d in range(ND): ch[f"pf_cq_db{d}"] = pw_outs[2 + ND + d]
-    pf_mb = UOp.native("memory_barrier").call(ch["pf_nv"])
-    ch["pf_nv"] = ch["pf_nv"].after(pf_mb)
-    ch["pf_miss"] = cond_end(ch["pf_miss"], ch["pf_nv"])
-
-    # 2) Inside COND_EXEC(miss_part2): drain demand misses (qid=1), GL2 invalidate, and run part2 GEMV
-    ch["miss"] = cond_begin(ch["miss"], self.miss_part2.uop, ch["miss"], ch["pf_miss"])
-    w_outs = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs),
-                               *(ch[f"cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
-    ch["nv"] = w_outs[0]
-    for d in range(ND): ch[f"cq_db{d}"] = w_outs[2 + ND + d]
+    # 1) Single merged NVMe CQ wait for prev-layer prefetch (qid=2) + demand misses (qid=1), ringing cq_db directly in-kernel
+    pf_flag = ch["pf_miss"].after(y1_w.uop, *(d.uop for d in overlap_deps))
+    wb_outs = UOp.custom_kernel(ch["pf_nv"], pf_flag, ch["nv"],
+                                *(c.uop for c in self.pf_cqs), *(ch[f"pf_cq_db{d}"] for d in range(ND)),
+                                *(c.uop for c in self.cqs), *(ch[f"cq_db{d}"] for d in range(ND)),
+                                fxn=_make_wait_both_fxn(ND))
+    ch["pf_nv"], ch["pf_miss"], ch["nv"] = wb_outs[0], wb_outs[1], wb_outs[2]
+    for d in range(ND): ch[f"pf_cq_db{d}"], ch[f"cq_db{d}"] = wb_outs[3 + ND + d], wb_outs[3 + 3 * ND + d]
     u_cur = ch["nv"]
     max_sqes_per_exp = ceildiv(ceildiv(self.max_expert_bytes, STRIPE) + 1, ND)
     n_extra_waves = max(0, ceildiv(N * max_sqes_per_exp, max(1, 56 - max_sqes_per_exp)) - 1) if N * max_sqes_per_exp > 56 else 0
@@ -1655,26 +1700,24 @@ class GPUStream:
       assert self.prp is not None
       w2_fxn = _make_wave2_fxn(self.L, self.E, N, ND, self.part >> 12, self.lba_shift)
       for _ in range(n_extra_waves):
-        ch["miss"] = cond_begin(ch["miss"], self.miss_w2.uop, ch["miss"], u_cur)
         w2_outs = UOp.custom_kernel(self.meta_cl.uop, self.drv_map.uop, ch["nv"], self.prp.uop, ch["miss_q"],
                                     *[ch[f"sq{d}"] for d in range(ND)], *[ch[f"sq_db{d}"] for d in range(ND)],
-                                    ch["stats"], ch["miss"], self.layer_ids.uop[li:li + 1], fxn=w2_fxn)
+                                    ch["stats"], ch["miss"].after(u_cur), self.layer_ids.uop[li:li + 1], fxn=w2_fxn)
         ch["nv"], ch["miss_q"], ch["stats"], ch["miss"] = w2_outs[2], w2_outs[4], w2_outs[5 + 2 * ND], w2_outs[6 + 2 * ND]
         for d in range(ND): ch[f"sq{d}"], ch[f"sq_db{d}"] = w2_outs[5 + d], w2_outs[5 + ND + d]
         w2_wait = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs),
                                     *(ch[f"cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
         ch["nv"] = w2_wait[0]
         for d in range(ND): ch[f"cq_db{d}"] = w2_wait[2 + ND + d]
-        ch["miss"] = cond_end(ch["miss"], ch["nv"])
-        u_cur = ch["miss"]
-    mb = UOp.native("memory_barrier").call(ch["pool"], u_cur)
+        u_cur = ch["nv"]
+    # 2) Single GL2 invalidate + part2 GEMV (early-exits immediately on umap2[0] == 0)
+    mb = UOp.native("memory_barrier").call(ch["pool"], u_cur, ch["pf_nv"])
     ch["pool"] = ch["pool"].after(mb)
     if inplace_part2:
-      y1_m = run_part2(mb, Tensor(y1_w.uop.after(mb)))
+      y_after = run_part2(mb, Tensor(y1_w.uop.after(mb)))
     else:
       y2 = run_part2(mb)
-      y1_m = Tensor(y1_w.uop).assign(Tensor(y1_w.uop) + y2.cast(dtypes.float32))
-    y_after = Tensor(cond_end(y1_m.uop, ch["miss"]))
+      y_after = Tensor(y1_w.uop).assign(Tensor(y1_w.uop) + y2.cast(dtypes.float32))
 
     # 3) Plan & ring next layer's background prefetch (qid=2) AFTER part2 (zero umap2 pinning, direct in-kernel doorbells!)
     if self.E <= 1024:
