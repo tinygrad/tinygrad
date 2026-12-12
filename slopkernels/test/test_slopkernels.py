@@ -268,15 +268,19 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_topk_indices(self):
     dev, tgt = self._require_amd()
+    from tinygrad.llm.model import topk_mask
     sc_t = np.random.default_rng(43).standard_normal((4, 2048)).astype(np.float32)
-    sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3] = -np.inf, 1.5, -np.inf
+    sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3], sc_t[3, ::4] = -np.inf, 1.5, -np.inf, 1.5
     sc = _rt(sc_t)
     for n_cols in (0, 12, 500, 2048):
       tk_got = _krun("amd_topk_indices", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2048, k=32, arch=tgt[0]).numpy()
       for r in range(4):
         vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :n_cols]))
-        self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))
-        if len(vg): np.testing.assert_allclose(sc_t[r, vg].sum(), np.sort(sc_t[r, fin])[-len(vg):].sum(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(np.sort(vg), np.sort(fin[np.argsort(-sc_t[r, fin], kind="stable")[:min(len(fin), 32)]]))
+    ties = np.zeros((4, 1024), np.float32)
+    ties[1, ::2], ties[2, ::199], ties[2, 1::17], ties[3] = -0.0, 2.0, 1.0, -1.0
+    with Context(SLOP=0): ref = topk_mask(xt := _rt(ties), 32).numpy()
+    with Context(SLOP=1): np.testing.assert_array_equal(topk_mask(xt, 32).numpy(), ref)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

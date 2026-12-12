@@ -858,8 +858,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       def _verify(out:Tensor) -> None:
         idx, x_np = out.numpy(), _eval_nonuniform_np(0, rows * n, dtypes.float32, 5.0, 0.061).reshape(rows, n)
         for r in dict.fromkeys((0, rows - 1)):
-          if len(set(idx[r].tolist())) != k or int(idx[r].min()) < 0 or int(idx[r].max()) >= n: raise AssertionError(f"bad topk row {r}")
-          np.testing.assert_allclose(x_np[r, idx[r]].sum(), np.partition(x_np[r], -k)[-k:].sum(), rtol=1e-4, atol=1e-4)
+          np.testing.assert_array_equal(np.sort(idx[r]), np.sort(np.argsort(-x_np[r], kind="stable")[:k]))
       return (ws.nonuniform((rows, n), dtypes.float32, 5.0, 0.061), UOp.variable("n_cols", 0, n).bind(n)), _verify
     _add(f"topk_{rows}x{n}_k{k}", rows * (n + k) * 4, 0, _setup, spec)
 
