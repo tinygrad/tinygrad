@@ -1,6 +1,5 @@
 # all of symbolic lives here now
 import math
-from collections import defaultdict
 from tinygrad.uop.ops import Ops, PatternMatcher, UPat, UOp, GroupOp, BottomUpGate, exec_alu, promo_dtype, identity_element
 from tinygrad.dtype import PyConst, ConstFloat, dtypes, can_lossless_cast, Invalid, bitcast, truncate
 from tinygrad.helpers import partition, all_same, prod, flatten, IMAGE, dedup, ceildiv
@@ -362,17 +361,17 @@ pm_keep_range = PatternMatcher([(UPat(Ops.RANGE, name="r"), _keep_range)])
 def uop_given_valid(valid:UOp, uop:UOp, try_simplex=True) -> UOp:
   # return simplified uop (might be the same as input)
 
-  # first, parse valid into {expr: (lower_bound, upper_bound)}
-  bounds:defaultdict[UOp, list[PyConst|None]] = defaultdict(lambda: [None, None])
+  # first, parse valid into {expr: [lower_bound, upper_bound]}
+  bounds:dict[UOp, list[int]] = {}
   for stmt in valid.split_uop(Ops.AND):
     if (res:=parse_valid(stmt)) is None: continue
     expr, is_upper, c = res
-    bounds[expr][int(is_upper)] = c
+    b = bounds.setdefault(expr, [int(expr.vmin), int(expr.vmax)])
+    b[is_upper] = min(b[1], c) if is_upper else max(b[0], c)
 
   # simplify uop given that valid is True
   all_candidates = []
-  for i,(expr,v) in enumerate(bounds.items()):
-    v0, v1 = (expr.vmin if v[0] is None else v[0], expr.vmax if v[1] is None else v[1])
+  for i,(expr,(v0,v1)) in enumerate(bounds.items()):
     all_candidates.append((expr, UOp.variable(f"fake{i}", v0, v1, expr.dtype)))
 
     if try_simplex and expr.op is Ops.ADD and v0 == 1 and all(u.op in GroupOp.Irreducible and u.op is not Ops.CONST for u in expr.split_uop(Ops.ADD)):

@@ -103,6 +103,16 @@ class TestValidIdxSimplification(unittest.TestCase):
       valid = graph_rewrite(UOp.uprod(*clauses), sym)
       self.assertEqual(set(valid.split_uop(Ops.AND)), {r5<7, r3<1})
 
+  def test_uop_given_valid_tighter_bound(self):
+    r, v = Range(0, 10), Variable("v", 0, 10)
+    # a weaker bound on the same expr must not overwrite a tighter one
+    self.check(get_gated_load_uop((r < 2) & (r < v), r // 2), "0", "((r0<2)&(r0<v))")
+    self.check(get_gated_load_uop((r >= 8) & (r >= v), r // 8), "1", "((r0<8).eq(False)&(r0<v).eq(False))")
+    # a looser bound must not widen the expr's own [vmin, vmax]
+    r6, x = Range(0, 6), Variable("x", 5, 10)
+    self.check(get_gated_load_uop((r6 < v) & (r6 >= 3), r6 // 3), "1", "((r0<v)&(r0<3).eq(False))")
+    self.check(get_gated_load_uop((x >= v) & (x < 8), x // 5), "1", "((x<v).eq(False)&(x<8))")
+
   def test_simplify_valid_from_div(self):
     x = Variable("x", -100, 100)
     valid = ((x<0)&((100%x).cast(dtypes.bool)))
