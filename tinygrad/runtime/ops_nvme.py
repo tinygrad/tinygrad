@@ -1,14 +1,14 @@
 from __future__ import annotations
-import functools, os, glob, pathlib, struct, itertools
+import functools, os, glob, pathlib, struct
 from typing import cast
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes
 from tinygrad.helpers import ceildiv, round_up, to_tuple, flatten, wait_cond
 from tinygrad.runtime.autogen import nvme, pci
-from tinygrad.codegen.hcq2 import to_name, ins, unwrap_view, copy_submit, get_call_arg_uops
+from tinygrad.codegen.hcq2 import to_name, unwrap_view
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice, PCIIfaceBase, System, filter_visible_devices
-from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
+from tinygrad.uop.ops import KernelInfo, Ops, PatternMatcher, UOp, UPat
 
 NVME_IDS = (0x15b7, ((0xffff, (0x5030, 0x5050)),), 0x01) # vendor, (mask, device ids), base class
 SQE, CQE, ENTRIES = 1 << nvme.NVME_NVM_IOSQES, 1 << nvme.NVME_NVM_IOCQES, 0x1000 >> nvme.NVME_NVM_IOSQES # a queue is one page, no iommu needed
@@ -124,52 +124,71 @@ class NVMEDevice(Compiled):
 # *****************
 # UOps implementation
 
-def nvme_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # builds the commands for all reads from one drive on one gpu queue
-  drive, gpu = to_tuple(get_call_arg_uops(calls[0])[1].device)[0], queue.device
+@functools.cache
+def nvme_read_ast(max_xfer:int, lba_shift:int, dev:str) -> UOp:
+  # Pure-UOp NVMe read kernel: loops over waves of up to (ENTRIES - 1) commands, rings sq_db, polls CQ, rings cq_db.
+  # Slot 0 (dst) is unused in the body; it anchors get_enqueue_devs -> dev and DepsTracker.
+  u32, u64 = dtypes.uint32, dtypes.uint64
+  sq = UOp.param(1, u64, 0x1000 // 8, dev, volatile=True)
+  cq = UOp.param(2, u32, 0x1000 // 4, dev, volatile=True)
+  seq = UOp.param(3, u64, 1, dev)
+  sq_db = UOp.param(4, u32, 1, dev, volatile=True)
+  cq_db = UOp.param(5, u32, 1, dev, volatile=True)
+  prp = UOp.param(6, u64, 1 << 30, dev)
+  lba0 = UOp.param(7, u64, addrspace=DTypeAddrSpace.ALU)
+  nbytes = UOp.param(8, u64, addrspace=DTypeAddrSpace.ALU)
+  def sys_fence(x:UOp) -> UOp: return UOp(Ops.BARRIER, src=(x,), arg="system")
+
+  cap = (ENTRIES - 1) * max_xfer
+  n_waves = ((nbytes + (cap - 1)) // cap).cast(dtypes.int32)
+  w = UOp.range(n_waves, 0)
+  start = seq.after(w).index(0).load()
+  off_w = w.cast(u64) * cap
+  rem_w = (nbytes - off_w).minimum(UOp.const(cap, u64))
+  n = ((rem_w + (max_xfer - 1)) // max_xfer).cast(dtypes.int32)
+
+  # Fill n SQEs (8 little-endian uint64 stores each, NSID=1, opcode=nvme_cmd_read)
+  j = UOp.range(n, 1)
+  slot = ((start + j.cast(u64)) % ENTRIES).cast(dtypes.int32)
+  off = off_w + j.cast(u64) * max_xfer
+  nb = (rem_w - j.cast(u64) * max_xfer).minimum(UOp.const(max_xfer, u64))
+  p = ((off >> 12) * 2).cast(dtypes.int32)
+  p1 = prp.index(p).load()
+  p2 = (nb > 4096).where(prp.index(p + (nb > 8192).where(1, (nb > 4096).where(2, 0))).load(), UOp.const(0, u64))
+  cid = ((slot.cast(u64) + 1) << 16) | nvme.nvme_cmd_read | (1 << 32)
+  words = (cid, UOp.const(0, u64), UOp.const(0, u64), p1, p2, lba0 + (off >> lba_shift), (nb >> lba_shift) - 1, UOp.const(0, u64))
+  writes = UOp.group(*(sq.index(slot * 8 + k).store(v) for k, v in enumerate(words))).end(j)
+
+  # Clear last CQE DW3, fence SQEs to system memory, ring sq_db
+  last_slot = ((start + n.cast(u64) - 1) % ENTRIES).cast(dtypes.int32)
+  tail = ((start + n.cast(u64)) % ENTRIES).cast(u32)
+  clr = cq.after(writes).index(last_slot * 4 + 3).store(UOp.const(0, u32))
+  ring = sq_db.after(sys_fence(clr)).index(0).store(tail)
+
+  # Poll last CQE DW3 until nonzero (cid is 1..64), ring cq_db, advance seq
+  loop = UOp.range(UOp(Ops.NOOP).after(ring), 2, dtype=dtypes.void)
+  dw3 = cq.after(loop).index(last_slot * 4 + 3).load()
+  waited = dw3.backedge(loop, dw3.eq(0))
+  ack = cq_db.after(sys_fence(waited)).index(0).store(tail)
+  done = seq.after(sys_fence(ack)).index(0).store(start + n.cast(u64)).end(w)
+  return UOp.sink(done, arg=KernelInfo(name=f"nvme_read_{max_xfer}_{lba_shift}", opts_to_apply=()))
+
+def nvme_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
+  if not (drive:=to_tuple(src.device)[0]).startswith("NVME"): return None
+  gpu = to_tuple(dst.device)[0]
   slot = f"gpu{gpu.split(':')[1] if ':' in gpu else 0}"
   max_xfer, lba_shift = (t:=Device.target_for(drive)).get("max_xfer", 128 << 10), t.get("lba_shift", 9)
+  (dbase, doff), soff = unwrap_view(dst), unwrap_view(src)[1]
+  assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
+    f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
   def mem(name:str, size:int, dtype=dtypes.uint8) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
-  sq, cq = mem("sq", 0x1000).getaddr(gpu), mem("cq", 0x1000).getaddr(gpu)
-  sq_db, cq_db = mem("sq_db", 4).getaddr(gpu), mem("cq_db", 4).getaddr(gpu)
+  sq, cq = mem("sq", 0x1000 // 8, dtypes.uint64), mem("cq", 0x1000 // 4, dtypes.uint32)
+  seq, sq_db, cq_db = mem("seq", 1, dtypes.uint64), mem("sq_db", 1, dtypes.uint32), mem("cq_db", 1, dtypes.uint32)
+  prps = dbase.getaddr(drive) + doff // 0x1000 * 16
+  lba0, nbytes = src.getaddr(drive) >> lba_shift, UOp.const(src.nbytes(), dtypes.uint64)
+  k = nvme_read_ast(max_xfer, lba_shift, gpu).call(dst, sq, cq, seq, sq_db, cq_db, prps, lba0, nbytes)
+  mb = UOp.native("memory_barrier").call(dst, seq)
+  return UOp(Ops.LINEAR, src=(mb, k, mb))
 
-  # where this submit starts in the queue, bumped once for all its commands
-  cmds = [ceildiv(get_call_arg_uops(c)[1].nbytes(), max_xfer) for c in calls]
-  start = (seq:=mem("seq", 1, dtypes.uint64)).after(seq.index(0).store(seq.index(0).load() + sum(cmds))).index(0).load() - sum(cmds)
-
-  copies = []
-  for call, off in zip(calls, itertools.accumulate(cmds, initial=0)):
-    n = start + off
-    (dst, src), (full, rem) = get_call_arg_uops(call), divmod(get_call_arg_uops(call)[1].nbytes(), max_xfer)
-    (dbase, doff), soff = unwrap_view(dst), unwrap_view(src)[1]
-    assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
-      f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
-    prps, lba0 = dbase.getaddr(drive) + doff // 0x1000 * 16, src.getaddr(drive) >> lba_shift
-    def done(end:UOp|int) -> list[UOp]: # completes the read's commands before end: waits for the last one's cqe, then rings the cq doorbell
-      return [ins("wait", cq + ((n + end - 1) % ENTRIES) * CQE + 12, 1), ins("write", cq_db, ((n + end) % ENTRIES).cast(dtypes.uint32))]
-    def issue(cmd:UOp|int, count:int) -> list[UOp]: # issues the read's commands cmd to cmd + count
-      ops = []
-      for j in range(count): # write the sqe, then copy prp1 and prp2 (the next page or a list) from the table
-        c, slot = cmd + j, (n + cmd + j) % ENTRIES
-        nb = rem if isinstance(c, int) and c == full else max_xfer
-        entry, lba, page = sq + slot * SQE, lba0 + c * (max_xfer >> lba_shift), c * (max_xfer // 0x1000)
-        cid = c % 0xffff + 1 # the cid is 16 bits: never 0, so the cqe reads as nonzero, and unique among the commands in flight
-        ops += [ins("write", entry, UOp.const(cid << 16 | nvme.nvme_cmd_read, dtypes.uint32), 1, *[0] * 8, lba.cast(dtypes.uint32),
-                    (lba >> 32).cast(dtypes.uint32), (nb >> lba_shift) - 1, 0, 0, 0),
-                ins("copy", entry + 24, prps + page * 16, 16 if ceildiv(nb, 0x1000) > 2 else 8)] + \
-               ([ins("copy", entry + 32, prps + (page + 1) * 16, 8)] if ceildiv(nb, 0x1000) == 2 else [])
-      cqe = cq + ((n + cmd + count - 1) % ENTRIES) * CQE + 12 # the wave's last cqe, cleared before ringing the doorbell
-      return ops + [ins("write", cqe, 0), ins("write", sq_db, ((n + cmd + count) % ENTRIES).cast(dtypes.uint32))]
-    # waves of commands, each issued before the previous one is completed: two are in flight, so the drive always has one queued
-    nwaves, left = full // (wave:=(ENTRIES - 1) // 2), full % wave + (rem > 0)
-    first = [(issue(0, wave), list[UOp](), None)] if nwaves else []
-    r = UOp.range(nwaves - 1, next(UOp.unique_num), dtype=dtypes.u64) # loops over the waves after the first
-    middle = [(issue((r + 1) * wave, wave), done((r + 1) * wave), r)] if nwaves > 1 else []
-    last = [(issue(nwaves * wave, left), done(nwaves * wave) if nwaves else [], None)] if left else []
-    copies.append(first + middle + last + [([], (done(full + (rem > 0)) if full or rem else []) + [ins("memory_barrier")], None)])
-  return copies
-
-def nvme_submit(s:UOp) -> UOp|None:
-  drives = {i: d for i, u in enumerate(s.without_after.body.src) if u.op is Ops.CALL and u.src[0].op is Ops.STORE and
-            (d:=to_tuple(get_call_arg_uops(u)[1].device)[0]).startswith("NVME")}
-  return copy_submit(s, drives, nvme_copies)
-Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), nvme_submit)]) + Compiled.pm_encode
+Compiled.pm_prep = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")),
+                                         name="call", allow_any_len=True), nvme_copy)]) + Compiled.pm_prep

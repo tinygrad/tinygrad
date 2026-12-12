@@ -362,6 +362,7 @@ class Compiled:
   var_vals: dict[str, int] = {}
 
   # hcq2
+  pm_prep:PatternMatcher = PatternMatcher([])
   pm_encode:PatternMatcher = PatternMatcher([])
   pm_lower:PatternMatcher = PatternMatcher([])
   pm_link:PatternMatcher = PatternMatcher([])

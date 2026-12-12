@@ -43,7 +43,7 @@ base_rewrite = PatternMatcher([
   (UPat(Ops.REFPARAM, name="x"), lambda ctx,x: f"(({ctx.param_type(x)})({ctx[x.src[1]]}))"),
 
   # GPU stuff
-  (UPat(Ops.BARRIER), lambda ctx: ctx.barrier),
+  (UPat(Ops.BARRIER, name="x"), lambda ctx, x: ctx.sys_barrier if x.arg == "system" else ctx.barrier),
   (UPat(Ops.SPECIAL, name="x"), lambda ctx,x: f"{ctx.code_for_workitem[x.arg[0]](x.arg[-1])}; /* {(x.src[0]).render()} */"),
 
   # SHRINK/INDEX
@@ -133,6 +133,7 @@ class CStyleLanguage(Renderer):
   var_prefix: str = "const "
   var_suffix: str = ""
   barrier: str = ""
+  sys_barrier: str = "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
   code_for_workitem: dict[Literal["g", "l"], Callable] = {}
   extra_args: list[str] = []
   float4: str|None = None
@@ -439,6 +440,7 @@ class CUDARenderer(CStyleLanguage):
   smem_prefix = "__shared__ __align__(16) "
   smem_prefix_for_cast = False
   barrier = "__syncthreads();"
+  sys_barrier = "__threadfence_system();"
   float4 = "make_float4"
   gep_arr_threshold = 8
   code_for_workitem = {"g": lambda x: f"blockIdx.{chr(120+int(x))}", "l": lambda x: f"threadIdx.{chr(120+int(x))}"}
@@ -550,6 +552,7 @@ class HIPRenderer(CStyleLanguage):
   smem_prefix_for_cast: bool = False
   barrier = '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");' + '__builtin_amdgcn_s_barrier();' + \
             '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");'
+  sys_barrier = '__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");'
   float4 = "make_float4"
   type_map = {**CStyleLanguage.type_map, **{d: ("hip_fp8", "hip_bf8")[fp8_index(d)] for d in dtypes.fp8s}}
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16, *dtypes.fp8s))

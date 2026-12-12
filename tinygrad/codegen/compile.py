@@ -2,7 +2,7 @@ from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, ALL2ALL, PROFILE, pluralize
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV
+from tinygrad.device import Compiled, Device, DEV, HCQ_RUNTIME_DEV
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config
@@ -69,7 +69,7 @@ pm_beam = PatternMatcher([
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
   if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
 
-  linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
+  linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+Compiled.pm_prep+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
