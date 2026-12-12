@@ -239,7 +239,7 @@ class Scheduler:
   def group_for_reduces(self) -> int: return len(self.axes_of(AxisType.WARP, AxisType.LOCAL, reduce=True))
 
 def apply_opts(ast:UOp, ren:Renderer, beam:int=0) -> UOp:
-  if ast.arg is not None and ast.arg.optimized: return ast
+  if ast.arg.optimized: return ast
   k = Scheduler(ast, ren)
   k.convert_weak_to_global()
   if (ki:=k.ast.arg).opts_to_apply is not None:

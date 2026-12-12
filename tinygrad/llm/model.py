@@ -46,12 +46,12 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:
+                *args:Tensor|UOp, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  out, used = UOp.alloc(out_shape, dtypes.float32, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
   return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
 
 @functools.cache
@@ -308,11 +308,18 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
 def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
+def _amd_argmax(x:Tensor, keepdim:bool=False) -> Tensor:
+  if (_amd_target(x.device) and x.dtype == dtypes.float32 and x.uop.axis is None and isinstance(x.numel(), int)
+      and 1 <= (b := int(prod(x.shape[:-1]))) <= 64 and (v := int(x.shape[-1])) <= (1 << 20)
+      and (o := _run_kernel("amd_argmax", (b, 1), x.device, x.contiguous().reshape(b, v), dtype=dtypes.int32, batch=b, vocab=v)) is not None):
+    return o.reshape(*x.shape[:-1], *((1,) if keepdim else ()))
+  return x.argmax(-1, keepdim=keepdim)
+
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
   target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
   target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
   residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
-  sampled = greedy.where(logits, _gumbel(residual)).argmax(-1)
+  sampled = _amd_argmax(greedy.where(logits, _gumbel(residual)))
   accepted = greedy.where(sampled[:, :-1] == draft_tokens, Tensor.rand_like(target_p) * draft_p < target_p)
   return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
 
@@ -498,6 +505,15 @@ class AttentionResidual:
     self.norm_eps, self.new_block, self.normed = config.norm_eps, new_block, config.attn_res_normed
 
   def mix(self, xs:Tensor) -> Tensor:  # xs: (B, T, N, D) streams -> (B, T, D), or (B, T, Q, D) with Q queries
+    if ((target := _amd_target(xs.device)) is not None and xs.dtype == dtypes.float32 and xs.uop.axis is None
+        and (w := self.weight.uop).axis is None and int(xs.shape[-1]) % 4 == 0 and int(xs.shape[2]) <= 16
+        and (Q := int(self.weight.shape[0]) if self.weight.ndim > 1 else 1) <= 16):
+      B, Tm, N, D = map(int, (xp := xs.pad_to(xs.max_shape)).shape)
+      rw = int(w.op is Ops.CAST and w.dtype == dtypes.half and w.src[0].dtype == dtypes.float and w.src[0].contiguous_view() is not None)
+      if (out := _run_kernel("amd_attn_res_mix", (B*Tm, Q, D), xs.device, xp.reshape(B*Tm, N, D).contiguous(),
+                             (Tensor(w.src[0]) if rw else self.weight.float()).reshape(Q, D).contiguous(), tokens=B*Tm, n_streams=N, n_queries=Q,
+                             features=D, normed=int(self.normed), round_w=rw, norm_eps=float(self.norm_eps), arch=target[0])) is not None:
+        return out.reshape(B, Tm, *self.weight.shape).shrink_to(*xs.shape[:2], *self.weight.shape)
     xn = xs.rmsnorm(eps=self.norm_eps)
     scores = (xn.unsqueeze(-2) * self.weight.reshape(-1, xs.shape[-1])).sum(-1) * (int(xs.shape[-1])**-0.5 if self.normed else 1.0)
     out = (scores.softmax(2).unsqueeze(-1) * (xn if self.normed else xs).unsqueeze(3)).sum(2)
@@ -580,9 +596,9 @@ class LoopCtrl:
   def __init__(self, config:TransformerConfig):
     D, R, self.msg_query = config.dim, unwrap(config.loop).gate_rank, AttentionResidual(config, queries=4)
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
-  def __call__(self, prev_pass:Tensor, h:Tensor, n:str) -> Tensor:
+  def __call__(self, msgs:Tensor, h:Tensor, n:str) -> Tensor:
     i = ("q", "k", "v", "ffn").index(n)
-    m, h = self.msg_query.mix(prev_pass)[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
+    m, h = msgs[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
@@ -685,8 +701,9 @@ class FFNBlock:
     @function(precompile=True, allow_implicit=True)
     def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None):
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
-      def attn_in(h): return h if prev_pass is None else Tensor.stack(*(self.loop_ctrl(prev_pass, h, n) for n in "qkv"), dim=2)
-      def ffn_in(h): return h if prev_pass is None else self.loop_ctrl(prev_pass, h, "ffn")
+      msgs = None if prev_pass is None else self.loop_ctrl.msg_query.mix(prev_pass)
+      def attn_in(h): return h if msgs is None else Tensor.stack(*(self.loop_ctrl(msgs, h, n) for n in "qkv"), dim=2)
+      def ffn_in(h): return h if msgs is None else self.loop_ctrl(msgs, h, "ffn")
       res_attn = res_ffn = lambda xs, sublayer, pre: (xs + (ret:=sublayer(xs))[0], ret[1], pre)
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size: res_attn, res_ffn = self.attn_res_score, self.ffn_res_score
@@ -825,7 +842,7 @@ class DFlash:
       state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
       bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
       probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_gumbel(col).argmax(-1))
+      drafts.append(_amd_argmax(_gumbel(col)))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
@@ -1324,7 +1341,7 @@ class Transformer:
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _gumbel(logits).argmax(-1, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    out = _amd_argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 

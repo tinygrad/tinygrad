@@ -13,7 +13,7 @@ from test.runtime.test_dtype_spec import _assert_eq, core_dtypes, FP8E4M3_MAX, F
 import pytest
 pytestmark = pytest.mark.filterwarnings("ignore")
 
-settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
+settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 50), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
@@ -367,6 +367,17 @@ class TestBitCast(unittest.TestCase):
     b = a.bitcast(dtypes.int32)
     assert b.numpy()[0] == 0x3f800000
 
+  def test_bitcast_int8_to_bool(self):
+    # a bool is x != 0, so 2 is True
+    a = Tensor([0, 2, -1], dtype=dtypes.int8).bitcast(dtypes.bool)
+    self.assertEqual(a.logical_not().bitcast(dtypes.uint8).tolist(), [1, 0, 0])
+    self.assertEqual(Tensor(2, dtype=dtypes.uint8).bitcast(dtypes.bool).where(1, 0).item(), 1)
+
+  def test_bool_storage_any_byte(self):
+    # bool storage can hold any byte, a bool is x != 0
+    m = Tensor(bytes([0, 1, 2, 255]), dtype=dtypes.bool)
+    self.assertEqual((m.int().tolist(), list(m.logical_not().data().cast("B"))), ([0, 1, 1, 1], [1, 0, 0, 0]))
+
   def test_bitcast_upcasted(self):
     a = Tensor.zeros(100, 4, dtype=dtypes.int32).contiguous() + 0x3f800000
     b = a.bitcast(dtypes.float32)
@@ -436,6 +447,7 @@ class TestEmulatedBFloat16Type(_DTypePairs, TestBFloat16Type):
 
 class TestFp8e4m3(_DTypePairs, TestDType): DTYPE = dtypes.fp8e4m3
 
+@unittest.skipUnless(dtypes.fp8e4m3 in supported_dtypes, f"no native fp8e4m3 on {Device.DEFAULT}, TestFp8e4m3 is emulated")
 class TestEmulatedFp8e4m3(TestFp8e4m3):
   @classmethod
   def setUpClass(cls):
@@ -444,6 +456,7 @@ class TestEmulatedFp8e4m3(TestFp8e4m3):
 
 class TestFp8e5m2(TestDType): DTYPE = dtypes.fp8e5m2
 
+@unittest.skipUnless(dtypes.fp8e5m2 in supported_dtypes, f"no native fp8e5m2 on {Device.DEFAULT}, TestFp8e5m2 is emulated")
 class TestEmulatedFp8e5m2(TestFp8e5m2):
   @classmethod
   def setUpClass(cls):

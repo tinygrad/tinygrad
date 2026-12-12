@@ -3,7 +3,7 @@ import os, ctypes, functools, mmap, struct, array, math, select, contextlib, tim
 from typing import Any
 from tinygrad.device import Compiled, BufferStorage, BufferSpec, Buffer, Device, Allocator
 from tinygrad.renderer import TinyELF
-from tinygrad.codegen.hcq2 import HWQueue, host_of, ccall, cstruct, patch, unwrap_view, layout_args, pack_args, make_program
+from tinygrad.codegen.hcq2 import HWQueue, host_of, ccall, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, System
 from tinygrad.runtime.autogen import kgsl, msm_drm, mesa, libc
@@ -12,7 +12,6 @@ from tinygrad.renderer.nir import IR3Renderer
 from tinygrad.helpers import getenv, mv_address, round_up, unwrap, ceildiv, prod, is_image_shape, next_power2, flatten, to_name, PROFILE, IMAGE
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.codegen.hcq2 import get_call_kernel_args
 if getenv("IOCTL"): import extra.qcom_gpu_driver.opencl_ioctl  # noqa: F401  # pylint: disable=unused-import
 
 BUFTYPE_BUF, BUFTYPE_TEX, BUFTYPE_IBO = 0, 1, 2
@@ -190,10 +189,9 @@ class QCOMComputeQueue(HWQueue):
     self._cache_flush(write_back=True, invalidate=False, sync=False, memsync=False)
 
   def submit(self, cmdbuf:UOp) -> UOp:
-    ib, ib_off = unwrap_view(cmdbuf)
-    fd, ctx = [UOp.variable(to_name(self.devs[0], n), 0, 2**31 - 1, dtypes.int32) for n in ("fd", "ctx")]
+    fd, ctx = [UOp.extern((), dt, None, to_name(self.devs[0], n)) for n, dt in (("fd", dtypes.i32), ("ctx", dtypes.u32))]
     iface = MSMIface if Device.target_for(self.devs[0]).interface == "MSM" else KGSLIface
-    req = iface.submit_req(ib.getaddr(self.devs) + ib_off, cmdbuf.max_numel(), ctx)
+    req = iface.submit_req(cmdbuf.storage_base.getaddr(self.devs), cmdbuf.max_numel(), ctx)
     return qcom_submit(req.after(cmdbuf), UOp.alloc((1,), dtypes.int32, device=self.devs[0], name="submit_ret"), fd, iface.submit_ioctl)
 
 class QCOMProgramData:
@@ -415,13 +413,12 @@ class QCOMDevice(Compiled):
     super().__init__(device, QCOMAllocator(self), None,
                      arch=("a%d%d%d" + (",IMAGE_PITCH_ALIGNMENT=64" if IMAGE else "")) % self.gpu_id, props={"copy": 0})
 
-    self.var_vals = {to_name(self.device, "fd"): self.iface.fd.fd, to_name(self.device, "ctx"): self.iface.ctx}
-
     # the cache flush target, and zeros: the samplers clamp to a black border
     dummy = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), preallocate=True, allocator=self.allocator)
     border_color = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), initial_value=bytes(0x1000), allocator=self.allocator)
-    stack = {to_name(self.device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
-    Compiled.link_bufs |= stack | {to_name(self.device, "dummy"): dummy, to_name(self.device, "border_color"): border_color}
+    Compiled.link_bufs |= {to_name(self.device, "fd"): self.iface.fd.fd, to_name(self.device, "ctx"): self.iface.ctx,
+                           to_name(self.device, "dummy"): dummy, to_name(self.device, "border_color"): border_color,
+                           to_name(self.device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     if sig[0] < value: self.iface.sleep(int(timeout or self.wait_timeout_ms))

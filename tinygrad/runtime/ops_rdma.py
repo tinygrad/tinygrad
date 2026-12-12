@@ -6,7 +6,7 @@ from tinygrad.dtype import dtypes, DType
 from tinygrad.helpers import round_up, ceildiv, unwrap, to_tuple
 from tinygrad.runtime.autogen import bnxt
 from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP, db_value, send_wqe, recv_wqe, WQE_SIZE, RING_ENTRIES, CQ_ENTRIES, MTU
-from tinygrad.codegen.hcq2 import unwrap_view, to_name, ins, copy_submit, get_call_arg_uops
+from tinygrad.codegen.hcq2 import to_name, ins, copy_submit, get_call_arg_uops
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager
 from tinygrad.runtime.support.system import PCIIfaceBase, System, filter_visible_devices
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
@@ -32,7 +32,7 @@ class BNXTAllocator(Allocator):
   def _copyin(self, dest:BufferStorage, src:memoryview): unwrap(dest.host)[:len(src)] = src
   def _map(self, buf:Buffer) -> BufferStorage: # a memory region over the buffer's pages, keyed at the gpu virtual address
     iface = getattr(Device[buf.device], "iface", None)
-    if not isinstance(iface, PCIIfaceBase) or iface.peer_group != self.dev.peer_group: raise RuntimeError("RDMA requires memory on its node")
+    if not isinstance(iface, PCIIfaceBase) or iface.peer_group != self.dev.iface.peer_group: raise RuntimeError("RDMA requires memory on its node")
     mapping = buf.meta.mapping # the nic reaches vram over pcie: the bar, even where gpus reach each other over xgmi
     paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(iface, mapping.paddrs)[0]
     align = buf._buf | functools.reduce(operator.or_, (p | s for p, s in paddrs)) # every address a multiple of the page: fewer pbl entries
@@ -124,7 +124,7 @@ def rdma_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # the commands
       size = min(RDMA_CHUNK, buf.nbytes() - off)
 
       # sdma fills in the wqe
-      hdr, key = struct.unpack("<8I", (recv_wqe if is_recv else send_wqe)(0, 0, size)[:32]), unwrap_view(buf)[0].getaddr(nic.device)
+      hdr, key = struct.unpack("<8I", (recv_wqe if is_recv else send_wqe)(0, 0, size)[:32]), buf.storage_base.getaddr(nic.device)
       issue = [ins("write", ring_addr + (n % RING_ENTRIES) * WQE_SIZE, *hdr, buf.getaddr(devs) + off, key.cast(dtypes.uint32), size)]
 
       # a send also fills in its msn entry: the slot, the psn after it (a psn per packet), its first psn

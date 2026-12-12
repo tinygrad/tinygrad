@@ -227,7 +227,27 @@ class TestUOpGraph(unittest.TestCase):
     alu = (ld<1).cast(dtypes.bool)
     out = d0.index(idx).store(alu)
     uops = to_uops_list([out])
-    self.assertEqual(len([x for x in uops if x.op is Ops.CAST and x.src[0].op is not Ops.CONST]), 0)
+    self.assertEqual([(x.dtype, x.src[0].op) for x in uops if x.op is Ops.CAST and x.src[0].op is not Ops.CONST], [(dtypes.uint8, Ops.CMPLT)])
+
+  def test_bool_load_through_pointer_bitcast(self):
+    ld = UOp.param(0, dtypes.uint32, 4).bitcast(dtypes.bool)[1].load()
+    uops = to_uops_list([UOp.param(1, dtypes.int, 1)[0].store(ld.cast(dtypes.int))])
+    self.assertEqual([(u.dtype, u.src[0].src[0].op, u.src[0].src[0].shape) for u in uops if u.op is Ops.LOAD], [(dtypes.uint8, Ops.BITCAST, (16,))])
+
+  def test_bool_param_with_another_consumer(self):
+    p = UOp.param(0, dtypes.bool, 4)
+    uops = to_uops_list([UOp.native("callback").call(p[0]), UOp.param(1, dtypes.int, 1)[0].store(p[1].load().cast(dtypes.int))])
+    self.assertEqual([u.dtype for u in uops if u.op is Ops.PARAM and u.arg.slot == 0], [dtypes.uint8])
+
+  def test_bool_view_with_another_consumer(self):
+    p = UOp.param(0, dtypes.uint32, 1).bitcast(dtypes.bool)
+    uops = to_uops_list([UOp.native("callback").call(p[0]), UOp.param(1, dtypes.int, 1)[0].store(p[1].load().cast(dtypes.int))])
+    self.assertEqual([u.dtype for u in uops if u.op is Ops.BITCAST], [dtypes.uint8])
+
+  def test_bool_reg_buffer(self):
+    p = UOp.alloc((2,), dtypes.bool, slot=1, addrspace=AddrSpace.REG)
+    uops = to_uops_list([UOp.param(0, dtypes.int, 1)[0].store(p.after(p[0].store(True))[0].load().cast(dtypes.int))])
+    self.assertEqual([u.dtype for u in uops if u.op is Ops.BUFFER], [dtypes.uint8])
 
   def test_double_cast_fold(self):
     d0 = UOp.param(0, dtypes.float, 1)

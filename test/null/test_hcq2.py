@@ -7,7 +7,7 @@ from tinygrad.device import Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
-from tinygrad.engine.realize import run_linear, hcq_link
+from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 import tinygrad.codegen.hcq2 as hcq2
 from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
@@ -56,11 +56,11 @@ def ins_name(c:UOp) -> str|None: return c.body.arg.code if c.op is Ops.CALL and 
 def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL and ins_name(c) is None]
 def devices_of(call:UOp) -> set[str]: return {to_tuple(a.device)[0] for a in get_call_arg_uops(call)}
 
-def is_slots(buf:UOp) -> bool: return (b:=hcq2.unwrap_view(buf)[0]).op is Ops.ALLOC and b.arg.name == "slots"
+def is_slots(buf:UOp) -> bool: return (b:=buf.storage_base).op is Ops.ALLOC and b.arg.name == "slots"
 
 def word(u:UOp) -> tuple[UOp, int]:
-  if u.op is Ops.INDEX: return (v:=hcq2.unwrap_view(u.src[0]))[0], v[1] + u.src[1].val * u.dtype.itemsize
-  return hcq2.unwrap_view(u)
+  if u.op is Ops.INDEX: return (v:=u.src[0].buffer_view)[0], v[1] + u.src[1].val * u.dtype.itemsize
+  return u.buffer_view
 
 T = 5 # the timeline value the last submitted batch of every device signals
 def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[list, dict, dict]:
@@ -246,7 +246,7 @@ class TestHCQ2Link(unittest.TestCase):
     hq = SimpleNamespace(blob=bytearray(offs[-1] + 4), patches=[(o, var.index(0).load()) for o in offs], devs=("CPU",), queue="COPY:0", deps=())
     lowered = lower_hcq(var.after(hcq2.encode_cmdbuf(hq, device="CPU")).index(0).store(var.index(0).load() + 1))
     self.assertEqual(len([u for u in lowered.src[0].without_after.src[0].toposort() if u.op is Ops.RANGE]), 1)
-    linked = hcq_link(lower_and_compile(lowered))
+    linked = link_linear(lower_and_compile(lowered))
     args = zip(lowered.src[0].without_after.src[1:], linked.src[0].without_after.src[1:])
     cmdbuf = next(b.buffer for p, b in args if p.without_after.arg.name == "cmdbuf_copy_0")
     for step in range(3):

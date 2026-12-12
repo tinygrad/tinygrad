@@ -111,7 +111,7 @@ def reshape_multi(root:UOp, multi:UOp):
   # map every sharded axis through the reshape: the axis boundary must survive intact and stay divisible by its shard count
   new_counts = {}
   for ax, rng in multi.sharding:
-    count = int(rng.vmax)+1
+    count = rng.shard_count
     new_counts[root._axis_after(ax, count)] = count
   new_shape = tuple(s//new_counts.get(a, 1) for a,s in enumerate(new_shape))
   return multi.src[0].reshape(new_shape).unshard(tuple(new_counts), multi.src[1:])
@@ -136,7 +136,7 @@ def shrink_multi(root:UOp, multi:UOp):
     elif (s, l) != (0, multi.shape[ax]):
       # NOTE: otherwise a shrink on the shard axis is only allowed on the legacy device path, selecting a single
       # partition (which is copied to all the devices and optimized out later)
-      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(int(rng.vmax)+1))
+      part_bounds = tuple((i*shard_sz, shard_sz) for i in range(rng.shard_count))
       if len(multi.sharding) != 1 or not isinstance(multi.device, tuple) or (s, l) not in part_bounds:
         raise RuntimeError(f"shrinking not supported for {root.marg=}")
       return multi.src[0].mselect(part_bounds.index((s, l))).copy_to_device(multi.device)._mop(Ops.SHRINK, tuple(local_marg))
@@ -191,7 +191,7 @@ def store_dest_multi(root:UOp, multi:UOp):
 
 def passthrough_multi(root:UOp, multi:UOp):
   new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src[1:])
-  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, int(rng.vmax)+1) for ax,rng in multi.sharding), multi.src[1:])
+  return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, rng.shard_count) for ax,rng in multi.sharding), multi.src[1:])
 
 def rewrite_into_function(call:UOp):
   if not call.is_inline_call: return None
@@ -223,8 +223,7 @@ multi_pm = PatternMatcher([
   # just strip the UNSHARD from non-value-producing CALLs (custom kernels, etc.) — value-producing CALLs are handled by rewrite_into_function
   (UPat(Ops.CALL, dtype=dtypes.void, name="root", custom_early_reject=set([Ops.UNSHARD])), lambda root:
     UOp(root.op, src=tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src), arg=root.arg)),
-  (UPat((Ops.CAST, Ops.BITCAST, Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD),
-        src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), passthrough_multi),
+  (UPat((Ops.CAST, Ops.BITCAST, Ops.STAGE), src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), passthrough_multi),
   # STORE of a sharded value into an unsharded dest (e.g. a fragment into a full output tile)
   (UPat(Ops.STORE, src=(UPat.var("dest"), UPat(Ops.UNSHARD, name="multi"))), store_value_multi),
   # STORE into a sharded dest (e.g. the fragment init): every shard stores into its own shard

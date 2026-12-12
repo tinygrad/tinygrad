@@ -331,7 +331,7 @@ class HostAllocator(Allocator):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
-    if Device[buf.device].host != self.dev.host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+    if host_of(buf.device) != host_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
@@ -360,24 +360,19 @@ class Compiled:
   wait_timeout_ms: float = 30000.0
   sleep_timeout_ms: int|None = None
   can_recover:bool = False
-  var_vals: dict[str, int] = {}
 
   # hcq2
   pm_encode:PatternMatcher = PatternMatcher([])
   pm_lower:PatternMatcher = PatternMatcher([])
   pm_link:PatternMatcher = PatternMatcher([])
-  link_bufs:dict[str, Buffer|Callable[..., Buffer]] = {"timeline": lambda b: Device[b.device].timeline}
+  link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
-    self.device_id, self.arch, self.props = (int(idx) if ":" in device and (idx:=device.split(":")[1]).isdigit() else 0), arch, props or {}
-    self.peer_group = getattr(getattr(self, 'iface', None), 'peer_group', device.split(":")[0])
+    self.arch, self.props = arch, props or {}
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
-
-  @property
-  def host(self) -> str: return host_of(self.device)
 
   @property
   def renderer(self) -> Renderer: return Device.renderer_for(self.device)
@@ -393,7 +388,7 @@ class Compiled:
     return Buffer(self.device, 16, options=BufferSpec(host=True, uncached=True, cpu_access=True), initial_value=bytes(16))
 
   @functools.cached_property
-  def error_state(self) -> Buffer: return Buffer(self.host, 8, options=BufferSpec(nolru=True), preallocate=True)
+  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     timeout = timeout if timeout is not None and self.can_recover else None
@@ -433,14 +428,14 @@ class Compiled:
   # helpers
 
   def _select_iface(self, device:str):
-    self.device_id = int(device.split(":")[1]) if ":" in device else 0
+    device_id = int(device.split(":")[1]) if ":" in device else 0
     assert (v:=getenv(k:=f'{type(self).__name__[:-6].upper()}_IFACE', "")) == "",  \
       f"{k}={v} is deprecated, use DEV={replace(DEV.target(type(self).__name__[:-6]), interface=v)} instead"
     t = DEV.target(dev:=type(self).__name__[:-6])
     filtered = select_by_name(self.ifaces, lambda i: i.__name__[:-5], t.interface, f"{dev} has no interface {t.interface!r}")
     filtered = [i for i in filtered if t.interface.startswith("MOCK") or not i.__name__[:-5].startswith("MOCK")] # never fallback to mock ifaces
-    return select_first_inited([functools.partial(iface, self, self.device_id) for iface in filtered],
-                               f"No interface for {dev}:{self.device_id} is available")
+    return select_first_inited([functools.partial(iface, self, device_id) for iface in filtered],
+                               f"No interface for {dev}:{device_id} is available")
 
   # profiling
 

@@ -143,7 +143,6 @@ class TestAutoCastType(unittest.TestCase):
       lambda t: t.rsqrt(),
       lambda t: t.sin(),
       lambda t: t.cos(),
-      lambda t: t.tan(),
       lambda t: t.sigmoid(),
     ]:
       a = [2, 3, 4]

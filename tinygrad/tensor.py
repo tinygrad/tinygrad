@@ -47,6 +47,7 @@ pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),
   (UPat(Ops.ALLOC, name="b"), canonicalize_alloc),
   (UPat(Ops.CALL, name="c"), export_call),
+  (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), name="x"), lambda x: x.src[0]),
 ])
 
 # *** all in scope Tensors are here. this gets relevant UOps ***
@@ -265,8 +266,7 @@ class Tensor(Mixin):
   @staticmethod
   def run(linear:UOp, externs:tuple[UOp, ...], do_update_stats=True) -> None:
     """Links a LINEAR from `Tensor.compile` to the externs from `Tensor.export` and runs it."""
-    var_vals = {f"e{i}": x.arg.val for i,x in enumerate(externs) if x.is_bound_var}
-    run_linear(Tensor.link(linear, externs), var_vals, externs, update_stats=do_update_stats)
+    run_linear(Tensor.link(linear, externs), input_uops=externs, update_stats=do_update_stats)
 
   @disable_gc()
   def realize(self, *lst:Tensor, do_update_stats=True) -> Tensor:
