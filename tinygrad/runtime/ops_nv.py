@@ -184,7 +184,7 @@ class NVComputeQueue(NVQueue):
     qmd.mv[self.qmd_sz:(at:=self.qmd_sz + len(data.cbuf_0) * 4)] = array.array('I', data.cbuf_0).tobytes() # constant buffer 0: the driver params
     qmd.patches |= dict(layout_args([a.ccast(dtypes.uint64) for a in args] if data.mock else args, at)) # mockgpu wants every arg 64 bit
 
-    if not self.qmds:
+    if not self.qmds and self.lmem_size > 0: # no kernel in this queue uses local memory (e.g. NAK reports slm=0): nothing to bind
       lmem = UOp.extern((self.lmem_size,), dtypes.uint8, self.devs[0], "local_mem")
       self.nvm(1, nv_gpu.NVC6C0_SET_SHADER_LOCAL_MEMORY_A, *hilo(lmem.getaddr(self.devs)))
       self.nvm(1, nv_gpu.NVC6C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, *data64(self.lmem_per_tpc), 0xff)
