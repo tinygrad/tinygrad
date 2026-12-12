@@ -84,4 +84,33 @@ class TestDSCDNA(unittest.TestCase):
           expected = [v if acc else v ^ 0xFFFFFFFF for v in values[:width*count//32]]
           self.assertEqual(list(mem), expected + [0xDEADBEEF] * (4-len(expected)))
 
+class TestMUBUFCDNA(unittest.TestCase):
+  def test_descriptor_stride(self):
+    # CDNA4 V# STRIDE is bits 61:48, not the low bits of descriptor word 3.
+    for stride, flags in ((16, 0), (16, 4), (0, 4)):
+      for store in (False, True):
+        with self.subTest(stride=stride, flags=flags, store=store):
+          values = [0x12345678 + i for i in range(16)]
+          mem = (ctypes.c_uint32 * 16)(*values)
+          out = ctypes.c_uint32(0)
+          addr, dst = ctypes.addressof(mem), ctypes.addressof(out)
+          instructions = [
+            rc.s_mov_b32(rc.s[4], addr & 0xFFFFFFFF),
+            rc.s_mov_b32(rc.s[5], (addr >> 32) | (stride << 16)),
+            rc.s_mov_b32(rc.s[6], 64), rc.s_mov_b32(rc.s[7], (4 << 15) | flags),  # DFMT=32; vary DST_SEL_X independently
+            rc.v_mov_b32_e32(rc.v[2], 1), rc.v_mov_b32_e32(rc.v[4], 0xDEADBEEF),
+            (rc.buffer_store_dword if store else rc.buffer_load_dword)(vdata=rc.v[4], vaddr=rc.v[2], srsrc=rc.s[4:7],
+                                                                       soffset=0, idxen=1),
+            rc.v_mov_b32_e32(rc.v[0], dst & 0xFFFFFFFF), rc.v_mov_b32_e32(rc.v[1], dst >> 32),
+            rc.global_store_dword(addr=rc.v[0:1], data=rc.v[4], saddr=rc.NULL), rc.s_endpgm(),
+          ]
+          code = b''.join(inst.to_bytes() for inst in instructions)
+          kernel = ctypes.create_string_buffer(code)
+          self.assertEqual(run_asm(ctypes.addressof(kernel), len(code), 1, 1, 1, 1, 1, 1, 0, arch='cdna'), 0)
+          if store:
+            values[stride // 4] = 0xDEADBEEF
+            self.assertEqual(list(mem), values)
+          else:
+            self.assertEqual(out.value, values[stride // 4])
+
 if __name__ == '__main__': unittest.main()
