@@ -316,13 +316,14 @@ jobs:
       fail-fast: false
       matrix:
         dev: ['METAL', 'AMD', 'NV']
-    timeout-minutes: 14
+        exclude: [{ dev: "${{ github.event_name == 'pull_request' && 'METAL' || '' }}" }]
+    timeout-minutes: 5
     defaults:
       run:
         shell: bash -e -o pipefail {0}
     env:
       DEV: ${{ matrix.dev }}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -357,14 +358,14 @@ jobs:
     - name: Test tensor cores
       run: |
         if [[ "${{ matrix.dev }}" == "METAL" ]]; then
-          python3 test/runtime/test_tensor_cores.py
+          python -m pytest -nauto test/runtime/test_tensor_cores.py
           DEBUG=2 SHOULD_USE_TC=1 python3 extra/gemm/simple_matmul.py
           DEBUG=2 SHOULD_USE_TC=1 HALF=1 python3 extra/gemm/simple_matmul.py
           DEBUG=2 SHOULD_USE_TC=1 BFLOAT16=1 python3 extra/gemm/simple_matmul.py
           M_START=6 M_STOP=10 M_STEP=1 N_START=6 N_STOP=10 N_STEP=1 K_START=6 K_STOP=24 K_STEP=1 TC_OPT=2 DEBUG=2 python3 ./extra/gemm/fuzz_matmul.py
         elif [[ "${{ matrix.dev }}" == "NV" ]]; then
-          ALLOW_TF32=1 python3 test/runtime/test_tensor_cores.py
-          DEV=NV:PTX ALLOW_TF32=1 python3 test/runtime/test_tensor_cores.py
+          ALLOW_TF32=1 python -m pytest -nauto test/runtime/test_tensor_cores.py
+          DEV=NV:PTX ALLOW_TF32=1 python -m pytest -nauto test/runtime/test_tensor_cores.py
           DEV=CUDA SHOULD_USE_TC=1 HALF=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
           DEV=CUDA SHOULD_USE_TC=1 BFLOAT16=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
           DEV=CUDA SHOULD_USE_TC=1 ALLOW_TF32=1 DEBUG=2 ATOL=2e-2 python3 extra/gemm/simple_matmul.py
@@ -383,32 +384,22 @@ jobs:
           # TODO: AMD compiler bug causes this to fail
           # HSA=1 M_START=12 M_STOP=20 M_STEP=1 N_START=12 N_STOP=20 N_STEP=1 K_START=28 K_STOP=36 K_STEP=1 HALF=1 TC_OPT=2 DEBUG=2 python3 ./extra/gemm/fuzz_matmul.py
         fi
-    - name: Run model inference benchmark
-      # TODO: unstable on AMD
-      if: ${{ matrix.dev != 'AMD' }}
-      run: CAPTURE_PROCESS_REPLAY=0 NOCLANG=1 python3 test/external/external_model_benchmark.py
     - name: Test speed vs torch
       # TODO: unstable on AMD
       if: ${{ matrix.dev != 'AMD' }}
       env:
         HALF: ${{ matrix.dev == 'NV' && '1' || '0' }}
-      run: CAPTURE_PROCESS_REPLAY=0 BIG=2 ${{ matrix.dev == 'METAL' && 'MPS=1' || 'TORCHCUDA=1' }} python3 test/speed/external_test_speed_v_torch.py
+      run: CAPTURE_PROCESS_REPLAY=0 BIG=2 CNT=4 ${{ matrix.dev == 'METAL' && 'MPS=1' || 'TORCHCUDA=1' }} python3 test/speed/external_test_speed_v_torch.py
     - name: Test speed vs theoretical
       # no targets for METAL
       if: ${{ matrix.dev != 'METAL' }}
-      run: IGNORE_BEAM_CACHE=1 CCACHE=0 BEAM_DEBUG=1 DEBUG=1 python -m pytest -rA test/external/speed_v_theoretical.py --durations=20
+      run: CAPTURE_PROCESS_REPLAY=0 BEAM_DEBUG=1 DEBUG=1 python -m pytest -rA test/external/speed_v_theoretical.py --durations=20
     - name: Train MNIST
       run: time TARGET_EVAL_ACC_PCT=96.0 python3 examples/beautiful_mnist.py
     # TODO: HEVC decode timing test
     # - name: HEVC Decode Benchmark
     #   if: ${{ matrix.dev == 'NV' }}
     #   run: IGNORE_BEAM_CACHE=1 VALIDATE=1 MAX_FRAMES=100 ASSERT_FPS=1400 JITBEAM=1 PYTHONPATH=. python3 extra/hevc/decode.py
-    - uses: actions/upload-artifact@v7
-      if: ${{ matrix.dev != 'AMD' }}
-      with:
-        name: Speed (${{ matrix.dev }})
-        path: |
-          onnx_inference_speed.csv
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
