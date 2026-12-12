@@ -1,7 +1,7 @@
 from __future__ import annotations
 import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
 import fcntl
-from tinygrad.device import BufferStorage, Buffer, Device
+from tinygrad.device import BufferStorage, Buffer, Device, host_of
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
 from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
@@ -361,7 +361,7 @@ class PCIIfaceBase:
 
   def map(self, b:Buffer) -> BufferStorage:
     if (host:=b.device.split(":")[0] in {"CPU", "PYTHON", "NPY"}):
-      if self.dev.host != Device[b.device].host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+      if host_of(self.dev.device) != host_of(b.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
       if b._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
       lo, size = b._buf, round_up(b.nbytes, 0x1000)
       if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):

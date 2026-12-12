@@ -1,12 +1,13 @@
 """slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
-import functools, os, pathlib, threading
+import functools, hashlib, pathlib, uuid
 from collections.abc import Callable
 from dataclasses import replace
 
 from tinygrad import Context, UOp, dtypes
 from tinygrad.dtype import AddrSpace, DType
+from tinygrad.helpers import diskcache_get, diskcache_put, source_key
 from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
@@ -29,7 +30,8 @@ _UIR_PM = PatternMatcher([
 ]) + PatternMatcher([(p, f) for p, f in symbolic.patterns if not (p.op is not None and Ops.AFTER in p.op)
                      and getattr(f, "__name__", "") != "fold_where_closure"])
 
-UIR_DIR = pathlib.Path(__file__).resolve().parent.parent / "tinygrad" / "llm" / "kernels"
+UIR_DIR = (_src:=pathlib.Path(__file__).resolve()).parents[1] / "tinygrad/llm/kernels"
+_UIR_KEY = source_key(), tuple(hashlib.sha256(p.read_bytes()).digest() for p in (_src, *sorted(_src.parent.glob("src/**/*.py"))))
 _DTYPES: dict[str, DType] = {v.name: v for v in vars(type(dtypes)).values() if isinstance(v, DType)}
 
 def _p(slot:int, shape:tuple[int|UOp, ...], dt:str|DType) -> UOp: return UOp.param(slot, dt if isinstance(dt, DType) else _DTYPES[dt], shape)
@@ -336,6 +338,17 @@ def _b_argmax() -> UOp:
   kc = _amd._argmax_kernel(po, None, _p(1, (ba, C), "f32"), _p(2, (ba, C), "i32"), UOp.const(C, dtypes.weakint), 1, C // 32)
   return UOp.sink(kc.call(po, pv.after(cp := kp.call(pi, pv, px)), pi.after(cp)))
 
+def _b_loop_ctrl() -> UOp:
+  tok, D, R, rw, dpp = _t("tokens"), _t("features", 4), _t("rank", 4), _t("round_w", 0, 1), _t("arch", 9, 12) >= 11
+  hs, ho, ms, mo = _t("h_stride"), _t("h_off", 0), _t("m_stride"), _t("m_off", 0)
+  p_out, p_h, p_m, p_wd, p_wf, p_wg = (_p(0, (tok, D), "f32"), _p(1, (tok, hs, D), "f32"), _p(2, (tok, ms, D), "f32"),
+                                       _p(3, (R, 2 * D), "f32"), _p(4, (D, R), "f32"), _p(5, (D, R), "f32"))
+  z = UOp.alloc((tok, R), dtypes.float32, slot=0)
+  kw = dict(tok=tok, D=D, R=R, h_off=ho, m_off=mo, t_blk=(tok >= 8).where(8, (tok >= 4).where(4, (tok >= 2).where(2, 1))), round_w=rw, dpp=dpp)
+  kd = _amd._loop_ctrl_down_kernel(_p(0, (tok, R), "f32"), p_h, p_m, p_wd, **kw)
+  ku = _amd._loop_ctrl_update_kernel(p_out, p_h, p_m, _p(3, (tok, R), "f32"), p_wf, p_wg, **kw)
+  return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
+
 def _b_topk_indices() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._amd_topk_indices_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
@@ -350,32 +363,34 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
   "amd_argmax": _b_argmax,
+  "amd_loop_ctrl": _b_loop_ctrl,
   "amd_topk_indices": _b_topk_indices,
 }
 
-def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
-  UIR_DIR.mkdir(parents=True, exist_ok=True)
-  with Context(TRACK_MATCH_STATS=0, SPEC=0):
-    u = graph_rewrite(fn(), _UIR_PM, enter_calls=True)
-    if allocs := [x for x in u.toposort(enter_calls=True) if x.op is Ops.ALLOC]:
-      u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
-      u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
-                        for i, b in enumerate(allocs)}, enter_calls=True)
-    uir = render_uir(u, color=False)
+def _emit(name:str) -> str:
   dst = UIR_DIR / f"{name}.uir"
-  tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-  tmp.write_bytes((uir + "\n").encode("utf-8"))
-  os.replace(tmp, dst)
-  return dst, uir
+  if (cached:=diskcache_get("slop_uir", str(dst))) is None or cached[0] != _UIR_KEY:
+    with Context(TRACK_MATCH_STATS=0, SPEC=0):
+      u = graph_rewrite(_BUILDERS[name](), _UIR_PM, enter_calls=True)
+      if allocs := [x for x in u.toposort(enter_calls=True) if x.op is Ops.ALLOC]:
+        u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
+        u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
+                          for i, b in enumerate(allocs)}, enter_calls=True)
+      cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False) + "\n").encode()))
+  if not dst.is_file() or (data:=dst.read_bytes()) != cached[1]:
+    UIR_DIR.mkdir(parents=True, exist_ok=True)
+    (tmp:=dst.with_suffix(f".{uuid.uuid4().hex}.tmp")).write_bytes(cached[1])
+    data = tmp.replace(dst).read_bytes()
+  return data.decode().removesuffix("\n")
 
 def generate_all() -> dict[str, str]:
-  """Generate all static templated `.uir` files fresh on disk in `tinygrad/llm/kernels/`."""
-  return {name: _emit(name, fn)[1] for name, fn in sorted(_BUILDERS.items())}
+  """Ensure all static templated `.uir` files are up to date in `tinygrad/llm/kernels/`."""
+  return {name: _emit(name) for name in sorted(_BUILDERS)}
 
 @functools.cache
 def get(name:str) -> UOp|None:
-  """Generate `tinygrad/llm/kernels/<name>.uir` fresh on disk and return the parsed templated UOp."""
-  if (fn := _BUILDERS.get(name)) is None: return None
-  with Context(SPEC=0): return parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
+  """Load a templated UOp, regenerating its UIR when the sources change."""
+  if name not in _BUILDERS: return None
+  with Context(SPEC=0): return parse_uir(_emit(name))
 
 __all__ = ["generate_all", "get"]

@@ -52,7 +52,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
   "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
-  "amd_attn_res_mix": 6, "amd_argmax": 6, "amd_topk_indices": 6,
+  "amd_attn_res_mix": 6, "amd_argmax": 6, "amd_loop_ctrl": 6, "amd_topk_indices": 6,
 }
 
 @dataclass(frozen=True)
@@ -286,7 +286,7 @@ def _exec_span_s(linked:UOp, ctx:ExecContext) -> float:
     c = raw.without_after
     ets = pm_exec.rewrite(c, ctx)
     if (info := c.arg.hcq) is not None:
-      slots = {d: cast(Buffer, c.src[1 + i].buffer) for d, i in info.slots}
+      slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, c.src[1:])} if info.kernels and info.kernels[0][3] else {}
       st_en = [(slots[d].host.view(fmt="Q")[p[0]], slots[d].host.view(fmt="Q")[p[1]], Device[d].timestamp_divider)
                for d, _, _, p, *_ in info.kernels if p]
       if st_en: tot += float(max(en for _, en, _ in st_en) - min(st for st, _, _ in st_en)) / st_en[0][2] / 1e6
@@ -837,6 +837,20 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         out.numpy(), _eval_nonuniform_np(0, ba * vo, dtypes.float32, 5.0, 0.061).reshape(ba, vo).argmax(-1, keepdims=True))
     _add(f"argmax_{ba}x{vo}", (ba * vo + ba) * 4, 0, _setup, spec)
 
+  def _add_loop_ctrl(tok:int, d:int, r:int, hs:int=1, ho:int=0, ms:int=4, mo:int=3, round_w:int=1) -> None:
+    kw: dict[str, int | float] = dict(tokens=tok, features=d, rank=r, h_stride=hs, h_off=ho, m_stride=ms, m_off=mo, round_w=round_w, arch=target[0])
+    cfgs = (((tok, hs, d), 0.5, 0.053), ((tok, ms, d), 0.5, 0.059), ((r, 2*d), 0.05, 0.061), ((d, r), 0.1, 0.067), ((d, r), 0.1, 0.071))
+    spec = KernelSpec("amd_loop_ctrl", (tok, d), tuple((s, dtypes.float32) for s, _, _ in cfgs), tuple(sorted(kw.items())))
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      def _verify(out:Tensor) -> None:
+        h_n, m_n, wd_n, wf_n, wg_n = (_eval_nonuniform_np(0, prod(s), dtypes.float16 if j >= 2 and round_w else dtypes.float32, sc, fr).reshape(s)
+                                      for j, (s, sc, fr) in enumerate(cfgs))
+        h_n, m_n = h_n[:, ho, :], m_n[:, mo, :]
+        z = np.concatenate([x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(1e-6)) for x in (h_n, m_n)], axis=-1) @ wd_n.T
+        _assert_close(out.numpy(), h_n * (1.0 - np.tanh(z @ wf_n.T)) + m_n * np.tanh(z @ wg_n.T), 3e-3, 3e-3)
+      return tuple(ws.nonuniform(s, dtypes.float32, sc, fr) for s, sc, fr in cfgs), _verify
+    _add(f"loop_ctrl_{tok}x{d}x{r}", (tok * 3 * d + r * 4 * d) * 4, tok * 8 * d * r, _setup, spec)
+
   def _add_topk(rows:int, n:int, k:int) -> None:
     spec = KernelSpec("amd_topk_indices", (rows, k), (((rows, n), dtypes.float32), ("n_cols", 0, n)),
                       (("N", n), ("arch", target[0]), ("k", k), ("rows", rows)), dtypes.int32)
@@ -1012,6 +1026,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   # ---- 8. Attention Residual Mix ----
   for cfg in ((1, 5, 4, 2304, 1, 1), (32, 8, 3, 2304, 1, 1), (32, 11, 1, 2304, 1, 0), (4, 6, 2, 4096, 0, 1)): _add_attn_res(*cfg)
   for ba, vo in ((1, 128256), (1, 201024), (1, 248320), (4, 201024)): _add_argmax(ba, vo)
+  for lc in ((1, 2304, 64), (4, 2304, 64, 3, 1, 4, 1, 1), (32, 2304, 64, 3, 2, 4, 2, 1), (16, 512, 128, 1, 0, 4, 0, 0)): _add_loop_ctrl(*lc)
   for rows, n, k in ((1, 4096, 2048), (1, 16384, 2048), (64, 4096, 2048), (64, 16384, 2048)): _add_topk(rows, n, k)
   return entries
 
@@ -1177,7 +1192,8 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
 # ******** summary speed report ********
 
 _CATS: tuple[str, ...] = ("llm_e2e", "quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
-                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax", "topk")
+                          "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax", "loop_ctrl",
+                          "topk")
 
 _CORE_LLM_OPS: frozenset[str] = frozenset((
   "quant_gemv_Q4_K_1x4096x4096", "quant_gemv_Q4_K_1x14336x4096", "quant_gemv_Q4_K_1x4096x14336",
@@ -1200,7 +1216,7 @@ _CORE_LLM_OPS: frozenset[str] = frozenset((
   "flash_attn_decode_H32_KV8_N32768_D128", "flash_attn_decode_H24_KV4_N8192_D256",
   "gated_delta_H32_T1_D128", "gated_delta_H48_T128_D128", "gated_delta_kda_H32_T128_D128_sp0",
   "hc_coeffs_1x16384", "hc_coeffs_128x16384_it5", "attn_res_mix_1x5x4x2304", "attn_res_mix_32x8x3x2304",
-  "argmax_1x201024", "argmax_1x248320", "topk_1x16384_k2048", "topk_64x4096_k2048",
+  "argmax_1x201024", "argmax_1x248320", "loop_ctrl_1x2304x64", "loop_ctrl_32x2304x64", "topk_1x16384_k2048", "topk_64x4096_k2048",
 ))
 
 def _is_core_llm(name:str) -> bool: return name.startswith("llm_e2e_") or name in _CORE_LLM_OPS
@@ -1212,7 +1228,7 @@ def _op_category(name:str) -> str:
                    ("moe_gemv_", "moe_decode"), ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"),
                    ("flash_attn_prefill_", "flash_attn_prefill"), ("flash_attn_decode_", "flash_attn_decode"),
                    ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix"), ("argmax_", "argmax"),
-                   ("topk_", "topk")):
+                   ("loop_ctrl_", "loop_ctrl"), ("topk_", "topk")):
     if name.startswith(pfx): return cat
   return "other"
 

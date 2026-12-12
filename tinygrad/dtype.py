@@ -278,7 +278,7 @@ def fp8_to_float(x: int, dtype: DType) -> float:
   val = (mantissa / (mant_max + 1)) * 2 ** (1 - bias) if exp == 0 else (1 + mantissa / (mant_max + 1)) * 2 ** (exp - bias)
   return -val if sign else val
 
-def storage_fmt_for_dtype(dtype:DType): return 'H' if dtype == dtypes.bfloat16 else 'B' if dtype in dtypes.fp8s else dtype.fmt
+def storage_fmt_for_dtype(dtype:DType): return 'H' if dtype == dtypes.bfloat16 else 'B' if dtype in dtypes.fp8s+(dtypes.bool,) else dtype.fmt
 
 def to_storage_scalar(x, dtype:DType):
   if dtype == dtypes.half: return float_to_fp16(x)
@@ -289,6 +289,7 @@ def to_storage_scalar(x, dtype:DType):
 def from_storage_scalar(x, dtype:DType):
   if dtype == dtypes.bfloat16: return struct.unpack('f', struct.pack('I', (x & 0xFFFF) << 16))[0]
   if dtype in dtypes.fp8s: return fp8_to_float(int(x), dtype)
+  if dtype == dtypes.bool: return bool(x)
   return x
 
 truncate: dict[DType, Callable] = {dtypes.bool: bool,

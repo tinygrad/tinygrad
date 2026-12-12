@@ -2,7 +2,7 @@ from __future__ import annotations
 import subprocess, pathlib, struct, ctypes, tempfile, functools, platform, weakref, threading, array, sys
 from tinygrad.helpers import to_mv, round_up, cache_dir, unwrap, prod, dedup, to_tuple
 import tinygrad.runtime.support.objc as objc
-from tinygrad.device import Device, Buffer, BufferStorage, BufferSpec, Allocator, Compiled, MMIOInterface
+from tinygrad.device import Device, Buffer, BufferStorage, BufferSpec, Allocator, Compiled, MMIOInterface, host_of
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.cstyle import MetalRenderer
@@ -23,7 +23,7 @@ DLL("CoreGraphics", "CoreGraphics")
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
-  if err.value is not None: raise RuntimeError(bytes(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription())).decode())
+  if err.value is not None: raise RuntimeError(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription()).decode())
   return ret
 
 class MetalCompiler(Compiler):
@@ -45,9 +45,9 @@ class MetalCompiler(Compiler):
     def callback(blockptr, error, dataPtr, dataLen, errorMessage):
       nonlocal ret
       if error == 0:
-        reply = bytes(to_mv(dataPtr, dataLen))
+        reply = to_mv(dataPtr, dataLen)
         # offset from beginning to data = header size + warning size
-        ret = reply[sum(struct.unpack('<LL', reply[8:16])):]
+        ret = bytes(reply[sum(struct.unpack('<LL', reply[8:16])):])
       else:
         ret = CompileError(errorMessage.decode())
 
@@ -234,7 +234,7 @@ class MetalDevice(Compiled):
   @functools.cached_property
   def handles(self) -> Buffer:
     vals = [self.queue.value, self.event.value, self.fence.value, ctypes.addressof(self.table), len(self.resources)]
-    return Buffer(self.host, len(vals) * 8, initial_value=struct.pack(f"{len(vals)}Q", *vals))
+    return Buffer(host_of(self.device), len(vals) * 8, initial_value=struct.pack(f"{len(vals)}Q", *vals))
 
   def mark_resident(self, mtl:metal.MTLBuffer, add:bool):
     if gpu_tier_for(self.arch) >= 9:

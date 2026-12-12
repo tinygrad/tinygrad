@@ -1350,6 +1350,47 @@ def _argmax_kernel(out_i:UOp, out_v:UOp|None, x:UOp, x_i:UOp|None, n:UOp, chunks
   st = UOp.group(out_i[b.valid(w0), c].store(fi), *(() if out_v is None else (out_v[b.valid(w0), c].store(fv),)))
   return st.end(lane, wave, c, b).sink(arg=KernelInfo(name="argmax_part" if out_v is not None else "argmax", opts_to_apply=()))
 
+def _loop_ctrl_down_kernel(z:UOp, h:UOp, m:UOp, w_down:UOp, *, tok:UOp, D:UOp, R:UOp, h_off:UOp, m_off:UOp,
+                           t_blk:UOp, round_w:UOp, dpp:UOp) -> UOp:
+  waves, n_v4, d_f = (tok >= 8).where(2, 4), D // 4, D.cast(dtypes.float32)
+  th, r, tb = waves * 32, UOp.range(R, 0, AxisType.GLOBAL), UOp.range((tok + t_blk - 1) // t_blk, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  acc, it, ti, u = _reg((t_blk, 4), 0.0), UOp.range((n_v4 + th - 1) // th, 3), UOp.range(t_blk, 4), UOp.range(4, 17, AxisType.UPCAST)
+  ok_d, d0 = (i4 := wave * 32 + lane + it * th) < n_v4, i4.minimum(n_v4 - 1) * 4
+  wh_r, wm_r = (round_w.eq(1).where(v.cast(dtypes.half).float(), v) for v in (w_down[r, d0 + u].load(), w_down[r, D + d0 + u].load()))
+  ok_t, t_s = ok_d & ((t_idx := tb * t_blk + ti) < tok), t_idx.minimum(tok - 1)
+  hv, mv = ok_t.where(h[t_s, h_off, d0 + u].load(), 0.0), ok_t.where(m[t_s, m_off, d0 + u].load(), 0.0)
+  st_loop = UOp.group(*(acc[ti, k].store(acc.after(it)[ti, k].load() + (a * b).reduce(u, arg=(Ops.ADD, 0)))
+                        for k, (a, b) in enumerate(((hv, hv), (mv, mv), (hv, wh_r), (mv, wm_r))))).end(ti, it)
+  lds, tr = UOp.alloc((t_blk, 4, waves), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.range(t_blk, 5)
+  lr = lds.after(UOp.group(*(lds[tr, k, wave.valid(lane.eq(0))].store(
+    warp_reduce(acc.after(st_loop)[tr, k].load(), full_wave=True, dpp=dpp)) for k in range(4))).end(tr).barrier())
+  tr2, wk = UOp.range(t_blk, 6), UOp.range(waves, 7)
+  sh2, sm2, dh, dm = (lr[tr2, k, wk].load().reduce(wk, arg=(Ops.ADD, 0)) for k in range(4))
+  zv = dh * (sh2 / d_f + 1e-6).rsqrt() + dm * (sm2 / d_f + 1e-6).rsqrt()
+  return z[(t_out := tb * t_blk + tr2).minimum(tok - 1).valid(wave.eq(0) & lane.eq(0) & (t_out < tok)), r].store(zv).end(
+    tr2, lane, wave, tb, r).sink(arg=KernelInfo(name="loop_ctrl_down", opts_to_apply=()))
+
+def _loop_ctrl_update_kernel(out:UOp, h:UOp, m:UOp, z:UOp, w_f:UOp, w_g:UOp, *, tok:UOp, D:UOp, R:UOp, h_off:UOp, m_off:UOp,
+                             t_blk:UOp, round_w:UOp, dpp:UOp) -> UOp:
+  dg, tb = UOp.range((D + 7) // 8, 0, AxisType.GLOBAL), UOp.range((tok + t_blk - 1) // t_blk, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(4, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  slane, d = lane % 16, dg * 8 + wave * 2 + lane // 16
+  ok_d, d_s = d < D, d.minimum(D - 1)
+  acc, rk, ti, u = _reg((t_blk, 2), 0.0), UOp.range((R + 63) // 64, 3), UOp.range(t_blk, 4), UOp.range(4, 17, AxisType.UPCAST)
+  ok_r, r_s = (r0 := rk * 64 + slane * 4) < R, r0.minimum(R - 4)
+  wf_r, wg_r = (round_w.eq(1).where(v.cast(dtypes.half).float(), v) for v in (w_f[d_s, r_s + u].load(), w_g[d_s, r_s + u].load()))
+  zv = ok_r.where(z[(tb * t_blk + ti).minimum(tok - 1), r_s + u].load(), 0.0)
+  st_loop = UOp.group(*(acc[ti, k].store(acc.after(rk)[ti, k].load() + (zv * wr).reduce(u, arg=(Ops.ADD, 0)))
+                        for k, wr in ((0, wf_r), (1, wg_r)))).end(ti, rk)
+  tr = UOp.range(t_blk, 5)
+  fv, gv = ((x < 0.0).where(-1.0, 1.0) * (1.0 - (e := _fast_exp2(x.abs() * (-2.0 * LOG2E)))) * (1.0 + e).reciprocal()
+            for x in (warp_reduce(acc.after(st_loop)[tr, k].load(), masks=(8, 4, 2, 1), dpp=dpp) for k in (0, 1)))
+  t_so = (t_out := tb * t_blk + tr).minimum(tok - 1)
+  return out[t_so.valid(slane.eq(0) & ok_d & (t_out < tok)), d_s].store(
+    h[t_so, h_off, d_s].load() * (1.0 - fv) + m[t_so, m_off, d_s].load() * gv).end(tr, lane, wave, tb, dg).sink(
+    arg=KernelInfo(name="loop_ctrl_update", opts_to_apply=()))
+
 def _amd_topk_indices_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
   row, wave, lane = UOp.range(out_idx.shape[0], 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid, vc, k_u = wave * 32 + lane, n_cols.cast(dtypes.weakint).minimum(scores.shape[1]).maximum(0), k_out.cast(dtypes.uint32)

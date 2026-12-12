@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.helpers import DEV, unwrap
+from tinygrad.helpers import CACHELEVEL, DEV, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
@@ -101,15 +101,13 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm import model as llm_model
     uir_dir = slopkernels.UIR_DIR
     self.assertEqual(uir_dir, (pathlib.Path(tinygrad.__file__).resolve().parent / "llm" / "kernels").resolve())
-    sample = uir_dir / "cdna_gemm_f16.uir"
-    sample.parent.mkdir(parents=True, exist_ok=True)
-    sample.write_text("stale garbage\n", encoding="utf-8")
-    slopkernels.get.cache_clear()
-    u = slopkernels.get("cdna_gemm_f16")
-    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
-    self.assertNotIn("stale garbage", sample.read_text(encoding="utf-8"))
-    self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     all_uirs = slopkernels.generate_all()
+    (uir_dir / "cdna_gemm_f16.uir").write_bytes(b"\xff")
+    slopkernels.get.cache_clear()
+    with patch.object(slopkernels, "graph_rewrite", wraps=slopkernels.graph_rewrite) as rewrite: u = slopkernels.get("cdna_gemm_f16")
+    self.assertEqual(rewrite.called, CACHELEVEL < 1)
+    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
+    self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     # Release mode: slopkernels absent -> loaded & executed directly from disk .uir
     has_amd, got_hc = _amd_target() is not None, None
     llm_model._load_kernel.cache_clear()
@@ -251,6 +249,22 @@ class TestSlopKernelsUIR(unittest.TestCase):
         self.assertEqual([c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg], ["argmax_part", "argmax"])
         np.testing.assert_array_equal(_amd_argmax(tx, keepdim=True).numpy(), x.argmax(-1, keepdims=True))
         np.testing.assert_array_equal(_amd_argmax(tx).numpy(), x.argmax(-1))
+
+  def test_exact_loop_ctrl(self):
+    self._require_amd()
+    from tinygrad.llm.model import LoopConfig, LoopCtrl, TransformerConfig
+    rng = np.random.default_rng(47)
+    for D, R, T, h4, nm, lazy in ((128, 64, 1, False, "ffn", True), (128, 16, 5, True, "k", False)):
+      lc = LoopCtrl(TransformerConfig(1, D, D, 4, 4, 1e-6, 32, 32, 10000.0, 32, 32, loop=LoopConfig(0, 1, 2, R)))
+      for lin in (lc.down[nm], lc.forget[nm], lc.gain[nm]):
+        w0 = _rt(rng.normal(0, 0.1, lin.weight.shape).astype(np.float32))
+        lin.weight = w0.cast(dtypes.float16) if lazy else w0
+      msgs, h = (_rt(rng.normal(0, 0.5, s).astype(np.float32)) for s in ((1, T, 4, D), (1, T, 3, D) if h4 else (1, T, D)))
+      with Context(SLOP=0): ref = lc(msgs, h, nm).numpy()
+      with Context(SLOP=1):
+        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = lc(msgs, h, nm).linear_with_externs()
+        self.assertEqual([c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg], ["loop_ctrl_down", "loop_ctrl_update"])
+        np.testing.assert_allclose(lc(msgs, h, nm).numpy(), ref, rtol=3e-3, atol=3e-3)
 
   def test_exact_topk_indices(self):
     dev, tgt = self._require_amd()

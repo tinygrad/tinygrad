@@ -167,7 +167,7 @@ def uring() -> tuple[int, io_uring.struct_io_uring_params, Buffer, Buffer]|None:
   return fd, p, shared(fd, io_uring.IORING_OFF_SQ_RING, p.cq_off.cqes + 16 * p.cq_entries), shared(fd, io_uring.IORING_OFF_SQES, 64 * RING_ENTRIES)
 
 @functools.cache
-def _stage(dev) -> Buffer: return Buffer(Device[dev].host, STAGE_SZ, options=BufferSpec(cpu_access=True), initial_value=bytes(STAGE_SZ))
+def _stage(dev) -> Buffer: return Buffer(host_of(dev), STAGE_SZ, options=BufferSpec(cpu_access=True), initial_value=bytes(STAGE_SZ))
 
 @functools.cache
 def _uring_fd() -> Buffer: return Buffer(host_of(), 4, initial_value=struct.pack("i", unwrap(uring())[0]))

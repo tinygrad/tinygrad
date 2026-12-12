@@ -11,7 +11,7 @@ from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
 from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
-from tinygrad.renderer import Renderer, Estimates, TinyELF
+from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.dtype import dtypes, AddrSpace
 
@@ -149,7 +149,13 @@ devectorizer2 = pm_mops+PatternMatcher([
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
   (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="a"), UPat.var("i"))),
    lambda a,i: i.get_valid().where(_stack_select(i.get_idx(), list(a.src)), a.dtype.const(0)) if i.shape == () and a.ndim == 1 else None),
+  # a bool is x != 0 and bool storage can hold any byte, so a bool is accessed as uint8: a stored bool is cast to uint8, a loaded uint8 to bool
+  (UPat((Ops.LOAD, Ops.STORE), src=(UPat(dtype=dtypes.bool),), allow_any_len=True, name="x"), lambda x:
+   x.replace(src=(with_storage(x.src[0], dtypes.uint8), *[v.cast(dtypes.uint8) for v in x.src[1:2]], *x.src[2:])).cast(x.dtype)),
 ])
+# after devectorize2 no access goes through bool storage, so the bool storage left (a define or view, e.g. a CALL arg) is restated as uint8
+pm_bool_storage = PatternMatcher([(UPat(GroupOp.Defines|{Ops.BITCAST}, dtypes.bool, name="x"),
+                                   lambda x: with_storage(x, dtypes.uint8) if in_memory(x) else None)])
 
 def fix_group_for_reduce(x:UOp):
   threads = (AxisType.WARP, AxisType.LOCAL)
@@ -319,7 +325,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
 
   # some coalescing misses without this
-  sink = graph_rewrite(sink, sym, name="early symbolic")
+  sink = graph_rewrite(sink, sym+pm_bool_storage, name="early symbolic")
 
   # do memory coalescing (late)
   sink = memory_coalescing(sink, ren)

@@ -4,7 +4,8 @@ import numpy as np
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.dtype import DType, DTYPES_DICT
 from tinygrad.nn.state import safe_load, safe_save, get_state_dict, torch_load
-from tinygrad.helpers import Timing, fetch, OSX, dedup, Context
+from tinygrad.function import function
+from tinygrad.helpers import Timing, fetch, OSX, dedup, Context, GlobalCounters
 
 class TempDirTestCase(unittest.TestCase):
   def setUp(self):
@@ -358,6 +359,15 @@ class TestDiskTensor(TempDirTestCase):
     ret = t.bitcast(dtypes.uint16).to("CPU") + 1
     assert ret.tolist() == [2827, 3341, 3855, 4369]
 
+  def test_assign_from_bitcast_view(self):
+    with open(self.tmp('dt_assign_from_bitcast_view'), "wb") as f: f.write(bytes(range(10, 24)))
+    t = Tensor.empty(14, dtype=dtypes.uint8, device=f"disk:{self.tmp('dt_assign_from_bitcast_view')}")
+    ret = Tensor.zeros(2, dtype=dtypes.uint16).contiguous().realize()
+    GlobalCounters.reset()
+    ret.assign(t[2:6].bitcast(dtypes.uint16)).realize()
+    self.assertEqual(GlobalCounters.kernel_count, 1)  # one copy straight into ret
+    assert ret.tolist() == [3340, 3854]
+
   @unittest.skipIf(OSX or Device.DEFAULT == "CL", "new LLVM has an issue on OSX, DEV=CL gives the wrong output")
   def test_bf16_disk_write_read(self):
     t = Tensor([10000, -1, -1000, -10000, 20], dtype=dtypes.float32)
@@ -536,8 +546,39 @@ class TestDiskTensorMovement(TempDirTestCase):
     t = Tensor(self.fn).reshape(10, 10).T.to("CPU")
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
+  def test_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.to(("CPU:0", "CPU:1"))
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_copy_multi_in_function(self):
+    t = function(lambda x: x.to(("CPU:0", "CPU:1")))(Tensor(self.fn).reshape(10, 10).T)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_shard(self):
+    t = Tensor(self.fn).reshape(10, 10).T.shard(("CPU:0", "CPU:1"), axis=1)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_assign(self):
+    t = Tensor.zeros(10, 10, dtype=dtypes.uint8, device="CPU").contiguous().realize().assign(Tensor(self.fn).reshape(10, 10).T)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_assign_slice_keeps_file(self):
+    t = Tensor(self.fn)
+    t.realize().tolist()
+    for device in ["CPU", ("CPU:1", "CPU:2")]: Tensor.empty(8, dtype=dtypes.uint8, device=device).realize().assign(t[4:12]).realize()
+    self.assertEqual(self.fn.read_bytes(), bytes(range(100)))
+
+  def test_assign_to_permuted_view(self):
+    t = Tensor.zeros(10, 10, dtype=dtypes.uint8, device="CPU").contiguous().realize()
+    t.T.assign(Tensor(self.fn).reshape(10, 10)).realize()
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
   def test_contiguous_permuted_copy(self):
     t = Tensor(self.fn).reshape(10, 10).T.contiguous().to("CPU")
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_contiguous_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.contiguous().to(("CPU:0", "CPU:1"))
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
   def test_permuted_copy_after_shrink(self):

@@ -42,6 +42,7 @@ class TestBuffer(unittest.TestCase):
       with self.subTest(imported=opaque is not None), Context(LRU=1):
         b = Buffer("PYTHON", 8, opaque=opaque, allocator=type(Device["PYTHON"].allocator)(Device["PYTHON"]))
         buf = b._buf
+        self.assertFalse(b.allocator.cache)
         b.deallocate()
         self.assertEqual(b._buf is buf, opaque is None)
 

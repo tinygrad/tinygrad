@@ -304,6 +304,7 @@ class Tensor(Mixin):
     if is_disk:
       (b:=self._buffer()).copy_from(Buffer("PYTHON", b.nbytes, opaque=x._data()))
       return self
+    if isinstance(self.device, str) or x.uop.on_disk(): x = Tensor(x.uop, device=self.device)
     assigned_to = self.uop.storage_base
     views = [self.uop]
     while views[-1].op in GroupOp.Movement|{Ops.BITCAST, Ops.DETACH}: views.append(views[-1].src[0])
