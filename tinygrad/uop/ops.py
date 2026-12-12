@@ -585,7 +585,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def after(self, *src:UOp): return UOp(Ops.AFTER, src=(self,)+src) if len(src) else self
   @property
   def without_after(self) -> UOp: return self.src[0].without_after if self.op is Ops.AFTER else self
-  def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
+  def barrier(self, *src:UOp, arg=None): return UOp(Ops.BARRIER, src=(self,)+src, arg=arg)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
     params = [UOp.param(r.arg.slot, dtype, name=r.arg.name, addrspace=AddrSpace.REG) if r.op is Ops.BUFFER else r for r in regs]

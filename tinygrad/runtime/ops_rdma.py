@@ -137,11 +137,11 @@ def rdma_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # the commands
       # waits for the cqe, acks the cq
       complete = [ins("wait_eq", cq_addr + (n % CQ_ENTRIES) * 32 + 24, (n // CQ_ENTRIES & 1 ^ 1 | (2 if is_recv else 0)).cast(dtypes.uint16)),
                   ins("write", db, ((n + 1) % CQ_ENTRIES | ((n + 1) // CQ_ENTRIES & 1) << bnxt.BNXT_QPLIB_DBR_EPOCH_SHIFT) | cq_db)]
-      commands.append((issue, complete, None))
+      commands.append((issue, complete))
       wqe, packet = wqe + 1, packet + ceildiv(size, MTU)
 
     # and invalidate the gpu caches on recv
-    copies.append(commands + ([([], [ins("memory_barrier")], None)] if is_recv else []))
+    copies.append(commands + ([([], [ins("memory_barrier")])] if is_recv else []))
   return copies
 
 # *****************

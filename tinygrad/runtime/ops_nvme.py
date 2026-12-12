@@ -126,69 +126,45 @@ class NVMEDevice(Compiled):
 
 @functools.cache
 def nvme_read_ast(max_xfer:int, lba_shift:int, dev:str) -> UOp:
-  # Pure-UOp NVMe read kernel: loops over waves of up to (ENTRIES - 1) commands, rings sq_db, polls CQ, rings cq_db.
-  # Slot 0 (dst) is unused in the body; it anchors get_enqueue_devs -> dev and DepsTracker.
   u32, u64 = dtypes.uint32, dtypes.uint64
-  sq = UOp.param(1, u64, 0x1000 // 8, dev, volatile=True)
-  cq = UOp.param(2, u32, 0x1000 // 4, dev, volatile=True)
-  seq = UOp.param(3, u64, 1, dev)
-  sq_db = UOp.param(4, u32, 1, dev, volatile=True)
-  cq_db = UOp.param(5, u32, 1, dev, volatile=True)
-  prp = UOp.param(6, u64, 1 << 30, dev)
-  lba0 = UOp.param(7, u64, addrspace=DTypeAddrSpace.ALU)
-  nbytes = UOp.param(8, u64, addrspace=DTypeAddrSpace.ALU)
-  def sys_fence(x:UOp) -> UOp: return UOp(Ops.BARRIER, src=(x,), arg="system")
+  sq, cq, seq = UOp.param(1, u64, 0x1000 // 8, dev, volatile=True), UOp.param(2, u32, 0x1000 // 4, dev, volatile=True), UOp.param(3, u64, 1, dev)
+  sq_db, cq_db = (UOp.param(i, u32, 1, dev, volatile=True) for i in (4, 5))
+  prp, (lba0, nbytes) = UOp.param(6, u64, 1 << 30, dev), (UOp.param(i, u64, addrspace=DTypeAddrSpace.ALU) for i in (7, 8))
 
   cap = (ENTRIES - 1) * max_xfer
-  n_waves = ((nbytes + (cap - 1)) // cap).cast(dtypes.int32)
-  w = UOp.range(n_waves, 0)
-  start = seq.after(w).index(0).load()
-  off_w = w.cast(u64) * cap
-  rem_w = (nbytes - off_w).minimum(UOp.const(cap, u64))
-  n = ((rem_w + (max_xfer - 1)) // max_xfer).cast(dtypes.int32)
+  w = UOp.range(ceildiv(nbytes, cap).cast(dtypes.int32), 0)
+  start, off_w = seq.after(w).index(0).load(), w.cast(u64) * cap
+  n = ceildiv(nbytes - off_w, max_xfer).minimum(ENTRIES - 1)
 
-  # Fill n SQEs (8 little-endian uint64 stores each, NSID=1, opcode=nvme_cmd_read)
-  j = UOp.range(n, 1)
-  slot = ((start + j.cast(u64)) % ENTRIES).cast(dtypes.int32)
-  off = off_w + j.cast(u64) * max_xfer
-  nb = (rem_w - j.cast(u64) * max_xfer).minimum(UOp.const(max_xfer, u64))
-  p = ((off >> 12) * 2).cast(dtypes.int32)
-  p1 = prp.index(p).load()
-  p2 = (nb > 4096).where(prp.index(p + (nb > 8192).where(1, (nb > 4096).where(2, 0))).load(), UOp.const(0, u64))
-  cid = ((slot.cast(u64) + 1) << 16) | nvme.nvme_cmd_read | (1 << 32)
-  words = (cid, UOp.const(0, u64), UOp.const(0, u64), p1, p2, lba0 + (off >> lba_shift), (nb >> lba_shift) - 1, UOp.const(0, u64))
+  j = UOp.range(n.cast(dtypes.int32), 1)
+  slot, off = ((start + j.cast(u64)) % ENTRIES).cast(dtypes.int32), off_w + j.cast(u64) * max_xfer
+  nb, p = (nbytes - off).minimum(max_xfer), ((off >> 12) * 2).cast(dtypes.int32)
+  p2 = (nb > 4096).where(prp.index(p + (nb > 8192).where(1, (nb > 4096).where(2, 0))).load(), 0)
+  words = (((slot.cast(u64) + 1) << 16) | nvme.nvme_cmd_read | (1 << 32), 0, 0, prp.index(p).load(), p2,
+           lba0 + (off >> lba_shift), (nb >> lba_shift) - 1, 0)
   writes = UOp.group(*(sq.index(slot * 8 + k).store(v) for k, v in enumerate(words))).end(j)
 
-  # Clear last CQE DW3, fence SQEs to system memory, ring sq_db
-  last_slot = ((start + n.cast(u64) - 1) % ENTRIES).cast(dtypes.int32)
-  tail = ((start + n.cast(u64)) % ENTRIES).cast(u32)
-  clr = cq.after(writes).index(last_slot * 4 + 3).store(UOp.const(0, u32))
-  ring = sq_db.after(sys_fence(clr)).index(0).store(tail)
-
-  # Poll last CQE DW3 until nonzero (cid is 1..64), ring cq_db, advance seq
+  last_slot, tail = ((start + n - 1) % ENTRIES).cast(dtypes.int32), ((start + n) % ENTRIES).cast(u32)
+  ring = sq_db.after(cq.after(writes).index(last_slot * 4 + 3).store(0).barrier(arg="system")).index(0).store(tail)
   loop = UOp.range(UOp(Ops.NOOP).after(ring), 2, dtype=dtypes.void)
   dw3 = cq.after(loop).index(last_slot * 4 + 3).load()
-  waited = dw3.backedge(loop, dw3.eq(0))
-  ack = cq_db.after(sys_fence(waited)).index(0).store(tail)
-  done = seq.after(sys_fence(ack)).index(0).store(start + n.cast(u64)).end(w)
-  return UOp.sink(done, arg=KernelInfo(name=f"nvme_read_{max_xfer}_{lba_shift}", opts_to_apply=()))
+  ack = cq_db.after(dw3.backedge(loop, dw3.eq(0)).barrier(arg="system")).index(0).store(tail)
+  return UOp.sink(seq.after(ack.barrier(arg="system")).index(0).store(start + n).end(w),
+                  arg=KernelInfo(name=f"nvme_read_{max_xfer}_{lba_shift}", opts_to_apply=()))
 
-def nvme_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
+def nvme_copy(dst:UOp, src:UOp) -> UOp|None:
   if not (drive:=to_tuple(src.device)[0]).startswith("NVME"): return None
-  gpu = to_tuple(dst.device)[0]
-  slot = f"gpu{gpu.split(':')[1] if ':' in gpu else 0}"
+  gpu, slot = (g:=to_tuple(dst.device)[0]), f"gpu{g.split(':')[1] if ':' in g else 0}"
   max_xfer, lba_shift = (t:=Device.target_for(drive)).get("max_xfer", 128 << 10), t.get("lba_shift", 9)
   (dbase, doff), soff = unwrap_view(dst), unwrap_view(src)[1]
   assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
     f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
-  def mem(name:str, size:int, dtype=dtypes.uint8) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
+  def mem(name:str, size:int, dtype) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
   sq, cq = mem("sq", 0x1000 // 8, dtypes.uint64), mem("cq", 0x1000 // 4, dtypes.uint32)
   seq, sq_db, cq_db = mem("seq", 1, dtypes.uint64), mem("sq_db", 1, dtypes.uint32), mem("cq_db", 1, dtypes.uint32)
-  prps = dbase.getaddr(drive) + doff // 0x1000 * 16
-  lba0, nbytes = src.getaddr(drive) >> lba_shift, UOp.const(src.nbytes(), dtypes.uint64)
-  k = nvme_read_ast(max_xfer, lba_shift, gpu).call(dst, sq, cq, seq, sq_db, cq_db, prps, lba0, nbytes)
+  k = nvme_read_ast(max_xfer, lba_shift, gpu).call(dst, sq, cq, seq, sq_db, cq_db, dbase.getaddr(drive) + doff // 0x1000 * 16,
+                                                   src.getaddr(drive) >> lba_shift, UOp.const(src.nbytes(), dtypes.uint64))
   mb = UOp.native("memory_barrier").call(dst, seq)
   return UOp(Ops.LINEAR, src=(mb, k, mb))
 
-Compiled.pm_prep = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")),
-                                         name="call", allow_any_len=True), nvme_copy)]) + Compiled.pm_prep
+Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), nvme_copy)]) + Compiled.pm_prep

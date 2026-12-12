@@ -2,7 +2,7 @@ from typing import Any, Sequence, Callable
 import bisect, itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, Buffer, BufferSpec, Compiled, HCQ_RUNTIME_DEV, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
@@ -117,18 +117,8 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
 
 def ins(name:str, *src:UOp|int) -> UOp: return UOp.native(name).call(*[UOp.const(s, dtypes.u32) if isinstance(s, int) else s for s in src])
 
-def lockstep(streams:list[list[tuple]]) -> list[UOp]: # a step issues the next (issue, complete, range) command of each stream, then completes all
-  # the trip each command starts at, a command without a range is one trip
-  starts = [list(itertools.accumulate((r.src[0].val if r is not None else 1 for _, _, r in st), initial=0)) for st in streams]
-  out:list[UOp] = []
-  # a step runs to the next command boundary of any stream, so the loops of the streams merge
-  for a, b in itertools.pairwise(sorted(set(flatten(starts)))):
-    k = UOp.range(b - a, next(UOp.unique_num), dtype=dtypes.u64) if b - a > 1 else UOp.const(0, dtypes.u64)
-    heads = [(*cmd, a - t) for st, ts in zip(streams, starts) for cmd, t, e in zip(st, ts, ts[1:]) if t <= a < e]
-    ops = flatten(issue for issue, _, _, _ in heads) + flatten(complete for _, complete, _, _ in heads)
-    step = UOp.sink(*ops).substitute({r: k + off for _, _, r, off in heads if r is not None}).src
-    out += [UOp(Ops.LINEAR, src=step).end(k)] if b - a > 1 else list(step)
-  return out
+def lockstep(streams:list[list[tuple]]) -> list[UOp]:
+  return [u for step in itertools.zip_longest(*streams) for i in (0, 1) for cmd in step if cmd for u in cmd[i]]
 
 def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], list[list[tuple]]]) -> UOp|None:
   if not keys: return None
@@ -430,16 +420,13 @@ class HWQueue:
     (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="dst"))), lambda ctx, dst: ctx.timestamp(dst)),
     (UPat(Ops.CALL, src=(UPat.native("store"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.signal(dst, val)),
     (UPat(Ops.CALL, src=(UPat.native("write"),), allow_any_len=True, name="u"), lambda ctx, u: ctx.write(*u.src[1:])),
-
-    # loop in cmdbufs
-    (UPat(Ops.END, src=(UPat(Ops.LINEAR, name="body"), UPat(Ops.RANGE, name="r"))), lambda ctx, body, r: ctx.loop(body, r)),
   ])
 
   def __init__(self, submit:UOp): # submit: sink(commands).call(queue).after(deps)
     call, self.deps = submit.src[0], submit.src[1:]
     self.lin, q = call.body, call.src[1]
     self.devs, self.queue = (q.device,), q.arg.name
-    self.blob, self.patches = bytearray(), list[tuple[int|UOp, UOp]]()
+    self.blob, self.patches = bytearray(), list[tuple[int, UOp]]()
 
   def q(self, *words:UOp|int) -> int:
     for w in words:
@@ -454,14 +441,6 @@ class HWQueue:
         else: self.blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](c.val))
     return len(self.blob)
 
-  def loop(self, body:UOp, r:UOp):
-    start, first = len(self.blob), len(self.patches)
-    for u in body.src: self.q_rewrite.rewrite(u, ctx=self)
-    trip, words = len(self.blob) - start, self.patches[first:]
-    # each trip gets its words as dwords: a trip need not be 8 bytes aligned
-    self.patches[first:] = [(o + 4 * k + r * trip, (w >> (32 * k)).cast(dtypes.u32)) for o, w in words for k in range(w.dtype.itemsize // 4)]
-    self.blob += self.blob[start:] * int(r.vmax)
-
   def memory_barrier(self): pass # a copy queue has nothing to flush
   def exec_barrier(self): pass
   def submit(self, cmdbuf:UOp) -> UOp: raise NotImplementedError("queues need a submit")
@@ -472,7 +451,7 @@ def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|t
   stream = bytes(hq.blob)
 
   # loop over pathes with the same value
-  rt = [(o, w) for o, w in hq.patches if isinstance(o, int) and o % 4 == 0 and w.dtype.itemsize in (4, 8) and not _is_link_patch(w)]
+  rt = [(o, w) for o, w in hq.patches if o % 4 == 0 and w.dtype.itemsize in (4, 8) and not _is_link_patch(w)]
   uses = {w: [o for o, _ in grp] for w, grp in itertools.groupby(sorted(rt, key=lambda p: p[1].key), key=lambda p: p[1])}
   looped = {w: (at, UOp.range(len(at), next(UOp.unique_num))) for w, at in uses.items() if len(at) > 1}
   dwords = [(UOp(Ops.BINARY, arg=struct.pack(f"<{len(at)}I", *at)).bitcast(dtypes.u32).index(r).load() + 4 * k, (w >> 32 * k).cast(dtypes.u32))
