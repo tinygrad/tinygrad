@@ -1,10 +1,9 @@
 # GPU-driven MoE routing, LFU cache management, and direct NVMe P2P DMA submission.
 # Replaces host.py's per-layer CPU round-trip + host_wait during decode:
-#   1. 1-wave GPU kernel `plan_and_enqueue` routes replicated scores, picks exact LFU victims,
-#      writes NVMe SQEs directly into ops_nvme.py's GPU-mapped queues, and fills part1 (hits) / part2 (misses).
-#   2. AMD MEC PACKET3_COND_EXEC + PACKET3_COPY_DATA rings sq_db only on drives with misses.
-#   3. part1 GEMV + shared expert run overlapped with NVMe P2P DMA.
-#   4. Inside PACKET3_COND_EXEC(any_miss), GPU polls CQ, MEC rings cq_db + memory_barrier,
+#   1. 1-wave GPU kernel `gpu_plan` routes replicated scores, picks exact LFU victims,
+#      writes NVMe SQEs directly into ops_nvme.py's GPU-mapped queues, rings sq_db directly, and fills part1/part2.
+#   2. part1 GEMV + shared expert run overlapped with NVMe P2P DMA.
+#   3. Inside PACKET3_COND_EXEC(miss_part2), GPU polls CQ + rings cq_db directly, memory_barrier invalidates GL2,
 #      runs part2 GEMV, and merges into y1. On all-hit layers, the entire miss block is skipped in <1 us.
 from __future__ import annotations
 import functools
@@ -25,7 +24,6 @@ NV_STRIDE = 6  # per-drive state words: [tail, phase, wait_slot, wait_phase, has
 
 def cond_begin(state:UOp, flag:UOp, *deps:UOp) -> UOp: return state.after(UOp.native("cond_begin").call(flag, *deps))
 def cond_end(out:UOp, *deps:UOp) -> UOp: return out.after(UOp.native("cond_end").call(out, *deps))
-def copy_u32(dst:UOp, src:UOp, *deps:UOp) -> UOp: return dst.after(UOp.native("copy_u32").call(dst, src, *deps))
 
 def _mb_uop(bufs:list[Buffer], dtype:DType, devs:tuple[str, ...]) -> UOp:
   if len(devs) == 1: return UOp.from_buffer(bufs[0].ensure_allocated(), dtype, devs[0])
@@ -449,9 +447,13 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   tid_decl = ("int tid = @tid@; int wid = tid >> 5; int lane = tid & 31; unsigned int *lds = (unsigned int *)(@lds@);" if is_amd
               else f"int tid = 0; int wid = 0; int lane = 0; unsigned int lds_arr[{lds_words}]; unsigned int *lds = lds_arr;")
   nt, n_waves = (256, 8) if is_amd else (1, 1)
-  sq_init = "".join(f"volatile unsigned int *sq_{d} = (volatile unsigned int *)(@{14 + d}@); " for d in range(ND))
+  sq_init = ("".join(f"volatile unsigned int *sq_{d} = (volatile unsigned int *)(@{14 + d}@); " for d in range(ND)) +
+             "".join(f"volatile unsigned int *sq_db_{d} = (volatile unsigned int *)(@{14 + ND + d}@); " for d in range(ND)))
   sq_sel = f"sq_{ND - 1}" if ND > 0 else "0"
-  for d in range(ND - 2, -1, -1): sq_sel = f"(d == {d}u ? sq_{d} : {sq_sel})"
+  sq_db_sel = f"sq_db_{ND - 1}" if ND > 0 else "0"
+  for d in range(ND - 2, -1, -1):
+    sq_sel = f"(d == {d}u ? sq_{d} : {sq_sel})"
+    sq_db_sel = f"(d == {d}u ? sq_db_{d} : {sq_db_sel})"
   nv_plan = f"""
     if (n_miss == 0) {{
       sh_m[6] = 0;
@@ -539,7 +541,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   sys_fence = '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "");' if is_amd else ""
   def _sys_rb(ptr_expr:str) -> str:
     if not is_amd: return f'((volatile unsigned int *)({ptr_expr}))[15]'
-    return f'__hip_atomic_load((unsigned int *)((unsigned long long)({ptr_expr}) + 60ULL), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)'
+    return f'__hip_atomic_load((unsigned int *)((unsigned long long)({ptr_expr}) + 60ULL), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)'
   nv_write = f"""
       int nv_sq_cnt = sh_m[6];
       if (nv_sq_cnt > 0) {{
@@ -562,6 +564,8 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
           unsigned int d = (unsigned int)tid, qslot = sh_nvl[tid * {NV_STRIDE} + 2];
           volatile _u4 *sqe4 = (volatile _u4 *)(({sq_sel}) + qslot * 16);
           if ({_sys_rb("sqe4")} != 0u) stats[7] += 1ULL;
+          *({sq_db_sel}) = sh_nvl[tid * {NV_STRIDE} + 0];
+          {sys_fence}
         }}
       }}
   """ if ND > 0 else ""
@@ -655,8 +659,8 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
       }}
     """
   prp_decl = (f"const unsigned long long *prp = (const unsigned long long *)(@12@); int *miss_q = (int *)(@13@); "
-              f"unsigned int *pf_any_miss = (unsigned int *)(@{14 + ND}@); "
-              f"const int *pf_inflight = (const int *)(@{15 + ND}@); int *skip_buf = (int *)(@{16 + ND}@);"
+              f"unsigned int *pf_any_miss = (unsigned int *)(@{14 + 2 * ND}@); "
+              f"const int *pf_inflight = (const int *)(@{15 + 2 * ND}@); int *skip_buf = (int *)(@{16 + 2 * ND}@);"
               if ND > 0 else "")
   pin_pf_code = f"""
       int _pfc = pf_inflight[0];
@@ -683,7 +687,7 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   """ if ND > 0 else ""
   skip_zero = "skip_buf[0] = 0; pf_any_miss[1] = 0u;" if ND > 0 else ""
   bias_load = "sh_bias[e] = bias[e];" if (is_amd and E <= 1024) else ""
-  p_off = 17 + ND if ND > 0 else 12
+  p_off = 17 + 2 * ND if ND > 0 else 12
   return _fmt_c(f"""({{
     {tid_decl}
     const float *logits = (const float *)(@0@);
@@ -924,16 +928,19 @@ def _plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:
   }})""")
 
 def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_wave_sqes:int) -> str:
-  # Background next-layer prefetch + fill on qid=2, run AFTER demand_wait so qid=2 never delays or contends with demand reads,
-  # and overlapped with part2 + allreduce + next-layer attention + next-layer scorer + next-layer plan_demand + next-layer part1!
+  # Background next-layer prefetch + fill on qid=2, run AFTER part2 so qid=2 never contends with demand reads or part2,
+  # and overlapped with allreduce + next-layer attention + next-layer scorer + next-layer gpu_plan + next-layer part1!
   N, nw, pin_w = K * T, _plan_nw(E, T, True), ceildiv(max(SLOTS, 1), 32)
   max_sqes = max(256, ND * max_wave_sqes)
   _, lds_decls = _lds_layout(E, K, T, SLOTS, nw, True, ND, max_sqes)
-  pf_sq_init = "".join(f"volatile unsigned int *pf_sq_{d} = (volatile unsigned int *)(@{17 + d}@); " for d in range(ND))
-  pf_sq_sel = f"pf_sq_{ND - 1}"
-  for d in range(ND - 2, -1, -1): pf_sq_sel = f"(d == {d}u ? pf_sq_{d} : {pf_sq_sel})"
+  pf_sq_init = ("".join(f"volatile unsigned int *pf_sq_{d} = (volatile unsigned int *)(@{16 + d}@); " for d in range(ND)) +
+                "".join(f"volatile unsigned int *pf_sq_db_{d} = (volatile unsigned int *)(@{16 + ND + d}@); " for d in range(ND)))
+  pf_sq_sel, pf_sq_db_sel = f"pf_sq_{ND - 1}", f"pf_sq_db_{ND - 1}"
+  for d in range(ND - 2, -1, -1):
+    pf_sq_sel = f"(d == {d}u ? pf_sq_{d} : {pf_sq_sel})"
+    pf_sq_db_sel = f"(d == {d}u ? pf_sq_db_{d} : {pf_sq_db_sel})"
   sys_fence = '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "");'
-  sys_rb = '__hip_atomic_load((unsigned int *)((unsigned long long)(sqe4) + 60ULL), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)'
+  sys_rb = '__hip_atomic_load((unsigned int *)((unsigned long long)(sqe4) + 60ULL), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)'
   return _fmt_c(f"""({{
     int tid = @tid@; int wid = tid >> 5; int lane = tid & 31; unsigned int *lds = (unsigned int *)(@lds@);
     const float *guess_logits = (const float *)(@0@) + {T * E};
@@ -951,8 +958,7 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
     unsigned int *pf_any_miss = (unsigned int *)(@12@);
     int *pf_inflight = (int *)(@13@);
     const int *skip_buf = (const int *)(@14@);
-    const int *umap2 = (const int *)(@15@);
-    float *slot_freq = (float *)(@16@);
+    float *slot_freq = (float *)(@15@);
     {pf_sq_init}
     int li = ((const int *)(@li@))[0];
     int enabled = (params[7] > 0.5f);
@@ -994,14 +1000,6 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
           int psl = pf_inflight[1 + k * 3 + 1], pw = pf_inflight[1 + k * 3 + 2];
           for (int q = 0; q < pw; q++) {{ {_lds_atomic("or", "&sh_pin_bits[(psl + q) >> 5]", "(1u << ((psl + q) & 31))", True)} }}
         }}
-      }}
-      int nu2 = umap2[0];
-      for (int u = tid; u < nu2; u += 256) {{
-        int sp = umap2[2 + u * 6 + 0];
-        int c = sp >> 24, sl_div = sp & 0xffffff;
-        int w = (int)(meta_cl[(c * {L} + li) * 4 + 3] & 0xffffLL);
-        int sl = sl_div * w;
-        for (int q = 0; q < w; q++) {{ {_lds_atomic("or", "&sh_pin_bits[(sl + q) >> 5]", "(1u << ((sl + q) & 31))", True)} }}
       }}
       if (li + 1 < {L} && pf > 0 && wid < {nw}) {{
         int *wsel = sel + wid * {K};
@@ -1196,6 +1194,8 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
           unsigned int d = (unsigned int)tid, qslot = sh_nvl[tid * {NV_STRIDE} + 2];
           volatile _u4p *sqe4 = (volatile _u4p *)(({pf_sq_sel}) + qslot * 16);
           if ({sys_rb} != 0u) stats[7] += 1ULL;
+          *({pf_sq_db_sel}) = sh_nvl[tid * {NV_STRIDE} + 0];
+          {sys_fence}
         }}
       }}
       }}
@@ -1204,9 +1204,12 @@ def _pf_plan_code(L:int, E:int, K:int, T:int, C:int, SLOTS:int, ND:int, PART_PAG
   }})""")
 
 def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_wave_sqes:int=56) -> str:
-  sq_init = "".join(f"volatile unsigned int *sq_{d} = (volatile unsigned int *)(@{5 + d}@); " for d in range(ND))
-  sq_sel = f"sq_{ND - 1}"
-  for d in range(ND - 2, -1, -1): sq_sel = f"(d == {d} ? sq_{d} : {sq_sel})"
+  sq_init = ("".join(f"volatile unsigned int *sq_{d} = (volatile unsigned int *)(@{5 + d}@); " for d in range(ND)) +
+             "".join(f"volatile unsigned int *sq_db_{d} = (volatile unsigned int *)(@{5 + ND + d}@); " for d in range(ND)))
+  sq_sel, sq_db_sel = f"sq_{ND - 1}", f"sq_db_{ND - 1}"
+  for d in range(ND - 2, -1, -1):
+    sq_sel = f"(d == {d} ? sq_{d} : {sq_sel})"
+    sq_db_sel = f"(d == {d} ? sq_db_{d} : {sq_db_sel})"
   return _fmt_c(f"""({{
     const long long *meta_cl = (const long long *)(@0@);
     const int *drv_map = (const int *)(@1@);
@@ -1214,8 +1217,8 @@ def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_
     const unsigned long long *prp = (const unsigned long long *)(@3@);
     int *miss_q = (int *)(@4@);
     {sq_init}
-    unsigned long long *stats = (unsigned long long *)(@{5 + ND}@);
-    unsigned int *any_miss = (unsigned int *)(@{6 + ND}@);
+    unsigned long long *stats = (unsigned long long *)(@{5 + 2 * ND}@);
+    unsigned int *any_miss = (unsigned int *)(@{6 + 2 * ND}@);
     int li = ((const int *)(@li@))[0];
     for (int d = 0; d < {ND}; d++) nv[d * {NV_STRIDE} + 4] = 0u, nv[d * {NV_STRIDE} + 5] = 0u;
     int cnt = miss_q[{2 * N}], rem_cnt = 0;
@@ -1289,10 +1292,14 @@ def _wave2_code(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int, max_
       if (nv[d * {NV_STRIDE} + 4] != 0u) {{
         unsigned int qslot = nv[d * {NV_STRIDE} + 2];
         unsigned int *rb_p = (unsigned int *)((unsigned long long)(({sq_sel}) + qslot * 16) + 60ULL);
-        w2_rb |= __hip_atomic_load(rb_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        w2_rb |= __hip_atomic_load(rb_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
       }}
     }}
     if (w2_rb != 0u) stats[7] += 1ULL;
+    for (int d = 0; d < {ND}; d++) {{
+      if (nv[d * {NV_STRIDE} + 4] != 0u) *({sq_db_sel}) = nv[d * {NV_STRIDE} + 0];
+    }}
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     miss_q[{2 * N}] = rem_cnt;
     any_miss[1] = (rem_cnt > 0) ? 1u : 0u;
     0;
@@ -1346,13 +1353,17 @@ def _make_wave2_fxn(L:int, E:int, N:int, ND:int, PART_PAGES:int, LBA_SHIFT:int):
 
 @functools.cache
 def _make_wait_fxn(ND:int, is_amd:bool=True):
-  def fxn(nv:UOp, dep:UOp, *cqs:UOp) -> UOp:
+  def fxn(nv:UOp, dep:UOp, *cqs_and_dbs:UOp) -> UOp:
+    cqs, cq_dbs = cqs_and_dbs[:ND], cqs_and_dbs[ND:]
     if is_amd:
       d_r = UOp.range(ND, 0, AxisType.LOCAL)
       tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-      cq_init = "".join(f"volatile unsigned int *cq_{k} = (volatile unsigned int *)(@{1 + k}@); " for k in range(ND))
-      cq_sel = f"cq_{ND - 1}"
-      for k in range(ND - 2, -1, -1): cq_sel = f"(d == {k} ? cq_{k} : {cq_sel})"
+      cq_init = ("".join(f"volatile unsigned int *cq_{k} = (volatile unsigned int *)(@{1 + k}@); " for k in range(ND)) +
+                 "".join(f"volatile unsigned int *cq_db_{k} = (volatile unsigned int *)(@{1 + ND + k}@); " for k in range(ND)))
+      cq_sel, cq_db_sel = f"cq_{ND - 1}", f"cq_db_{ND - 1}"
+      for k in range(ND - 2, -1, -1):
+        cq_sel = f"(d == {k} ? cq_{k} : {cq_sel})"
+        cq_db_sel = f"(d == {k} ? cq_db_{k} : {cq_db_sel})"
       code = _fmt_c(f"""({{
         unsigned int *nv = (unsigned int *)(@0@);
         {cq_init}
@@ -1366,12 +1377,15 @@ def _make_wait_fxn(ND:int, is_amd:bool=True):
             if (((dw3 >> 16) & 1u) == ph) break;
             __builtin_amdgcn_s_sleep(2);
           }}
+          *({cq_db_sel}) = nv[d * {NV_STRIDE} + 0];
+          __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+          nv[d * {NV_STRIDE} + 4] = 0u;
         }}
         nv[d * {NV_STRIDE} + 5] = 0u;
         0;
-      }})""").replace("{d}", f"{{{1 + ND}}}")
+      }})""").replace("{d}", f"{{{1 + 2 * ND}}}")
       r = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(
-        nv.after(dep).index(0), *(c.index(0) for c in cqs), d_r, inline=False)
+        nv.after(dep).index(0), *(c.index(0) for c in cqs), *(db.index(0) for db in cq_dbs), d_r, inline=False)
       return UOp.sink(tok.index(0).store(r).end(d_r), arg=KernelInfo(name=f"gpu_nvme_wait_N{ND}", opts_to_apply=()))
     cqs_v = [c.replace(arg=replace(c.arg, volatile=True)) for c in cqs]
     d_r = UOp.range(ND, 0, AxisType.LOCAL)
@@ -1429,21 +1443,15 @@ class GPUStream:
     self.umap1 = _replicated_tensor(np.zeros(2 + 7 * N, np.int32), devs, dtypes.int32)
     self.umap2 = _replicated_tensor(np.zeros(2 + 7 * N, np.int32), devs, dtypes.int32)
     self.any_miss = _replicated_tensor(np.zeros(3, np.uint32), devs, dtypes.uint32)
-    self.miss_w1 = _view_u32(self.any_miss, 0, devs)
     self.miss_w2 = _view_u32(self.any_miss, 1, devs)
     self.miss_part2 = _view_u32(self.any_miss, 2, devs)
     self.nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
-    self.nv_tail:list[Tensor] = []
-    self.nv_has_miss:list[Tensor] = []
-    # Prefetch (qid=2) state buffers: drained after part1+shared (~540us overlap!), re-issued right after demand_wait before part2
+    # Prefetch (qid=2) state buffers: drained after part1+shared (~540us overlap!), re-issued right after part2
     self.pf_any_miss = _replicated_tensor(np.zeros(2, np.uint32), devs, dtypes.uint32)
-    self.pf_miss_w1 = _view_u32(self.pf_any_miss, 0, devs)
     self.pf_need_wait = _view_u32(self.pf_any_miss, 1, devs)
     self.pf_inflight = _replicated_tensor(np.zeros(1 + 3 * max(PF_INFLIGHT_CAP, N), np.int32), devs, dtypes.int32)
     self.skip_buf = _replicated_tensor(np.zeros(1 + N, np.int32), devs, dtypes.int32)
     self.pf_nv_state = _replicated_tensor(np.zeros(NV_STRIDE, np.uint32), devs, dtypes.uint32)
-    self.pf_nv_tail:list[Tensor] = []
-    self.pf_nv_has_miss:list[Tensor] = []
     self.miss_q = _replicated_tensor(np.zeros(2 * N + 1, np.int32), devs, dtypes.int32)
     # Persistent per-layer routed-expert output buffer (UOp, not Tensor, so Tensor.assign never mutates the base across @function blocks).
     # Real buffer identity ensures part2's `y_buf += y2` inside COND_EXEC updates y_buf in-place; skipped all-hit layers read y1 directly.
@@ -1501,11 +1509,7 @@ class GPUStream:
     # Initialize per-drive [tail=0, phase=1, wait_slot=0, wait_phase=1, has_miss=0, n_sqes=0]
     nv_init = np.array([0, 1, 0, 1, 0, 0] * nd, dtype=np.uint32)
     self.nv_state = _replicated_tensor(nv_init, self.devs, dtypes.uint32)
-    self.nv_tail = [_view_u32(self.nv_state, d * NV_STRIDE + 0, self.devs) for d in range(nd)]
-    self.nv_has_miss = [_view_u32(self.nv_state, d * NV_STRIDE + 4, self.devs) for d in range(nd)]
     self.pf_nv_state = _replicated_tensor(nv_init, self.devs, dtypes.uint32)
-    self.pf_nv_tail = [_view_u32(self.pf_nv_state, d * NV_STRIDE + 0, self.devs) for d in range(nd)]
-    self.pf_nv_has_miss = [_view_u32(self.pf_nv_state, d * NV_STRIDE + 4, self.devs) for d in range(nd)]
     # Fill disk offsets in meta_cl and per-GPU drive maps across copies
     for c, (m, dks, layers) in enumerate(copies):
       for li, at in enumerate(layers):
@@ -1598,36 +1602,26 @@ class GPUStream:
                       self.params.uop, ch["stats"], self.meta_cl.uop, self.drv_map.uop, ch["nv"], ch["miss"]]
     if ND > 0:
       assert self.prp is not None
-      srcs += [self.prp.uop, ch["miss_q"]] + [ch[f"sq{d}"] for d in range(ND)] + [ch["pf_miss"], ch["pf_inflight"], ch["skip_buf"]]
+      srcs += ([self.prp.uop, ch["miss_q"]] + [ch[f"sq{d}"] for d in range(ND)] + [ch[f"sq_db{d}"] for d in range(ND)]
+               + [ch["pf_miss"], ch["pf_inflight"], ch["skip_buf"]])
     srcs += [ch["p1"], ch["p2"], ch["eids"], ch["w_all"], ch["umap1"], ch["umap2"], ch["slot_freq"], li_u]
     outs = UOp.custom_kernel(*srcs, fxn=fxn)
     ch["slot_of"], ch["expert_in"], ch["freq"] = outs[2], outs[3], outs[4]
     ch["stats"], ch["nv"], ch["miss"] = outs[7], outs[10], outs[11]
-    off = 17 + ND if ND > 0 else 12
+    off = 17 + 2 * ND if ND > 0 else 12
     if ND > 0:
       ch["miss_q"] = outs[13]
-      for d in range(ND): ch[f"sq{d}"] = outs[14 + d]
-      ch["pf_miss"], ch["pf_inflight"], ch["skip_buf"] = outs[14 + ND], outs[15 + ND], outs[16 + ND]
+      for d in range(ND): ch[f"sq{d}"], ch[f"sq_db{d}"] = outs[14 + d], outs[14 + ND + d]
+      ch["pf_miss"], ch["pf_inflight"], ch["skip_buf"] = outs[14 + 2 * ND], outs[15 + 2 * ND], outs[16 + 2 * ND]
     ch["p1"], ch["p2"], ch["eids"], ch["w_all"], ch["umap1"], ch["umap2"], ch["slot_freq"] = outs[off:off + 7]
-
-    tok = ch["miss"]
-    if ND > 0 and self.is_amd:
-      ch["miss"] = cond_begin(ch["miss"], self.miss_w1.uop, ch["miss"], ch["nv"], *[ch[f"sq{d}"] for d in range(ND)])
-      u_cur = ch["miss"]
-      for d in range(ND):
-        ch[f"sq_db{d}"] = copy_u32(ch[f"sq_db{d}"], self.nv_tail[d].uop, u_cur)
-        u_cur = ch[f"sq_db{d}"]
-      ch["miss"] = cond_end(ch["miss"], u_cur)
-      ch["p1"] = ch["p1"].after(ch["miss"])
-      ch["umap1"] = ch["umap1"].after(ch["miss"])
-      tok = ch["miss"]
     return (Tensor(ch["p1"])[:2 * self.C * N], Tensor(ch["p2"])[:2 * self.C * N],
-            Tensor(ch["eids"])[:N], Tensor(ch["w_all"])[:N], tok)
+            Tensor(ch["eids"])[:N], Tensor(ch["w_all"])[:N], ch["miss"])
 
   def wait_and_run_part2(self, li:int, T:int, y1:Tensor, run_part2, *overlap_deps:Tensor,
                          y1_inplace:bool=False, inplace_part2:bool=False) -> Tensor:
-    """After part1 + shared: drain previous layer's prefetch (qid=2, ~540us overlap -> ~0us wait), drain demand misses (qid=1),
-    enqueue next layer's prefetch (qid=2), then inside COND_EXEC(any_miss[2]) invalidate GL2 and run part2 GEMV."""
+    """After part1 + shared: (1) inside COND_EXEC(pf_need_wait) drain prev-layer prefetch (qid=2) + GL2 invalidate;
+    (2) inside COND_EXEC(miss_part2) drain demand misses (qid=1) + GL2 invalidate + run part2 GEMV;
+    (3) enqueue next-layer background prefetch (qid=2) with direct in-kernel doorbells."""
     ch, ND = self._chain, self.nd
     if ND == 0 or not self.is_amd: return y1
     assert self.y_buf_uop is not None and self.y_buf_raw is not None
@@ -1640,24 +1634,21 @@ class GPUStream:
       y1_w = yb.assign(y1.cast(yb.dtype))
     # 1) Drain previous layers' background prefetch (qid=2) ONLY when needed (pf_hit > 0, ring >= 16, or last layer)
     ch["pf_miss"] = cond_begin(ch["pf_miss"], self.pf_need_wait.uop, ch["pf_miss"], y1_w.uop, *(d.uop for d in overlap_deps))
-    pw_outs = UOp.custom_kernel(ch["pf_nv"], ch["pf_miss"], *(c.uop for c in self.pf_cqs), fxn=_make_wait_fxn(ND))
+    pw_outs = UOp.custom_kernel(ch["pf_nv"], ch["pf_miss"], *(c.uop for c in self.pf_cqs),
+                                *(ch[f"pf_cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
     ch["pf_nv"] = pw_outs[0]
-    u_pf = ch["pf_nv"]
-    for d in range(ND):
-      ch[f"pf_cq_db{d}"] = copy_u32(ch[f"pf_cq_db{d}"], self.pf_nv_tail[d].uop, u_pf)
-      u_pf = ch[f"pf_cq_db{d}"]
-    pf_mb = UOp.native("memory_barrier").call(ch["pf_nv"], u_pf)
+    for d in range(ND): ch[f"pf_cq_db{d}"] = pw_outs[2 + ND + d]
+    pf_mb = UOp.native("memory_barrier").call(ch["pf_nv"])
     ch["pf_nv"] = ch["pf_nv"].after(pf_mb)
     ch["pf_miss"] = cond_end(ch["pf_miss"], ch["pf_nv"])
 
-    # 2) Drain current layer's demand misses (qid=1) inside COND_EXEC(any_miss[0])
-    ch["miss"] = cond_begin(ch["miss"], self.miss_w1.uop, ch["miss"], ch["pf_miss"])
-    w_outs = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs), fxn=_make_wait_fxn(ND))
+    # 2) Inside COND_EXEC(miss_part2): drain demand misses (qid=1), GL2 invalidate, and run part2 GEMV
+    ch["miss"] = cond_begin(ch["miss"], self.miss_part2.uop, ch["miss"], ch["pf_miss"])
+    w_outs = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs),
+                               *(ch[f"cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
     ch["nv"] = w_outs[0]
+    for d in range(ND): ch[f"cq_db{d}"] = w_outs[2 + ND + d]
     u_cur = ch["nv"]
-    for d in range(ND):
-      ch[f"cq_db{d}"] = copy_u32(ch[f"cq_db{d}"], self.nv_tail[d].uop, u_cur)
-      u_cur = ch[f"cq_db{d}"]
     max_sqes_per_exp = ceildiv(ceildiv(self.max_expert_bytes, STRIPE) + 1, ND)
     n_extra_waves = max(0, ceildiv(N * max_sqes_per_exp, max(1, 56 - max_sqes_per_exp)) - 1) if N * max_sqes_per_exp > 56 else 0
     if n_extra_waves > 0:
@@ -1666,47 +1657,17 @@ class GPUStream:
       for _ in range(n_extra_waves):
         ch["miss"] = cond_begin(ch["miss"], self.miss_w2.uop, ch["miss"], u_cur)
         w2_outs = UOp.custom_kernel(self.meta_cl.uop, self.drv_map.uop, ch["nv"], self.prp.uop, ch["miss_q"],
-                                    *[ch[f"sq{d}"] for d in range(ND)], ch["stats"], ch["miss"], self.layer_ids.uop[li:li + 1], fxn=w2_fxn)
-        ch["nv"], ch["miss_q"], ch["stats"], ch["miss"] = w2_outs[2], w2_outs[4], w2_outs[5 + ND], w2_outs[6 + ND]
-        for d in range(ND): ch[f"sq{d}"] = w2_outs[5 + d]
-        ch["nv"] = cond_begin(ch["nv"], self.miss_w1.uop, ch["nv"], ch["miss"], *[ch[f"sq{d}"] for d in range(ND)])
-        u_cur = ch["nv"]
-        for d in range(ND):
-          ch[f"sq_db{d}"] = copy_u32(ch[f"sq_db{d}"], self.nv_tail[d].uop, u_cur)
-          u_cur = ch[f"sq_db{d}"]
-        ch["nv"] = cond_end(ch["nv"], u_cur)
-        w2_wait = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs), fxn=_make_wait_fxn(ND))
+                                    *[ch[f"sq{d}"] for d in range(ND)], *[ch[f"sq_db{d}"] for d in range(ND)],
+                                    ch["stats"], ch["miss"], self.layer_ids.uop[li:li + 1], fxn=w2_fxn)
+        ch["nv"], ch["miss_q"], ch["stats"], ch["miss"] = w2_outs[2], w2_outs[4], w2_outs[5 + 2 * ND], w2_outs[6 + 2 * ND]
+        for d in range(ND): ch[f"sq{d}"], ch[f"sq_db{d}"] = w2_outs[5 + d], w2_outs[5 + ND + d]
+        w2_wait = UOp.custom_kernel(ch["nv"], ch["miss"], *(c.uop for c in self.cqs),
+                                    *(ch[f"cq_db{d}"] for d in range(ND)), fxn=_make_wait_fxn(ND))
         ch["nv"] = w2_wait[0]
-        u_cur = ch["nv"]
-        for d in range(ND):
-          ch[f"cq_db{d}"] = copy_u32(ch[f"cq_db{d}"], self.nv_tail[d].uop, u_cur)
-          u_cur = ch[f"cq_db{d}"]
-        ch["miss"] = cond_end(ch["miss"], u_cur)
+        for d in range(ND): ch[f"cq_db{d}"] = w2_wait[2 + ND + d]
+        ch["miss"] = cond_end(ch["miss"], ch["nv"])
         u_cur = ch["miss"]
-    ch["miss"] = cond_end(ch["miss"], u_cur)
-
-    # 3) Plan & ring next layer's background prefetch (qid=2) AFTER demand_wait (zero qid=1 contention, ~540us overlap!)
-    if self.E <= 1024:
-      assert self.prp is not None
-      pf_fxn = _make_pf_plan_fxn(self.L, self.E, self.K, T, self.C, self.slots, ND, self.part >> 12, self.lba_shift, 56)
-      pf_srcs:list[UOp] = [self._last_logits, self._last_nb, ch["slot_of"].after(ch["miss"]), ch["expert_in"], ch["freq"], self.mask.uop,
-                           self.params.uop, ch["stats"], self.meta_cl.uop, self.drv_map.uop, self.prp.uop, ch["pf_nv"], ch["pf_miss"],
-                           ch["pf_inflight"], ch["skip_buf"], ch["umap2"], ch["slot_freq"],
-                           *[ch[f"pf_sq{d}"] for d in range(ND)], self.layer_ids.uop[li:li + 1]]
-      pf_outs = UOp.custom_kernel(*pf_srcs, fxn=pf_fxn)
-      ch["slot_of"], ch["expert_in"], ch["stats"] = pf_outs[2], pf_outs[3], pf_outs[7]
-      ch["pf_nv"], ch["pf_miss"], ch["pf_inflight"], ch["umap2"], ch["slot_freq"] = pf_outs[11], pf_outs[12], pf_outs[13], pf_outs[15], pf_outs[16]
-      for d in range(ND): ch[f"pf_sq{d}"] = pf_outs[17 + d]
-      ch["pf_miss"] = cond_begin(ch["pf_miss"], self.pf_miss_w1.uop, ch["pf_miss"], ch["pf_nv"], *[ch[f"pf_sq{d}"] for d in range(ND)])
-      u_pf = ch["pf_miss"]
-      for d in range(ND):
-        ch[f"pf_sq_db{d}"] = copy_u32(ch[f"pf_sq_db{d}"], self.pf_nv_tail[d].uop, u_pf)
-        u_pf = ch[f"pf_sq_db{d}"]
-      ch["pf_miss"] = cond_end(ch["pf_miss"], u_pf)
-
-    # 4) Inside COND_EXEC(any_miss[2]): GL2 invalidate + part2 GEMV (handles both demand misses and prev-layer pf hits!)
-    ch["miss"] = cond_begin(ch["miss"], self.miss_part2.uop, ch["miss"], ch["pf_miss"])
-    mb = UOp.native("memory_barrier").call(ch["pool"], ch["miss"])
+    mb = UOp.native("memory_barrier").call(ch["pool"], u_cur)
     ch["pool"] = ch["pool"].after(mb)
     if inplace_part2:
       y1_m = run_part2(mb, Tensor(y1_w.uop.after(mb)))
@@ -1714,10 +1675,24 @@ class GPUStream:
       y2 = run_part2(mb)
       y1_m = Tensor(y1_w.uop).assign(Tensor(y1_w.uop) + y2.cast(dtypes.float32))
     y_after = Tensor(cond_end(y1_m.uop, ch["miss"]))
+
+    # 3) Plan & ring next layer's background prefetch (qid=2) AFTER part2 (zero umap2 pinning, direct in-kernel doorbells!)
+    if self.E <= 1024:
+      assert self.prp is not None
+      pf_fxn = _make_pf_plan_fxn(self.L, self.E, self.K, T, self.C, self.slots, ND, self.part >> 12, self.lba_shift, 56)
+      pf_srcs:list[UOp] = [self._last_logits, self._last_nb, ch["slot_of"].after(y_after.uop), ch["expert_in"], ch["freq"], self.mask.uop,
+                           self.params.uop, ch["stats"], self.meta_cl.uop, self.drv_map.uop, self.prp.uop, ch["pf_nv"], ch["pf_miss"],
+                           ch["pf_inflight"], ch["skip_buf"], ch["slot_freq"],
+                           *[ch[f"pf_sq{d}"] for d in range(ND)], *[ch[f"pf_sq_db{d}"] for d in range(ND)], self.layer_ids.uop[li:li + 1]]
+      pf_outs = UOp.custom_kernel(*pf_srcs, fxn=pf_fxn)
+      ch["slot_of"], ch["expert_in"], ch["stats"] = pf_outs[2], pf_outs[3], pf_outs[7]
+      ch["pf_nv"], ch["pf_miss"], ch["pf_inflight"], ch["slot_freq"] = pf_outs[11], pf_outs[12], pf_outs[13], pf_outs[15]
+      for d in range(ND): ch[f"pf_sq{d}"], ch[f"pf_sq_db{d}"] = pf_outs[16 + d], pf_outs[16 + ND + d]
+
     if inplace_part2:
       return y_after.reshape((len(self.devs), self.K * self.T_max, self.lat))[:, :N] if len(self.devs) > 1 else \
         y_after.reshape((self.K * self.T_max, self.lat))[:N]
     return y_after.cast(y1.dtype) if y1.dtype != y_after.dtype else y_after
 
   def anchor_pf(self, t:Tensor) -> Tensor:
-    return t
+    return Tensor(t.uop.after(self._chain["pf_nv"])) if (self.nd > 0 and self.is_amd and self.E <= 1024 and "pf_nv" in self._chain) else t
