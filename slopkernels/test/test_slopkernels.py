@@ -101,19 +101,13 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm import model as llm_model
     uir_dir = slopkernels.UIR_DIR
     self.assertEqual(uir_dir, (pathlib.Path(tinygrad.__file__).resolve().parent / "llm" / "kernels").resolve())
-    sample = uir_dir / "cdna_gemm_f16.uir"
-    sample.parent.mkdir(parents=True, exist_ok=True)
-    sample.write_text("stale garbage\n", encoding="utf-8")
-    slopkernels.get.cache_clear()
-    u = slopkernels.get("cdna_gemm_f16")
-    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
-    if CACHELEVEL >= 1:
-      slopkernels.get.cache_clear()
-      sample.write_bytes(b"\xff")
-      with patch.object(slopkernels, "graph_rewrite", side_effect=AssertionError): self.assertIs(slopkernels.get("cdna_gemm_f16"), u)
-    self.assertNotIn("stale garbage", sample.read_text(encoding="utf-8"))
-    self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     all_uirs = slopkernels.generate_all()
+    (uir_dir / "cdna_gemm_f16.uir").write_bytes(b"\xff")
+    slopkernels.get.cache_clear()
+    with patch.object(slopkernels, "graph_rewrite", wraps=slopkernels.graph_rewrite) as rewrite: u = slopkernels.get("cdna_gemm_f16")
+    self.assertEqual(rewrite.called, CACHELEVEL < 1)
+    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
+    self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     # Release mode: slopkernels absent -> loaded & executed directly from disk .uir
     has_amd, got_hc = _amd_target() is not None, None
     llm_model._load_kernel.cache_clear()

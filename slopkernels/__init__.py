@@ -1,7 +1,7 @@
 """slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
-import functools, hashlib, os, pathlib, threading
+import functools, hashlib, pathlib, uuid
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -372,14 +372,11 @@ def _emit(name:str) -> str:
         u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
         u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
                           for i, b in enumerate(allocs)}, enter_calls=True)
-      uir = render_uir(u, color=False)
-    cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (uir + "\n").encode()))
+      cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False) + "\n").encode()))
   if not dst.is_file() or (data:=dst.read_bytes()) != cached[1]:
     UIR_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_bytes(cached[1])
-    os.replace(tmp, dst)
-    data = dst.read_bytes()
+    (tmp:=dst.with_suffix(f".{uuid.uuid4().hex}.tmp")).write_bytes(cached[1])
+    data = tmp.replace(dst).read_bytes()
   return data.decode().removesuffix("\n")
 
 def generate_all() -> dict[str, str]:
