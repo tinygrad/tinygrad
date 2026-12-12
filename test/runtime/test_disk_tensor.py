@@ -4,6 +4,7 @@ import numpy as np
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.dtype import DType, DTYPES_DICT
 from tinygrad.nn.state import safe_load, safe_save, get_state_dict, torch_load
+from tinygrad.function import function
 from tinygrad.helpers import Timing, fetch, OSX, dedup, Context
 
 class TempDirTestCase(unittest.TestCase):
@@ -536,8 +537,24 @@ class TestDiskTensorMovement(TempDirTestCase):
     t = Tensor(self.fn).reshape(10, 10).T.to("CPU")
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
+  def test_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.to(("CPU:0", "CPU:1"))
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_copy_multi_in_function(self):
+    t = function(lambda x: x.to(("CPU:0", "CPU:1")))(Tensor(self.fn).reshape(10, 10).T)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_permuted_shard(self):
+    t = Tensor(self.fn).reshape(10, 10).T.shard(("CPU:0", "CPU:1"), axis=1)
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
   def test_contiguous_permuted_copy(self):
     t = Tensor(self.fn).reshape(10, 10).T.contiguous().to("CPU")
+    np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
+
+  def test_contiguous_permuted_copy_multi(self):
+    t = Tensor(self.fn).reshape(10, 10).T.contiguous().to(("CPU:0", "CPU:1"))
     np.testing.assert_array_equal(t.numpy(), np.arange(100, dtype=np.uint8).reshape(10, 10).T)
 
   def test_permuted_copy_after_shrink(self):
