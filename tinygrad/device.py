@@ -269,7 +269,7 @@ class Allocator(Generic[DeviceType]):
     assert size > 0, f"alloc size must be positive, getting {size}"
 
     # check if old most is free
-    if (c:=self.cache[(size, options)]) and all(dev.timeline.host.view(fmt='Q')[0] >= freed_at for dev, freed_at in c[0][1].items()):
+    if (c:=self.cache.get((size, options))) and all(dev.timeline.host.view(fmt='Q')[0] >= freed_at for dev, freed_at in c[0][1].items()):
       return c.pop(0)[0]
 
     spec = options if options is not None else BufferSpec()
