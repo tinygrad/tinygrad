@@ -184,6 +184,13 @@ class TestCallSchedule(unittest.TestCase):
     self.assertIsInstance(out.shape[0], UOp)
     np.testing.assert_allclose(out[:4].numpy(), [12., 14., 16., 18.])
 
+  def test_precompile_symbolic_shape_multi_output(self):
+    @function(precompile=True)
+    def f(x:Tensor) -> tuple[Tensor, Tensor]: return x, x
+    a = Tensor.ones(1, 4)[:, :UOp.variable("sz", 1, 4).bind(3)]
+    x, y = f(a)
+    np.testing.assert_allclose((x + y)[:, :3].numpy(), [[2., 2., 2.]])
+
   def test_precompile_scoped_bind_arg(self):
     @function(precompile=True)
     def f(x:Tensor, scale:UOp) -> Tensor: return x * scale
