@@ -1388,3 +1388,61 @@ def _loop_ctrl_update_kernel(out:UOp, h:UOp, m:UOp, z:UOp, w_f:UOp, w_g:UOp, *, 
   return out[t_so.valid(slane.eq(0) & ok_d & (t_out < tok)), d_s].store(
     h[t_so, h_off, d_s].load() * (1.0 - fv) + m[t_so, m_off, d_s].load() * gv).end(tr, lane, wave, tb, dg).sink(
     arg=KernelInfo(name="loop_ctrl_update", opts_to_apply=()))
+
+def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
+  row, wave, lane = UOp.range(out_idx.shape[0], 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, vc, k_u = wave * 32 + lane, n_cols.cast(dtypes.weakint).minimum(scores.shape[1]).maximum(0), k_out.cast(dtypes.uint32)
+  need_sort, n_steps = vc > k_out, (vc + 511) // 512
+  hist, btot, wsum = (UOp.alloc(sh, dtypes.uint32, addrspace=AddrSpace.LOCAL) for sh in ((4, 256), (256,), (3, 8)))
+  sink_r, st, cnt_r = (UOp.alloc((n,), dtypes.uint32, addrspace=AddrSpace.REG) for n in (1, 2, 2))
+  def u32(v:int) -> UOp: return UOp.const(v, dtypes.uint32)
+  z32 = u32(0)
+  def load_kv(col:UOp) -> tuple[UOp, UOp]:
+    u = scores[row, col.valid(col < vc)].load().bitcast(dtypes.uint32)
+    u = u.eq(u32(0x80000000)).where(z32, u)
+    key = (u >> 31).ne(z32).where(u ^ u32(0xffffffff), u | u32(0x80000000))
+    return key, (col < vc) & u.ne(u32(0xff800000)) & ((u & u32(0x7fffffff)) <= u32(0x7f800000))
+  prev = UOp.group(st[0].store(need_sort.where(z32, u32(0x00800000))), st[1].store(need_sort.where(k_u, z32)))
+  p = UOp.range(4, 5)
+  shift, pref_mask = ((3 - p) * 8).cast(dtypes.uint32), p.eq(0).where(z32, u32(0xffffffff) << ((4 - p.maximum(1)) * 8).cast(dtypes.uint32))
+  pref, rem_now = st.after(prev, p)[0].load(), st.after(prev, p)[1].load()
+  r_act, wc = UOp.range(((n_steps > 0) & rem_now.ne(z32)).cast(dtypes.weakint), 7), UOp.range(2, 30)
+  h_clr = hist.after(prev, p, r_act)[wc * 2 + tid // 256, tid % 256].store(z32).end(wc).barrier()
+  ci = UOp.range(n_steps, 10)
+  key, ok = load_kv(tid + ci * 512)
+  m = ok & (key & pref_mask).eq(pref & pref_mask)
+  h_acc = sink_r.after(h_clr, ci)[0].store(_nat("(({1}) ? __atomic_fetch_add(({0}), 1u, __ATOMIC_RELAXED) : 0u)", dtypes.uint32,
+    hist.after(h_clr, ci)[wave // 4, ((key >> shift) & u32(255)).cast(dtypes.weakint)], m, inline=False)).end(ci).barrier()
+  hr, b_rev = hist.after(h_acc), 255 - tid.minimum(255)
+  my_s = hr[0, b_rev].load() + hr[1, b_rev].load() + hr[2, b_rev].load() + hr[3, b_rev].load()
+  s1 = UOp.group(btot[tid.valid(tid < 256)].store(my_s),
+                 wsum[0, wave.valid(wave < 8)].store(warp_reduce(my_s, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
+  wi, li = UOp.range(8, 50), UOp.range(32, 60)
+  ex = ((wi < wave).where(wsum.after(s1)[0, wi].load(), z32).reduce(wi, arg=(Ops.ADD, 0)) +
+        (li < lane).where(btot.after(s1)[wave.minimum(7) * 32 + li].load(), z32).reduce(li, arg=(Ops.ADD, 0)))
+  hit = (tid < 256) & (ex < rem_now) & ((ex + my_s) >= rem_now)
+  s2 = UOp.group(*(wsum[j, wave.valid(wave < 8)].store(warp_reduce(hit.where(v, z32), Ops.MAX, full_wave=True, dpp=dpp))
+                   for j, v in ((1, tid.cast(dtypes.uint32) + u32(1)), (2, (ex + my_s).eq(rem_now).where(z32, rem_now - ex))))).barrier()
+  win, rem_out = (wsum.after(s2)[j, r].load().reduce(r, arg=(Ops.MAX, 0)) for j, r in ((1, UOp.range(8, 51)), (2, UOp.range(8, 52))))
+  p_done = UOp.group(st[0].store(win.ne(z32).where(pref | ((u32(256) - win) << shift), u32(0x00800000))),
+                     st[1].store(win.ne(z32).where(rem_out, z32))).end(r_act).end(p)
+  c_init = UOp.group(cnt_r.after(p_done)[0].store(z32), cnt_r.after(p_done)[1].store(z32))
+  st_f, ce = st.after(p_done), UOp.range(n_steps, 14)
+  thresh, rem_fin, col_e = st_f[0].load(), st_f[1].load(), tid + ce * 512
+  key_e, valid_e = load_kv(col_e)
+  is_gt, is_eq = valid_e & rem_fin.eq(z32).where(key_e >= thresh, key_e > thresh), valid_e & rem_fin.ne(z32) & key_e.eq(thresh)
+  v_e = is_gt.cast(dtypes.uint32) | (is_eq.cast(dtypes.uint32) << u32(16))
+  sc = UOp.group(hist.after(p_done, ce)[tid // 256, tid % 256].store(v_e),
+                 btot.after(p_done, ce)[wave].store(warp_reduce(v_e, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
+  hr_e, bt_e, wg, wl, wt = hist.after(sc), btot.after(sc), UOp.range(16, 70), UOp.range(32, 71), UOp.range(16, 72)
+  pre = ((wg < wave).where(bt_e[wg].load(), z32).reduce(wg, arg=(Ops.ADD, 0)) +
+         (wl < lane).where(hr_e[wave // 8, (wave % 8) * 32 + wl].load(), z32).reduce(wl, arg=(Ops.ADD, 0)))
+  w_tot, cur_gt, cur_eq = bt_e[wt].load().reduce(wt, arg=(Ops.ADD, 0)), cnt_r.after(c_init, ce)[0].load(), cnt_r.after(c_init, ce)[1].load()
+  p_gt, p_eq = cur_gt + (pre & u32(0xffff)), cur_eq + (pre >> u32(16))
+  e_pos, e_ok = is_gt.where(p_gt, k_u - rem_fin + p_eq).cast(dtypes.weakint), (is_gt & (p_gt < k_u)) | (is_eq & (p_eq < rem_fin))
+  em_done = UOp.group(out_idx[row, e_pos.valid(e_ok)].store(col_e.cast(dtypes.int32)),
+                      cnt_r[0].store(cur_gt + (w_tot & u32(0xffff))), cnt_r[1].store(cur_eq + (w_tot >> u32(16)))).barrier().end(ce)
+  cr_e, ck = cnt_r.after(em_done), UOp.range((k_out + 511) // 512, 16)
+  cnt, j = (cr_e[0].load() + cr_e[1].load().minimum(rem_fin)).cast(dtypes.weakint), tid + ck * 512
+  return out_idx.after(em_done)[row, j.valid((j >= cnt) & (j < k_out))].store(UOp.const(-1, dtypes.int32)).end(ck, lane, wave, row).sink(
+    arg=KernelInfo(name="amd_indexer_topk", opts_to_apply=()))
