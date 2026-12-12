@@ -254,13 +254,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_topk_indices(self):
     dev, tgt = self._require_amd()
-    rng = np.random.default_rng(43)
-    sc_t = rng.standard_normal((4, 2048)).astype(np.float32)
+    sc_t = np.random.default_rng(43).standard_normal((4, 2048)).astype(np.float32)
     sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3] = -np.inf, 1.5, -np.inf
-    kern = unwrap(slopkernels.get("amd_topk_indices")).specialize(rows=4, N=2048, k=32, arch=tgt[0])
+    sc = _rt(sc_t)
     for n_cols in (0, 12, 500, 2048):
-      out = UOp.alloc((4, 32), dtypes.int32, device=dev)
-      tk_got = Tensor(out.after(kern.call(out, _rt(sc_t).uop, UOp.const(n_cols)))).numpy()
+      tk_got = _krun("amd_topk_indices", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2048, k=32, arch=tgt[0]).numpy()
       for r in range(4):
         vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :n_cols]))
         self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))

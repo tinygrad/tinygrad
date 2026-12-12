@@ -841,13 +841,12 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     spec = KernelSpec("amd_topk_indices", (rows, k), (((rows, n), dtypes.float32), ("n_cols", 0, n)),
                       (("N", n), ("arch", target[0]), ("k", k), ("rows", rows)), dtypes.int32)
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
-      sc = ws.nonuniform((rows, n), dtypes.float32, 5.0, 0.061)
       def _verify(out:Tensor) -> None:
         idx, x_np = out.numpy(), _eval_nonuniform_np(0, rows * n, dtypes.float32, 5.0, 0.061).reshape(rows, n)
         for r in dict.fromkeys((0, rows - 1)):
           if len(set(idx[r].tolist())) != k or int(idx[r].min()) < 0 or int(idx[r].max()) >= n: raise AssertionError(f"bad topk row {r}")
-          _assert_close(np.array([x_np[r, idx[r]].sum()]), np.array([np.partition(x_np[r], -k)[-k:].sum()]), 1e-4, 1e-4)
-      return (sc, UOp.variable("n_cols", 0, n).bind(n)), _verify
+          np.testing.assert_allclose(x_np[r, idx[r]].sum(), np.partition(x_np[r], -k)[-k:].sum(), rtol=1e-4, atol=1e-4)
+      return (ws.nonuniform((rows, n), dtypes.float32, 5.0, 0.061), UOp.variable("n_cols", 0, n).bind(n)), _verify
     _add(f"topk_{rows}x{n}_k{k}", rows * (n + k) * 4, 0, _setup, spec)
 
   # ---- 1. Quant GEMV / Grouped / SDOT4 / GEMM ----
