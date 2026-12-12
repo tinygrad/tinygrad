@@ -427,7 +427,7 @@ class TestSetitemInto(unittest.TestCase):
 
   def test_setitem_symbolic_slice_assign_from_other_device(self):
     a = Tensor.zeros(8, device="CPU:1").contiguous().realize()
-    v = Variable("v", 1, 8).bind(3)
+    v = Variable("v", 1, 3).bind(3)
     a[0:v].assign(Tensor([0.0, 1, 2, 3, 4, 5, 6, 7], device="CPU")[5:5+v]).realize()
     self.assertListEqual(a.tolist(), [5.0, 6.0, 7.0] + [0.0]*5)
 
