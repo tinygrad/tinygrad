@@ -30,9 +30,8 @@ _UIR_PM = PatternMatcher([
 ]) + PatternMatcher([(p, f) for p, f in symbolic.patterns if not (p.op is not None and Ops.AFTER in p.op)
                      and getattr(f, "__name__", "") != "fold_where_closure"])
 
-_SRC = pathlib.Path(__file__).resolve()
-UIR_DIR = _SRC.parent.parent / "tinygrad" / "llm" / "kernels"
-_UIR_KEY = source_key(), tuple(hashlib.sha256(p.read_bytes()).digest() for p in [_SRC, *sorted(_SRC.parent.glob("src/**/*.py"))])
+UIR_DIR = (_src:=pathlib.Path(__file__).resolve()).parents[1] / "tinygrad/llm/kernels"
+_UIR_KEY = source_key(), tuple(hashlib.sha256(p.read_bytes()).digest() for p in (_src, *sorted(_src.parent.glob("src/**/*.py"))))
 _DTYPES: dict[str, DType] = {v.name: v for v in vars(type(dtypes)).values() if isinstance(v, DType)}
 
 def _p(slot:int, shape:tuple[int|UOp, ...], dt:str|DType) -> UOp: return UOp.param(slot, dt if isinstance(dt, DType) else _DTYPES[dt], shape)
