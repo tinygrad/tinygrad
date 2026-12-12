@@ -252,6 +252,22 @@ class TestSlopKernelsUIR(unittest.TestCase):
         np.testing.assert_array_equal(_amd_argmax(tx, keepdim=True).numpy(), x.argmax(-1, keepdims=True))
         np.testing.assert_array_equal(_amd_argmax(tx).numpy(), x.argmax(-1))
 
+  def test_exact_loop_ctrl(self):
+    self._require_amd()
+    from tinygrad.llm.model import LoopConfig, LoopCtrl, TransformerConfig
+    rng = np.random.default_rng(47)
+    for D, R, T, h4, nm, lazy in ((128, 64, 1, False, "ffn", True), (128, 16, 5, True, "k", False)):
+      lc = LoopCtrl(TransformerConfig(1, D, D, 4, 4, 1e-6, 32, 32, 10000.0, 32, 32, loop=LoopConfig(0, 1, 2, R)))
+      for lin in (lc.down[nm], lc.forget[nm], lc.gain[nm]):
+        w0 = _rt(rng.normal(0, 0.1, lin.weight.shape).astype(np.float32))
+        lin.weight = w0.cast(dtypes.float16) if lazy else w0
+      msgs, h = (_rt(rng.normal(0, 0.5, s).astype(np.float32)) for s in ((1, T, 4, D), (1, T, 3, D) if h4 else (1, T, D)))
+      with Context(SLOP=0): ref = lc(msgs, h, nm).numpy()
+      with Context(SLOP=1):
+        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = lc(msgs, h, nm).linear_with_externs()
+        self.assertEqual([c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg], ["loop_ctrl_down", "loop_ctrl_update"])
+        np.testing.assert_allclose(lc(msgs, h, nm).numpy(), ref, rtol=3e-3, atol=3e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)

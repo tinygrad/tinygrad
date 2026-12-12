@@ -336,6 +336,17 @@ def _b_argmax() -> UOp:
   kc = _amd._argmax_kernel(po, None, _p(1, (ba, C), "f32"), _p(2, (ba, C), "i32"), UOp.const(C, dtypes.weakint), 1, C // 32)
   return UOp.sink(kc.call(po, pv.after(cp := kp.call(pi, pv, px)), pi.after(cp)))
 
+def _b_loop_ctrl() -> UOp:
+  tok, D, R, rw, dpp = _t("tokens"), _t("features", 4), _t("rank", 4), _t("round_w", 0, 1), _t("arch", 9, 12) >= 11
+  hs, ho, ms, mo = _t("h_stride"), _t("h_off", 0), _t("m_stride"), _t("m_off", 0)
+  p_out, p_h, p_m, p_wd, p_wf, p_wg = (_p(0, (tok, D), "f32"), _p(1, (tok, hs, D), "f32"), _p(2, (tok, ms, D), "f32"),
+                                       _p(3, (R, 2 * D), "f32"), _p(4, (D, R), "f32"), _p(5, (D, R), "f32"))
+  z = UOp.alloc((tok, R), dtypes.float32, slot=0)
+  kw = dict(tok=tok, D=D, R=R, h_off=ho, m_off=mo, t_blk=(tok >= 8).where(8, (tok >= 4).where(4, (tok >= 2).where(2, 1))), round_w=rw, dpp=dpp)
+  kd = _amd._loop_ctrl_down_kernel(_p(0, (tok, R), "f32"), p_h, p_m, p_wd, **kw)
+  ku = _amd._loop_ctrl_update_kernel(p_out, p_h, p_m, _p(3, (tok, R), "f32"), p_wf, p_wg, **kw)
+  return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -346,6 +357,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
   "amd_argmax": _b_argmax,
+  "amd_loop_ctrl": _b_loop_ctrl,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
