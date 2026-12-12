@@ -598,19 +598,15 @@ class LoopCtrl:
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
   def __call__(self, msgs:Tensor, h:Tensor, n:str) -> Tensor:
     i = ("q", "k", "v", "ffn").index(n)
-    if ((target := _amd_target(h.device)) is not None and h.dtype == msgs.dtype == dtypes.float32
-        and (D := int(h.shape[-1])) % 4 == 0 and (R := int(self.down[n].out_features)) % 4 == 0):
-      lins = (self.down[n], self.forget[n], self.gain[n])
-      ws = tuple(l.weight.uop for l in lins)
-      rw, B, Tm = int(all(w.op is Ops.CAST and w.dtype == dtypes.half for w in ws)), int(h.max_shape[0]), int(h.max_shape[1])
-      hs, ms, ws_f = (int(h.shape[2]) if h.ndim == 4 else 1), int(msgs.shape[2]), (tuple(w.src[0] for w in ws) if rw else ws)
-      if (all(l.scale is None and l.weight_scale_inv is None for l in lins) and all(u.axis is None for u in (h.uop, msgs.uop, *ws))
-          and all(w.dtype == dtypes.float and w.contiguous_view() is not None for w in ws_f)
-          and (out := _run_kernel("amd_loop_ctrl", (B*Tm, D), h.device, h.pad_to(h.max_shape).reshape(B*Tm, hs, D).contiguous(),
-                                  msgs.pad_to(msgs.max_shape).reshape(B*Tm, ms, D).contiguous(), *(Tensor(w).contiguous() for w in ws_f),
-                                  tokens=B*Tm, features=D, rank=R, h_stride=hs, h_off=i if h.ndim == 4 else 0, m_stride=ms, m_off=i,
-                                  round_w=rw, arch=target[0])) is not None):
-        return out.reshape(B, Tm, D).shrink_to(h.shape[0], h.shape[1], D)
+    if ((target := _amd_target(h.device)) is not None and h.dtype == msgs.dtype == dtypes.float32 and h.uop.axis is None
+        and (D := msgs.max_shape[-1]) % 4 == 0 and (R := self.down[n].out_features) % 4 == 0):
+      (B, Tm, ms, _), (hs, ho), w0 = msgs.max_shape, ((h.max_shape[2], i) if h.ndim == 4 else (1, 0)), self.down[n].weight.uop
+      rw = int(w0.op is Ops.CAST and w0.dtype == dtypes.half and w0.src[0].dtype == dtypes.float and w0.src[0].contiguous_view() is not None)
+      ws = [(Tensor(d[n].weight.uop.src[0]) if rw else d[n].weight.float()).contiguous() for d in (self.down, self.forget, self.gain)]
+      if (out := _run_kernel("amd_loop_ctrl", (B*Tm, D), h.device, h.pad_to(h.max_shape).reshape(B*Tm, hs, D).contiguous(),
+                             msgs.pad_to(msgs.max_shape).reshape(B*Tm, ms, D).contiguous(), *ws, tokens=B*Tm, features=D,
+                             rank=R, h_stride=hs, h_off=ho, m_stride=ms, m_off=i, round_w=rw, arch=target[0])) is not None:
+        return out.reshape(B, Tm, D).shrink_to(*h.shape[:2], D)
     m, h = msgs[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
