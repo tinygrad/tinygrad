@@ -235,6 +235,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # move bitcast from store dest to source: TestAssign.test_assign_bitcast
   (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),)), UPat(name="src"))),
    lambda target, src: target.store(src.bitcast(target.dtype))),
+  # move a store reshape to the source when the destination is based on a bitcast: TestAssign.test_assign_bitcast_different_size
+  (UPat(Ops.RESHAPE, name="dst").store(UPat.var("src")),
+   lambda dst,src: dst.src[0].store(src.reshape(dst.src[0].shape)) if dst.base.op is Ops.BITCAST else None),
 
   (UPat(Ops.BITCAST, name="bc"), expand_bitcast),
 
