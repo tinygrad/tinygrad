@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.helpers import DEV, unwrap
+from tinygrad.helpers import CACHELEVEL, DEV, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops
@@ -107,6 +107,10 @@ class TestSlopKernelsUIR(unittest.TestCase):
     slopkernels.get.cache_clear()
     u = slopkernels.get("cdna_gemm_f16")
     assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
+    if CACHELEVEL >= 1:
+      slopkernels.get.cache_clear()
+      sample.write_bytes(b"\xff")
+      with patch.object(slopkernels, "graph_rewrite", side_effect=AssertionError): self.assertIs(slopkernels.get("cdna_gemm_f16"), u)
     self.assertNotIn("stale garbage", sample.read_text(encoding="utf-8"))
     self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     all_uirs = slopkernels.generate_all()
