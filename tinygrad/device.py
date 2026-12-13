@@ -289,9 +289,9 @@ class Allocator(Generic[DeviceType]):
     self.cache[(size, options)].append((storage, freed_at))
 
   def free_cache(self):
-    for (_, options), storages in self.cache.items():
+    while self.cache:
+      (_, options), storages = self.cache.popitem()
       for storage, _ in storages: self.do_free(storage, options if options is not None else BufferSpec())
-      storages.clear()
 
   def do_free(self, storage:BufferStorage, options:BufferSpec):
     for dev in storage.maps: dev.synchronize()

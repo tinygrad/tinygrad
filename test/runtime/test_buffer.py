@@ -46,6 +46,12 @@ class TestBuffer(unittest.TestCase):
         b.deallocate()
         self.assertEqual(b._buf is buf, opaque is None)
 
+  def test_free_cache_with_profile(self):
+    with Context(PROFILE=1, LRU=1):
+      (Tensor.ones(16) + 1).realize()
+      Device[Device.DEFAULT].allocator.free_cache()
+      self.assertFalse(any(Device[Device.DEFAULT].allocator.cache.values()))
+
 @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
 class TestSubBuffer(unittest.TestCase):
   def setUp(self):
