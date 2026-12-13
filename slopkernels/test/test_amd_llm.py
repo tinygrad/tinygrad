@@ -19,7 +19,9 @@ from slopkernels.src.amd_gguf import (
   IQ4_XS,
   MXFP4,
   NVFP4,
+  Q2_0,
   Q4_K,
+  Q5_0,
   Q6_K,
   Q8_0,
   QUANT_SIZES,
@@ -93,6 +95,10 @@ def gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor,
   return Tensor(out.after(kern.call(out, *srcs, sp)))
 
 def reference_weight(packed:np.ndarray, ggml_type:int, *shape:int) -> np.ndarray:
+  if ggml_type == Q2_0:
+    b = packed.reshape(-1, 18)
+    q = np.stack([(b[:, 2:] >> s) & 3 for s in (0, 2, 4, 6)], axis=-1).reshape(-1, 64).astype(np.int8) - 1
+    return (b[:, :2].view(np.float16).astype(np.float32) * q).reshape(shape)
   from gguf import GGMLQuantizationType, dequantize
   return dequantize(packed.ravel(), GGMLQuantizationType(ggml_type)).reshape(shape)
 
@@ -188,6 +194,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
+  def test_q5_0_linear(self): self._test_quant_linear(6, 176, in_features=1024, out_features=16, token_counts=(1, 4, 16))
+  def test_q2_0_linear(self): self._test_quant_linear(42, 72, in_features=1024, out_features=16, token_counts=(1, 4, 16))
 
   @staticmethod
   def _wmma_only(name:str):
@@ -367,6 +375,7 @@ class TestQ8Quantize(unittest.TestCase):
     blocks = rng.integers(0, 256, (E*OUT*IN//256, size), dtype=np.uint8)
     if typ == MXFP4: blocks.reshape(-1, 17)[:, 0] = rng.integers(122, 128, blocks.size//17)  # e8m0 scales
     elif typ == NVFP4: blocks.reshape(-1, 36)[:, :4] = rng.integers(0x18, 0x20, (blocks.size//36, 4))
+    elif typ in SMALL_BLOCK_QUANTS: blocks.reshape(-1, SMALL_BLOCK_QUANTS[typ][1]*2)[:, :2] = np.array([0.001], np.float16).view(np.uint8)
     else: blocks[:, :4] = np.array([0.001, 0.0001], np.float16).view(np.uint8)
     decoded = ggml_data_to_tensor(Tensor(blocks.flatten()).contiguous().realize(), E*OUT*IN, typ).reshape(E, OUT, IN)
     w = reference_weight(blocks, typ, E, OUT, IN)
@@ -385,6 +394,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_moe_decode(self): self._test_moe_decode(Q4_K)
   def test_moe_decode_mxfp4(self): self._test_moe_decode(MXFP4)
   def test_moe_decode_nvfp4(self): self._test_moe_decode(NVFP4, IN=320)
+  def test_moe_decode_q5_0(self): self._test_moe_decode(Q5_0, IN=640)
+  def test_moe_decode_q2_0(self): self._test_moe_decode(Q2_0, IN=640)
 
   def test_gated_delta_random_scan(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")

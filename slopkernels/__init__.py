@@ -66,7 +66,7 @@ def _grid_len(qt:UOp) -> UOp:
   return _gguf._qswitch(qt, [(q, UOp.const(tbl.get(q, 1), dtypes.weakint)) for q in _gguf.QUANT_NAMES])
 
 def _b_qgemv() -> UOp:
-  qt, tok, inf, outf = _t("qtype", 8, 40), _t("tokens"), _t("in_features", 32), _t("out_features")
+  qt, tok, inf, outf = _t("qtype", 6, 42), _t("tokens"), _t("in_features", 32), _t("out_features")
   rb, gr = _t("raw_bytes", 1, 1 << 40), _t("group_rows", 0)
   use_sel, xrows, xs, nd = _t("use_sel", 0, 1), _t("x_rows"), _t("x_share", 1, 1024), _t("ndev", 1, 64)
   arch, ne, gl = _t("arch", 0, 12), _t("num_experts", 0, 512), _grid_len(qt)
@@ -111,7 +111,7 @@ def _b_qgemv() -> UOp:
   kt_m, kt_m64 = (inf // 128).maximum(1), (inf // 64).maximum(1)
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  k_align = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4)).where(128, 256))
+  k_align = (qt.eq(_gguf.MXFP4) | qt.eq(_gguf.Q5_0) | qt.eq(_gguf.Q2_0)).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4)).where(128, 256))
   cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
                    (outf >= 64) & (outf % 64).eq(0) & (inf >= 256) & (inf % k_align).eq(0) & ((outf * inf) >= 65536))
   cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= ne_safe * 4) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
@@ -173,7 +173,7 @@ def _b_qgemv() -> UOp:
                                                                                UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))
 
 def _b_gemm(kg:int, ln:int) -> UOp:
-  qt, mb, mt, inf, outf = _t("qtype", 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
+  qt, mb, mt, inf, outf = _t("qtype", 6, 42), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
   rb, gl = _t("raw_bytes", 1, 1 << 40), _grid_len(qt)
   tok = mb * (mt * 16)
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
