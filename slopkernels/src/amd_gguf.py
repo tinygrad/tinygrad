@@ -588,20 +588,15 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
-  if qt in (Q4_0, Q4_1):
-    sc, pr = _half(ld(raw[base], st=False)), st_v(ld(raw[base + (1 if qt == Q4_0 else 2)], 8).bitcast(dtypes.uint32))
-    if qt == Q4_0:
-      c80 = UOp.const(0x80808080, dtypes.uint32)
-      return put_sc(fill8(lambda j: (((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) + 0x78787878) ^ c80), sc, sc, z, z)
-    mn = _half(ld(raw[base + 1], st=False))
-    return put_sc(fill8(lambda j: (pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f), sc, sc, mn, mn)
-  if qt == Q5_0:
-    sc, qh = _half(ld(raw[base], st=False)), ld(raw[base + 1], 2).bitcast(dtypes.uint32)[0]
-    pr, c80 = st_v(ld(raw[base + 3], 8).bitcast(dtypes.uint32)), UOp.const(0x80808080, dtypes.uint32)
-    return put_sc(fill8(lambda j: ((((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, j * 4)) + 0x70707070) ^ c80), sc, sc, z, z)
+  if qt in (Q4_0, Q4_1, Q5_0):
+    sc, pr = _half(ld(raw[base], st=False)), st_v(ld(raw[base + (1 if qt == Q4_0 else 2 if qt == Q4_1 else 3)], 8).bitcast(dtypes.uint32))
+    qh, mn = ld(raw[base + 1], 2).bitcast(dtypes.uint32)[0] if qt == Q5_0 else None, _half(ld(raw[base + 1], st=False)) if qt == Q4_1 else z
+    def _q45(j:UOp) -> UOp:
+      v = ((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) | (_q5_0_qh_hi(qh, j * 4) if qh is not None else 0)
+      return v if qt == Q4_1 else (v + (0x78787878 if qt == Q4_0 else 0x70707070)) ^ UOp.const(0x80808080, dtypes.uint32)
+    return put_sc(fill8(_q45), sc, sc, mn, mn)
   if qt == Q2_0:
-    sc, p = _half(ld(raw[base], st=False)), ld(raw[base + 1 + (sub % 2) * 4], 4).bitcast(dtypes.uint32)
-    c80 = UOp.const(0x80808080, dtypes.uint32)
+    sc, p, c80 = _half(ld(raw[base], st=False)), ld(raw[base + 1 + (sub % 2) * 4], 4).bitcast(dtypes.uint32), UOp.const(0x80808080, dtypes.uint32)
     return put_sc(fill8(lambda j: (_unpack_q2(((j < 4).where(p[0], p[1]) >> _sh((j % 4) * 8)) & 255) + 0x7f7f7f7f) ^ c80), sc, sc, z, z)
   if qt == Q8_0:
     ws = ld(raw[base + 1], 8).bitcast(dtypes.uint32).cat(ld(raw[base + 9], 8).bitcast(dtypes.uint32))
@@ -899,14 +894,11 @@ def _make_wmma_dequant(raw:UOp, qt:int, lane_group:UOp, kgroups:int, k_u:UOp, ta
       nib = (raw[base + 2 + sub * 4 + w_idx].load() >> _sh(b_u * 8 + half * 4)) & 15
       return (_lut16_i8(nib, IQ4NL_LUT) * _iq4_scale(raw, base, sub)).cast(dtypes.float16)
     if qt in SMALL_BLOCK_QUANTS: base = _small_block(base, sub, qt)
-    if qt in (Q4_0, Q4_1):
-      nib = (_load_byte(raw, base, (2 if qt == Q4_0 else 4) + w_idx * 4 + b_u) >> _sh(half * 4)) & 15
-      if qt == Q4_0: return ((nib.cast(dtypes.int32) - 8).float() * _half(raw[base])).cast(dtypes.half)
-      return (nib.float() * _half(raw[base]) + _half(raw[base + 1])).cast(dtypes.half)
-    if qt == Q5_0:
-      nib = (_load_byte(raw, base, 6 + w_idx * 4 + b_u) >> _sh(half * 4)) & 15
-      hb = (_load_u32(raw, base, 2) >> _sh(half * 16 + w_idx * 4 + b_u)) & 1
-      return (((nib | (hb << 4)).cast(dtypes.int32) - 16).float() * _half(raw[base])).cast(dtypes.half)
+    if qt in (Q4_0, Q4_1, Q5_0):
+      qv = (_load_byte(raw, base, (2 if qt == Q4_0 else 4 if qt == Q4_1 else 6) + w_idx * 4 + b_u) >> _sh(half * 4)) & 15
+      if qt == Q5_0: qv = qv | (((_load_u32(raw, base, 2) >> _sh(half * 16 + w_idx * 4 + b_u)) & 1) << 4)
+      if qt == Q4_1: return (qv.float() * _half(raw[base]) + _half(raw[base + 1])).cast(dtypes.half)
+      return ((qv.cast(dtypes.int32) - (8 if qt == Q4_0 else 16)).float() * _half(raw[base])).cast(dtypes.half)
     if qt == Q2_0:
       q2 = (_load_byte(raw, base, 2 + (sub % 2) * 8 + half * 4 + w_idx) >> _sh(b_u * 2)) & 3
       return ((q2.cast(dtypes.int32) - 1).float() * _half(raw[base])).cast(dtypes.half)

@@ -198,10 +198,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
-  def test_q4_0_linear(self): self._test_quant_linear(2, 144, in_features=1024, out_features=16, token_counts=(1, 4, 16))
-  def test_q4_1_linear(self): self._test_quant_linear(3, 160, in_features=1024, out_features=16, token_counts=(1, 4, 16))
-  def test_q5_0_linear(self): self._test_quant_linear(6, 176, in_features=1024, out_features=16, token_counts=(1, 4, 16))
-  def test_q2_0_linear(self): self._test_quant_linear(42, 72, in_features=1024, out_features=16, token_counts=(1, 4, 16))
+  def test_small_quant_linear(self):
+    for typ in (Q4_0, Q4_1, Q5_0, Q2_0): self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1024, out_features=16, token_counts=(1, 4, 16))
 
   @staticmethod
   def _wmma_only(name:str):
@@ -249,7 +247,7 @@ class TestQ8Quantize(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, rtol=2e-7, atol=2**-36)
 
   def test_wmma_dequant_basis_k(self): self._test_wmma_dequantization_basis((8, 10, 11, 12, 13))
-  def test_wmma_dequant_basis_other(self): self._test_wmma_dequantization_basis((14, 20, 23, 39))
+  def test_wmma_dequant_basis_other(self): self._test_wmma_dequantization_basis((2, 3, 6, 14, 20, 23, 39, 42))
 
   def test_quant_linear_unaligned_storage_fallback(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
@@ -403,10 +401,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_moe_decode(self): self._test_moe_decode(Q4_K)
   def test_moe_decode_mxfp4(self): self._test_moe_decode(MXFP4)
   def test_moe_decode_nvfp4(self): self._test_moe_decode(NVFP4, IN=320)
-  def test_moe_decode_q4_0(self): self._test_moe_decode(Q4_0, IN=640)
-  def test_moe_decode_q4_1(self): self._test_moe_decode(Q4_1, IN=640)
-  def test_moe_decode_q5_0(self): self._test_moe_decode(Q5_0, IN=640)
-  def test_moe_decode_q2_0(self): self._test_moe_decode(Q2_0, IN=640)
+  def test_moe_decode_small_quants(self):
+    for typ in (Q4_0, Q4_1, Q5_0, Q2_0): self._test_moe_decode(typ, IN=640)
 
   def test_gated_delta_random_scan(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
