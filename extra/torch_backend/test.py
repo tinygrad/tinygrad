@@ -1154,5 +1154,19 @@ class TestBackendHelpers(unittest.TestCase):
     assert ret is x
     np.testing.assert_equal(x.cpu().numpy(), [2.0, 4.0, 6.0, 8.0])
 
+  def test_backward_slice_return_dtype(self):
+    for torch_dtype in [torch.float16, torch.bfloat16, torch.float32, torch.float64]:
+      with self.subTest(dtype=torch_dtype):
+        x = torch.arange(1, 5, dtype=torch_dtype, device=device, requires_grad=True)
+        x[1:3].backward(torch.ones(2, dtype=torch_dtype, device=device))
+        assert x.grad.dtype == torch_dtype
+
+  def test_backward_select_return_dtype(self):
+    for torch_dtype in [torch.float16, torch.bfloat16, torch.float32, torch.float64]:
+      with self.subTest(dtype=torch_dtype):
+        x = torch.arange(1, 5, dtype=torch_dtype, device=device, requires_grad=True)
+        x[1].backward()
+        assert x.grad.dtype == torch_dtype
+
 if __name__ == "__main__":
   unittest.main()

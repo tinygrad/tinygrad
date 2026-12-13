@@ -249,18 +249,20 @@ def diagonal_scatter(self, src, offset=0, dim1=0, dim2=1):
 
 @torch.library.impl("aten::slice_backward", "privateuseone")
 def slice_backward(grad_out, input_sizes, dim, start, end, step):
-  grad_input = Tensor.zeros(input_sizes).contiguous()
+  grad_unwrap = unwrap(grad_out)
+  grad_input = Tensor.zeros(input_sizes, dtype=grad_unwrap.dtype, device=grad_unwrap.device).contiguous()
   slices = [slice(None)] * len(input_sizes)
   slices[dim] = slice(start, end, step)
-  grad_input[slices] = unwrap(grad_out)
+  grad_input[slices] = grad_unwrap
   return wrap(grad_input)
 
 @torch.library.impl("aten::select_backward", "privateuseone")
 def select_backward(grad_out, input_sizes, dim, index):
-  grad_input = Tensor.zeros(input_sizes).contiguous()
+  grad_unwrap = unwrap(grad_out)
+  grad_input = Tensor.zeros(input_sizes, dtype=grad_unwrap.dtype, device=grad_unwrap.device).contiguous()
   slices = [slice(None)] * len(input_sizes)
   slices[dim] = index
-  grad_input[slices] = unwrap(grad_out)
+  grad_input[slices] = grad_unwrap
   return wrap(grad_input)
 
 def avg_pool(self, kernel_size, stride=[], padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None):
