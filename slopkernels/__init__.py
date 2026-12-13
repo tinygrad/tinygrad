@@ -349,6 +349,10 @@ def _b_loop_ctrl() -> UOp:
   ku = _amd._loop_ctrl_update_kernel(p_out, p_h, p_m, _p(3, (tok, R), "f32"), p_wf, p_wg, **kw)
   return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
 
+def _b_indexer_topk() -> UOp:
+  rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
+  return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -360,6 +364,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_attn_res_mix": _b_attn_res,
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
+  "amd_indexer_topk": _b_indexer_topk,
 }
 
 def _emit(name:str) -> str:
