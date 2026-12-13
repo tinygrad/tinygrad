@@ -5,31 +5,31 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
-from tinygrad.helpers import unwrap, Target, flatten
+from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, UOp]:
-  return UOp.param(slot, dtype, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
+  return UOp(Ops.STACK, src=choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
-  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
+  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  ret = src.src if src.op is Ops.AFTER else (src,)
+  ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
   return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  operands = regs(u)
-  return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
+  if not (operands:=regs(u)): return None
+  return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
 
 def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   operands = regs(u)
-  return {p:(p,) if p in physical_regs else operands[i+1].src
-          for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
+  return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
+          for p in operands if p.op is Ops.AFTER or p in physical_regs}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
@@ -125,8 +125,6 @@ class X86GroupOp:
                X86Ops.VPEXTRW, X86Ops.VPEXTRD, X86Ops.VPINSRW, X86Ops.VPINSRD, X86Ops.VCVTPS2PH}
 
 # ***** X86 legalization *****
-def is_regbuf(x:UOp) -> bool: return x.without_after.addrspace is AddrSpace.REG and x.max_numel() == 1
-
 extra_matcher = PatternMatcher([
   # bool CMPNE is XOR, bool CMPEQ is XOR+XOR, bool CMPLT is XOR+AND
   (UPat.var('x', dtypes.bool).alu(Ops.CMPNE, UPat.var('y')), lambda x,y: x^y),
@@ -164,9 +162,11 @@ extra_matcher = PatternMatcher([
   # TODO: add support for mod, requires support for accessing the 2nd+ reg of a multi output instruction
   (UPat(Ops.TRUNCMOD, src=(UPat.var("x"), UPat.var("y"))), lambda x,y: x - y * x.alu(Ops.TRUNCDIV, y)),
   (UPat(Ops.INDEX, name="addr").load(UPat.var("alt"), UPat.var("gate")),
-    lambda addr,alt,gate: gate.where(addr.load(), alt) if is_regbuf(addr.src[0]) else None),
+    lambda addr,alt,gate: gate.where(addr.load(), alt) if addr.src[0].addrspace is AddrSpace.REG else None),
   (UPat(Ops.INDEX, name="addr").store(UPat.var("val"), UPat.var("gate")),
-    lambda addr,val,gate: addr.store(gate.where(val, addr.load())) if is_regbuf(addr.src[0]) else None),
+    lambda addr,val,gate: addr.store(gate.where(val, addr.load())) if addr.src[0].addrspace is AddrSpace.REG else None),
+  # vector BUFFERs get modeled in scratch space
+  (UPat(Ops.BUFFER, name="x"), lambda x: scratch_buffer(x.dtype, n, x.arg.slot) if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
 ])
 
 # ***** X86 pre instruction selection *****
@@ -184,16 +184,11 @@ def gated_store(ctx:itertools.count, addr:UOp, gate:UOp, val:UOp):
   sel = gate.where(addr, local.index(UOp.cconst(0, dtypes.int32)))
   return sel.store(val)
 
-def buf_to_reg(ctx:itertools.count, x:UOp) -> UOp|None:
-  if x.addrspace is not AddrSpace.REG: return None
-  # vector BUFFERs get modeled in scratch space
-  if (n:=x.max_numel()) > 1: return scratch_buffer(x.dtype, n, next(ctx))
-  # scalar BUFFERs become virtual registers
-  return UOp.placeholder((1,), x.dtype, next(ctx), AddrSpace.REG) if x.arg.slot >= 0 else None
-
 # legalize the new style graph for isel. NOTE: this runs after the spec is verified, some of these rewrites violate it
 pre_isel_matcher = PatternMatcher([
-  (UPat(Ops.BUFFER, name="x"), buf_to_reg),
+  # canonicalize REG buffer slots
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: UOp.placeholder(x.shape, x.dtype, next(ctx), AddrSpace.REG)
+   if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").store(UPat.var("val"), UPat.var("gate")), gated_store),
@@ -213,9 +208,7 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
 # a register buffer is its own virtual register, identified by a negative buffer slot
-def regbuf_reg(x:UOp) -> tuple[UOp, ...]:
-  if x in physical_regs: return (x,)
-  return vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def reg_req(dtype:DType, cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons).cast(dtype)
 # a value moved into a register constrained to cons
@@ -308,10 +301,12 @@ def _xmm_sz(x: UOp) -> X86Ops:
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
   defs = list(regs(x))
+  # non void CALLs need an output REG
   if x.dtype is not dtypes.void:
-    constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in defs)
-    if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
-    elif vdef(x) is None: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
+    # constrained definitions need virtual registers with their requested physical register choices in STACK
+    if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
+    # no explicit REG dst was specified, allocate a virtual one
+    elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
@@ -433,10 +428,10 @@ isel_matcher = PatternMatcher([
   (UPat(dtype=dtypes.float32).bitcast(dtypes.int32s).named("x"), lambda x: UOp.ins(X86Ops.VMOVDm, x.src, x.dtype)),
   (UPat(dtype=dtypes.float64).bitcast(dtypes.int64s).named("x"), lambda x: UOp.ins(X86Ops.VMOVQm, x.src, x.dtype)),
   (UPat.var("a").store(UPat.var("val")), lambda a,val:
-    UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, *regbuf_reg(buf.without_after)))
-    if is_regbuf((buf := a.src[0] if a.op is Ops.INDEX else a)) else None),
+   UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, regbuf_reg(buf.without_after)))
+   if (buf := a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   (UPat.var("a").load().named("x"), lambda a,x:
-    UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if is_regbuf((buf:=a.src[0] if a.op is Ops.INDEX else a)) else None),
+   UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if (buf:=a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   # index on a buffer (or the stack pointer) computes an address, addresses are 64bit values
   (UPat((Ops.INDEX, Ops.SHRINK), name="x"), lambda x: lea(x) if not _is_vec_xmm(x.src[0]) and x.addrspace is not AddrSpace.REG else None),
   # TODO: fuse stores, very few cases -- store cmp becomes setcc, store gep int becomes vpextr, store bitcast to int becomes vmovd/q
@@ -484,7 +479,7 @@ class X86LinearContext(LinearContext):
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):
   dst = vreg(next(ctx.vregs), dtypes.uint64, WGPR)
-  nx = UOp.ins(X86Ops.LEA, fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), dtypes.uint64, *dst)
+  nx = UOp.ins(X86Ops.LEA, fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), dtypes.uint64, dst)
   ctx.stack_size += x.max_numel() * x.dtype.itemsize
   return nx, [RSP, nx]
 
@@ -497,7 +492,7 @@ def label(x:UOp) -> UOp: return UOp.ins(X86Ops.LABEL, (x,), dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
+  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, vreg(next(ctx.vregs), x.dtype, WGPR))
   return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx < bound), UOp.ins(X86Ops.JGE, (start, c), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:

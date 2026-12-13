@@ -5,7 +5,7 @@ from tinygrad.device import Buffer
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import Ops, UOp, uopfunc, KernelInfo
-from tinygrad.engine.realize import link_linear, run_linear, hcq_link
+from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 from tinygrad.codegen import schedule_cache
 from tinygrad.renderer.cstyle import CStyleLanguage
@@ -13,13 +13,13 @@ from tinygrad.renderer.llvmir import LLVMRenderer
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.c import init_c_struct_t
 import tinygrad.codegen.hcq2 as hcq2
-from tinygrad.codegen.hcq2 import HCQ_DEVS, all_devices_in
+from tinygrad.codegen.hcq2 import HCQ_DEVS
 from test.null.test_hcq2 import compiled_chain, lower_hcq
 from test.helpers import run_schedule
 
 def cpu_buf(size:int=1, dtype=dtypes.uint8, **kwargs) -> UOp: return UOp.alloc((size,), dtype, device="CPU", **kwargs)
 
-@unittest.skipUnless(all_devices_in(Device.DEFAULT, HCQ_DEVS) and not Device.DEFAULT.startswith("NULL"), "hcq2 device required")
+@unittest.skipUnless(Device.DEFAULT.split(":")[0] in HCQ_DEVS - {"NULL"}, "hcq2 device required")
 class TestHCQ2Schedule(unittest.TestCase):
   def test_compile_and_link_are_idempotent(self):
     for jit in (False, True):
@@ -114,7 +114,7 @@ class TestHCQ2Fence(unittest.TestCase):
   def test_a_schedule_waits_for_its_previous_run(self):
     slots = UOp.alloc((4,), dtypes.uint64, device="CPU", name="slots")
     program = lower_and_compile(lower_hcq(fence:=hcq2.make_fence({"CPU": slots}, {"CPU": 1}), *hcq2.announce({"CPU": slots}, {"CPU": 1}, fence)))
-    linked = hcq_link(program)
+    linked = link_linear(program)
     (i,) = [i for i, p in enumerate(program.src[0].without_after.src[1:]) if p.without_after.arg.name == "slots"]
     slots_mv = linked.src[0].without_after.src[1 + i].buffer.host.view(fmt='Q')
     slots_mv[0], base = 7, self.tl[1]
@@ -135,8 +135,8 @@ class TestHCQ2Fence(unittest.TestCase):
 class TestHCQ2FFI(unittest.TestCase):
   @staticmethod
   def _run(body:UOp) -> list[UOp]:
-    linear = hcq_link(lower_and_compile(lower_hcq(body)))
-    assert hcq_link(linear) is linear, "a linked linear links to itself, with the refs its call keeps"
+    linear = link_linear(lower_and_compile(lower_hcq(body)))
+    assert link_linear(linear) is linear, "a linked linear links to itself, with the refs its call keeps"
     run_linear(linear, jit=True)
     return [u for u in linear.src[0].without_after.src[1:] if u.op is Ops.BUFFER]
 
@@ -191,7 +191,7 @@ class TestHostCalls(unittest.TestCase):
     return UOp.from_buffer(Buffer("CPU", n * dtype.itemsize, initial_value=bytes(n * dtype.itemsize)), dtype)
   @staticmethod
   def _run(fxn, *bufs:UOp, **var_vals:int) -> list: # first buffer is the output
-    run_linear(hcq_link(lower_and_compile(lower_hcq(fxn(*bufs)))), var_vals, jit=True)
+    run_linear(link_linear(lower_and_compile(lower_hcq(fxn(*bufs)))), var_vals, jit=True)
     return bufs[0].buffer.host.view(fmt=bufs[0].dtype.fmt)[:]
 
   def test_no_addrs_no_placeholders(self):

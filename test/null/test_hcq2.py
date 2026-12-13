@@ -7,7 +7,7 @@ from tinygrad.device import Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
-from tinygrad.engine.realize import run_linear, hcq_link
+from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
 import tinygrad.codegen.hcq2 as hcq2
 from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
@@ -241,17 +241,17 @@ class TestHCQ2Link(unittest.TestCase):
     self.assertIs(parse_uir(render_uir(template)), template)
 
   def test_repeated_word_loops(self): # for (i..10) cmdbuf[off[i]] = var
-    var, offs = UOp.alloc((1,), dtypes.uint32, device="CPU", name="var"), [4 * i * i for i in range(10)]
+    var, offs = UOp.alloc((1,), dtypes.uint32, device="CPU", name="var"), [4 * i * i + (i == 2) for i in range(10)]
     var = hcq2.patch(var, [], bytes(4)) # initialize at link: the allocator may return a reused buffer
     hq = SimpleNamespace(blob=bytearray(offs[-1] + 4), patches=[(o, var.index(0).load()) for o in offs], devs=("CPU",), queue="COPY:0", deps=())
     lowered = lower_hcq(var.after(hcq2.encode_cmdbuf(hq, device="CPU")).index(0).store(var.index(0).load() + 1))
     self.assertEqual(len([u for u in lowered.src[0].without_after.src[0].toposort() if u.op is Ops.RANGE]), 1)
-    linked = hcq_link(lower_and_compile(lowered))
+    linked = link_linear(lower_and_compile(lowered))
     args = zip(lowered.src[0].without_after.src[1:], linked.src[0].without_after.src[1:])
     cmdbuf = next(b.buffer for p, b in args if p.without_after.arg.name == "cmdbuf_copy_0")
     for step in range(3):
       run_linear(linked, jit=True)
-      self.assertEqual([cmdbuf.host.view(fmt="I")[o // 4] for o in offs], [step] * 10)
+      self.assertEqual([cmdbuf.host.view(o, 4, fmt="I")[0] for o in offs], [step] * 10)
 
 if __name__ == "__main__":
   unittest.main()

@@ -147,8 +147,8 @@ class PythonProgram(Program['PythonDevice']):
           restype = None if u.dtype is dtypes.void else getattr(ctypes, f"c_{'u' if u.dtype in dtypes.uints else ''}int{u.dtype.bitsize}")
           cfunc = ctypes.CFUNCTYPE(restype, *[ctypes.c_uint64] * len(src_values))(link_sym(u.body.arg.code, list(DLL._loaded_.values())))
           values[u] = []
-          for args,gate in zip(zip(*src_values), exec_masks[-1]):
-            call_args = [(mv_address(x[0]) + x[1]*v.dtype.itemsize) if isinstance(x, tuple) else x for x,v in zip(args, srcs)]
+          for lane_args,gate in zip(zip(*src_values), exec_masks[-1]):
+            call_args = [(mv_address(x[0]) + x[1]*v.dtype.itemsize) if isinstance(x, tuple) else x for x,v in zip(lane_args, srcs)]
             values[u].append(cfunc(*call_args) if gate else None)
         elif u.op is Ops.WMMA: values[u] = wmma(self.tensor_cores, u.arg, src_values, warp_size)
         elif u.op in GroupOp.ALU:

@@ -73,7 +73,6 @@ class CPUDevice(Compiled):
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
     super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": renderer_name(type(host), "CPU")})
-    if self.remote is not None: self.peer_group = self.remote.peer_group
 
   def synchronize(self, timeout:int|None=None):
     if self.remote is not None: self.remote.rpc(RemoteCmd.PING)

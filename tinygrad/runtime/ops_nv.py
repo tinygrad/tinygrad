@@ -7,7 +7,7 @@ from tinygrad.codegen.hcq2 import layout_args, make_program, ins, get_call_kerne
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.engine.realize import run_linear, hcq_link
+from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
@@ -127,10 +127,9 @@ class NVQueue(HWQueue):
 
   def submit(self, cmdbuf:UOp) -> UOp:
     dev = self.devs[0]
-    bufs = (("ring", dtypes.uint64, GPFIFO_ENTRIES, dev), ("gpput", dtypes.uint32, 1, dev), ("doorbell", dtypes.uint32, 1, dev),
-            ("put_value", dtypes.uint64, 1, host_of(dev)))
-    ring, gpput, doorbell, put = [UOp.extern((sz,), dt, d, to_name(dev, nm, self.queue)) for nm, dt, sz, d in bufs]
-    return nv_submit(cmdbuf, ring, gpput, doorbell, put, UOp.variable(to_name(dev, "token", self.queue), 0, 2**32 - 1, dtypes.uint32))
+    bufs = (("ring", (GPFIFO_ENTRIES,), dtypes.u64, dev), ("gpput", (1,), dtypes.u32, dev), ("doorbell", (1,), dtypes.u32, dev),
+            ("put_value", (1,), dtypes.u64, host_of(dev)), ("token", (), dtypes.u32, None))
+    return nv_submit(cmdbuf, *[UOp.extern(s, dt, d, to_name(dev, n, self.queue)) for n, s, dt, d in bufs])
 
 class NVComputeQueue(NVQueue):
   def __init__(self, submit):
@@ -616,7 +615,6 @@ class NVDevice(Compiled):
     # FIXME: no idea how to convert this for blackwells
     self.arch: str = "sm_120" if self.sm_version==0xa04 else f"sm_{(self.sm_version>>8)&0xff}{(val>>4) if (val:=self.sm_version&0xff) > 0xf else val}"
 
-    self.var_vals:dict[str, int] = {}
     self.bufs:dict[str, Buffer] = {}
 
     super().__init__(device, NVAllocator(self), None, arch=self.arch, props={"sm_version": self.sm_version, "gpcs": self.num_gpcs,
@@ -624,7 +622,7 @@ class NVDevice(Compiled):
 
     self.pma_enabled, self.pma_exec_counter = PMA.value > 0 and PROFILE >= 1, itertools.count(0)
 
-    queues, names = ("COMPUTE:0", "COPY:0", "ENCDEC:0"), ("ring", "gpput", "doorbell", "put_value")
+    queues, names = ("COMPUTE:0", "COPY:0", "ENCDEC:0"), ("ring", "gpput", "doorbell", "put_value", "token")
     bufs = ("local_mem", "vid_coloc", "vid_filter", "vid_stat")
     Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, q=q: getattr(self.fifos[q], n) for q in queues for n in names}
     Compiled.link_bufs |= {to_name(self.device, n): lambda b, n=n: self._ensure_buf(n, b.max_numel()) for n in bufs}
@@ -634,11 +632,11 @@ class NVDevice(Compiled):
     mem = self.iface.alloc(3<<20, contiguous=True, cpu_access=True, force_devmem=True, map_flags=nv_gpu.NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED<<23)
     self.gpfifo_buf = Buffer(self.device, 3<<20, opaque=mem)
 
-    compute = self._new_gpu_fifo("COMPUTE:0", self.ctxshare, self.channel_group, offset=0, compute=True)
-    copy = self._new_gpu_fifo("COPY:0", self.ctxshare, self.channel_group, offset=0x100000)
+    compute = self._new_gpu_fifo(self.ctxshare, self.channel_group, offset=0, compute=True)
+    copy = self._new_gpu_fifo(self.ctxshare, self.channel_group, offset=0x100000)
     self.iface.rm_control(self.channel_group, nv_gpu.NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, nv_gpu.NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS(bEnable=1))
     self.fifos = {"COMPUTE:0": compute, "COPY:0": copy}
-    if self.iface.viddec_class is not None: self.fifos["ENCDEC:0"] = self._new_gpu_fifo("ENCDEC:0", 0, self.nvdevice, offset=0x200000, video=True)
+    if self.iface.viddec_class is not None: self.fifos["ENCDEC:0"] = self._new_gpu_fifo(0, self.nvdevice, offset=0x200000, video=True)
 
     self._submit_cmds("COMPUTE:0", *nvm(1, nv_gpu.NVC6C0_SET_OBJECT, self.iface.compute_class),
                        *nvm(1, nv_gpu.NVC6C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, *data64(LOCAL_MEM_WINDOW)),
@@ -649,7 +647,7 @@ class NVDevice(Compiled):
     if self.pma_enabled: self._prof_init() # the sampler binds to the channel group, so it only comes up once the channels do
     return self.fifos
 
-  def _new_gpu_fifo(self, name:str, ctxshare, channel_group, offset=0, entries=GPFIFO_ENTRIES, compute=False, video=False) -> GPFifo:
+  def _new_gpu_fifo(self, ctxshare, channel_group, offset=0, entries=GPFIFO_ENTRIES, compute=False, video=False) -> GPFifo:
     notifier = Buffer(self.device, size:=48 << 20, opaque=self.iface.alloc(size, uncached=True))
     params = nv_gpu.NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS(gpFifoOffset=self.gpfifo_buf._buf+offset, gpFifoEntries=entries,
       hObjectError=notifier.meta.hMemory, hObjectBuffer=self.virtmem if video else self.gpfifo_buf.meta.hMemory,
@@ -674,12 +672,10 @@ class NVDevice(Compiled):
     if ctxshare != 0: self.iface.setup_gpfifo_vm(gpfifo)
 
     gpput_off = offset + entries*8 + getattr(nv_gpu.AmpereAControlGPFifo, 'GPPut').offset
-    fifo = GPFifo(ring=self.gpfifo_buf.view(entries * 8, offset).ensure_allocated(),
+    return GPFifo(ring=self.gpfifo_buf.view(entries * 8, offset).ensure_allocated(),
       gpput=self.gpfifo_buf.view(4, gpput_off).ensure_allocated(),
       doorbell=Buffer("CPU", 4, options=BufferSpec(external_ptr=self.gpu_mmio.addr + 0x90), preallocate=True),
       put_value=Buffer("CPU", 8, initial_value=bytes(8)), notifier=notifier, entries=entries, token=ws_token_params.workSubmitToken)
-    self.var_vals[to_name(self.device, "token", name)] = fifo.token
-    return fifo
 
   def _query_gpu_info(self, *reqs):
     nvrs = [getattr(nv_gpu,'NV2080_CTRL_GR_INFO_INDEX_'+r.upper(), getattr(nv_gpu,'NV2080_CTRL_GR_INFO_INDEX_LITTER_'+r.upper(), None)) for r in reqs]
@@ -701,7 +697,7 @@ class NVDevice(Compiled):
                          dev=self.device, queue=queue, deps=(tl,))
     call = UOp.sink(tl.after(submit).index(1).store(value + 1), arg=KernelInfo("nv_setup")).call(hcq=HCQInfo((self.device,)))
     linear = lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))
-    run_linear(hcq_link(linear), jit=True, update_stats=False, wait=True)
+    run_linear(link_linear(linear), jit=True, update_stats=False, wait=True)
 
   def _ensure_buf(self, name:str, sz:int) -> Buffer:
     if name not in self.bufs or self.bufs[name].nbytes < sz:

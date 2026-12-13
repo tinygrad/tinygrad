@@ -297,7 +297,15 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
-def topk_mask(x:Tensor, k:int) -> Tensor: return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
+def topk_mask(x:Tensor, k:int) -> Tensor:
+  if (tgt := _amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
+    ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
+    if (idx := _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
+        M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
+        rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
+      idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
+      return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
+  return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
@@ -598,6 +606,15 @@ class LoopCtrl:
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
   def __call__(self, msgs:Tensor, h:Tensor, n:str) -> Tensor:
     i = ("q", "k", "v", "ffn").index(n)
+    if ((target := _amd_target(h.device)) is not None and h.dtype == msgs.dtype == dtypes.float32 and h.uop.axis is None
+        and (D := msgs.max_shape[-1]) % 4 == 0 and (R := self.down[n].out_features) % 4 == 0):
+      (B, Tm, ms, _), (hs, ho), w0 = msgs.max_shape, ((h.max_shape[2], i) if h.ndim == 4 else (1, 0)), self.down[n].weight.uop
+      rw = int(w0.op is Ops.CAST and w0.dtype == dtypes.half and w0.src[0].dtype == dtypes.float and w0.src[0].contiguous_view() is not None)
+      ws = [(Tensor(d[n].weight.uop.src[0]) if rw else d[n].weight.float()).contiguous() for d in (self.down, self.forget, self.gain)]
+      if (out := _run_kernel("amd_loop_ctrl", (B*Tm, D), h.device, h.pad_to(h.max_shape).reshape(B*Tm, hs, D).contiguous(),
+                             msgs.pad_to(msgs.max_shape).reshape(B*Tm, ms, D).contiguous(), *ws, tokens=B*Tm, features=D,
+                             rank=R, h_stride=hs, h_off=ho, m_stride=ms, m_off=i, round_w=rw, arch=target[0])) is not None:
+        return out.reshape(B, Tm, D).shrink_to(*h.shape[:2], D)
     m, h = msgs[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()

@@ -58,7 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
-from test.mockgpu.lifter import CFGRegion, lower_body, instruction_block, emit_block, cfg_regions, emu_loop_active, pm_post_lift
+from test.mockgpu.lifter import CFGRegion, emit_instruction, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 
 from tinygrad.runtime.autogen.amd.rdna3.str_pcode import PCODE as PCODE_RDNA3
@@ -1794,7 +1794,7 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
     sink = _get_handler(inst)(inst, ctx)
     base, mask = ctx.canonical_mask(inst_bytes)
     name = f"{_op_name(inst).lower()}_{base.to_bytes(len(inst_bytes), 'little').hex()}"
-    call = lower_body(sink.replace(arg=KernelInfo(name)))
+    call = emit_instruction(sink.replace(arg=KernelInfo(name)))
     ret = call, ctx.branch_cond
     entries.append((base, mask, ret))
   call, cond = ret
@@ -1822,20 +1822,18 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   # alloc register and LDS buffers
   sgpr = UOp.alloc((n_waves*SGPR_COUNT,), dtypes.u32, addrspace=AddrSpace.REG)
   vgpr = UOp.alloc((n_waves*256*wave_size,), dtypes.u32, addrspace=AddrSpace.REG)
-  lds_size = ((rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_GRANULATED_LDS_SIZE_SHIFT)*512
-  lds = UOp.alloc((max(lds_size//4, 1),), dtypes.u32, addrspace=AddrSpace.REG)
+  lds = UOp.alloc(_Ctx.lds.shape, dtypes.u32, addrspace=AddrSpace.REG)
   scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, addrspace=AddrSpace.REG)
   accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, addrspace=AddrSpace.REG) if wave_size == 64 else vgpr
   args_ptr = UOp.variable("args_ptr", 0, dtypes.u64.max, dtypes.u64)
   ctx = _Ctx(wave_size)
-  buffers = {ctx.sgpr:(sgpr, SGPR_COUNT), ctx.vgpr:(vgpr, 256*wave_size), ctx.vmem:(ctx.vmem, 0),
-             ctx.lds:(lds, 0), ctx.scratch:(scratch, scratch_size*wave_size)}
-  if wave_size == 64: buffers[ctx.accvgpr] = (accvgpr, 256*wave_size)
+  buffers = {ctx.sgpr:sgpr, ctx.vgpr:vgpr, ctx.vmem:ctx.vmem, ctx.lds:lds, ctx.scratch:scratch}
+  if wave_size == 64: buffers[ctx.accvgpr] = accvgpr
   routes = UOp.alloc((n_waves,), dtypes.int, addrspace=AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
   route = UOp.param(-1, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
   taken, fallthrough = [UOp.param(-1, dtypes.int, name=name, addrspace=AddrSpace.ALU) for name in ("taken", "fallthrough")]
-  buffers[route] = (routes, 1)
+  buffers[route] = routes
   # construct basic blocks
   block_calls:dict[int, UOp] = {}
   for block_pc, offs in cfg["blocks"].items():
@@ -1846,13 +1844,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       instructions.append(call)
     if routed:
       target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
-      instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
-    values = {_Ctx.scratch_stride:_c(scratch_size)}
+      instructions.append(emit_instruction(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+    values = {_Ctx.scratch_stride:scratch_size}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      values.update({taken:_c(dsts[COND_TAKEN], dtypes.int), fallthrough:_c(dsts[COND_NOT_TAKEN], dtypes.int)} if len(dsts) == 2
-                    else {taken:_c(next(iter(dsts.values()), -1), dtypes.int)})
-    block_calls[block_pc] = emit_block(instruction_block(instructions, values), buffers, route)
+      values.update({taken:dsts[COND_TAKEN], fallthrough:dsts[COND_NOT_TAKEN]} if len(dsts) == 2 else {taken:next(iter(dsts.values()), -1)})
+    block_calls[block_pc] = emit_block(instructions, values, buffers, route)
   # set per wave registers
   wave_sgpr = sgpr.shrink(((wave*SGPR_COUNT, (wave+1)*SGPR_COUNT),)).after(wg)
   wave_vgpr = vgpr.shrink(((wave*256*wave_size, (wave+1)*256*wave_size),)).after(wg)

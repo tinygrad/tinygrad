@@ -7,8 +7,6 @@ from tinygrad.renderer.x86 import ISARenderer, vdef, register_choices, LinearCon
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
 
 class LinearScanRegallocContext:
-  # returns the uop that defines the virtual register
-  def vdef(self, v:UOp) -> UOp: return self.uops[self.live_range[v][0]]
   def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
     self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
     self.ren = ren
@@ -106,7 +104,7 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     r = tuple(ctx.reals[i][v] for v in defs)
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else UOp.ins(nx.body.arg.code, nx.src_without_body, nx.dtype, *r)
 
-  before = [ctx.ren.fill(ctx.spills[v], ctx.vdef(v), r) for v,r in ctx.insert_before.get(i, [])]
+  before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
   after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
 
   return nx, before + [nx] + after

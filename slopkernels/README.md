@@ -6,7 +6,7 @@ Optional AMD RDNA3/RDNA4/CDNA static templated UIR kernel generator for `tinygra
 
 Generated `.uir` files live in `tinygrad/llm/kernels/` (gitignored, never committed to git):
 
-- **Development (`slopkernels` importable)**: `tinygrad.llm.model._load_kernel(name)` imports `from slopkernels import get` and calls `get(name)`, which **regenerates `tinygrad/llm/kernels/<name>.uir` fresh on disk every time** and parses it back through `parse_uir`.
+- **Development (`slopkernels` importable)** uses `get(name)` to cache rendered UIR across runs until the generator or tinygrad sources change. It restores missing or stale files before parsing them. Set `CACHELEVEL=0` to force regeneration.
 - **Release (only `tinygrad/llm/kernels/*.uir` distributed, no `slopkernels` package)**: when `from slopkernels import get` raises `ImportError`, `tinygrad.llm.model._load_kernel(name)` loads and parses `tinygrad/llm/kernels/<name>.uir` directly if present (otherwise falls back to pure `tinygrad`).
 
 Because release builds ship **only** the static `.uir` files—without `slopkernels`—everything required at runtime must live inside the `.uir` templates themselves or in `tinygrad/llm/model.py`.
@@ -24,7 +24,7 @@ Because release builds ship **only** the static `.uir` files—without `slopkern
 ```python
 import slopkernels
 
-k = slopkernels.get("rdna4_gemm_f16")       # regenerates tinygrad/llm/kernels/<name>.uir, returns parsed templated UOp
+k = slopkernels.get("rdna4_gemm_f16")       # loads the parsed templated UOp, regenerating UIR as needed
 uirs = slopkernels.generate_all()           # regenerates all static templated .uir files in tinygrad/llm/kernels/
 ```
 

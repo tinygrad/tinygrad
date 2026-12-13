@@ -183,12 +183,12 @@ pm_inline_calls = PatternMatcher([
 
 pm_disk_copy = PatternMatcher([
   # remove contiguous on movement ops before a copy on disk
-  (UPat(GroupOp.Movement | {Ops.BITCAST}, name="x").f(Ops.STAGE).f(Ops.COPY, name="copy"), lambda x,copy:
-   copy.replace(src=(x,)) if x.on_disk() else None),
+  (UPat(GroupOp.Movement | {Ops.BITCAST}, name="x").f(Ops.STAGE).f(Ops.COPY, name="copy", allow_any_len=True), lambda x,copy:
+   copy.replace(src=(x,)+copy.src[1:]) if x.on_disk() else None),
   # push all movement ops to the destination: views exposed here are no longer normalized into input PARAMs,
   # so leaving SHRINK/RESHAPE behind can cause materialize_cross_device_src to allocate a temporary on disk
-  (UPat(GroupOp.Movement | {Ops.BITCAST}, name="x").f(Ops.COPY, name="copy"), lambda x,copy:
-   x.replace(src=(copy.replace(src=(x.src[0],)),)+x.src[1:]) if x.on_disk() else None),
+  (UPat(GroupOp.Movement | {Ops.BITCAST}, name="x").f(Ops.COPY, name="copy", allow_any_len=True), lambda x,copy:
+   x.replace(src=(copy.replace(src=(x.src[0],)+copy.src[1:]),)+x.src[1:]) if x.on_disk() else None),
 ])
 
 earliest_rewrites = mop_cleanup+PatternMatcher([
@@ -203,9 +203,10 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # a copy to the same device as the source is not allowed: it is a no-op, STAGE materializes on the same device
   (UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="copy"), lambda x,copy: x if x.device == copy.device else None),
 
-  # a COPY in src[1] of a plain STORE can just be removed: a STORE to a buffer on a different device is a COPY
+  # a COPY in src[1] of a plain STORE can just be removed: a STORE to a buffer or a contiguous range of it on a different device is a COPY
   (UPat(Ops.STORE, src=(UPat.var("dst"), UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="cpy"))),
-   lambda dst,x,cpy: dst.store(x) if dst.device == cpy.device and dst.has_buffer_identity(after_ok=True) else None),
+   lambda dst,x,cpy: dst.store(x) if dst.device == cpy.device and (dst.has_buffer_identity(after_ok=True) or
+     (all_int(dst.shape) and dst.contiguous_view() is not None)) else None),
 
   # a bare COPY is an anonymous store: realize it as a STORE into a fresh call-local buffer on the copy device
   (UPat(Ops.COPY, src=(UPat.var("x"),), allow_any_len=True, name="copy"), copy_to_anon_store),
@@ -235,6 +236,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # move bitcast from store dest to source: TestAssign.test_assign_bitcast
   (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, src=(UPat(name="target"),)), UPat(name="src"))),
    lambda target, src: target.store(src.bitcast(target.dtype))),
+  # move a store reshape to the source when the destination is based on a bitcast: TestAssign.test_assign_bitcast_different_size
+  (UPat(Ops.RESHAPE, name="dst").store(UPat.var("src")),
+   lambda dst,src: dst.src[0].store(src.reshape(dst.src[0].shape)) if dst.base.op is Ops.BITCAST else None),
 
   (UPat(Ops.BITCAST, name="bc"), expand_bitcast),
 

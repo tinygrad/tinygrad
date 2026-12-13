@@ -1,5 +1,5 @@
 from dataclasses import replace
-from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
+from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
 from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
@@ -21,7 +21,7 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
   if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
-    return ast, Device.renderer_for(Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
+    return ast, Device.renderer_for(host_of() if c.arg.hcq is not None else Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
   return None
 
 def lower_and_compile(linear:UOp, verbose=True) -> UOp:
@@ -33,8 +33,7 @@ def lower_and_compile(linear:UOp, verbose=True) -> UOp:
   todo = list({keys[c]: a for c, a in ar.items() if keys[c] not in to_program_cache}.items())
   if len(todo):
     # kernels that beam search must compile in the parent, beam needs device access to time candidates
-
-    pool = None if len(todo) == 1 or any(getattr(c.body.arg, "beam", 0) for c in ar) else get_worker_pool()
+    pool = None if len(todo) == 1 or any(getattr(ast.arg, "beam", 0) for _, (ast, _) in todo) else get_worker_pool()
     ctx = {v.key: v.value for v in to_program_context}
     if CAPTURE_PROCESS_REPLAY: ctx["PROCESS_REPLAY_LOC"] = get_process_replay_loc()
     tasks = ((i, ast_ren, ctx) for i, (_, ast_ren) in enumerate(todo))
@@ -55,7 +54,7 @@ def lower_and_compile(linear:UOp, verbose=True) -> UOp:
 # **** compile linear
 
 def _validate(call:UOp, sink:UOp) -> UOp:
-  shadows = tuple(p if p.addrspace is AddrSpace.ALU else UOp.alloc((prod(p.max_shape),), p.dtype,
+  shadows = tuple(p if p.addrspace is AddrSpace.ALU else UOp.alloc((p.max_numel(),), p.dtype,
                   device=("CPU",)*len(p.device) if isinstance(p.device, tuple) else "CPU") for p in call.src[1:])
   copies = tuple(s.store_call(p) for s, p in zip(shadows, call.src[1:]) if p.addrspace is not AddrSpace.ALU)
   return UOp(Ops.LINEAR, src=copies + (call, UOp.native("validate", sink).call(*shadows, *call.src[1:])))

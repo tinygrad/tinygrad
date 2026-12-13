@@ -21,7 +21,8 @@ def mstack_early_shrink(ms:UOp, shrink:UOp):
   return ms.replace(src=tuple(ret))
 
 def lower_broadcast_copy(c:UOp, x:UOp):
-  if not (isinstance(c.device, tuple) and isinstance(x.device, str)): return None
+  # a value on disk stays one COPY, pm_disk_copy pushes its movement ops to the destination
+  if x.on_disk() or not (isinstance(c.device, tuple) and isinstance(x.device, str)): return None
   # a deviceless value has no storage to copy, each device computes it
   if (sx:=x.simplify()).device is None: return UOp(Ops.MSTACK, src=tuple(sx.copy_to_device(d) for d in c.device))
   return UOp(Ops.MSTACK, src=tuple(x.pad_to(x.max_shape).contiguous().copy_to_device(d) for d in c.device)).shrink_to(c.shape)
