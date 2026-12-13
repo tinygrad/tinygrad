@@ -20,6 +20,8 @@ from slopkernels.src.amd_gguf import (
   MXFP4,
   NVFP4,
   Q2_0,
+  Q4_0,
+  Q4_1,
   Q4_K,
   Q5_0,
   Q6_K,
@@ -116,7 +118,9 @@ class TestQ8Quantize(unittest.TestCase):
     elif ggml_type == 39: packed.reshape(-1, 17)[:, 0] = rng.integers(122, 128, packed.size // 17)
     elif ggml_type == 40: packed.reshape(-1, 36)[:, :4] = rng.integers(0x18, 0x20, (packed.size // 36, 4))
     elif ggml_type in SMALL_BLOCK_QUANTS:
-      packed.reshape(-1, SMALL_BLOCK_QUANTS[ggml_type][1] * 2)[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
+      sb = packed.reshape(-1, SMALL_BLOCK_QUANTS[ggml_type][1] * 2)
+      sb[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
+      if ggml_type == Q4_1: sb[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8)
     else: packed[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
     if ggml_type in (12, 13): packed[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8)
     raw = Tensor(np.pad(packed.flatten(), (4, 0))).contiguous().realize()[4:]
@@ -194,6 +198,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
+  def test_q4_0_linear(self): self._test_quant_linear(2, 144, in_features=1024, out_features=16, token_counts=(1, 4, 16))
+  def test_q4_1_linear(self): self._test_quant_linear(3, 160, in_features=1024, out_features=16, token_counts=(1, 4, 16))
   def test_q5_0_linear(self): self._test_quant_linear(6, 176, in_features=1024, out_features=16, token_counts=(1, 4, 16))
   def test_q2_0_linear(self): self._test_quant_linear(42, 72, in_features=1024, out_features=16, token_counts=(1, 4, 16))
 
@@ -227,7 +233,7 @@ class TestQ8Quantize(unittest.TestCase):
         offset = size-2 if typ in (11, 14) else 80 if typ == 10 else 0
         if typ == 39: packed.reshape(-1, 17)[:, 0] = rng.integers(100, 141, 16*8)  # mxfp4 e8m0 scales: fp16 rounds e < 100 to 0, e > 140 overflows
         else: blocks[:, offset:offset+2] = np.resize(scales, len(blocks)).view(np.uint8).reshape(-1, 2)
-        if typ in (10, 12, 13):
+        if typ in (3, 10, 12, 13):
           offset = 82 if typ == 10 else 2
           blocks[:, offset:offset+2] = np.resize(scales[::-1], len(blocks)).view(np.uint8).reshape(-1, 2)
         expected = reference_weight(packed, typ, 16, 256).astype(np.float16).astype(np.float32).T
@@ -375,7 +381,10 @@ class TestQ8Quantize(unittest.TestCase):
     blocks = rng.integers(0, 256, (E*OUT*IN//256, size), dtype=np.uint8)
     if typ == MXFP4: blocks.reshape(-1, 17)[:, 0] = rng.integers(122, 128, blocks.size//17)  # e8m0 scales
     elif typ == NVFP4: blocks.reshape(-1, 36)[:, :4] = rng.integers(0x18, 0x20, (blocks.size//36, 4))
-    elif typ in SMALL_BLOCK_QUANTS: blocks.reshape(-1, SMALL_BLOCK_QUANTS[typ][1]*2)[:, :2] = np.array([0.001], np.float16).view(np.uint8)
+    elif typ in SMALL_BLOCK_QUANTS:
+      sb = blocks.reshape(-1, SMALL_BLOCK_QUANTS[typ][1]*2)
+      sb[:, :2] = np.array([0.001], np.float16).view(np.uint8)
+      if typ == Q4_1: sb[:, 2:4] = np.array([0.0001], np.float16).view(np.uint8)
     else: blocks[:, :4] = np.array([0.001, 0.0001], np.float16).view(np.uint8)
     decoded = ggml_data_to_tensor(Tensor(blocks.flatten()).contiguous().realize(), E*OUT*IN, typ).reshape(E, OUT, IN)
     w = reference_weight(blocks, typ, E, OUT, IN)
@@ -394,6 +403,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_moe_decode(self): self._test_moe_decode(Q4_K)
   def test_moe_decode_mxfp4(self): self._test_moe_decode(MXFP4)
   def test_moe_decode_nvfp4(self): self._test_moe_decode(NVFP4, IN=320)
+  def test_moe_decode_q4_0(self): self._test_moe_decode(Q4_0, IN=640)
+  def test_moe_decode_q4_1(self): self._test_moe_decode(Q4_1, IN=640)
   def test_moe_decode_q5_0(self): self._test_moe_decode(Q5_0, IN=640)
   def test_moe_decode_q2_0(self): self._test_moe_decode(Q2_0, IN=640)
 
