@@ -142,7 +142,7 @@ def nvme_read(max_xfer:int, lba_shift:int, gpu:str) -> UOp:
 
   last, tail = (start + n - 1) % ENTRIES * 4 + 3, ((start + n) % ENTRIES).cast(dtypes.u32)
   rung = sq_db.after(cq.after(filled).index(last).store(0).barrier(arg="system")).index(0).store(tail)
-  dw3 = cq.after(loop:=UOp.loop(2, rung)).index(last).load()
+  dw3 = cq.after(loop:=UOp.range(UOp(Ops.NOOP).after(rung), 2, dtype=dtypes.void)).index(last).load()
   acked = cq_db.after(dw3.backedge(loop, dw3.eq(0)).barrier(arg="system")).index(0).store(tail)
   return seq.after(acked.barrier(arg="system")).index(0).store(start + n).end(w).sink(arg=KernelInfo(f"nvme_read_{max_xfer}", opts_to_apply=()))
 

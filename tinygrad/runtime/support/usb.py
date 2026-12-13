@@ -377,7 +377,7 @@ def usb_copy_kernel(dev:str, cin:bool) -> UOp:
 
   # copyin: wait sentinel, copy, release. copyout: wait go, fill, signal
   pos = end // 4 - 1 if cin else UOp.const(0, dtypes.uint64)
-  x = flag.after(loop:=UOp.loop(2, r)).index(pos.valid(lane0)).load()
+  x = flag.after(loop:=UOp.range(UOp(Ops.NOOP).after(r), 2, dtype=dtypes.void)).index(pos.valid(lane0)).load()
   ready = x.backedge(loop, lane0 & (x.ne(usb_sentinel(n)) if cin else x < (n + 1).cast(dtypes.uint32))).barrier(arg="system").barrier()
   if not cin: ready = flag.after(ready).index(UOp.const(0).valid(lane0)).store(0).barrier(arg="system").barrier()
 
