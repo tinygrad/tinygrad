@@ -2,14 +2,14 @@ from __future__ import annotations
 from typing import cast
 import functools, struct, operator, re
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device
-from tinygrad.dtype import dtypes, DType
+from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes, DType
 from tinygrad.helpers import round_up, ceildiv, unwrap, to_tuple
 from tinygrad.runtime.autogen import bnxt
 from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP, db_value, send_wqe, recv_wqe, WQE_SIZE, RING_ENTRIES, CQ_ENTRIES, MTU
-from tinygrad.codegen.hcq2 import to_name, ins, copy_submit, get_call_arg_uops
+from tinygrad.codegen.hcq2 import to_name
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager
 from tinygrad.runtime.support.system import PCIIfaceBase, System, filter_visible_devices
-from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
+from tinygrad.uop.ops import KernelInfo, UOp
 
 RDMA_CHUNK = 1 << 30 # a wqe length is 32 bits
 
@@ -85,68 +85,35 @@ def rdma_seq(nic:str, pair:tuple[str, str], is_recv:bool) -> UOp: return rdma_me
 def rdma_psn(nic:str, pair:tuple[str, str]) -> UOp: return rdma_mem(nic, pair, "psn", 1, dtypes.uint64) # the next psn of the sends
 def rdma_db(nic:str, pair:tuple[str, str]) -> UOp: return rdma_mem(nic, pair, "db", 0x1000)
 
-def rdma_wire(call:UOp) -> UOp|None:
-  if call.op is not Ops.CALL or call.src[0].op is not Ops.STORE: return None
-  return next((b for b in get_call_arg_uops(call) if to_tuple(b.device)[0].startswith("RDMA")), None)
-def is_rdma(call:UOp) -> bool: return rdma_wire(call) is not None
+@functools.cache
+def rdma_kernel(gpu:str, is_recv:bool, qpn:int, cq_id:int) -> UOp:
+  ring = UOp.param(1, dtypes.uint64, RING_ENTRIES * (WQE_SIZE + 8) // 8, gpu, volatile=True)
+  cq, db = UOp.param(2, dtypes.uint16, CQ_ENTRIES * 16, gpu, volatile=True), UOp.param(5, dtypes.uint64, 1, gpu, volatile=True)
+  seq, psn = UOp.param(3, dtypes.uint64, 1, gpu), UOp.param(4, dtypes.uint64, 1, gpu)
+  va, key, size = (UOp.param(i, dtypes.uint64, addrspace=DTypeAddrSpace.ALU) for i in (6, 7, 8))
 
-def queue_of(call:UOp) -> tuple[tuple[str, str], bool]:
-  (dst, src), wire = get_call_arg_uops(call), unwrap(rdma_wire(call))
-  gpu, peer = to_tuple((dst if wire is src else src).device)[0], wire.base.arg.name
-  return (min(gpu, peer), max(gpu, peer)), wire is src
+  r = UOp.range(ceildiv(size, RDMA_CHUNK), 0, dtype=dtypes.uint64)
+  n, p, off = seq.after(r).index(0).load(), psn.after(r).index(0).load(), r * RDMA_CHUNK
+  slot, nb = n % RING_ENTRIES, (size - off).minimum(RDMA_CHUNK)
+  packets = ceildiv(nb, MTU)
 
-def rdma_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # the commands of each copy of a submit on one queue
-  devs = (queue.device,)
-  (pair, is_recv), nic = queue_of(calls[0]), cast(RDMADevice, Device[unwrap(rdma_wire(calls[0])).device])
-  qp = rdma_qp(pair)[nic.device]
-  ring, cq = rdma_ring(nic.device, pair, is_recv), rdma_cq(nic.device, pair, is_recv)
-  seq, psn = rdma_seq(nic.device, pair, is_recv), rdma_psn(nic.device, pair)
-  bufs = [get_call_arg_uops(c)[0 if is_recv else 1] for c in calls]
-  chunks = [ceildiv(min(RDMA_CHUNK, b.nbytes() - o), MTU) for b in bufs for o in range(0, b.nbytes(), RDMA_CHUNK)]
-  wqes, packets = len(chunks), sum(chunks)
+  # a send also fills in its msn entry: the slot, the psn after it, its first psn
+  wqe = (struct.unpack_from("<Q", (recv_wqe if is_recv else send_wqe)(0, 0, 0))[0], 0 if is_recv else nb, 0, 0, va + off, nb << 32 | key)
+  msn = ring.index(RING_ENTRIES * WQE_SIZE // 8 + slot).store(slot << 48 | (p + packets & 0xffffff) << 24 | p & 0xffffff)
+  posted = UOp.group(*[ring.index(slot * (WQE_SIZE // 8) + k).store(w) for k, w in enumerate(wqe)], None if is_recv else msn).barrier(arg="system")
 
-  assert wqes <= min(RING_ENTRIES, CQ_ENTRIES), "a batch posts at most a ring of wqes per pair"
+  rung = db.after(posted).index(0).store(db_value(qpn, bnxt.DBC_DBC_TYPE_RQ if is_recv else bnxt.DBC_DBC_TYPE_SQ, (n + 1) % RING_ENTRIES,
+                                                  (n + 1) // RING_ENTRIES & 1))
+  cqe = cq.after(rung, loop:=UOp.loop(1)).index((n % CQ_ENTRIES) * 16 + 12).load()
+  done = cqe.backedge(loop, cqe.ne((n // CQ_ENTRIES & 1 ^ 1 | (2 if is_recv else 0)).cast(dtypes.uint16))).barrier(arg="system")
+  acked = db.after(done).index(0).store(db_value(cq_id, bnxt.DBC_DBC_TYPE_CQ, (n + 1) % CQ_ENTRIES, (n + 1) // CQ_ENTRIES & 1))
+  bumped = UOp.group(seq.after(acked).index(0).store(n + 1), None if is_recv else psn.after(acked).index(0).store(p + packets))
+  return bumped.end(r).sink(arg=KernelInfo("rdma_recv" if is_recv else "rdma_send", opts_to_apply=()))
 
-  # next slot and psn persist in nic memory. read once per submit and own it
-  bumps = [seq.index(0).store(seq.index(0).load() + wqes)] + ([] if is_recv else [psn.index(0).store(psn.index(0).load() + packets)])
-  seq_start, psn_start = seq.after(*bumps).index(0).load() - wqes, psn.after(*bumps).index(0).load() - packets
-
-  ring_addr, cq_addr = ring.getaddr(devs), cq.getaddr(devs)
-  db = rdma_db(nic.device, pair).getaddr(devs) + (nic.iface.dev_impl.db_off & 0xfff)
-  ring_db = db_value(qp.qpn, bnxt.DBC_DBC_TYPE_RQ if is_recv else bnxt.DBC_DBC_TYPE_SQ, 0, 0)
-  cq_db = db_value(qp.rcq_id if is_recv else qp.scq_id, bnxt.DBC_DBC_TYPE_CQ, 0, 0)
-
-  copies, wqe, packet = [], 0, 0
-  for buf in bufs:
-    commands:list[tuple] = []
-    for off in range(0, buf.nbytes(), RDMA_CHUNK): # a wqe per chunk, each completed
-      n, p = seq_start + wqe, psn_start + packet
-      size = min(RDMA_CHUNK, buf.nbytes() - off)
-
-      # sdma fills in the wqe
-      hdr, key = struct.unpack("<8I", (recv_wqe if is_recv else send_wqe)(0, 0, size)[:32]), buf.storage_base.getaddr(nic.device)
-      issue = [ins("write", ring_addr + (n % RING_ENTRIES) * WQE_SIZE, *hdr, buf.getaddr(devs) + off, key.cast(dtypes.uint32), size)]
-
-      # a send also fills in its msn entry: the slot, the psn after it (a psn per packet), its first psn
-      if not is_recv: issue += [ins("write", ring_addr + RING_ENTRIES * WQE_SIZE + (n % RING_ENTRIES) * 8,
-                                    ((n % RING_ENTRIES) << 48) | (((p + ceildiv(size, MTU)) & 0xffffff) << 24) | (p & 0xffffff))]
-
-      # rings the doorbell: the slot after the wqe and the epoch of its pass
-      issue += [ins("write", db, ((n + 1) % RING_ENTRIES | ((n + 1) // RING_ENTRIES & 1) << bnxt.BNXT_QPLIB_DBR_EPOCH_SHIFT) | ring_db)]
-
-      # waits for the cqe, acks the cq
-      complete = [ins("wait_eq", cq_addr + (n % CQ_ENTRIES) * 32 + 24, (n // CQ_ENTRIES & 1 ^ 1 | (2 if is_recv else 0)).cast(dtypes.uint16)),
-                  ins("write", db, ((n + 1) % CQ_ENTRIES | ((n + 1) // CQ_ENTRIES & 1) << bnxt.BNXT_QPLIB_DBR_EPOCH_SHIFT) | cq_db)]
-      commands.append((issue, complete, None))
-      wqe, packet = wqe + 1, packet + ceildiv(size, MTU)
-
-    # and invalidate the gpu caches on recv
-    copies.append(commands + ([([], [ins("memory_barrier")], None)] if is_recv else []))
-  return copies
-
-# *****************
-# encode rewrite
-
-def rdma_submit(s:UOp) -> UOp|None:
-  return copy_submit(s, {i: queue_of(u) for i, u in enumerate(s.without_after.body.src) if is_rdma(u)}, rdma_copies)
-Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), rdma_submit)]) + Compiled.pm_encode
+def rdma_copy(buf:UOp, nic:RDMADevice, pair:tuple[str, str], is_recv:bool) -> UOp:
+  qp, db_off = rdma_qp(pair)[nic.device], nic.iface.dev_impl.db_off & 0xfff
+  seq, gpu = rdma_seq(nic.device, pair, is_recv), to_tuple(buf.device)[0]
+  return rdma_kernel(gpu, is_recv, qp.qpn, qp.rcq_id if is_recv else qp.scq_id).call(buf, rdma_ring(nic.device, pair, is_recv).bitcast(dtypes.uint64),
+    rdma_cq(nic.device, pair, is_recv).bitcast(dtypes.uint16), seq, rdma_psn(nic.device, pair),
+    rdma_db(nic.device, pair)[db_off:db_off + 8].bitcast(dtypes.uint64), buf.getaddr(gpu), buf.storage_base.getaddr(nic.device),
+    UOp.const(buf.nbytes(), dtypes.uint64))
