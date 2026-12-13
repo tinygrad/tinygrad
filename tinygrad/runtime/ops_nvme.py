@@ -126,7 +126,7 @@ class NVMEDevice(Compiled):
 def nvme_read(max_xfer:int, lba_shift:int, gpu:str) -> UOp:
   sq, cq = UOp.param(1, dtypes.u64, 0x1000 // 8, gpu, volatile=True), UOp.param(2, dtypes.u32, 0x1000 // 4, gpu, volatile=True)
   seq, prps = UOp.param(3, dtypes.u64, 1, gpu), UOp.param(6, dtypes.u64, 1 << 30, gpu)
-  sq_db, cq_db = UOp.param(4, dtypes.u32, 1, gpu, volatile=True), UOp.param(5, dtypes.u32, 1, gpu, volatile=True)
+  sq_db, cq_db = (UOp.param(i, dtypes.u32, 1, gpu, volatile=True) for i in (4, 5))
   lba0, nbytes = (UOp.param(i, dtypes.u64, addrspace=DTypeAddrSpace.ALU) for i in (7, 8))
 
   w = UOp.range(ceildiv(nbytes, (ENTRIES - 1) * max_xfer), 0, dtype=dtypes.u64)
@@ -142,7 +142,7 @@ def nvme_read(max_xfer:int, lba_shift:int, gpu:str) -> UOp:
 
   last, tail = (start + n - 1) % ENTRIES * 4 + 3, ((start + n) % ENTRIES).cast(dtypes.u32)
   rung = sq_db.after(cq.after(filled).index(last).store(0).barrier(arg="system")).index(0).store(tail)
-  dw3 = cq.after(loop:=UOp.range(UOp(Ops.NOOP).after(rung), 2, dtype=dtypes.void)).index(last).load()
+  dw3 = cq.after(rung, loop:=UOp.loop(2)).index(last).load()
   acked = cq_db.after(dw3.backedge(loop, dw3.eq(0)).barrier(arg="system")).index(0).store(tail)
   return seq.after(acked.barrier(arg="system")).index(0).store(start + n).end(w).sink(arg=KernelInfo(f"nvme_read_{max_xfer}", opts_to_apply=()))
 
@@ -155,8 +155,7 @@ def nvme_copy(dst:UOp, src:UOp) -> UOp|None:
   assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
     f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
   def mem(name:str, size:int, dtype) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
-  seq = mem("seq", 1, dtypes.u64)
   prps, lba0 = dbase.getaddr(drive) + doff // 0x1000 * 16, src.getaddr(drive) >> lba_shift
-  return nvme_read(max_xfer, lba_shift, gpu).call(dst, mem("sq", 0x1000 // 8, dtypes.u64), mem("cq", 0x1000 // 4, dtypes.u32), seq,
-    mem("sq_db", 1, dtypes.u32), mem("cq_db", 1, dtypes.u32), prps, lba0, UOp.const(src.nbytes(), dtypes.u64))
+  return nvme_read(max_xfer, lba_shift, gpu).call(dst, mem("sq", 0x1000 // 8, dtypes.u64), mem("cq", 0x1000 // 4, dtypes.u32),
+    mem("seq", 1, dtypes.u64), mem("sq_db", 1, dtypes.u32), mem("cq_db", 1, dtypes.u32), prps, lba0, UOp.const(src.nbytes(), dtypes.u64))
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), nvme_copy)]) + Compiled.pm_prep

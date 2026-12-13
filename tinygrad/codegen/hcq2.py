@@ -161,7 +161,7 @@ def unwrap_call(call:UOp) -> UOp|None:
                                                                    else a for a in call.src[1:]])) for i in range(n)))
 pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
 
-def split_rdma(call:UOp, dst:UOp, src:UOp) -> UOp|None:
+def split_rdma(dst:UOp, src:UOp) -> UOp|None:
   devs = [to_tuple(b.device)[0] for b in (dst, src)]
   if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
 
@@ -194,7 +194,7 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   return call.replace(src=(ast, *args))
 
 pm_insert_copy_staging = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), split_rdma),
+  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True), split_rdma),
   (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), stage_copy),
 ])
 
@@ -266,7 +266,8 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
 
   # calc deps for each tag
   tracker = DepsTracker(queue_of)
-  accs = [[(s, k in get_call_outs_ins(c)[0]) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU] for c, _, _ in ctx.batch]
+  accs = [[(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU]
+          for c, (outs, ins) in ((c, get_call_outs_ins(c)) for c, _, _ in ctx.batch)]
   dep_tags:list[list[int]] = [tracker.access_resources(acc, tag) for tag, acc in enumerate(accs)]
 
   # add barriers when a call deps on another call of its queue
@@ -366,7 +367,7 @@ class HWQueue:
     # ins
     (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
      lambda ctx, dst, src, n: ctx.copy(dst, src, n.val)),
-    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),), allow_any_len=True), lambda ctx: ctx.memory_barrier()),
+    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),)), lambda ctx: ctx.memory_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("exec_barrier"),)), lambda ctx: ctx.exec_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val)),
     (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="dst"))), lambda ctx, dst: ctx.timestamp(dst)),

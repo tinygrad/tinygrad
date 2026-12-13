@@ -9,7 +9,7 @@ from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP, db_value, sen
 from tinygrad.codegen.hcq2 import to_name
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager
 from tinygrad.runtime.support.system import PCIIfaceBase, System, filter_visible_devices
-from tinygrad.uop.ops import KernelInfo, UOp, Ops
+from tinygrad.uop.ops import KernelInfo, UOp
 
 RDMA_CHUNK = 1 << 30 # a wqe length is 32 bits
 
@@ -104,7 +104,7 @@ def rdma_kernel(gpu:str, is_recv:bool, qpn:int, cq_id:int) -> UOp:
 
   rung = db.after(posted).index(0).store(db_value(qpn, bnxt.DBC_DBC_TYPE_RQ if is_recv else bnxt.DBC_DBC_TYPE_SQ, (n + 1) % RING_ENTRIES,
                                                   (n + 1) // RING_ENTRIES & 1))
-  cqe = cq.after(loop:=UOp.range(UOp(Ops.NOOP).after(rung), 1, dtype=dtypes.void)).index((n % CQ_ENTRIES) * 16 + 12).load()
+  cqe = cq.after(rung, loop:=UOp.loop(1)).index((n % CQ_ENTRIES) * 16 + 12).load()
   done = cqe.backedge(loop, cqe.ne((n // CQ_ENTRIES & 1 ^ 1 | (2 if is_recv else 0)).cast(dtypes.uint16))).barrier(arg="system")
   acked = db.after(done).index(0).store(db_value(cq_id, bnxt.DBC_DBC_TYPE_CQ, (n + 1) % CQ_ENTRIES, (n + 1) // CQ_ENTRIES & 1))
   bumped = UOp.group(seq.after(acked).index(0).store(n + 1), None if is_recv else psn.after(acked).index(0).store(p + packets))
