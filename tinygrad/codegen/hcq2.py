@@ -24,14 +24,12 @@ class HCQInfo:
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
-QUEUE_FUNCTIONS = {"encdec": "ENCDEC:0"}
-
 def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   ast = call.body
   if call.arg.hcq is not None: return (), ()
   if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
   if ast.op is Ops.STORE: return (0,), (1,)
-  if ast.op is Ops.NATIVE and ast.arg.code in QUEUE_FUNCTIONS: return (0,), tuple(range(1, len(get_call_arg_uops(call))))
+  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
   return (), ()
 
 def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
@@ -42,7 +40,6 @@ def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
   if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(args[0]):>10}, {_dev_str(args[0]):>7s} <- {_dev_str(args[1]):7s}", "yellow")
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(args[0])}", "yellow")
-  if ast.op is Ops.NATIVE: return colored(ast.arg.code, "yellow")
   raise NotImplementedError("get_call_name is not implemented")
 
 def estimate_uop(call:UOp) -> Estimates:
@@ -55,7 +52,7 @@ def estimate_uop(call:UOp) -> Estimates:
 
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
-  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code in QUEUE_FUNCTIONS): return None
+  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
   if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
   return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
@@ -343,7 +340,7 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
-    if c.body.op is Ops.NATIVE: return QUEUE_FUNCTIONS[c.body.arg.code]
+    if c.body.op is Ops.NATIVE: return "ENCDEC:0"
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   srcs:list[UOp] = []
