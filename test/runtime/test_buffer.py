@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from tinygrad import Device, dtypes, Tensor
 from tinygrad.device import Buffer
 from tinygrad.helpers import Context, DEV
@@ -46,11 +47,15 @@ class TestBuffer(unittest.TestCase):
         b.deallocate()
         self.assertEqual(b._buf is buf, opaque is None)
 
-  def test_free_cache_with_profile(self):
-    with Context(PROFILE=1, LRU=1):
-      (Tensor.ones(16) + 1).realize()
-      Device[Device.DEFAULT].allocator.free_cache()
-      self.assertFalse(any(Device[Device.DEFAULT].allocator.cache.values()))
+  def test_free_cache_reentrant(self):
+    with Context(LRU=1):
+      alloc = type(Device["PYTHON"].allocator)(Device["PYTHON"])
+      b1, b2 = Buffer("PYTHON", 8, allocator=alloc).allocate(), Buffer("PYTHON", 16, allocator=alloc).allocate()
+      b1.deallocate()
+      with patch.object(alloc, "_free", side_effect=lambda *_: b2.deallocate() if b2.is_allocated() else None) as free:
+        alloc.free_cache()
+      self.assertEqual(free.call_count, 2)
+      self.assertFalse(alloc.cache)
 
 @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
 class TestSubBuffer(unittest.TestCase):
