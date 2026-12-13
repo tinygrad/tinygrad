@@ -125,5 +125,6 @@ class AMUSBDriver(AMDriver):
   def __init__(self):
     import test.mockgpu.usb as _musb
     super().__init__()
+    self.gpu.host_dma = True
     self.state = _musb.MockASM24State(self.gpu, self, VRAM_SIZE, DOORBELL_SIZE, MMIO_SIZE)
     _musb._mock_usb_state = self.state

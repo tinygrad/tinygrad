@@ -1,4 +1,4 @@
-from typing import Any, Sequence, Callable
+from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
@@ -24,12 +24,14 @@ class HCQInfo:
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
+QUEUE_FUNCTIONS = {"encdec": "ENCDEC:0"}
+
 def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   ast = call.body
   if call.arg.hcq is not None: return (), ()
   if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
   if ast.op is Ops.STORE: return (0,), (1,)
-  if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
+  if ast.op is Ops.NATIVE and ast.arg.code in QUEUE_FUNCTIONS: return (0,), tuple(range(1, len(get_call_arg_uops(call))))
   return (), ()
 
 def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
@@ -40,6 +42,7 @@ def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
   if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(args[0]):>10}, {_dev_str(args[0]):>7s} <- {_dev_str(args[1]):7s}", "yellow")
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(args[0])}", "yellow")
+  if ast.op is Ops.NATIVE: return colored(ast.arg.code, "yellow")
   raise NotImplementedError("get_call_name is not implemented")
 
 def estimate_uop(call:UOp) -> Estimates:
@@ -52,7 +55,7 @@ def estimate_uop(call:UOp) -> Estimates:
 
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
-  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
+  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code in QUEUE_FUNCTIONS): return None
   if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
   return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
@@ -102,37 +105,6 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
   return bumped + [buf.after(dep).index(2 * num_queues[dev]).store(timeline_value(dev) + 1) for dev, buf in slots.items()]
 
 def ins(name:str, *src:UOp|int) -> UOp: return UOp.native(name).call(*[UOp.const(s, dtypes.u32) if isinstance(s, int) else s for s in src])
-
-def lockstep(streams:list[list[tuple]]) -> list[UOp]: # a step issues the next (issue, complete, range) command of each stream, then completes all
-  # the trip each command starts at, a command without a range is one trip
-  starts = [list(itertools.accumulate((r.src[0].val if r is not None else 1 for _, _, r in st), initial=0)) for st in streams]
-  out:list[UOp] = []
-  # a step runs to the next command boundary of any stream, so the loops of the streams merge
-  for a, b in itertools.pairwise(sorted(set(flatten(starts)))):
-    k = UOp.range(b - a, next(UOp.unique_num), dtype=dtypes.u64) if b - a > 1 else UOp.const(0, dtypes.u64)
-    heads = [(*cmd, a - t) for st, ts in zip(streams, starts) for cmd, t, e in zip(st, ts, ts[1:]) if t <= a < e]
-    ops = flatten(issue for issue, _, _, _ in heads) + flatten(complete for _, complete, _, _ in heads)
-    step = UOp.sink(*ops).substitute({r: k + off for _, _, r, off in heads if r is not None}).src
-    out += [UOp(Ops.LINEAR, src=step).end(k)] if b - a > 1 else list(step)
-  return out
-
-def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], list[list[tuple]]]) -> UOp|None:
-  if not keys: return None
-  call, *deps = s.src
-  lin, queue = call.body, call.src[1]
-  # a stream (a drive, a qp) encodes all its copies of the submit at once, they share its slots
-  ids:dict[Any, list[int]] = defaultdict(list)
-  for i, key in keys.items(): ids[key].append(i)
-  copies = {i: cmds for idx in ids.values() for i, cmds in zip(idx, encode(queue, [lin.src[i] for i in idx]))}
-  # copies next to each other in the linear overlap, anything between them (a barrier, a wait, a stamp) keeps them apart
-  out:list[UOp] = []
-  for active, run in itertools.groupby(range(len(lin.src)), lambda i: i in keys):
-    if not active: out += [lin.src[i] for i in run]
-    else:
-      streams:dict[Any, list[tuple]] = {}
-      for i in run: streams.setdefault(keys[i], []).extend(copies[i])
-      out += lockstep(list(streams.values()))
-  return call.replace(src=(lin.replace(src=tuple(out)), queue)).after(*deps)
 
 # **** patchers
 
@@ -197,13 +169,10 @@ def split_rdma(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
 
   if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
-  from tinygrad.runtime.ops_rdma import rdma_nic_for
+  from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
   if None in (nics:=[rdma_nic_for(Device[d], Device[min(devs)]) for d in devs]): return None
-
-  # wires: a placeholder per nic in place of the far gpu, named by it
-  wires = [UOp.alloc(src.max_shape, src.dtype, 0, device=unwrap(nic).device, name=peer) for nic, peer in zip(nics, devs[::-1])]
-  send = call.replace(src=wires[1].store_call(src).src)
-  return UOp(Ops.LINEAR, src=(send, call.replace(src=dst.store_call(wires[0]).src)))
+  pair = (min(devs), max(devs))
+  return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
 
 def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
@@ -217,7 +186,8 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
-  if Device.target_for(device).get("copy", 1): return None
+  for d in devs: Device.get_class(d)
+  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or Device.target_for(device).get("copy", 1): return ret
   # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
   push = device != devs[0]
   args = (src, dst) if push else (dst, src)
@@ -373,7 +343,7 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
-    if c.body.op is Ops.NATIVE: return "ENCDEC:0"
+    if c.body.op is Ops.NATIVE: return QUEUE_FUNCTIONS[c.body.arg.code]
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   srcs:list[UOp] = []
@@ -399,23 +369,18 @@ class HWQueue:
     # ins
     (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
      lambda ctx, dst, src, n: ctx.copy(dst, src, n.val)),
-    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),)), lambda ctx: ctx.memory_barrier()),
+    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),), allow_any_len=True), lambda ctx: ctx.memory_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("exec_barrier"),)), lambda ctx: ctx.exec_barrier()),
     (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val)),
-    (UPat(Ops.CALL, src=(UPat.native("wait_eq"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val, eq=True)),
     (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="dst"))), lambda ctx, dst: ctx.timestamp(dst)),
     (UPat(Ops.CALL, src=(UPat.native("store"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.signal(dst, val)),
-    (UPat(Ops.CALL, src=(UPat.native("write"),), allow_any_len=True, name="u"), lambda ctx, u: ctx.write(*u.src[1:])),
-
-    # loop in cmdbufs
-    (UPat(Ops.END, src=(UPat(Ops.LINEAR, name="body"), UPat(Ops.RANGE, name="r"))), lambda ctx, body, r: ctx.loop(body, r)),
   ])
 
   def __init__(self, submit:UOp): # submit: sink(commands).call(queue).after(deps)
     call, self.deps = submit.src[0], submit.src[1:]
     self.lin, q = call.body, call.src[1]
     self.devs, self.queue = (q.device,), q.arg.name
-    self.blob, self.patches = bytearray(), list[tuple[int|UOp, UOp]]()
+    self.blob, self.patches = bytearray(), list[tuple[int, UOp]]()
 
   def q(self, *words:UOp|int) -> int:
     for w in words:
@@ -430,14 +395,6 @@ class HWQueue:
         else: self.blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](c.val))
     return len(self.blob)
 
-  def loop(self, body:UOp, r:UOp):
-    start, first = len(self.blob), len(self.patches)
-    for u in body.src: self.q_rewrite.rewrite(u, ctx=self)
-    trip, words = len(self.blob) - start, self.patches[first:]
-    # each trip gets its words as dwords: a trip need not be 8 bytes aligned
-    self.patches[first:] = [(o + 4 * k + r * trip, (w >> (32 * k)).cast(dtypes.u32)) for o, w in words for k in range(w.dtype.itemsize // 4)]
-    self.blob += self.blob[start:] * int(r.vmax)
-
   def memory_barrier(self): pass # a copy queue has nothing to flush
   def exec_barrier(self): pass
   def submit(self, cmdbuf:UOp) -> UOp: raise NotImplementedError("queues need a submit")
@@ -448,7 +405,7 @@ def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|t
   stream = bytes(hq.blob)
 
   # loop over pathes with the same value
-  rt, rest = partition(hq.patches, lambda p: isinstance(p[0], int) and p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
+  rt, rest = partition(hq.patches, lambda p: p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
   uses = {w: [o for o, _ in grp] for w, grp in itertools.groupby(sorted(rt, key=lambda p: p[1].key), key=lambda p: p[1])}
   looped = {w: (at, UOp.range(len(at), next(UOp.unique_num))) for w, at in uses.items() if len(at) > 1}
   dwords = [(UOp(Ops.BINARY, arg=struct.pack(f"<{len(at)}I", *at)).bitcast(dtypes.u32).index(r).load() + 4 * k, (w >> 32 * k).cast(dtypes.u32))

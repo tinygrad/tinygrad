@@ -579,7 +579,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def after(self, *src:UOp): return UOp(Ops.AFTER, src=(self,)+src) if len(src) else self
   @property
   def without_after(self) -> UOp: return self.src[0].without_after if self.op is Ops.AFTER else self
-  def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
+  def barrier(self, *src:UOp, arg=None): return UOp(Ops.BARRIER, src=(self,)+src, arg=arg)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
     native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
@@ -606,7 +606,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def range(end:sint, axis_id, axis_type=AxisType.LOOP, *, dtype=dtypes.weakint):
     return UOp(Ops.RANGE, src=(sint_to_uop(end, dtype),), arg=(axis_type, axis_id))
   @staticmethod
-  def loop(axis_id:int): return UOp.range(UOp(Ops.NOOP), axis_id, dtype=dtypes.void)
+  def loop(axis_id:int, *deps:UOp): return UOp.range(UOp(Ops.NOOP).after(*deps), axis_id, dtype=dtypes.void)
   @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod

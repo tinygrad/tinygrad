@@ -77,9 +77,8 @@ def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[
     for q in (list(qs) if prio is None else prio):
       if not (cmds:=qs[q]): continue
       c = cmds[0]
-      if (name:=ins_name(c)) is not None and name.startswith("wait"):
-        sig, target = mem[word(c.src[1])], val(c.src[2])
-        if sig != target if name == "wait_eq" else sig < target: continue
+      if (name:=ins_name(c)) == "wait":
+        if mem[word(c.src[1])] < val(c.src[2]): continue
       elif name == "store":
         mem[w:=word(c.src[1])] = val(c.src[2])
         if w[0].arg.name == "timeline": log.append(w[0].device)
