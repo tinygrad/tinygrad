@@ -125,7 +125,7 @@ string_rewrite = PatternMatcher([
   (UPat(Ops.IF, name="x"), lambda ctx, x: f"@!{ctx.r[x.src[0]]} bra IF_{ctx.r[x.src[0]][1:]}_{ctx.uops.index(x)};"),
   (UPat(Ops.ENDIF, name="x"), lambda ctx, x: f"IF_{ctx.r[x.src[0].src[0]][1:]}_{ctx.uops.index(x.src[0])}:"),
   (UPat(Ops.WMMA, name="x"), lambda ctx, x: list(render_wmma(ctx, x))),
-  (UPat(Ops.BARRIER, name="x"), lambda ctx,x: "membar.sys;" if x.arg == "system" else ctx.barrier),
+  (UPat(Ops.BARRIER, name="x"), lambda ctx,x: ctx.barrier[x.arg]),
 ])
 
 class PTXRenderer(Renderer):
@@ -146,7 +146,7 @@ class PTXRenderer(Renderer):
 .target TARGET
 .address_size 64
 .visible .entry"""
-  barrier = "bar.sync\t0;"
+  barrier = {None: "bar.sync\t0;", "system": "membar.sys;"}
   types: dict[DType, str] = { dtypes.int8: "s16", dtypes.int16: "s16", dtypes.int32: "s32", dtypes.int64: "s64",
                               dtypes.uint8: "u16", dtypes.uint16: "u16", dtypes.uint32: "u32", dtypes.uint64: "u64",
                               dtypes.float16: "f16", dtypes.float32: "f32", dtypes.float64: "f64", dtypes.bool: "pred" }
