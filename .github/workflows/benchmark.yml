@@ -351,9 +351,11 @@ jobs:
         PY
     - name: Test tiny
       run: |
-        DEBUG=2 python -m pytest -rA test/test_tiny.py
         if [[ "${{ matrix.dev }}" == "NV" ]]; then
-          DEBUG=2 DEV=CUDA python -m pytest -rA test/test_tiny.py
+          DEBUG=2 python -m pytest -nauto test/test_tiny.py
+          DEBUG=2 DEV=CUDA python -m pytest -nauto test/test_tiny.py
+        else
+          DEBUG=2 python -m pytest test/test_tiny.py
         fi
     - name: Test tensor cores
       run: |
@@ -366,12 +368,10 @@ jobs:
         elif [[ "${{ matrix.dev }}" == "NV" ]]; then
           ALLOW_TF32=1 python -m pytest -nauto test/runtime/test_tensor_cores.py
           DEV=NV:PTX ALLOW_TF32=1 python -m pytest -nauto test/runtime/test_tensor_cores.py
-          DEV=CUDA SHOULD_USE_TC=1 HALF=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
-          DEV=CUDA SHOULD_USE_TC=1 BFLOAT16=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
-          DEV=CUDA SHOULD_USE_TC=1 ALLOW_TF32=1 DEBUG=2 ATOL=2e-2 python3 extra/gemm/simple_matmul.py
-          DEV=CUDA SHOULD_USE_TC=1 FP8E4M3=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
-          DEV=NV:PTX SHOULD_USE_TC=1 HALF=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
-          SHOULD_USE_TC=1 HALF=1 DEBUG=2 python3 extra/gemm/simple_matmul.py
+          parallel -k --link --tagstring '[{1}]' '{2} SHOULD_USE_TC=1 DEBUG=2 python3 extra/gemm/simple_matmul.py' \
+            ::: cuda_half cuda_bf16 cuda_tf32 cuda_fp8 nv_ptx_half nv_half \
+            ::: 'DEV=CUDA HALF=1' 'DEV=CUDA BFLOAT16=1' 'DEV=CUDA ALLOW_TF32=1 ATOL=2e-2' \
+                'DEV=CUDA FP8E4M3=1' 'DEV=NV:PTX HALF=1' 'HALF=1'
           # TODO: too slow
           # M_START=12 M_STOP=20 M_STEP=1 N_START=6 N_STOP=10 N_STEP=1 K_START=28 K_STOP=36 K_STEP=1 HALF=1 TC_OPT=2 python3 ./extra/gemm/fuzz_matmul.py
           # DEV=NV:PTX M_START=12 M_STOP=20 M_STEP=1 N_START=6 N_STOP=10 N_STEP=1 K_START=28 K_STOP=36 K_STEP=1 HALF=1 TC_OPT=2 python3 ./extra/gemm/fuzz_matmul.py
