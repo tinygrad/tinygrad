@@ -11,7 +11,7 @@ from tinygrad.helpers import all_int, argfix, ceildiv, flatten, flat_to_grouped,
 from tinygrad.helpers import canonicalize_device, resolve_pool_pads, round_up, IMAGE, FLOAT16, WINO
 
 if TYPE_CHECKING:
-  from tinygrad.uop.ops import sint
+  from tinygrad.uop.ops import UOp, sint
 
 ReductionStr = Literal["mean", "sum", "none"]
 
@@ -1729,6 +1729,16 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     if reduction == "mean": return self.mean()
     raise ValueError(f"{reduction=} must be one of {get_args(ReductionStr)}")
 
+  @staticmethod
+  def _binary_crossentropy_backward(grad:UOp, call:UOp) -> tuple[UOp, UOp]:
+    p, y = call.src[1:3]
+    # match PyTorch BCE by clamping the prediction gradient's denominator.
+    dtype = least_upper_dtype(p.dtype, dtypes.float32)
+    x, target = p.cast(dtype), y.cast(dtype)
+    prediction_grad = (grad * (x-target) / (x*(1-x)).clamp(min_=1e-12)).cast(p.dtype)
+    target_grad = grad * ((1-p).log() - p.log())
+    return prediction_grad, target_grad
+
   def binary_crossentropy(self, Y:Self, reduction:ReductionStr="mean") -> Self:
     """
     Computes the binary cross-entropy loss between `self` and `Y`.
@@ -1741,7 +1751,10 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.binary_crossentropy(Y).item())
     ```
     """
-    return (-Y*self.log() - (1-Y)*(1-self).log())._do_reduction(reduction)
+    p, y = self._uop.param_like(0), Y._uop.param_like(1)
+    loss = -y*p.log().clamp(min_=-100) - (1-y)*(1-p).log().clamp(min_=-100)
+    loss = loss.call_with_output(self._uop, Y._uop, grad_fxn=OpMixin._binary_crossentropy_backward)
+    return self._wrap_uop(loss)._do_reduction(reduction)
 
   def binary_crossentropy_logits(self, Y:Self, reduction:ReductionStr="mean", pos_weight:Self|None=None) -> Self:
     """
