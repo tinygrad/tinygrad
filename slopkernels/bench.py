@@ -727,7 +727,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   def _add_fa_dec_rel(fh:int, fhkv:int, ctx:int, fd:int, vlen:int, window:int, ext:int, T:int=1) -> None:
     c = min(max(1, max(8, 64 // fhkv) // T), 64, ceildiv(window, 256) if window and T > 1 else ceildiv(ctx, 64))
     kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
-                                      C=c, valid_kv_offset=1, window=window, extent=ext, T=T)
+                                      C=c, valid_kv_offset=1, window=window, extent=ext, T=T, ring=0)
     spec = KernelSpec("amd_flash_decode_rel", (1, fh, T, fd), (((1, fh, T, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
                       ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
     nkv = min(vlen, window) if window else vlen

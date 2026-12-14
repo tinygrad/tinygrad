@@ -206,20 +206,23 @@ class TestSlopKernelsUIR(unittest.TestCase):
     got_hc = _krun("amd_hc_coeffs", (2, 24), dev, *hc_args, tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=tgt[0]).numpy()
     np.testing.assert_allclose(got_hc[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
 
-  def _check_flash_decode_rel(self, sp:int, window:int, E:int, D:int, G:int, C:int, Hkv:int, N:int, T:int):
+  def _check_flash_decode_rel(self, sp:int, window:int, E:int, D:int, G:int, C:int, Hkv:int, N:int, T:int, ring:int=0):
     dev, tgt = self._require_amd()
     rng = np.random.default_rng(29 + T)
-    kv = Tensor(rng.standard_normal((2, 1, Hkv, N, D)).astype(np.float16)).realize()
+    kv_np = rng.standard_normal((2, 1, Hkv, sp + T if ring else N, D)).astype(np.float16)
+    kv = Tensor(np.ascontiguousarray(kv_np[:, :, :, (np.arange(N) - sp - T) % N + sp + T - N]) if ring else kv_np).realize()
     q = Tensor(rng.standard_normal((1, Hkv * G, T, D)).astype(np.float16)).realize()
     rel = Tensor(rng.standard_normal((1, Hkv * G, T, E)).astype(np.float32)).realize()
     sink = Tensor(rng.standard_normal((1, Hkv * G, T)).astype(np.float32)).realize()
     got = _krun("amd_flash_decode_rel", (1, Hkv * G, T, D), dev, q, kv, rel, sink, UOp.const(sp), B=1, H_KV=Hkv, G=G, d_blks=D // 64,
-                n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E, arch=tgt[0], T=T).numpy()
-    np.testing.assert_allclose(got, _rel_attn_ref(q.numpy(), kv.numpy(), rel.numpy(), sink.numpy(), sp, window), rtol=5e-3, atol=5e-3)
+                n_blks=N // 64, C=C, valid_kv_offset=1, window=window, extent=E, arch=tgt[0], T=T, ring=ring).numpy()
+    np.testing.assert_allclose(got, _rel_attn_ref(q.numpy(), kv_np, rel.numpy(), sink.numpy(), sp, window), rtol=5e-3, atol=5e-3)
 
   def test_flash_decode_rel(self): self._check_flash_decode_rel(250, 0, 24, 128, 4, 4, 2, 256, 1)
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
+
+  def test_exact_flash_decode_rel_ring(self): self._check_flash_decode_rel(700, 300, 300, 64, 3, 2, 2, 320, 16, ring=1)
 
   def test_exact_attn_res_mix(self):
     self._require_amd()

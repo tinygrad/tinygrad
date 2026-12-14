@@ -283,7 +283,7 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   k_part = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, TC, D), "f16"), _p(1, (B, H, TC, 2), "f32"), _p(2, (B, H, T, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
     valid_kv_len=_v(4 + rel, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
-    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp)
+    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp, ring=_t("ring", 0, 1) if rel else None)
   k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=4,
                                            sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)

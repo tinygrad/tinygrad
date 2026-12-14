@@ -1,9 +1,9 @@
-import unittest, math
+import unittest, math, copy
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -289,6 +289,44 @@ class TestAttention(unittest.TestCase):
     np.testing.assert_allclose(run(0, inps[0], 4)[:, :3], ref[:, :3], 1e-5, 1e-5)
     np.testing.assert_allclose(run(3, inps[1], 3), ref[:, 3:6], 1e-5, 1e-5)
     with self.assertRaises(AssertionError): block._conv(conv, Tensor.zeros(1, 5, 2))
+
+  def test_update_cache_ring(self):
+    c, src = Tensor.zeros(1, 8, 2).contiguous(), (Tensor.arange(8).float().reshape(1, 4, 2) + 1).contiguous()
+    c2, v2 = Tensor.zeros(2, 8, 2).contiguous(), (Tensor.arange(16).float().reshape(2, 4, 2) + 1).contiguous()
+    Tensor.realize(c, src, c2, v2)
+    spv, tv, exp = UOp.variable("sp", 0, 31), UOp.variable("t", 1, 4), np.zeros((8, 2), np.float32)
+    for sp, T in ((0, 3), (6, 4), (10, 1)):
+      _update_cache(c, src[:, :1] if T == 1 else src[:, :tv.bind(T)], (spv.bind(sp),), 1, 8).realize()
+      for i in range(T): exp[(sp + i) % 8] = src.numpy()[0, i]
+    _update_cache(c2, v2, (6, 2), 1, 8).realize()
+    mexp = np.zeros((2, 8, 2), np.float32)
+    for b, sp in enumerate((6, 2)):
+      for i in range(4): mexp[b, (sp + i) % 8] = v2.numpy()[b, i]
+    np.testing.assert_allclose(c.numpy()[0], exp)
+    np.testing.assert_allclose(c2.numpy(), mexp)
+
+  def test_rel_swa_ring_cache(self):
+    ra = RelAttnConfig(length=2, extent=4, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=1)
+    kw = dict(dim=2, hidden_dim=2, n_heads=1, rel_attn=ra)
+    self.assertEqual(RelAttentionBlock(self._make_config(max_context=80, sliding_window=8, **kw)).cache_len, 64)
+    self.assertEqual(RelAttentionBlock(self._make_config(max_context=80, sliding_window=0, **kw)).cache_len, 80)
+    kp = Tensor([0, 1, 2, -5, -4, -3, -2, -1])
+    np.testing.assert_array_equal(_causal_mask(Tensor.zeros(1, 3, 4), (0,), 3, k_pos=kp).numpy()[0, 0] == 0,
+                                  [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
+    rng, ring = np.random.default_rng(3), RelAttentionBlock(self._make_config(max_context=12, sliding_window=3, **kw))
+    for w in (ring.attn_q.weight, ring.attn_k.weight, ring.attn_v.weight, ring.attn_output.weight, ring.attn_gate.weight,
+              ring.attn_rel.weight, ring.attn_q_clip["weight"], ring.attn_rel_clip["weight"], ring.attn_rel_bias["weight"]):
+      w.replace(Tensor(rng.standard_normal(w.shape).astype(np.float32) * 0.5))
+    full = copy.copy(ring)
+    ring.cache_len = 8
+    hist, x = rng.standard_normal((2, 1, 1, 6, 2)).astype(np.float16), Tensor(rng.standard_normal((1, 4, 2)).astype(np.float32))
+    full.cache_kv = Tensor(np.pad(hist, ((0, 0), (0, 0), (0, 0), (0, 6), (0, 0))))
+    ring.cache_kv = Tensor(np.pad(hist, ((0, 0), (0, 0), (0, 0), (0, 2), (0, 0))))
+    Tensor.realize(full.cache_kv, ring.cache_kv)
+    for b in (ring, full): b._init_state(x)
+    o_ring, o_full = ring._attention(x, (6,)), full._attention(x, (6,))
+    Tensor.realize(o_ring, o_full)
+    np.testing.assert_allclose(o_ring.numpy(), o_full.numpy(), rtol=1e-5, atol=1e-5)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
