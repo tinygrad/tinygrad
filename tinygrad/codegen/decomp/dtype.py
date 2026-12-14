@@ -137,7 +137,7 @@ def f2f_store(st, idx, val, fr:DType):
   if (n:=val.max_numel()) == 1: return st.replace(src=(idx, f2f(val.bitcast(dtypes.uint), dtypes.float, fr)))
   return UOp.group(*(st.replace(src=(reindex(idx, i, 1), f2f(val.index(i).bitcast(dtypes.uint), dtypes.float, fr))) for i in range(n)))
 
-def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True)
+def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True, name="decompose floats")
 
 pm_long_decomp: PatternMatcher = PatternMatcher([
   # the decomp's own bottom-up rewrite can mint bare consts mid-flight: word splitting commits them at the long sibling's dtype

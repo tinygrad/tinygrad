@@ -968,7 +968,7 @@ function appendSteps(root, idx, steps) {
     }
     stack.push(u);
   }
-  for (const l of root.querySelectorAll("ul > ul > p")) {
+  for (const l of root.querySelectorAll(":scope ul > p")) {
     const subrewrites = getSubrewrites(l.parentElement);
     if (subrewrites.length > 0) { l.appendChild(d3.create("span").text(` (${subrewrites.length})`).node()); l.parentElement.classList.add("has-children"); }
   }
@@ -980,9 +980,10 @@ async function main() {
     ctxs = [{ name:"Profiler", steps:[] }];
     for (const r of await fetchValue("/ctxs")) ctxs.push(r);
     const ctxList = document.querySelector(".ctx-list");
-    for (const [i,{name, steps}] of ctxs.entries()) {
-      const ul = ctxList.appendChild(document.createElement("ul"));
+    for (const [i,{name, steps, parent}] of ctxs.entries()) {
+      const ul = (parent == null ? ctxList : select(parent+1).ctx).appendChild(document.createElement("ul"));
       ul.id = `ctx-${i}`;
+      ul.className = steps.length ? "ctx has-children" : "ctx";
       const p = ul.appendChild(document.createElement("p"));
       p.appendChild(colored(name));
       p.onclick = () => {

@@ -88,7 +88,8 @@ def load_rewrites(data:VizData) -> None:
         lin_idx = None
       if s.name == "View Program": ki = data.trace.uop_fields[data.trace.uop_fields[s.sink][1][0]][2]
     for key in k.keys: data.ref_map[key] = i
-    data.ctxs.append({"name":k.display_name, "steps":steps, "ki":ki})
+    if (parent:=k.parent) is not None and ki and ki.name != "hcq_submit" and data.ctxs[parent]["ki"] is None: parent = None
+    data.ctxs.append({"name":k.display_name, "steps":steps, "ki":ki, "parent":parent})
 
 # ** get the complete UOp graphs for one rewrite
 
@@ -131,12 +132,14 @@ def uop_to_json(data:VizData, x:UOp) -> dict[int, dict]:
     if u.op in {*GroupOp.Movement, Ops.PARAM}: excluded.update(s for s in u.src if s.op is Ops.STACK and all(x.op is Ops.CONST for x in s.src))
     if u.op in GroupOp.Broadcastable and all(s.op in {Ops.CONST, Ops.PARAM} for s in u.src): excluded.update(u.src)
   for u in toposort:
-    argst = codecs.decode(u.arg if isinstance(u.arg, str) else _render_arg(u, lambda x: "\n"+render_uir(x)), "unicode_escape")
+    if u.op is Ops.CALL and (hcq:=u.arg.hcq) is not None:
+      argst = f"HCQ {', '.join(hcq.device)}\n" + (" ".join(fmt_colored(hcq.kernels[0][1]).split()) if (n:=len(hcq.kernels)) == 1 else f"{n} kernels")
+    else: argst = codecs.decode(u.arg if isinstance(u.arg, str) else _render_arg(u, lambda x: "\n"+render_uir(x)), "unicode_escape")
     with soft_err():
       if u.op in GroupOp.Movement and u.marg: argst = (mask_to_str if u.op in {Ops.SHRINK, Ops.PAD} else shape_to_str)(u.marg)
     if u.op is Ops.BINARY: argst = f"<{len(u.arg)} bytes>"
     if u.op is Ops.CONST and dtypes.is_float(u.dtype): argst = f"{u.val:g}"
-    if u.op is not Ops.SOURCE: argst = word_wrap(argst.replace(':', ''))
+    if u.op is not Ops.SOURCE: argst = word_wrap(argst if u.op is Ops.CALL else argst.replace(':', ''))
     label, ref = [f"{u.op.name}{(chr(10)+argst) if argst else ''}"], None
     with soft_err(lambda _: label.append("<ISSUE GETTING DTYPE>")):
       if u.dtype != dtypes.void: label.append(str(u.dtype))
@@ -154,7 +157,7 @@ def uop_to_json(data:VizData, x:UOp) -> dict[int, dict]:
       if u._shape is not None:
         label.append(shape_to_str(u.shape))
       if u.op is Ops.CALL:
-        ref = data.ref_map.get(canonicalize_ast(u.body))
+        ref = data.ref_map.get(u.body.key if u.body.op is Ops.PROGRAM else canonicalize_ast(u.body))
         name = fmt_colored(data.ctxs[ref]["name"]) if ref is not None else u.body.arg.code if u.body.op is Ops.NATIVE else ""
         label += [u.body.key.hex()[:8], f"{u.body.op.name} {name}"]
       if u.op in {Ops.INDEX, Ops.STAGE}:
@@ -709,7 +712,7 @@ class Handler(HTTPRequestHandler):
       except FileNotFoundError: status_code = 404
 
     elif url.path == "/ctxs":
-      lst = [{"name":c["name"], "steps":[filter_keys(s) for s in c["steps"]]} for c in data.ctxs]
+      lst = [{"name":c["name"], "parent":c.get("parent"), "steps":[filter_keys(s) for s in c["steps"]]} for c in data.ctxs]
       ret, content_type = json.dumps(lst).encode(), "application/json"
     elif url.path == "/get_profile" and profile_ret: ret, content_type = profile_ret, "application/octet-stream"
     else:
