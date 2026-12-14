@@ -429,7 +429,7 @@ pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where to load's valid, drop clauses already in load
 def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp, zero:UOp) -> UOp|None:
-  if math.copysign(1, zero.val) < 0: return None  # invalid lanes of a gated load read +0.0
+  if not or_cast.dtype.is_pos_zero(zero.val): return None  # invalid lanes of a gated load read +0
   where_clauses, load_valid = list(cond.split_uop(Ops.AND)), idx.get_valid()
   in_load = set(load_valid.split_uop(Ops.AND))
   idx_index = {u for u in idx.backward_slice_with_self if u.op is Ops.INDEX}

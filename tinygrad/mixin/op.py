@@ -308,13 +308,13 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     X = self.shrink(tuple((-smin(pB,0),smin(pA+s,s)) for (pB,pA),s in zip(pX, self.shape))) if has_neg else self
     pads = tuple((smax(pB,0), smax(pA,0)) for pB,pA in pX) if has_neg else pX
     base = MovementMixin.pad(X, pads)
-    if value == 0: return base
+    if self.dtype.is_pos_zero(value) or (value == 0 and base is X): return base
     return MovementMixin.pad(X.const_like(True, dtypes.bool), pads).where(base, value)
 
   def pad_to(self, shape, *args, value:ConstType=0) -> Self:
     # same mask trick as _pad_constant so the fill survives backends that realize PAD as 0-fill
     ret = MovementMixin.pad_to(self, shape, *args)
-    if value == 0 or ret is self: return ret
+    if ret is self or self.dtype.is_pos_zero(value): return ret
     return MovementMixin.pad_to(self.const_like(True, dtypes.bool), shape, *args).where(ret, value)
 
   def _pad_circular(self, pX:tuple[tuple[sint, sint], ...]) -> Self:
