@@ -579,7 +579,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def after(self, *src:UOp): return UOp(Ops.AFTER, src=(self,)+src) if len(src) else self
   @property
   def without_after(self) -> UOp: return self.src[0].without_after if self.op is Ops.AFTER else self
-  def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
+  def barrier(self, *src:UOp, arg=None): return UOp(Ops.BARRIER, src=(self,)+src, arg=arg)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
     native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)

@@ -6,7 +6,7 @@ from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs
 from test.mockgpu.amd.amdgpu import AMDGPU
 
-VRAM_SIZE = 512 << 20
+VRAM_SIZE, FB_BASE = 512 << 20, 0x8000 << 24
 
 def memfd(name:str) -> int:
   if hasattr(os, "memfd_create"): return os.memfd_create(name)
@@ -82,6 +82,7 @@ class MockMMU:
         paddr = pa + (addr - tva)
         if not is_sys: return self.gpu.vram_addr + paddr
         return self.paddr_to_host(paddr)
+    if self.gpu.host_dma: return addr
     raise ValueError(f"addr {addr:#x} not mapped (sys_aperture=[{sys_lo:#x}, {sys_hi:#x}])")
 
 class MockIPBlock:
@@ -216,11 +217,12 @@ class MockGMC(MockIPBlock):
     self._inv_ack = self.reg('regMMVM_INVALIDATE_ENG17_ACK')
     self._inv_sem = self.reg('regMMVM_INVALIDATE_ENG17_SEM')
     self._inv_req = self.reg('regMMVM_INVALIDATE_ENG17_REQ')
-    self._fb_loc_top = self.reg('regMMMC_VM_FB_LOCATION_TOP')
+    self._fb_loc_base, self._fb_loc_top = self.reg('regMMMC_VM_FB_LOCATION_BASE'), self.reg('regMMMC_VM_FB_LOCATION_TOP')
 
   def read(self, reg:int) -> int:
     if reg == self._inv_ack or reg == self._inv_sem: return 0x1
-    if reg == self._fb_loc_top: return VRAM_SIZE >> 24
+    if reg == self._fb_loc_base: return FB_BASE >> 24
+    if reg == self._fb_loc_top: return (FB_BASE + VRAM_SIZE) >> 24
     return super().read(reg)
 
   def write(self, reg:int, val:int):
@@ -279,7 +281,7 @@ class MockAMGPU(AMDGPU):
     self.arch = "rdna4"
     self._sysmem_map:dict[int,int] = {}
     self._next_sysmem_paddr = 0x100000000
-    self.mmu = MockMMU(self)
+    self.mmu, self.host_dma = MockMMU(self), False
     self.mmio = MockMMIOInterface(self)
     self._preboot()
 
@@ -315,6 +317,4 @@ class MockAMGPU(AMDGPU):
     self.vram[tbl_offset:tbl_offset + len(tbl)] = list(tbl)
 
   @property
-  def mc_base(self) -> int:
-    fb_loc_base = self.mmio.gmc.reg('regMMMC_VM_FB_LOCATION_BASE') or 0
-    return (self.mmio.regs.get(fb_loc_base, 0) & 0xFFFFFF) << 24
+  def mc_base(self) -> int: return FB_BASE

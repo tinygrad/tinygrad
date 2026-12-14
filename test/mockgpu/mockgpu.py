@@ -40,6 +40,10 @@ def hook_doorbells(s:UOp) -> UOp|None:
   return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
 Compiled.pm_lower += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
 
+if any(t.interface == "MOCKUSB" for t in DEV.value):
+  from tinygrad.runtime.support.usb import usb_copy
+  Compiled.pm_prep = PatternMatcher([(p, f) for p, f in Compiled.pm_prep.patterns if f is not usb_copy])
+
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
   for d in drivers: d.progress()
