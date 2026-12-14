@@ -301,6 +301,8 @@ class TestOps(TensorTestCase):
       [(100,)],
       lambda x: torch.where(x > 0.5, 4, 2).type(torch.int32),
       lambda x: (x > 0.5).where(4, 2).clone(), forward_only=True)
+    helper_test_op([(4,)], lambda x: 1/torch.where(torch.arange(4) < 2, x, -0.0),
+                   lambda x: 1/(Tensor.arange(4) < 2).where(x, -0.0), forward_only=True)
 
     for shps in [[(8,),(1,),(1,)], [(10,10),(10,),(10,)], [(100,)]*3, [(10,10)]*3]:
       helper_test_op(
