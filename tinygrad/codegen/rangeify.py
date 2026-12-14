@@ -186,7 +186,6 @@ pm_simplify_graph = PatternMatcher([
   (UPat.var("x").index(), lambda x: x.index(UOp.const(0)) if kernel_boundary(x) else x),
   (invalid_pat.stage(allow_any_len=True).index(allow_any_len=True), lambda i: i),
   (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP).after(*a.src[1:]) if (a:=x.src[0]).op is Ops.AFTER else UOp(Ops.NOOP)),
-  (UPat(Ops.REDUCE, name="r"), lambda r: r.replace(src=(r.src[0], *[s for s in r.src[1:] if s.op is not Ops.CONST]))),
 ])
 
 @rewrite_group(new_ctx=False)
