@@ -287,7 +287,10 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   # ALU/variable min==max -> CONST
   (UPat({Ops.CMPLT, Ops.CMPEQ, Ops.DIV, Ops.MOD, Ops.PARAM, Ops.EXTERN, Ops.SPECIAL}, name="x"),
    lambda x: x.const_like(x.vmin) if x.dtype is not dtypes.void and not x.is_template and x.vmin == x.vmax else None),
+  # a size-1 RANGE folds to a const, and an END/REDUCE closes only the ranges that are left
   (UPat(Ops.RANGE, src=(UPat.cvar().or_casted(),), name="x"), lambda x: x.const_like(x.vmin) if x.vmin == x.vmax else None),
+  (UPat((Ops.END, Ops.REDUCE), name="x"), lambda x: x.replace(src=x.src[:1]+tuple(s for s in x.src[1:]
+    if (s.src[0] if s.op is Ops.CAST else s).op is not Ops.CONST))),
   # max folding
   ((UPat.cvar("a") < UPat.var("b")).where(UPat.var("b"), UPat.cvar("c")), lambda a,b,c: UOp.maximum(a,b) if a.val == c.val else None),
   # (a<b).where(c, a+(c-b)) -> max(a+(c-b), c), the shift needs a signed int so the unselected arm can't wrap
