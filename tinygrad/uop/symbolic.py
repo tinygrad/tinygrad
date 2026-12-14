@@ -274,13 +274,13 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   (UPat.var("cond").where(UPat.var("t"), UPat.var("f")), fold_where_closure),
   (UPat.var("gate").where(UPat.var("x"), 0) != 0, lambda gate,x: gate & (x != 0)),
   # a.where(b.where(c, d), d) -> (a & b).where(c, d)
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("c"), UPat.var("d")), UPat.var("d")), 
+  (UPat.var("a").where(UPat.var("b").where(UPat.var("c"), UPat.var("d")), UPat.var("d")),
    lambda a,b,c,d: (a&b).where(c,d) if not maybe_invalid(b) else None),
   # a.where(b.where(c, d), c) -> (a & !b).where(d, c)
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("c"), UPat.var("d")), UPat.var("c")), 
+  (UPat.var("a").where(UPat.var("b").where(UPat.var("c"), UPat.var("d")), UPat.var("c")),
    lambda a,b,c,d: (a&b.logical_not()).where(d,c) if not maybe_invalid(b) else None),
   # a.where(c, b.where(c, d)) -> (a | b).where(c, d)
-  (UPat.var("a").where(UPat.var("c"), UPat.var("b").where(UPat.var("c"), UPat.var("d"))), 
+  (UPat.var("a").where(UPat.var("c"), UPat.var("b").where(UPat.var("c"), UPat.var("d"))),
    lambda a,b,c,d: (a|b).where(c,d) if not maybe_invalid(b) else None),
   # alu of two where with same conds can combine, only do if true branch or false branch is const
   (UPat(GroupOp.Binary, name="alu", src=(UPat.var("c").where(UPat.var("t"), UPat.var("f")), UPat.var("c").where(UPat.var("tt"), UPat.var("ff")))), \
