@@ -3,7 +3,7 @@ import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
 from typing import Any
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import HWQueue, patch, to_name, make_submit, timeline, HCQInfo, lower_call
-from tinygrad.codegen.hcq2 import layout_args, make_program, ins, get_call_kernel_args, get_call_arg_uops
+from tinygrad.codegen.hcq2 import layout_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -110,7 +110,7 @@ def nv_submit(cmdbuf:UOp, ring:UOp, gpput:UOp, doorbell:UOp, put:UOp, token:UOp)
 
 class NVQueue(HWQueue):
   q_rewrite = HWQueue.q_rewrite + PatternMatcher([
-    (UPat(Ops.CALL, src=(UPat.native("nv"),), allow_any_len=True, name="u"), lambda ctx, u: ctx.q(*u.src[1:])),
+    (UPat(Ops.BINARY, name="words"), lambda ctx, words: ctx.q(words)),
   ])
 
   def nvm(self, subc:int, mthd:int|UOp, *vals, typ=2): self.q(*nvm(subc, mthd, *vals, typ=typ))
@@ -693,7 +693,7 @@ class NVDevice(Compiled):
   def _submit_cmds(self, queue:str, *cmds:int): # channel setup uses the same runtime submit as kernels
     tl = timeline(self.device)
     value = tl.index(1).load()
-    submit = make_submit(ins("wait", tl, value), ins("nv", UOp(Ops.BINARY, arg=array.array('I', cmds).tobytes())), ins("store", tl, value + 1),
+    submit = make_submit(poll(tl, value), UOp(Ops.BINARY, arg=array.array('I', cmds).tobytes()), tl.index(0).store(value + 1),
                          dev=self.device, queue=queue, deps=(tl,))
     call = UOp.sink(tl.after(submit).index(1).store(value + 1), arg=KernelInfo("nv_setup")).call(hcq=HCQInfo((self.device,)))
     linear = lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))

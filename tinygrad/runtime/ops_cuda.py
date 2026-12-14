@@ -32,15 +32,13 @@ def cu_launch_kernel(ctx:str, call:UOp, prg:UOp) -> tuple:
 
 pm_cuda = PatternMatcher([ # None is the stream
   (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), cu_launch_kernel),
-  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-   lambda ctx, dst, src: (cuda.cuMemcpyAsync, dst.getaddr(ctx), src.getaddr(ctx), src.max_numel() * src.dtype.itemsize, None)),
-  (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
-   lambda ctx, dst, src, n: (cuda.cuMemcpyAsync, dst.getaddr(ctx), src.getaddr(ctx), n.val, None)),
-  (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="sig"), UPat(name="val"))),
-   lambda ctx, sig, val: (cuda.cuStreamWaitValue32_v2, None, sig.getaddr(ctx), val.cast(dtypes.uint32), cuda.CU_STREAM_WAIT_VALUE_GEQ)),
-  (UPat(Ops.CALL, src=(UPat.native("store"), UPat(name="sig"), UPat(name="val"))),
+  (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
+   lambda ctx, st, dst, src: (cuda.cuMemcpyAsync, dst.getaddr(ctx), src.getaddr(ctx), st.src[1].max_numel() * st.src[1].dtype.itemsize, None)),
+  (UPat.var("sig").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
+   lambda ctx, sig, x, r, val: (cuda.cuStreamWaitValue32_v2, None, sig.getaddr(ctx), val.cast(dtypes.uint32), cuda.CU_STREAM_WAIT_VALUE_GEQ)),
+  (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")),
    lambda ctx, sig, val: (cuda.cuStreamWriteValue32_v2, None, sig.getaddr(ctx), val.cast(dtypes.uint32), cuda.CU_STREAM_WRITE_VALUE_DEFAULT)),
-  (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="sig"))), # [sig][stamp]
+  (UPat.native("timestamp").call(UPat.var("sig")), # [sig][stamp]
    lambda ctx, sig: (cuda.cuLaunchHostFunc, None, UOp.extern((1,), dtypes.uint64, ctx, "stamp").getaddr(host_of(ctx)),
                      sig[1:2].getaddr(ctx))),
 ])

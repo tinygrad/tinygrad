@@ -1,11 +1,11 @@
 from typing import Any, Sequence
 import itertools, ctypes, struct, time
-from dataclasses import replace, dataclass, field
+from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF
@@ -101,7 +101,10 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
   bumped = [timeline(dev).after(dep).index(1).store(timeline_value(dev) + 1) for dev in slots]
   return bumped + [buf.after(dep).index(2 * num_queues[dev]).store(timeline_value(dev) + 1) for dev, buf in slots.items()]
 
-def ins(name:str, *src:UOp|int) -> UOp: return UOp.native(name).call(*[UOp.const(s, dtypes.u32) if isinstance(s, int) else s for s in src])
+def poll(buf:UOp, value:UOp) -> UOp:
+  x = buf.after(loop:=UOp.loop(next(UOp.unique_num))).index(0).load()
+  return x.backedge(loop, x < value)
+def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n).store(UOp.param(1, dtypes.u8, n)).call(dst, src)
 
 # **** patchers
 
@@ -198,7 +201,7 @@ pm_insert_copy_staging = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), stage_copy),
 ])
 
-# **** batch: calls become queue programs
+# **** 1. enqueue
 
 class DepsTracker:
   def __init__(self, queue_of:Sequence[Any]):
@@ -221,118 +224,15 @@ class DepsTracker:
       self.ranges[key].append((start, end, is_write, tag))
     return dedup(waits)
 
-@dataclass
-class BatchCtx:
-  batch:list[tuple[UOp, str, str]] # (call, device, queue) per enqueued call
-  profile:bool
-  queues:dict[str, list[str]] = field(init=False) # per device, its queues in first-use order: none for a peer without calls of its own
-  calls:dict[tuple[str, str], list[int]] = field(init=False) # per queue, the tags of its calls in order
-  peers:dict[tuple[str, str], set[str]] = field(init=False) # the other devices whose memory a queue touches
-  slots:dict[str, UOp] = field(init=False)
+def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, queue) per call
+  tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
+  for tag, (c, dev, queue) in enumerate(batch):
+    outs, ins = get_call_outs_ins(c)
+    deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
+    subs.append(make_submit(c, dev=dev, queue=queue, deps=tuple(subs[t] for t in deps)))
+  return UOp(Ops.LINEAR, src=tuple(subs))
 
-  def __post_init__(self):
-    # the other devices whose memory a call touches: a usb gpu can't reach host memory
-    usb = {d: is_iface_usb(d) for d in {d for _, d, _ in self.batch}}
-    reach = [HCQ_DEVS if usb[d] else HCQ_DEVS | HOST_DEVS for _, d, _ in self.batch]
-    arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)} for c, _, _ in self.batch]
-    touched = [{x for x in xs if x.split(":")[0] in r} - {d} for xs, r, (_, d, _) in zip(arg_devs, reach, self.batch)]
-
-    # queues and devices in first-use order, a call's own device then the peers it touches
-    used = dedup(keys:=[(d, q) for _, d, q in self.batch])
-    devs = dedup([x for (d, _), t in zip(keys, touched) for x in [d, *sorted(t)]])
-    self.queues = {dev: [q for d, q in used if d == dev] for dev in devs}
-
-    # the tags of a queue in order, and the devices its calls touch
-    self.calls = {k: [] for k in used}
-    for tag, k in enumerate(keys): self.calls[k].append(tag)
-    self.peers = {k: {d for tag in tags for d in touched[tag]} for k, tags in self.calls.items()}
-
-    # a slot is [signal][timestamp], 16 bytes: the queue signals, the timeline, then two per call if profiling
-    self.slots = {dev: UOp.alloc((2 * (len(qs) + 1 + (2 * len(self.batch) if self.profile else 0)),), dtypes.u64, device=dev,
-                                 spec=BufferSpec(host=True, uncached=True, cpu_access=True), name="slots") for dev, qs in self.queues.items()}
-
-  def slot(self, dev:str, i:int) -> UOp: return self.slots[dev].shrink(((2 * i, 2 * i + 2),)) # not a slice: 10x the cost
-  def queue_signal(self, dev:str, queue:str) -> UOp: return self.slot(dev, self.queues[dev].index(queue))
-  def stamps(self, dev:str, tag:int) -> tuple[int, ...]: return (st:=len(self.queues[dev])+1+2*tag, st + 1) if self.profile else ()
-
-def _wait_ins(ctx:BatchCtx, waits:dict[tuple[str, str], int]) -> list[UOp]:
-  return [ins("wait", ctx.queue_signal(d, q), UOp.const(t + 1, dtypes.u64)) for (d, q), t in waits.items()]
-
-def _start_ins(ctx:BatchCtx, dev:str, queue:str) -> list[UOp]:
-  return [ins("wait", timeline(d), timeline_value(d)) for d in [dev, *sorted(ctx.peers.get((dev, queue), ()))]] + [ins("memory_barrier")]
-
-def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
-  queue_of = [(dev, queue) for _, dev, queue in ctx.batch] # the (device, queue) of each call by tag
-
-  # calc deps for each tag
-  tracker = DepsTracker(queue_of)
-  accs = [[(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU]
-          for c, (outs, ins) in ((c, get_call_outs_ins(c)) for c, _, _ in ctx.batch)]
-  dep_tags:list[list[int]] = [tracker.access_resources(acc, tag) for tag, acc in enumerate(accs)]
-
-  # add barriers when a call deps on another call of its queue
-  barriers, last_barrier = set[int](), dict[tuple[str, str], int]()
-  for tag, (deps, queue) in enumerate(zip(dep_tags, queue_of)):
-    if any(queue_of[t] == queue and t >= last_barrier.get(queue, 0) for t in deps):
-      barriers.add(tag)
-      last_barrier[queue] = tag
-
-  # keep only latest tags to wait for each queue
-  call_waits = [{queue_of[t]: t for t in sorted(deps) if queue_of[t] != queue_of[tag]} for tag, deps in enumerate(dep_tags)]
-
-  # NV waits break QMD chaining, so a call on an NV compute queue that waits also waits for the previous launch there
-  # TODO: can we handle that better for nv?
-  nv_compute = [queue for queue in ctx.calls if queue[0].split(":")[0] == "NV" and queue[1].startswith("COMPUTE")]
-  prev = {tag: p for queue in nv_compute for p, tag in itertools.pairwise(ctx.calls[queue])}
-  call_waits = [waits | {queue_of[tag]: prev[tag]} if waits and tag in prev else waits for tag, waits in enumerate(call_waits)]
-
-  # for each device collect what queues it depends on (i.e. which queues touch its memory)
-  dev_users = {dev: sorted(queue for queue, peers in ctx.peers.items() if dev == queue[0] or dev in peers) for dev in ctx.queues}
-
-  # to finalize device, closer waits for other users to complete
-  own_closers = {dev: (dev, queues[0] if len(queues) == 1 else "COMPUTE:0") for dev, queues in ctx.queues.items()}
-  closers = {dev: dev_users[dev][0] if dev.split(":")[0] in HOST_DEVS else own_closers[dev] for dev in ctx.queues}
-  close_waits = {dev: {queue: ctx.calls[queue][-1] for queue in dev_users[dev] if queue != closers[dev]} for dev in ctx.queues}
-
-  # all tags that should signal
-  signal_tags = {tag for waits in [*call_waits, *close_waits.values()] for tag in waits.values()}
-
-  def ins_for_call(tag:int) -> list[UOp]:
-    (call, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
-    stamps = [ins("timestamp", ctx.slot(dev, i)) for i in ctx.stamps(dev, tag)]
-    signal = [ins("store", ctx.queue_signal(dev, queue), UOp.const(tag + 1, dtypes.u64))] if tag in signal_tags else []
-    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
-
-  # wait for timeline accessing devices for the first time
-  queues = {q: _start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else [] for q in dedup(queue_of + list(closers.values()))}
-  for q, tags in ctx.calls.items(): queues[q] += flatten(ins_for_call(t) for t in tags)
-  # closers advance device timelines
-  for dev in ctx.queues: queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
-  return queues
-
-def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
-  queues = _build_queues(ctx)
-
-  # wait for the previous (this) schedule run
-  fence = make_fence(ctx.slots, num_queues:={dev: len(qs) for dev, qs in ctx.queues.items()})
-  submits:list[UOp] = []
-  for (dev, queue), cmds in queues.items(): submits.append(make_submit(*cmds, dev=dev, queue=queue, deps=(fence, *submits[-1:])))
-  sink = UOp.sink(submits[-1], *announce(ctx.slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
-
-  # per call metadata
-  names = [get_call_name(c) for c, _, _ in ctx.batch]
-  estimates = [estimate_uop(c) for c, _, _ in ctx.batch]
-  stamps = [tuple(2 * s + 1 for s in ctx.stamps(d, tag)) for tag, (_, d, _) in enumerate(ctx.batch)]
-  profile_keys = [c.body.key if c.body.op is Ops.PROGRAM else None for c, _, _ in ctx.batch]
-  args = [[c.src[1 + g].storage_base for g in getattr(c.body.arg, "globals", range(len(c.src) - 1))] for c, _, _ in ctx.batch]
-  bufs = [tuple(b.arg.slot for b in a) if all(b.op in (Ops.PARAM, Ops.EXTERN) for b in a) else () for a in args]
-  kerns = tuple(zip([d for _, d, _ in ctx.batch], names, estimates, stamps, profile_keys, bufs, [get_call_outs_ins(c) for c, _, _ in ctx.batch]))
-  info = HCQInfo(tuple(ctx.queues), skip_wait=skip_wait, kernels=kerns,
-                 estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  return sink.call(*(ctx.slots.values() if ctx.profile else ()), hcq=info)
-
-@rewrite_group(new_ctx=False)
-def sched_batches(l:UOp, profile:bool) -> UOp:
+def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
   copies = [c for c in l.src if c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
@@ -349,29 +249,110 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
     if not hcq: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
-      peers = {d: peer_group(d) for d in dedup(d for _, d in run)}
-      batches = [[(c, d, queue_for(c)) for c, d in run if peers[d] == pg] for pg in dedup(peers.values())]
-      srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]
+      pgs = {d: peer_group(d) for d in dedup(d for _, d in run)}
+      srcs += [enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == peers]) for peers in dedup(pgs.values())]
   return l.replace(src=tuple(srcs))
 
-# **** encode: queue programs become cmdbufs
+# **** 2. merge
+
+def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
+  subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
+  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
+  deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
+
+  # the other devices whose memory a call touches: a usb gpu can't reach host memory
+  reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
+  arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)} for c in calls]
+  touched = [{x for x in xs if x.split(":")[0] in reach[dev]} - {dev} for xs, (dev, _) in zip(arg_devs, queue_of)]
+
+  # queues and devices in first-use order, a call's own device then the peers it touches: a peer may have no queue of its own
+  tags = {q: [tag for tag, x in enumerate(queue_of) if x == q] for q in dedup(queue_of)}
+  peers = {q: {dev for tag in ts for dev in touched[tag]} for q, ts in tags.items()}
+  queues = {dev: [queue for d, queue in tags if d == dev] for dev in dedup([x for (d, _), t in zip(queue_of, touched) for x in [d, *sorted(t)]])}
+
+  # a slot is [signal][timestamp], 16 bytes: the queue signals, the timeline, then two per call if profiling
+  slots = {dev: UOp.alloc((2 * (len(qs) + 1 + (2 * len(calls) if profile else 0)),), dtypes.u64, device=dev,
+                          spec=BufferSpec(host=True, uncached=True, cpu_access=True), name="slots") for dev, qs in queues.items()}
+  def slot(dev:str, i:int) -> UOp: return slots[dev].shrink(((2 * i, 2 * i + 2),)) # not a slice: 10x the cost
+  def signal(dev:str, queue:str) -> UOp: return slot(dev, queues[dev].index(queue))
+  def stamps(dev:str, tag:int) -> tuple[int, ...]: return (st:=len(queues[dev]) + 1 + 2 * tag, st + 1) if profile else ()
+  def waits(on:dict[tuple[str, str], int]) -> list[UOp]: return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
+
+  # another queue: wait for its latest dep
+  call_waits = [{queue_of[t]: t for t in sorted(deps[tag]) if queue_of[t] != q} for tag, q in enumerate(queue_of)]
+
+  # NV waits break QMD chaining, so a call on an NV compute queue that waits also waits for the previous launch there
+  # TODO: can we handle that better for nv?
+  prev = {tag: p for q, ts in tags.items() if q[0].split(":")[0] == "NV" and q[1].startswith("COMPUTE") for p, tag in itertools.pairwise(ts)}
+  call_waits = [on | {queue_of[tag]: prev[tag]} if on and tag in prev else on for tag, on in enumerate(call_waits)]
+
+  # a device's closer advances its timeline, after the last call of every other queue that touches its memory
+  users = {dev: sorted(q for q, ps in peers.items() if dev == q[0] or dev in ps) for dev in queues}
+  closers = {dev: users[dev][0] if dev.split(":")[0] in HOST_DEVS else (dev, qs[0] if len(qs) == 1 else "COMPUTE:0") for dev, qs in queues.items()}
+  close_waits = {dev: {q: tags[q][-1] for q in users[dev] if q != closers[dev]} for dev in queues}
+  signals = {tag for on in [*call_waits, *close_waits.values()] for tag in on.values()}
+
+  # a queue starts behind the previous batch on its device and its peers
+  lines:dict[tuple[str, str], list[UOp]] = {}
+  for q in dedup(queue_of + list(closers.values())):
+    lines[q] = [poll(timeline(d), timeline_value(d)) for d in [q[0], *sorted(peers.get(q, ()))]] if q in tags or not queues[q[0]] else []
+    if lines[q]: lines[q].append(UOp(Ops.BARRIER, arg="system"))
+  for q, ts in tags.items():
+    barrier = 0
+    for tag in ts:
+      stamp = [UOp.native("timestamp").call(slot(q[0], i)) for i in stamps(q[0], tag)]
+      if any(queue_of[t] == q and t >= barrier for t in deps[tag]): # same queue: a barrier, unless one since the dep covers it
+        barrier = tag
+        lines[q].append(UOp(Ops.BARRIER))
+      if call_waits[tag]: lines[q] += waits(call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
+      lines[q] += stamp[:1] + list(subs[tag].body.src) + stamp[1:]
+      if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
+  for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
+
+  # the host submits the queues one after another, behind the previous run of this batch
+  fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
+  submits:list[UOp] = []
+  for (dev, queue), cmds in lines.items(): submits.append(make_submit(*cmds, dev=dev, queue=queue, deps=(fence, *submits[-1:])))
+  sink = UOp.sink(submits[-1], *announce(slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
+
+  # per call metadata
+  estimates = [estimate_uop(c) for c in calls]
+  args = [[c.src[1 + g].storage_base for g in getattr(c.body.arg, "globals", range(len(c.src) - 1))] for c in calls]
+  bufs = [tuple(b.arg.slot for b in a) if all(b.op in (Ops.PARAM, Ops.EXTERN) for b in a) else () for a in args]
+  kerns = tuple(zip([dev for dev, _ in queue_of], map(get_call_name, calls), estimates,
+                    [tuple(2 * s + 1 for s in stamps(dev, tag)) for tag, (dev, _) in enumerate(queue_of)],
+                    [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
+  info = HCQInfo(tuple(queues), skip_wait=skip_wait, kernels=kerns,
+                 estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
+  return sink.call(*(slots.values() if profile else ()), hcq=info)
+
+def merge(l:UOp, profile:bool) -> UOp: # a batch that another follows is not waited for: an rdma copy between nodes is two batches
+  return l.replace(src=tuple(merge_batch(b, profile, nxt.op is Ops.LINEAR) if b.op is Ops.LINEAR else b
+                             for b, nxt in zip(l.src, (*l.src[1:], UOp(Ops.NOOP)))))
+
+def sched_batches(l:UOp, profile:bool) -> UOp:
+  l = enqueue(l)
+  if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Enqueued Calls")
+  l = merge(l, profile)
+  if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Queue Programs")
+  return l
+
+# **** 3. encode
 
 class HWQueue:
   q_rewrite = PatternMatcher([
     # rewrites from calls
     (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), lambda ctx, call, prg: ctx.exec(call, prg)),
-    (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-     lambda ctx, dst, src: ctx.copy(dst, src, src.max_numel() * src.dtype.itemsize)),
+    (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
+     lambda ctx, st, dst, src: ctx.copy(dst, src, st.src[1].max_numel() * st.src[1].dtype.itemsize)),
     (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
 
     # ins
-    (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
-     lambda ctx, dst, src, n: ctx.copy(dst, src, n.val)),
-    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),)), lambda ctx: ctx.memory_barrier()),
-    (UPat(Ops.CALL, src=(UPat.native("exec_barrier"),)), lambda ctx: ctx.exec_barrier()),
-    (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val)),
-    (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="dst"))), lambda ctx, dst: ctx.timestamp(dst)),
-    (UPat(Ops.CALL, src=(UPat.native("store"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.signal(dst, val)),
+    (UPat(Ops.BARRIER, name="b"), lambda ctx, b: ctx.memory_barrier() if b.arg == "system" else ctx.exec_barrier()),
+    (UPat.var("dst").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
+     lambda ctx, dst, x, r, val: ctx.wait(dst, val)),
+    (UPat.native("timestamp").call(UPat.var("dst")), lambda ctx, dst: ctx.timestamp(dst)),
+    (UPat.var("dst").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, dst, val: ctx.signal(dst, val)),
   ])
 
   def __init__(self, submit:UOp): # submit: sink(commands).call(queue).after(deps)
@@ -423,7 +404,7 @@ def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|t
   words = UOp.sink(*[w for _, w in patches]).substitute(views).src
   return patch(buf, list(zip([o for o, _ in patches], words)), stream).after(*[b for _, b in bufs])
 
-# **** lower: cmdbufs become a host program
+# **** 4. lift
 
 def hoist_links(ctx:list[UOp], a:UOp) -> UOp|None:
   links, rest = partition(a.src[1:], lambda s: s.op is Ops.STORE and _is_link_patch(s))
