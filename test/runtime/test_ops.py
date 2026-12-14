@@ -1743,6 +1743,10 @@ class TestOps(TensorTestCase):
     helper_test_op([(4,4)], lambda x: x[:, 1:2][0:1])
     helper_test_op([(4,4)], lambda x: x[:, 1:2][:, 0:1])
 
+  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WGSL lets implementations ignore the sign of a zero")
+  def test_pad_negative_zero(self):
+    helper_test_op([(3,3)], lambda x: 1/torch.nn.functional.pad(x, (1,2,3,4), value=-0.0), lambda x: 1/x.pad(padding=(1,2,3,4),value=-0.0))
+
   def test_pad(self):
     helper_test_op([(3,3,3,3)], lambda x: torch.nn.functional.pad(x, (1,2,3,4)), lambda x: x.pad(padding=(1,2,3,4)))
     helper_test_op([(3,3,3,3)], lambda x: torch.nn.functional.pad(x, (-1,2,-3,4)), lambda x: x.pad(padding=(-1,2,-3,4)))
