@@ -2622,6 +2622,15 @@ class TestOps(TensorTestCase):
                                          lambda x,y: x.sigmoid().binary_crossentropy(y.clip(0,1), **kwargs))
       helper_test_op([(4,10), (4,10)], lambda x,y: torch.nn.functional.binary_cross_entropy_with_logits(x, y.clip(0,1), **kwargs),
                                          lambda x,y: x.binary_crossentropy_logits(y.clip(0,1), **kwargs))
+  def test_binary_crossentropy_boundaries(self):
+    predictions = np.array([[0., 1., 0., 1.], [0., 1., 1e-15, 1.-1e-7]], dtype=np.float32)
+    targets = np.array([[0., 1., 1., 0.], [.5, .5, 1., 0.]], dtype=np.float32)
+    for reduction in ("none", "sum", "mean"):
+      with self.subTest(reduction=reduction):
+        helper_test_op(None,
+                       lambda x,y: torch.nn.functional.binary_cross_entropy(x, y, reduction=reduction),
+                       lambda x,y: x.binary_crossentropy(y, reduction=reduction), vals=[predictions, targets])
+
   def test_binary_crossentropy_logits_pos_weights(self):
     pos_weight = [0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
     helper_test_op([(4,10), (4,10)], lambda x,y: torch.nn.functional.binary_cross_entropy_with_logits(x,y.clip(0,1),
