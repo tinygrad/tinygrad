@@ -42,7 +42,7 @@ class HTTPRequestHandler(BaseHTTPRequestHandler):
     except (BrokenPipeError, ConnectionResetError): source.close()
 
 from tinygrad.uop.ops import TrackedGraphRewrite, RewriteTrace, UOp, Ops, GroupOp, srender, sint, range_str, range_start, multirange_str
-from tinygrad.uop.ops import KernelInfo, ParamArg, ProgramInfo
+from tinygrad.uop.ops import KernelInfo, ParamArg
 from tinygrad.uop.render import render_index
 from tinygrad.uop.uir import render_uir, uops_colors, _inline, _render_arg
 from tinygrad.device import ProfileDeviceEvent, ProfileGraphEvent, ProfileGraphEntry, ProfileProgramEvent
@@ -131,15 +131,12 @@ def uop_to_json(data:VizData, x:UOp) -> dict[int, dict]:
     if u.op in {*GroupOp.Movement, Ops.PARAM}: excluded.update(s for s in u.src if s.op is Ops.STACK and all(x.op is Ops.CONST for x in s.src))
     if u.op in GroupOp.Broadcastable and all(s.op in {Ops.CONST, Ops.PARAM} for s in u.src): excluded.update(u.src)
   for u in toposort:
-    argst = u.arg if u.op is Ops.SOURCE else codecs.decode(u.arg if isinstance(u.arg, str) else _render_arg(u), "unicode_escape")
+    argst = codecs.decode(u.arg if isinstance(u.arg, str) else _render_arg(u, lambda x: "\n"+render_uir(x)), "unicode_escape")
     with soft_err():
       if u.op in GroupOp.Movement and u.marg: argst = (mask_to_str if u.op in {Ops.SHRINK, Ops.PAD} else shape_to_str)(u.marg)
     if u.op is Ops.BINARY: argst = f"<{len(u.arg)} bytes>"
     if u.op is Ops.CONST and dtypes.is_float(u.dtype): argst = f"{u.val:g}"
     if u.op is not Ops.SOURCE: argst = word_wrap(argst.replace(':', ''))
-    # this exists because there is UOp in the arg
-    if isinstance(u.arg, ProgramInfo):
-      argst = word_wrap(repr(u.arg).replace(f"params={u.arg.params!r}", "params=(\n" + '\n'.join(render_uir(p) for p in u.arg.params) + "\n)"))
     label, ref = [f"{u.op.name}{(chr(10)+argst) if argst else ''}"], None
     with soft_err(lambda _: label.append("<ISSUE GETTING DTYPE>")):
       if u.dtype != dtypes.void: label.append(str(u.dtype))
