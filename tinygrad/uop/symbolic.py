@@ -243,6 +243,9 @@ def dead_end(e:UOp, a:UOp, n:UOp) -> UOp|None:
   if any(r in ended for s in deps for r in s.ranges if r is not s): return None
   return n.after(*[s for s in deps if s.op is not Ops.RANGE])
 
+def maybe_invalid(x:UOp) -> bool:
+  return x.is_invalid or (x.op is Ops.INDEX and any(r.get_valid() is not UOp.const(True) for r in x.src[1:]))
+
 symbolic = symbolic_simple+commutative+PatternMatcher([
   # ** boolean algebra **
   # (!x|y)&x -> y&x
@@ -275,7 +278,8 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   # a.where(b.where(c, d), c) -> (a & !b).where(d, c)
   (UPat.var("a").where(UPat.var("b").where(UPat.var("c"), UPat.var("d")), UPat.var("c")), lambda a,b,c,d: (a&b.logical_not()).where(d,c)),
   # a.where(c, b.where(c, d)) -> (a | b).where(c, d)
-  (UPat.var("a").where(UPat.var("c"), UPat.var("b").where(UPat.var("c"), UPat.var("d"))), lambda a,b,c,d: (a|b).where(c,d)),
+  (UPat.var("a").where(UPat.var("c"), UPat.var("b").where(UPat.var("c"), UPat.var("d"))), 
+   lambda a,b,c,d: (a|b).where(c,d) if not maybe_invalid(b) else None),
   # alu of two where with same conds can combine, only do if true branch or false branch is const
   (UPat(GroupOp.Binary, name="alu", src=(UPat.var("c").where(UPat.var("t"), UPat.var("f")), UPat.var("c").where(UPat.var("tt"), UPat.var("ff")))), \
    lambda alu,c,t,tt,f,ff: c.where(t.alu(alu.op, tt), f.alu(alu.op, ff)) if t.op == tt.op == Ops.CONST or f.op == ff.op == Ops.CONST else None),
