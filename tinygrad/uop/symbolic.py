@@ -428,7 +428,8 @@ def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
 pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where to load's valid, drop clauses already in load
-def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp) -> UOp|None:
+def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp, zero:UOp) -> UOp|None:
+  if math.copysign(1, zero.val) < 0: return None  # invalid lanes of a gated load read +0.0
   where_clauses, load_valid = list(cond.split_uop(Ops.AND)), idx.get_valid()
   in_load = set(load_valid.split_uop(Ops.AND))
   idx_index = {u for u in idx.backward_slice_with_self if u.op is Ops.INDEX}
@@ -443,9 +444,9 @@ def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp) -> UOp|None:
   return UOp.const(True).uprod(*keep).where(ret_idx, ret_idx.const_like(0))
 
 pm_move_where_on_load = PatternMatcher([
-  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast"), 0), where_on_load),
-  (UPat.var("cond").where(0, UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast")),
-   lambda cond,buf,idx,or_cast: where_on_load(cond.logical_not(),buf,idx,or_cast)),
+  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast"), UPat.cvar("zero", arg=0)), where_on_load),
+  (UPat.var("cond").where(UPat.cvar("zero", arg=0), UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast")),
+   lambda cond,buf,idx,or_cast,zero: where_on_load(cond.logical_not(),buf,idx,or_cast,zero)),
 ])
 
 def gated_given_valid(cond:UOp, x:UOp, i:UOp) -> UOp|None:
