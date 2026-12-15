@@ -880,7 +880,6 @@ class RelAttentionBlock(TransformerBlock):
     self.attn_rel_bias = {"weight": Tensor.zeros(config.sliding_window or ra.extent, ra.length)}
     self.attn_k_conv, self.attn_v_conv = ({"weight": Tensor.zeros(Hkv*hd, ra.conv_kernel)} for _ in range(2))
     self.attn_post_conv, self.ffn_post_conv = ({"weight": Tensor.zeros(D, ra.conv_kernel)} for _ in range(2))
-    if config.sliding_window: self.cache_len = min(round_up(2 * config.sliding_window, 64), config.max_context)
     if not config.sliding_window:
       self.attn_q_inp_norm, self.attn_k_inp_norm, self.attn_v_inp_norm, self.attn_norm = *(nn.RMSNorm(D, config.norm_eps) for _ in "qkv"), lambda x: x
       self.attn_k_conv_proj, self.attn_v_conv_proj = (Linear(D, Hkv*ra.conv_kernel, bias=False) for _ in range(2))
@@ -937,6 +936,8 @@ class RelAttentionBlock(TransformerBlock):
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
   def _init_state(self, x:Tensor):
+    if not hasattr(self, "cache_kv") and (w:=self.config.sliding_window):
+      self.cache_len = min(round_up(max(2 * w, w + x.max_shape[1]), 64), self.config.max_context)
     if not hasattr(self, "conv_states"):
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}

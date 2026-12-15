@@ -295,7 +295,7 @@ class TestAttention(unittest.TestCase):
     c2, v2 = Tensor.zeros(2, 8, 2).contiguous(), (Tensor.arange(16).float().reshape(2, 4, 2) + 1).contiguous()
     Tensor.realize(c, src, c2, v2)
     spv, tv, exp = UOp.variable("sp", 0, 31), UOp.variable("t", 1, 4), np.zeros((8, 2), np.float32)
-    for sp, T in ((0, 3), (6, 4), (10, 1)):
+    for sp, T in ((0, 3), (6, 4), (10, 1), (15, 1), (16, 1)):
       _update_cache(c, src[:, :1] if T == 1 else src[:, :tv.bind(T)], (spv.bind(sp),), 1, 8).realize()
       for i in range(T): exp[(sp + i) % 8] = src.numpy()[0, i]
     _update_cache(c2, v2, (6, 2), 1, 8).realize()
@@ -308,8 +308,15 @@ class TestAttention(unittest.TestCase):
   def test_rel_swa_ring_cache(self):
     ra = RelAttnConfig(length=2, extent=4, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=1)
     kw = dict(dim=2, hidden_dim=2, n_heads=1, rel_attn=ra)
-    self.assertEqual(RelAttentionBlock(self._make_config(max_context=80, sliding_window=8, **kw)).cache_len, 64)
-    self.assertEqual(RelAttentionBlock(self._make_config(max_context=80, sliding_window=0, **kw)).cache_len, 80)
+    for sw, mc, T, exp in ((8, 80, 4, 64), (0, 80, 4, 80)):
+      b = RelAttentionBlock(self._make_config(max_context=mc, sliding_window=sw, **kw))
+      b._init_state(Tensor.zeros(1, T, 2))
+      self.assertEqual(b.cache_kv.shape[3], exp)
+    b_big = RelAttentionBlock(self._make_config(max_context=4096, sliding_window=128, **kw))
+    xs = Tensor.zeros(1, 256, 2)[:, :UOp.variable("t", 1, 256).bind(16)]
+    b_big._init_state(xs)
+    self.assertEqual(b_big.cache_kv.shape[3], 384)
+    self.assertEqual(b_big._attention(xs, (0,)).max_shape, (1, 256, 2))
     kp = Tensor([0, 1, 2, -5, -4, -3, -2, -1])
     np.testing.assert_array_equal(_causal_mask(Tensor.zeros(1, 3, 4), (0,), 3, k_pos=kp).numpy()[0, 0] == 0,
                                   [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
