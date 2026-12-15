@@ -157,7 +157,7 @@ def add_arg(ctx, x:UOp) -> UOp|None:
   return a.param_like(slot=len(ctx.args)-1)
 
 def add_range(ctx, r:UOp) -> UOp:
-  bound = r.src[0] if r.src[0].op is Ops.CONST else graph_rewrite(r.src[0], pm_kernel, ctx=ctx, walk=True)
+  bound = r.src[0] if r.src[0].op is Ops.CONST else graph_rewrite(r.src[0], pm_kernel, ctx=ctx, walk=True, name="kernel range bound")
   return r.replace(src=(bound,), arg=(r.arg[0], ctx.rids[r.arg]))
 
 pm_kernel = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg), (UPat(Ops.RANGE, name="r"), add_range)])
