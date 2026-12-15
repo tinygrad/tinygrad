@@ -6,9 +6,9 @@ from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, A
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
-from tinygrad.renderer import Estimates, TinyELF
+from tinygrad.renderer import Estimates, TinyELF, Renderer
 from tinygrad.runtime.support.c import Struct
 
 # **** calls
@@ -72,9 +72,9 @@ def make_program(prg:UOp, size:int, device:str) -> UOp:
   if PROFILE: Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
   return UOp.alloc((size,), dtypes.u8, slot, device=device, name="program")
 
-def make_submit(*cmds:UOp, dev:str, queue:str, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
-  kind = to_name(Device.get_class(dev).__name__[:-6], queue.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
-  q = UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
+def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
+def make_submit(*cmds:UOp, q:UOp, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
+  kind = to_name(Device.get_class(q.device).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
   return UOp.sink(*cmds, arg=KernelInfo(kind)).call(q).after(*deps)
 
 @uopfunc
@@ -118,7 +118,9 @@ def _is_link_patch(w:UOp) -> bool:
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
   groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
-  for o, w in rows: groups[(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges))].append((o, w))
+  for o, w in rows:
+    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(o.ranges))
+    groups[(w.dtype, phase, _is_link_patch(w), rngs)].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
   dep = [buf.without_after.store(UOp(Ops.BINARY, arg=blob).bitcast(buf.dtype))] if blob is not None else []
@@ -137,12 +139,13 @@ def layout_args(args:Sequence[UOp|int], offset:int=0) -> list[tuple[int, UOp]]:
   words = [a if isinstance(a, UOp) else UOp.const(a, dtypes.u32) for a in args]
   return [(offset + o, w) for (o, _), w in zip(TinyELF.iter_sig(tuple((None, AddrSpace.ALU, w.dtype, ()) for w in words)), words)]
 
-def pack_args(args:list[tuple[int, UOp]], size:int) -> list[UOp]:
-  words, end = [], 0
+def pack_args(args:list[tuple[int, UOp]], size:int, base:bytes=b"") -> list[UOp]:
+  words, end, base = [], 0, base.ljust(size, b"\0")
   for offset, arg in sorted(args, key=lambda x: x[0]):
-    words += [UOp(Ops.BINARY, arg=bytes(offset - end)), arg] if offset != end else [arg]
+    assert end <= offset <= size - arg.dtype.itemsize, f"args overlap or overrun at {offset}"
+    words += [UOp(Ops.BINARY, arg=base[end:offset]), arg] if offset != end else [arg]
     end = offset + arg.dtype.itemsize
-  return words + [UOp(Ops.BINARY, arg=bytes(size - end))]
+  return words + [UOp(Ops.BINARY, arg=base[end:])]
 
 def ccall(fn:Any, *args:UOp|int) -> UOp:
   ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
@@ -226,10 +229,11 @@ class DepsTracker:
 
 def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, queue) per call
   tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
+  qs = {q: queue_param(*q) for q in dedup(tracker.queue_of)}
   for tag, (c, dev, queue) in enumerate(batch):
     outs, ins = get_call_outs_ins(c)
     deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
-    subs.append(make_submit(c, dev=dev, queue=queue, deps=tuple(subs[t] for t in deps)))
+    subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
   return UOp(Ops.LINEAR, src=tuple(subs))
 
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
@@ -312,7 +316,7 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   # the host submits the queues one after another, behind the previous run of this batch
   fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
   submits:list[UOp] = []
-  for (dev, queue), cmds in lines.items(): submits.append(make_submit(*cmds, dev=dev, queue=queue, deps=(fence, *submits[-1:])))
+  for q, cmds in lines.items(): submits.append(make_submit(*cmds, q=queue_param(*q), deps=(fence, *submits[-1:])))
   sink = UOp.sink(submits[-1], *announce(slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
 
   # per call metadata
@@ -339,70 +343,67 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
 # **** 3. encode
 
-class HWQueue:
-  q_rewrite = PatternMatcher([
-    # rewrites from calls
-    (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), lambda ctx, call, prg: ctx.exec(call, prg)),
-    (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-     lambda ctx, st, dst, src: ctx.copy(dst, src, st.src[1].max_numel() * st.src[1].dtype.itemsize)),
-    (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
+class QueueRenderer(Renderer):
+  isel_matcher: PatternMatcher
+  def ctx(self, q:UOp) -> Any: return (q.device,)
+  def select_line(self, u:UOp, ctx:Any) -> list[UOp|int]:
+    if (words:=self.isel_matcher.rewrite(u, ctx)) is not None: return words
+    if u.op in {Ops.PARAM, Ops.BARRIER}: return [] # nothing to start or flush
+    raise RuntimeError(f"cannot lower {u.op} to queue words:\n{u.render_uir()}")
+  def select(self, q:UOp, lines:tuple[UOp, ...]) -> list[UOp|int]:
+    # the queue is the first line
+    ctx = self.ctx(q)
+    return [w for u in (q, *lines) for w in self.select_line(u, ctx)]
 
-    # ins
-    (UPat(Ops.BARRIER, name="b"), lambda ctx, b: ctx.memory_barrier() if b.arg == "system" else ctx.exec_barrier()),
-    (UPat.var("dst").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
-     lambda ctx, dst, x, r, val: ctx.wait(dst, val)),
-    (UPat.native("timestamp").call(UPat.var("dst")), lambda ctx, dst: ctx.timestamp(dst)),
-    (UPat.var("dst").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, dst, val: ctx.signal(dst, val)),
-  ])
-
-  def __init__(self, submit:UOp): # submit: sink(commands).call(queue).after(deps)
-    call, self.deps = submit.src[0], submit.src[1:]
-    self.lin, q = call.body, call.src[1]
-    self.devs, self.queue = (q.device,), q.arg.name
-    self.blob, self.patches = bytearray(), list[tuple[int, UOp]]()
-
-  def q(self, *words:UOp|int) -> int:
-    for w in words:
-      if isinstance(w, int): self.blob += struct.pack("I", truncate[dtypes.u32](w))
+def encode_words(words:Sequence[UOp|int]) -> tuple[bytes, list[tuple[int, UOp]]]:
+  blob, patches = bytearray(), list[tuple[int, UOp]]()
+  for w in words:
+    if isinstance(w, int): blob += struct.pack("I", truncate[dtypes.u32](w))
+    else:
+      # look through casts
+      inner = w
+      while inner.op is Ops.CAST: inner = inner.src[0]
+      if inner.op is Ops.BINARY: blob += inner.arg
+      elif inner.op is Ops.CONST: blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](inner.val))
       else:
-        c = w
-        while c.op is Ops.CAST: c = c.src[0]
-        if c.op is Ops.BINARY: self.blob += c.arg
-        elif c.op is not Ops.CONST:
-          self.patches.append((len(self.blob), w))
-          self.blob += bytes(w.dtype.itemsize)
-        else: self.blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](c.val))
-    return len(self.blob)
+        patches.append((len(blob), w))
+        blob += bytes(w.dtype.itemsize)
+  return bytes(blob), patches
 
-  def memory_barrier(self): pass # a copy queue has nothing to flush
-  def exec_barrier(self): pass
-  def submit(self, cmdbuf:UOp) -> UOp: raise NotImplementedError("queues need a submit")
-  def encode(self) -> UOp: return self.submit(encode_cmdbuf(self, self.lin)) # submit(linear) becomes submit(cmdbuf)
+def loopify_patches(patches:Sequence[tuple[int, UOp]]) -> list[tuple[int|UOp, UOp]]: # loop over patches with the same value
+  # aligned runtime words can loop
+  loopable, rest = partition(patches, lambda p: p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
+  uses = {w: [o for o, _ in grp] for w, grp in itertools.groupby(sorted(loopable, key=lambda p: p[1].key), key=lambda p: p[1])}
 
-def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|tuple[str, ...]|None=None) -> UOp:
-  for u in lin.src if lin is not None else (): hq.q_rewrite.rewrite(u, ctx=hq) # the commands of the linear go to the stream
-  stream = bytes(hq.blob)
+  # a repeated word loops over a table of its offsets
+  tables = {w: UOp(Ops.BINARY, arg=struct.pack(f"<{len(offs)}I", *offs)).bitcast(dtypes.u32) for w, offs in uses.items() if len(offs) > 1}
+  looped = {w: table.index(UOp.range(len(uses[w]), next(UOp.unique_num))).load() for w, table in tables.items()}
+  dwords = [(off + 4 * k, (w >> 32 * k).cast(dtypes.u32)) for w, off in looped.items() for k in range(w.dtype.itemsize // 4)]
+  return rest + [(o, w) for o, w in loopable if w not in looped] + dwords
 
-  # loop over pathes with the same value
-  rt, rest = partition(hq.patches, lambda p: p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
-  uses = {w: [o for o, _ in grp] for w, grp in itertools.groupby(sorted(rt, key=lambda p: p[1].key), key=lambda p: p[1])}
-  looped = {w: (at, UOp.range(len(at), next(UOp.unique_num))) for w, at in uses.items() if len(at) > 1}
-  dwords = [(UOp(Ops.BINARY, arg=struct.pack(f"<{len(at)}I", *at)).bitcast(dtypes.u32).index(r).load() + 4 * k, (w >> 32 * k).cast(dtypes.u32))
-            for w, (at, r) in looped.items() for k in range(w.dtype.itemsize // 4)]
-  patches = rest + [(o, w) for o, w in rt if w not in looped] + dwords
-  nested = dedup([g.src[0] for g in UOp.sink(*[w for _, w in patches]).toposort() if g.op is Ops.GETADDR and g.src[0].op is Ops.LINEAR])
+def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
+  # submit(lines) -> patched cmdbuf
+  q, lines, deps = s.without_after.src[1], s.without_after.body.src, s.src[1:]
+  blob, patches = encode_words(renderer(Device.target_for(q.device)).select(q, lines))
+  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, name=to_name("cmdbuf", q.arg.name)).after(*deps)
+  stream = patch(cmdbuf, loopify_patches(patches), blob)
 
-  # nested linears (like kernargs) merge into a buffer per name, patched before the stream
-  bufs = []
-  for lname, ls in itertools.groupby(sorted(nested, key=lambda l: l.arg), key=lambda l: l.arg):
-    hq.blob, hq.patches = bytearray(), []
-    offs = {l: (hq.q(UOp(Ops.BINARY, arg=bytes(-len(hq.blob) % 128))), hq.q(*l.src)) for l in ls}
-    bufs.append((offs, encode_cmdbuf(hq, name=lname)))
-  views = {l: buf.without_after[o:e] for offs, buf in bufs for l, (o, e) in offs.items()}
+  # nested linears (like kernargs) merge into a buffer, patched before the stream
+  lins = dedup([g.src[0] for g in UOp.sink(*[w for _, w in patches]).toposort() if g.op is Ops.GETADDR and g.src[0].op is Ops.LINEAR])
+  if not lins: return stream
 
-  buf = UOp.alloc((len(stream),), dtypes.u8, device=device or hq.devs[0], name=to_name(name, hq.queue)).after(*hq.deps)
-  words = UOp.sink(*[w for _, w in patches]).substitute(views).src
-  return patch(buf, list(zip([o for o, _ in patches], words)), stream).after(*[b for _, b in bufs])
+  nested, nested_patches, spans = bytearray(), list[tuple[int, UOp]](), dict[UOp, tuple[int, int]]()
+  for lin in lins:
+    nested += bytes(-len(nested) % 128) # each is 128 aligned in the buffer
+    lin_blob, lin_patches = encode_words(lin.src)
+    spans[lin] = (len(nested), len(nested) + len(lin_blob))
+    nested_patches += [(len(nested) + o, w) for o, w in lin_patches]
+    nested += lin_blob
+
+  # a nested linear is its view of the buffer
+  buf = UOp.alloc((len(nested),), dtypes.u8, device=q.device, name=to_name(lins[0].arg, q.arg.name))
+  views = {lin: buf.shrink(((start, end),)) for lin, (start, end) in spans.items()}
+  return stream.after(patch(buf.after(*deps), loopify_patches(nested_patches), bytes(nested))).substitute(views)
 
 # **** 4. lift
 
