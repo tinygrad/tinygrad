@@ -983,7 +983,7 @@ async function main() {
     for (const [i,{name, steps, parent}] of ctxs.entries()) {
       const ul = (parent == null ? ctxList : select(parent+1).ctx).appendChild(document.createElement("ul"));
       ul.id = `ctx-${i}`;
-      ul.className = steps.length ? "ctx has-children" : "ctx";
+      ul.className = parent != null && steps.length ? "ctx has-children" : "ctx";
       const p = ul.appendChild(document.createElement("p"));
       p.appendChild(colored(name));
       p.onclick = () => {

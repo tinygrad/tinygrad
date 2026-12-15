@@ -47,7 +47,7 @@
   }
   ul {
     padding: 0;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
     cursor: pointer;
   }
   ul > p {
@@ -60,10 +60,13 @@
     display: none;
     margin-left: 6px;
   }
+  ul.has-children ul {
+    margin-left: calc(6px + 1ch);
+  }
   ul.has-children > p::before {
     content:"▸ ";
   }
-  ul.has-children.expanded > p::before, ul.ctx:has(.ctx.active) > p::before {
+  ul.has-children.expanded > p::before, ul.ctx ul.ctx:has(.ctx.active) > p::before {
     content:"▾ ";
   }
   ul.expanded > ul, ul.ctx:has(.ctx.active) > ul.ctx {
