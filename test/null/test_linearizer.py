@@ -62,6 +62,13 @@ class TestLinearizer(unittest.TestCase):
     self.assertNotIn(Ops.WHERE, [u.op for u in uops])
     self.assertEqual(next(u for u in uops if u.op is Ops.STORE).src[1].vmax, 0)
 
+  def test_pad_of_relu_gates_load(self):
+    # a masked-off load returns zero, which CAST and MAX(0, x) preserve, so pad's gate is only on the load
+    out = Tensor.empty(7, dtype=dtypes.half, device="NULL").float().relu().pad((1, 2)) + 1
+    uops = to_program(out.schedule_linear().src[-1].src[0], Device["NULL"].renderer).src[1].src
+    self.assertNotIn(Ops.WHERE, [u.op for u in uops])
+    self.assertTrue(any(u.op is Ops.LOAD and len(u.src) == 3 for u in uops))
+
   def test_sum_acc_dtype(self):
     for tensor_dtype, acc_dtype in (
       (dtypes.bool, dtypes.int), (dtypes.int16, dtypes.int), (dtypes.float16, dtypes.float), (dtypes.bfloat16, dtypes.float)):

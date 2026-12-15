@@ -427,9 +427,12 @@ def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
   return UOp.const(True).uprod(*keep).where(x, i) if drop else None
 pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
-# move conditions from where to load's valid, drop clauses already in load
-def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp, zero:UOp) -> UOp|None:
-  if not or_cast.dtype.is_pos_zero(zero.val): return None  # invalid lanes of a gated load read +0
+# move conditions from where through CAST and MAX(0, x) to load's valid, drop clauses already in load
+def where_on_load(cond:UOp, x:UOp, zero:UOp) -> UOp|None:
+  ld = x
+  while ld.op is Ops.CAST or (ld.op is Ops.MAX and ld.src[0] is ld.src[0].const_like(0)): ld = ld.src[-1]
+  if ld.op is not Ops.INDEX or len(ld.src) != 2 or not x.dtype.is_pos_zero(zero.val): return None  # invalid lanes of a gated load read +0
+  buf, idx = ld.src
   where_clauses, load_valid = list(cond.split_uop(Ops.AND)), idx.get_valid()
   in_load = set(load_valid.split_uop(Ops.AND))
   idx_index = {u for u in idx.backward_slice_with_self if u.op is Ops.INDEX}
@@ -439,14 +442,11 @@ def where_on_load(cond:UOp, buf:UOp, idx:UOp, or_cast:UOp, zero:UOp) -> UOp|None
       all(u in idx_index for u in c.backward_slice_with_self if u.op is Ops.INDEX)
   moved, keep = partition([c for c in where_clauses if c not in in_load], can_move)
   if len(keep) == len(where_clauses): return None
-  idx = buf.index(idx.get_idx().valid(load_valid.uprod(*moved)))
-  ret_idx = idx.cast(or_cast.dtype) if or_cast.op is Ops.CAST else idx
-  return UOp.const(True).uprod(*keep).where(ret_idx, ret_idx.const_like(0))
+  return UOp.const(True).uprod(*keep).where(x.substitute({ld: buf.index(idx.get_idx().valid(load_valid.uprod(*moved)))}), zero)
 
 pm_move_where_on_load = PatternMatcher([
-  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast"), UPat.cvar("zero", arg=0)), where_on_load),
-  (UPat.var("cond").where(UPat.cvar("zero", arg=0), UPat.var("buf").index(UPat.var("idx")).or_casted("or_cast")),
-   lambda cond,buf,idx,or_cast,zero: where_on_load(cond.logical_not(),buf,idx,or_cast,zero)),
+  (UPat.var("cond").where(UPat.var("x"), UPat.cvar("zero", arg=0)), where_on_load),
+  (UPat.var("cond").where(UPat.cvar("zero", arg=0), UPat.var("x")), lambda cond,x,zero: where_on_load(cond.logical_not(), x, zero)),
 ])
 
 def gated_given_valid(cond:UOp, x:UOp, i:UOp) -> UOp|None:
