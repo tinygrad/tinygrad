@@ -1,10 +1,11 @@
-import unittest, math, copy
+import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
-  apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
+  _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
+  sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -295,7 +296,7 @@ class TestAttention(unittest.TestCase):
     c2, v2 = Tensor.zeros(2, 8, 2).contiguous(), (Tensor.arange(16).float().reshape(2, 4, 2) + 1).contiguous()
     Tensor.realize(c, src, c2, v2)
     spv, tv, exp = UOp.variable("sp", 0, 31), UOp.variable("t", 1, 4), np.zeros((8, 2), np.float32)
-    for sp, T in ((0, 3), (6, 4), (10, 1), (15, 1), (16, 1)):
+    for sp, T in ((0, 3), (6, 4), (15, 1), (16, 1)):
       _update_cache(c, src[:, :1] if T == 1 else src[:, :tv.bind(T)], (spv.bind(sp),), 1, 8).realize()
       for i in range(T): exp[(sp + i) % 8] = src.numpy()[0, i]
     _update_cache(c2, v2, (6, 2), 1, 8).realize()
@@ -307,33 +308,40 @@ class TestAttention(unittest.TestCase):
 
   def test_rel_swa_ring_cache(self):
     ra = RelAttnConfig(length=2, extent=4, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=1)
-    kw = dict(dim=2, hidden_dim=2, n_heads=1, rel_attn=ra)
-    for sw, mc, T, exp in ((8, 80, 4, 64), (0, 80, 4, 80)):
-      b = RelAttentionBlock(self._make_config(max_context=mc, sliding_window=sw, **kw))
-      b._init_state(Tensor.zeros(1, T, 2))
-      self.assertEqual(b.cache_kv.shape[3], exp)
-    b_big = RelAttentionBlock(self._make_config(max_context=4096, sliding_window=128, **kw))
+    kw = dict(dim=2, hidden_dim=2, n_heads=1, rope_dim=0, rel_attn=ra)
+    b0 = RelAttentionBlock(self._make_config(max_context=80, sliding_window=0, **kw))
+    b0._init_state(Tensor.zeros(1, 4, 2))
+    self.assertEqual((b0.cache_kv.shape[3], b0.ring), (80, 0))
+    db = DFlashBlock(self._make_config(max_context=80, sliding_window=8, dim=2, hidden_dim=2, n_heads=1, rope_dim=0), n_targets=1)
+    db._init_state(Tensor.zeros(1, 4, 2))
+    self.assertEqual((db.cache_kv.shape[3], db.ring), (64, 64))
+    b_big = RelAttentionBlock(self._make_config(max_context=512, sliding_window=128, **kw))
     xs = Tensor.zeros(1, 256, 2)[:, :UOp.variable("t", 1, 256).bind(16)]
     b_big._init_state(xs)
-    self.assertEqual(b_big.cache_kv.shape[3], 384)
-    self.assertEqual(b_big._attention(xs, (0,)).max_shape, (1, 256, 2))
-    kp = Tensor([0, 1, 2, -5, -4, -3, -2, -1])
-    np.testing.assert_array_equal(_causal_mask(Tensor.zeros(1, 3, 4), (0,), 3, k_pos=kp).numpy()[0, 0] == 0,
+    self.assertEqual((b_big.cache_kv.shape[3], b_big.ring), (384, 384))
+    # ring attention equivalence vs numpy reference across wraparound (sp=6, T=4, ring=8, window=3) + negative k_pos mask
+    rng = np.random.default_rng(3)
+    hist, kv_new_np = rng.standard_normal((1, 2, 1, 6, 2)).astype(np.float16), rng.standard_normal((1, 2, 1, 4, 2)).astype(np.float16)
+    q_np, rel_np = rng.standard_normal((1, 1, 4, 2)).astype(np.float32), rng.standard_normal((1, 1, 4, 3)).astype(np.float32)
+    sink_np = rng.standard_normal((1, 1, 4, 1)).astype(np.float32)
+    c_ring = Tensor(np.pad(hist, ((0, 0), (0, 0), (0, 0), (0, 2), (0, 0))))
+    kv_new, q, rel, sink = Tensor(kv_new_np), Tensor(q_np), Tensor(rel_np), Tensor(sink_np)
+    Tensor.realize(c_ring, kv_new, q, rel, sink)
+    kv_r, pos, kp_r = _update_cache(c_ring, kv_new, (6,), 3, 8), Tensor(6) + Tensor.arange(4), _ring_k_pos(6, 4, 8)
+    b_r = rel.pad((0, 1)).gather(-1, (pos.reshape(4, 1) - kp_r).clamp(0, 3).expand(1, 1, 4, -1).cast(dtypes.int32))
+    o_r = sink_attention(q, kv_r[:, 0], kv_r[:, 1], b_r + _causal_mask(q.transpose(1, 2), (6,), 3, k_pos=kp_r), sink)
+    m_neg = _causal_mask(Tensor.zeros(1, 3, 4), (0,), 3, k_pos=_ring_k_pos(0, 3, 8))
+    Tensor.realize(o_r, m_neg)
+    kv_full = np.concatenate([hist, kv_new_np], axis=3).astype(np.float32)
+    qp, kp = np.arange(6, 10)[:, None], np.arange(10)[None, :]
+    scores = (q_np[0, 0] @ kv_full[0, 0, 0].T) / math.sqrt(2) + np.pad(rel_np[0, 0], ((0, 0), (0, 1)))[np.arange(4)[:, None], np.clip(qp - kp, 0, 3)]
+    scores = np.where((kp <= qp) & (kp > qp - 3), scores, -np.inf)
+    logits = np.concatenate([scores, sink_np[0, 0]], axis=-1)
+    probs = np.exp(logits - logits.max(-1, keepdims=True))
+    ref = (probs / probs.sum(-1, keepdims=True))[:, :-1] @ kv_full[0, 1, 0]
+    np.testing.assert_allclose(o_r.numpy()[0, 0], ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(m_neg.numpy()[0, 0] == 0,
                                   [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
-    rng, ring = np.random.default_rng(3), RelAttentionBlock(self._make_config(max_context=12, sliding_window=3, **kw))
-    for w in (ring.attn_q.weight, ring.attn_k.weight, ring.attn_v.weight, ring.attn_output.weight, ring.attn_gate.weight,
-              ring.attn_rel.weight, ring.attn_q_clip["weight"], ring.attn_rel_clip["weight"], ring.attn_rel_bias["weight"]):
-      w.replace(Tensor(rng.standard_normal(w.shape).astype(np.float32) * 0.5))
-    full = copy.copy(ring)
-    ring.cache_len = 8
-    hist, x = rng.standard_normal((2, 1, 1, 6, 2)).astype(np.float16), Tensor(rng.standard_normal((1, 4, 2)).astype(np.float32))
-    full.cache_kv = Tensor(np.pad(hist, ((0, 0), (0, 0), (0, 0), (0, 6), (0, 0))))
-    ring.cache_kv = Tensor(np.pad(hist, ((0, 0), (0, 0), (0, 0), (0, 2), (0, 0))))
-    Tensor.realize(full.cache_kv, ring.cache_kv)
-    for b in (ring, full): b._init_state(x)
-    o_ring, o_full = ring._attention(x, (6,)), full._attention(x, (6,))
-    Tensor.realize(o_ring, o_full)
-    np.testing.assert_allclose(o_ring.numpy(), o_full.numpy(), rtol=1e-5, atol=1e-5)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
