@@ -1877,7 +1877,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:
       if body:
-        loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
+        loop = UOp.loop(next(axes), end)
         end = emit_dispatch(body, scopes+(loop,), loop)
         # waves that exited keep their route while the remaining waves repeat the loop.
         check = emu_loop_active(routes.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n_waves, dtypes.int))

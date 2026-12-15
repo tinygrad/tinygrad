@@ -88,7 +88,7 @@ def get_time_ms(dep:UOp) -> UOp: return (ms:=UOp.placeholder((1,), dtypes.u64, a
 def hcq_fence(slot:UOp, tl:UOp) -> UOp: # wait for the previous run of this schedule
   tl = tl.replace(arg=replace(tl.arg, volatile=True)) # make it volatile, since it's polled
 
-  loop = UOp.range(UOp(Ops.NOOP).after(start:=get_time_ms(target:=slot.index(0).load())), next(UOp.unique_num), dtype=dtypes.void)
+  loop = UOp.loop(next(UOp.unique_num), start:=get_time_ms(target:=slot.index(0).load()))
   done = tl.after(target, loop).index(0).load()
   return done.backedge(loop, (done < target) & (get_time_ms(done) - start < int(Compiled.wait_timeout_ms))).sink()
 

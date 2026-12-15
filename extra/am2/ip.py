@@ -86,7 +86,7 @@ def am_fail(bus:UOp, adev, cond:UOp, error:Exception) -> UOp: # if cond the prog
 
 def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, timeout_ms:int=10000, msg:str|None="") -> UOp: # None: may time out
   start, miss = get_time_ms(bus), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
-  loop = UOp.range(UOp(Ops.NOOP).after(bus, start), next(UOp.unique_num), dtype=dtypes.void)
+  loop = UOp.loop(next(UOp.unique_num), bus, start)
   polled, val = cb(bus.after(loop))
   polled = miss.after(polled).index(0).store((val if mask is None else val & mask) != value)
   alive = bus.after(polled).index(5).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)

@@ -770,7 +770,7 @@ def lift(calls:list[UOp], base:int=0, name:str="x86") -> UOp:
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
     for pc, body in regions:
       if body:
-        loop = UOp.loop(next(axes)).replace(src=(UOp(Ops.NOOP).after(end),))
+        loop = UOp.loop(next(axes), end)
         end = emit_dispatch(body, scopes+(loop,), loop)
         check = emu_loop_active(routes.after(end, *scopes, loop), active, _c(pc), _c(1))
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())
