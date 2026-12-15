@@ -212,8 +212,6 @@ def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slo
 
 # a value moved into a register constrained to cons
 def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, UOp(Ops.STACK, src=cons))
-def base(x:UOp, i:int) -> UOp: return s.src[0] if (s:=x.src[i]).op is Ops.INDEX else s
-def lane(x:UOp, i:int) -> int: return s.src[1].src[0].val if (s:=x.src[i]).op is Ops.INDEX else 0
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
 def to_imm(c:UOp) -> UOp|None:
@@ -239,7 +237,7 @@ def test_gate(m:UOp) -> UOp: return UOp.ins(X86Ops.CMPi, (m.cast(dtypes.int), UO
 # this is the fallback slow case for when you can't match more a powerful shuffle
 def vinsertps(x:UOp) -> UOp:
   def _insert(ret:UOp, i:int) -> UOp:
-    s, v = base(x, i), lane(x, i)
+    s, v = (s.src[0], s.src[1].src[0].val) if (s:=x.src[i]).op is Ops.INDEX else (s, 0)
     return UOp.ins(X86Ops.VINSERTPS, (ret, s, UOp.cconst(v << 6 | i << 4, dtypes.u8)), x.dtype)
   return functools.reduce(_insert, range(len(x.src)), UOp(Ops.NOOP))
 
