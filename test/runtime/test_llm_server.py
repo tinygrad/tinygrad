@@ -11,6 +11,11 @@ V_START_POS = UOp.variable("start_pos", 0, TEST_CONFIG.max_context-1)
 V_TOKS = UOp.variable("toks", 1, 32)  # 32 is the default chunk_size in generate
 
 class TestTransformerGenerate(unittest.TestCase):
+  def test_prompt_exceeds_context(self):
+    model = Transformer(TEST_CONFIG)
+    with self.assertRaisesRegex(ValueError, "prompt length 33 exceeds maximum context 32"):
+      next(model.generate([1] * (TEST_CONFIG.max_context + 1)))
+
   def test_warmup_then_generate_with_default_chunk(self):
     # warmup must not capture JIT graphs that generate()'s default chunk_size then rejects
     model = Transformer(TEST_CONFIG)
