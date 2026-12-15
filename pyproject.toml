@@ -107,7 +107,7 @@ docs = [
   "black",
   "numpy",
 ]
-mesa = ["tinymesa==26.2.5.3"]
+mesa = ["tinymesa==26.2.5+b03014b"]
 autogen = [
   "pyyaml",
   "mako",
