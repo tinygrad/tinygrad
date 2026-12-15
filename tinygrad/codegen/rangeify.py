@@ -77,8 +77,9 @@ def count_uses(tsink:UOp) -> dict[UOp, UOp]:
       stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     if x in stages or kernel_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
+    grow = 16 if x.op is Ops.PAD else 2
     for s in x.src:
-      src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND} and x.max_numel() >= 2*s.max_numel() else use
+      src_use = SENTINEL if x.op in GroupOp.Broadcastable|{Ops.EXPAND, Ops.PAD} and x.max_numel() >= grow*s.max_numel() else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
     # MSTACK, MSELECT, and custom kernel or program srcs are always materialized. MSTACK and MSELECT srcs drop their views.
     if x.op is Ops.MSTACK or x.op is Ops.MSELECT or x.op is Ops.CALL and (x.body.op is Ops.PROGRAM or isinstance(x.body.arg, KernelInfo)):
