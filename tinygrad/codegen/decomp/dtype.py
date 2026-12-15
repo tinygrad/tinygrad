@@ -81,6 +81,7 @@ def l2i(op: Ops, dt: DType, *uops:UOp):
     case Ops.XOR | Ops.OR | Ops.AND: return UOp(op, src=(a0, b0)), UOp(op, src=(a1, b1))
     case Ops.WHERE: return uops[0].where(uops[1], uops[3]), uops[0].where(uops[2], uops[4])
     case Ops.MAX: return l2i(Ops.WHERE, dt, l2i(Ops.CMPLT, dt, *uops), b0, b1, a0, a1)
+    case Ops.MULACC: return l2i(Ops.ADD, dt, *l2i(Ops.MUL, dt, *uops[:4]), *uops[4:])
     case _: raise NotImplementedError(f"long decomposition of {op} unsupported")
 
 def l2i_define(x:UOp) -> UOp:
