@@ -1,11 +1,11 @@
 import ctypes, struct, time, functools, itertools
 from typing import cast
 from tinygrad.runtime.autogen import libusb, libc
-from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, flatten, to_tuple
+from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher, uopfunc
+from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc
 from tinygrad.device import Buffer, BufferSpec, Compiled, is_iface_usb, host_of
-from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, ins
+from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.runtime.support import c
 
@@ -240,7 +240,7 @@ def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # 0xF0 mode 0: a dword
 @uopfunc
 def usb_stream(link:UOp, addr:UOp, data:UOp, n:UOp, write:bool, fill:bool=False) -> UOp: # 0xF0 mode 1/2: header, then bulk per STREAM
   live = UOp.range((link.index(5).load().eq(0) & (n > 0)).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
-  loop, at = UOp.range(UOp(Ops.NOOP).after(link, live), next(UOp.unique_num), dtype=dtypes.void), usb_stack(dtypes.int, 0)
+  loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
   off = at.after(loop).index(0).load()
   cnt = (n - off).minimum(STREAM)
   header = usb_ctrl(link.after(loop), 0x40, 0xF0, (0x60 if write else 0x20) | 0x0F00, 1 if write else 2,
@@ -298,7 +298,7 @@ def usb_put(link:UOp, ptr:UOp, dt:DType, *vals:UOp|int) -> UOp: # store through 
 
 @uopfunc
 def usb_reap(link:UOp, xfer:UOp) -> UOp: # poll while pending (0xff), any other status but completed fails the link
-  loop, slot = UOp.range(UOp(Ops.NOOP).after(link), next(UOp.unique_num), dtype=dtypes.void), usb_stack(dtypes.uint32)
+  loop, slot = UOp.loop(next(UOp.unique_num), link), usb_stack(dtypes.uint32)
   events = ccall(libusb.libusb_handle_events_timeout, link.after(loop).index(1).load(), usb_stack(dtypes.uint64, 0, 0).index(0)) # zero timeout
   peeked = ccall(libc.memcpy, slot.after(events).index(0), xfer + 16, 4)
   ok = link.index(5).load().eq(0) & ((events >= 0) | events.eq(libusb.LIBUSB_ERROR_INTERRUPTED))
@@ -306,7 +306,7 @@ def usb_reap(link:UOp, xfer:UOp) -> UOp: # poll while pending (0xff), any other 
 
 @uopfunc
 def usb_drain(link:UOp, fence:UOp, need:UOp) -> UOp: # fence == need - 1 or need, mod 256
-  loop, slot = UOp.range(UOp(Ops.NOOP).after(link, start:=get_time_ms(link)), next(UOp.unique_num), dtype=dtypes.void), usb_stack(dtypes.uint32, 0)
+  loop, slot = UOp.loop(next(UOp.unique_num), link, start:=get_time_ms(link)), usb_stack(dtypes.uint32, 0)
   read = usb_ctrl(link.after(loop), 0xC0, 0xE4, fence, 0, slot.index(0), 1)
   def behind(dep:UOp) -> UOp: return ((need - slot.after(dep).index(0).load().cast(dtypes.uint64)) & 0xff) > 1
   done = read.backedge(loop, link.after(read).index(5).load().eq(0) & behind(read) & (get_time_ms(read) - start < 1000))
@@ -351,8 +351,7 @@ def usb_recv(link:UOp, table:UOp, i:UOp, run:UOp, go:UOp, stage:UOp) -> UOp: # c
 # *****************
 # 5. batch and encode
 
-def is_staged(call:UOp) -> bool: return call.op is Ops.CALL and call.body.op is Ops.STORE and is_host(call.src[1]) != is_host(call.src[2])
-def usb_window(call:UOp) -> tuple[UOp, int]: return (call.src[2], CHUNK) if is_host(call.src[2]) else (call.src[1], 2 * CHUNK) # host, chunk bytes
+def is_staged(call:UOp, dev:str) -> bool: return call.op is Ops.CALL and len(call.src) == 10 and call.src[5] is usb_fence(dev)
 def usb_hostaddr(host:UOp, dev:str) -> UOp:
   base, boff = host.buffer_view
   return base.bitcast(dtypes.uint8)[boff:boff + host.nbytes()].getaddr(dev)
@@ -366,38 +365,55 @@ def usb_table(hosts:list[tuple[UOp, int]], n:int, win:int, dev:str) -> UOp: # [a
           for o, w in ((0, usb_hostaddr(host, dev) + UOp.const(r, dtypes.uint64) * win), (8, UOp.const(nb, dtypes.uint64)))]
   return patch(UOp.alloc((2 * n,), dtypes.uint64, device=host_of(), name="usb_table"), rows)
 
-def usb_chunks(call:UOp, first:int, run:int) -> list[UOp]: # gpu side. first: chunk id of the copy and of its run
-  dst, src = call.src[1:]
-  vram, (host, win), ops = (dst if is_host(src) else src).bitcast(dtypes.uint8), usb_window(call), list[UOp]()
-  sram = usb_sram(dev:=vram.device).getaddr(dev)
+@functools.cache
+def usb_copy_kernel(dev:str, cin:bool) -> UOp:
+  vram, sram = UOp.param(0, dtypes.uint8, 1 << 40, dev), UOp.param(1, dtypes.uint8, 2 * HALF, dev, volatile=True)
+  flag, cq, fence = (UOp.param(i, dtypes.uint32, k, dev, volatile=True) for i, k in ((2, 2 * HALF // 4 if cin else 1), (3, 1), (4, 1)))
+  size, first, run = (UOp.param(i, dtypes.uint64, addrspace=AddrSpace.ALU) for i in (5, 6, 7))
+  t, win = UOp.range(1024, 0, AxisType.LOCAL), CHUNK if cin else 2 * CHUNK
+  r = UOp.range(ceildiv(size, win), 1, dtype=dtypes.uint64)
+  off, n, lane0 = r * win, first + r, t.eq(0)
+  nb, end = (size - off).minimum(win), (((n - run) & 1) + 1) * HALF
 
-  for r, nb in chunks(host.nbytes(), win):
-    n, va = (i:=UOp.const(r, dtypes.uint64)) + first, vram.getaddr(dev) + i * win
-    if is_host(src): # copyin: wait sentinel, copy, release
-      end = sram + (((n - run) & 1) + 1) * HALF
-      cmds = [ins("wait_eq", end - 4, usb_sentinel(n)), ins("copy", va, end - usb_wire(nb), nb), ins("store", end - 4, 0)]
-    else: # copyout: wait go, fill, signal
-      cmds = [ins("wait", usb_go(dev), n + 1), ins("store", usb_go(dev), 0)]
-      cmds += [ins("copy", sram + wo, va + po, pb) for wo, po, pb in ((0, 0, min(nb, CHUNK)), (HALF, CHUNK, nb - CHUNK)) if pb > 0]
-      cmds += [ins("store", usb_cq(dev), 0)]
-    cmds += [ins("store", usb_fence(dev), n + 1)]
-    ops += [UOp(Ops.LINEAR, src=tuple(cmds)).end(r)] if isinstance(r, UOp) else cmds # full chunks as one block
-  return ops
+  # copyin: wait sentinel, copy, release. copyout: wait go, fill, signal
+  pos = end // 4 - 1 if cin else UOp.const(0, dtypes.uint64)
+  x = flag.after(r, loop:=UOp.loop(2)).index(pos.valid(lane0)).load()
+  ready = x.backedge(loop, lane0 & (x.ne(usb_sentinel(n)) if cin else x < (n + 1).cast(dtypes.uint32))).barrier(arg="system").barrier()
+  if not cin: ready = flag.after(ready).index(pos.valid(lane0)).store(0).barrier(arg="system").barrier()
+
+  def copy(dt:DType, b:UOp, dep:UOp) -> UOp:
+    so = end - usb_wire(nb) + b if cin else b + (b >= CHUNK).cast(dtypes.uint64) * (HALF - CHUNK)
+    v = vram.bitcast(dt).after(dep).index(((off + b) // dt.itemsize).valid(b + dt.itemsize <= nb))
+    s = sram.bitcast(dt).after(dep).index((so // dt.itemsize).valid(b + dt.itemsize <= nb))
+    return v.store(s.load()) if cin else s.store(v.load())
+  j = UOp.range(ceildiv(win, 8 * 1024), 3, dtype=dtypes.uint64)
+  words = copy(dtypes.uint64, (j * 1024 + t.cast(dtypes.uint64)) * 8, ready).end(j)
+  copied = copy(dtypes.uint8, nb // 8 * 8 + t.cast(dtypes.uint64), words).barrier(arg="system").barrier()
+
+  acked = (flag if cin else cq).after(copied).index(pos.valid(lane0)).store(0).barrier(arg="system")
+  done = fence.after(acked).index(UOp.const(0).valid(lane0)).store((n + 1).cast(dtypes.uint32))
+  return done.barrier(arg="system").barrier().end(r, t).sink(arg=KernelInfo("usb_copyin" if cin else "usb_copyout", opts_to_apply=()))
+
+def usb_copy(dst:UOp, src:UOp) -> UOp|None:
+  vram, host = (dst, src) if (cin:=is_host(src)) else (src, dst)
+  if is_host(dst) == cin or not is_iface_usb(dev:=vram.device): return None
+  return usb_copy_kernel(dev, cin).call(vram.bitcast(dtypes.uint8), sram:=usb_sram(dev), sram.bitcast(dtypes.uint32) if cin else usb_go(dev),
+    usb_cq(dev), usb_fence(dev), UOp.const(host.nbytes(), dtypes.uint64), zero:=UOp.const(0, dtypes.uint64), zero, host)
 
 def usb_copy_rewriter(s:UOp) -> UOp|None:
   call, lin = s.without_after, s.without_after.body
-  if not is_iface_usb(dev:=call.src[1].device) or not (copies:=[c for c in lin.src if is_staged(c)]): return None
+  if not is_iface_usb(dev:=call.src[1].device) or not (copies:=[c for c in lin.src if is_staged(c, dev)]): return None
 
   # a run: one direction, one table
   runs, nums, n = list[tuple[bool, int, UOp, int]](), list[tuple[int, int]](), 0
-  for cin, grp in itertools.groupby(copies, key=lambda call: is_host(call.src[2])):
-    hosts, k = list[tuple[UOp, int]](), 0 # (host view, first chunk)
-    for host, win in map(usb_window, grp): nums, hosts, k = nums + [(n + k, n)], hosts + [(host, k)], k + ceildiv(host.nbytes(), win)
+  for cin, grp in itertools.groupby(copies, key=lambda call: call.src[3] is not usb_go(dev)):
+    hosts, k, win = list[tuple[UOp, int]](), 0, CHUNK if cin else 2 * CHUNK # (host view, first chunk)
+    for host in (call.src[-1] for call in grp): nums, hosts, k = nums + [(n + k, n)], hosts + [(host, k)], k + ceildiv(host.nbytes(), win)
     runs, n = runs + [(cin, n, usb_table(hosts, k, win, dev), k)], n + k
 
   # gpu side
-  chunks = (usb_chunks(call, *num) for call, num in zip(copies, nums))
-  s = call.replace(src=(lin.replace(src=tuple(flatten(next(chunks) if is_staged(c) else [c] for c in lin.src))), call.src[1])).after(*s.src[1:])
+  bound = (c.replace(src=c.src[:7] + tuple(UOp.const(x, dtypes.uint64) for x in num)) for c, num in zip(copies, nums))
+  s = call.replace(src=(lin.replace(src=tuple(next(bound) if is_staged(c, dev) else c for c in lin.src)), call.src[1])).after(*s.src[1:])
 
   # host side, after the submit
   link = usb_link(dev).after(s)
@@ -405,12 +421,13 @@ def usb_copy_rewriter(s:UOp) -> UOp|None:
   for cin, run, table, k in runs:
     if run: done = UOp.native("usb_drain").call(link.after(done), usb_fence(dev), UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
     live = UOp.range(link.after(done).index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
-    loop, at = UOp.range(UOp(Ops.NOOP).after(link, live), next(UOp.unique_num), dtype=dtypes.void), usb_stack(dtypes.int, 0)
+    loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
     i, word = at.after(loop).index(0).load(), usb_fence(dev) if cin else usb_go(dev)
     sent = UOp.native("usb_send" if cin else "usb_recv").call(link.after(loop), table, i, UOp.const(run, dtypes.int), word)
     done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
   return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
 
+Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), usb_copy)]) + Compiled.pm_prep
 Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),
   usb_copy_rewriter)]) + Compiled.pm_encode # the copies of a submit go through the sram window
 Compiled.pm_lower += PatternMatcher([

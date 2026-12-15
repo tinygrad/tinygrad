@@ -97,7 +97,7 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   # schedule
   ret = create_linear(linear) if linear.op is Ops.SINK else linear
   if validate: ret = graph_rewrite(ret, pm_validate, name="validate", walk=True)
-  if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
+  if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True, name="set beam width")
 
   # compile
   ret = canonical_alloc_slots(hcq_compile(ret, profile))

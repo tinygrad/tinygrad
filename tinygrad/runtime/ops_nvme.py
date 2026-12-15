@@ -1,14 +1,14 @@
 from __future__ import annotations
-import functools, os, glob, pathlib, struct, itertools
+import functools, os, glob, pathlib, struct
 from typing import cast
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes
 from tinygrad.helpers import ceildiv, round_up, to_tuple, flatten, wait_cond
 from tinygrad.runtime.autogen import nvme, pci
-from tinygrad.codegen.hcq2 import to_name, ins, copy_submit, get_call_arg_uops
+from tinygrad.codegen.hcq2 import to_name
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice, PCIIfaceBase, System, filter_visible_devices
-from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
+from tinygrad.uop.ops import KernelInfo, Ops, PatternMatcher, UOp, UPat
 
 NVME_IDS = (0x15b7, ((0xffff, (0x5030, 0x5050)),), 0x01) # vendor, (mask, device ids), base class
 SQE, CQE, ENTRIES = 1 << nvme.NVME_NVM_IOSQES, 1 << nvme.NVME_NVM_IOCQES, 0x1000 >> nvme.NVME_NVM_IOSQES # a queue is one page, no iommu needed
@@ -122,52 +122,40 @@ class NVMEDevice(Compiled):
 # *****************
 # UOps implementation
 
-def nvme_copies(queue:UOp, calls:list[UOp]) -> list[list[tuple]]: # builds the commands for all reads from one drive on one gpu queue
-  drive, gpu = to_tuple(get_call_arg_uops(calls[0])[1].device)[0], queue.device
+@functools.cache
+def nvme_read(max_xfer:int, lba_shift:int, gpu:str) -> UOp:
+  sq, cq = UOp.param(1, dtypes.u64, 0x1000 // 8, gpu, volatile=True), UOp.param(2, dtypes.u32, 0x1000 // 4, gpu, volatile=True)
+  seq, prps = UOp.param(3, dtypes.u64, 1, gpu), UOp.param(6, dtypes.u64, 1 << 30, gpu)
+  sq_db, cq_db = (UOp.param(i, dtypes.u32, 1, gpu, volatile=True) for i in (4, 5))
+  lba0, nbytes = (UOp.param(i, dtypes.u64, addrspace=DTypeAddrSpace.ALU) for i in (7, 8))
+
+  w = UOp.range(ceildiv(nbytes, (ENTRIES - 1) * max_xfer), 0, dtype=dtypes.u64)
+  start, wave_off = seq.after(w).index(0).load(), w * ((ENTRIES - 1) * max_xfer)
+  n = ceildiv(nbytes - wave_off, max_xfer).minimum(ENTRIES - 1)
+
+  j = UOp.range(n, 1, dtype=dtypes.u64)
+  slot, off = (start + j) % ENTRIES, wave_off + j * max_xfer
+  nb, row = (nbytes - off).minimum(max_xfer), off // 0x1000 * 2
+  prp2 = prps.index((row + 2 - (nb > 0x2000).cast(dtypes.u64)).valid(nb > 0x1000)).load()
+  sqe = ((slot + 1) << 16 | nvme.nvme_cmd_read | 1 << 32, 0, 0, prps.index(row).load(), prp2, lba0 + (off >> lba_shift), (nb >> lba_shift) - 1, 0)
+  filled = UOp.group(*[sq.index(slot * 8 + k).store(v) for k, v in enumerate(sqe)]).end(j)
+
+  last, tail = (start + n - 1) % ENTRIES * 4 + 3, ((start + n) % ENTRIES).cast(dtypes.u32)
+  rung = sq_db.after(cq.after(filled).index(last).store(0).barrier(arg="system")).index(0).store(tail)
+  dw3 = cq.after(rung, loop:=UOp.loop(2)).index(last).load()
+  acked = cq_db.after(dw3.backedge(loop, dw3.eq(0)).barrier(arg="system")).index(0).store(tail)
+  return seq.after(acked.barrier(arg="system")).index(0).store(start + n).end(w).sink(arg=KernelInfo(f"nvme_read_{max_xfer}", opts_to_apply=()))
+
+def nvme_copy(dst:UOp, src:UOp) -> UOp|None:
+  if not (drive:=to_tuple(src.device)[0]).startswith("NVME"): return None
+  gpu = to_tuple(dst.device)[0]
   slot = f"gpu{gpu.split(':')[1] if ':' in gpu else 0}"
   max_xfer, lba_shift = (t:=Device.target_for(drive)).get("max_xfer", 128 << 10), t.get("lba_shift", 9)
-  def mem(name:str, size:int, dtype=dtypes.uint8) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
-  sq, cq = mem("sq", 0x1000).getaddr(gpu), mem("cq", 0x1000).getaddr(gpu)
-  sq_db, cq_db = mem("sq_db", 4).getaddr(gpu), mem("cq_db", 4).getaddr(gpu)
-
-  # where this submit starts in the queue, bumped once for all its commands
-  cmds = [ceildiv(get_call_arg_uops(c)[1].nbytes(), max_xfer) for c in calls]
-  start = (seq:=mem("seq", 1, dtypes.uint64)).after(seq.index(0).store(seq.index(0).load() + sum(cmds))).index(0).load() - sum(cmds)
-
-  copies = []
-  for call, off in zip(calls, itertools.accumulate(cmds, initial=0)):
-    n = start + off
-    (dst, src), (full, rem) = get_call_arg_uops(call), divmod(get_call_arg_uops(call)[1].nbytes(), max_xfer)
-    (dbase, doff), soff = dst.buffer_view, src.buffer_view[1]
-    assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
-      f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
-    prps, lba0 = dbase.getaddr(drive) + doff // 0x1000 * 16, src.getaddr(drive) >> lba_shift
-    def done(end:UOp|int) -> list[UOp]: # completes the read's commands before end: waits for the last one's cqe, then rings the cq doorbell
-      return [ins("wait", cq + ((n + end - 1) % ENTRIES) * CQE + 12, 1), ins("write", cq_db, ((n + end) % ENTRIES).cast(dtypes.uint32))]
-    def issue(cmd:UOp|int, count:int) -> list[UOp]: # issues the read's commands cmd to cmd + count
-      ops = []
-      for j in range(count): # write the sqe, then copy prp1 and prp2 (the next page or a list) from the table
-        c, slot = cmd + j, (n + cmd + j) % ENTRIES
-        nb = rem if isinstance(c, int) and c == full else max_xfer
-        entry, lba, page = sq + slot * SQE, lba0 + c * (max_xfer >> lba_shift), c * (max_xfer // 0x1000)
-        cid = c % 0xffff + 1 # the cid is 16 bits: never 0, so the cqe reads as nonzero, and unique among the commands in flight
-        ops += [ins("write", entry, UOp.const(cid << 16 | nvme.nvme_cmd_read, dtypes.uint32), 1, *[0] * 8, lba.cast(dtypes.uint32),
-                    (lba >> 32).cast(dtypes.uint32), (nb >> lba_shift) - 1, 0, 0, 0),
-                ins("copy", entry + 24, prps + page * 16, 16 if ceildiv(nb, 0x1000) > 2 else 8)] + \
-               ([ins("copy", entry + 32, prps + (page + 1) * 16, 8)] if ceildiv(nb, 0x1000) == 2 else [])
-      cqe = cq + ((n + cmd + count - 1) % ENTRIES) * CQE + 12 # the wave's last cqe, cleared before ringing the doorbell
-      return ops + [ins("write", cqe, 0), ins("write", sq_db, ((n + cmd + count) % ENTRIES).cast(dtypes.uint32))]
-    # waves of commands, each issued before the previous one is completed: two are in flight, so the drive always has one queued
-    nwaves, left = full // (wave:=(ENTRIES - 1) // 2), full % wave + (rem > 0)
-    first = [(issue(0, wave), list[UOp](), None)] if nwaves else []
-    r = UOp.range(nwaves - 1, next(UOp.unique_num), dtype=dtypes.u64) # loops over the waves after the first
-    middle = [(issue((r + 1) * wave, wave), done((r + 1) * wave), r)] if nwaves > 1 else []
-    last = [(issue(nwaves * wave, left), done(nwaves * wave) if nwaves else [], None)] if left else []
-    copies.append(first + middle + last + [([], (done(full + (rem > 0)) if full or rem else []) + [ins("memory_barrier")], None)])
-  return copies
-
-def nvme_submit(s:UOp) -> UOp|None:
-  drives = {i: d for i, u in enumerate(s.without_after.body.src) if u.op is Ops.CALL and u.src[0].op is Ops.STORE and
-            (d:=to_tuple(get_call_arg_uops(u)[1].device)[0]).startswith("NVME")}
-  return copy_submit(s, drives, nvme_copies)
-Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), nvme_submit)]) + Compiled.pm_encode
+  (dbase, doff), soff = dst.buffer_view, src.buffer_view[1]
+  assert doff % 0x1000 == 0 and (soff | src.nbytes()) % (1 << lba_shift) == 0, \
+    f"{drive} reads whole blocks of {1 << lba_shift} bytes into page aligned memory, not {src.nbytes()} bytes at {soff} to {doff}"
+  def mem(name:str, size:int, dtype) -> UOp: return UOp.extern((size,), dtype, drive, to_name(slot, name))
+  prps, lba0 = dbase.getaddr(drive) + doff // 0x1000 * 16, src.getaddr(drive) >> lba_shift
+  return nvme_read(max_xfer, lba_shift, gpu).call(dst, mem("sq", 0x1000 // 8, dtypes.u64), mem("cq", 0x1000 // 4, dtypes.u32),
+    mem("seq", 1, dtypes.u64), mem("sq_db", 1, dtypes.u32), mem("cq_db", 1, dtypes.u32), prps, lba0, UOp.const(src.nbytes(), dtypes.u64))
+Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), nvme_copy)]) + Compiled.pm_prep

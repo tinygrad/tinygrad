@@ -35,10 +35,13 @@ def l2i(op: Ops, dt: DType, *uops:UOp):
       hi = ((a:=x.trunc().abs()) / 2**32).trunc()
       w = tuple(v.cast(dtypes.uint).bitcast(l2i_dt[dt]) for v in (a - hi * 2**32, hi))
       return tuple((x < 0).where(n, p) for n,p in zip(l2i(Ops.NEG, l2i_dt[dt], *w), w))
+    case Ops.CAST if dt == dtypes.float64: return a1.cast(dt) * 2**32 + a0.bitcast(dtypes.uint).cast(dt)
     case Ops.CAST if dt in dtypes.floats:
-      small = (a1.eq(0) & (a0 >= 0)) | (a1.eq(-1) & (a0 < 0))
-      cdt = dt if dt == dtypes.float64 else dtypes.float32
-      return small.where(a0.cast(dt), ((a1.cast(cdt) * (2**32)) + a0.bitcast(dtypes.uint).cast(cdt)).cast(dt))
+      # 24 bit chunks are exact in float32 so only their sum rounds, outside [-2**47, 2**47) they are of x >> 16 with a sticky lsb
+      small, z = (a1 >> 15).eq(a1 >> 31), a0.const_like(0)
+      hi = small.where(l2i(Ops.SHR, a0.dtype, a0, a1, a0.const_like(24), z)[0], a1 >> 8)
+      lo = small.where(a0, l2i(Ops.SHR, a0.dtype, a0, a1, a0.const_like(16), z)[0] | (a0 & 0xffff).ne(0).cast(a0.dtype)) & 0xffffff
+      return ((hi.cast(dtypes.float32) * 2**24 + lo.cast(dtypes.float32)) * small.where(1.0, 2.0**16)).cast(dt)
     case Ops.CAST: return a0.bitcast(dtypes.uint).cast(dt)
     case Ops.BITCAST: return a0.bitcast(dt), a1.bitcast(dt)
     case Ops.SHL:
@@ -81,6 +84,7 @@ def l2i(op: Ops, dt: DType, *uops:UOp):
     case Ops.XOR | Ops.OR | Ops.AND: return UOp(op, src=(a0, b0)), UOp(op, src=(a1, b1))
     case Ops.WHERE: return uops[0].where(uops[1], uops[3]), uops[0].where(uops[2], uops[4])
     case Ops.MAX: return l2i(Ops.WHERE, dt, l2i(Ops.CMPLT, dt, *uops), b0, b1, a0, a1)
+    case Ops.MULACC: return l2i(Ops.ADD, dt, *l2i(Ops.MUL, dt, *uops[:4]), *uops[4:])
     case _: raise NotImplementedError(f"long decomposition of {op} unsupported")
 
 def l2i_define(x:UOp) -> UOp:
@@ -137,7 +141,7 @@ def f2f_store(st, idx, val, fr:DType):
   if (n:=val.max_numel()) == 1: return st.replace(src=(idx, f2f(val.bitcast(dtypes.uint), dtypes.float, fr)))
   return UOp.group(*(st.replace(src=(reindex(idx, i, 1), f2f(val.index(i).bitcast(dtypes.uint), dtypes.float, fr))) for i in range(n)))
 
-def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True)
+def f2f_rewrite(ctx:DType, x:UOp) -> UOp: return graph_rewrite(x, pm_float_decomp, ctx=ctx, bottom_up=True, name="decompose floats")
 
 pm_long_decomp: PatternMatcher = PatternMatcher([
   # the decomp's own bottom-up rewrite can mint bare consts mid-flight: word splitting commits them at the long sibling's dtype

@@ -8,7 +8,7 @@ from tinygrad.device import BufferStorage, BufferSpec, HostAllocator, Compiled, 
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.codegen.hcq2 import HWQueue, ccall, encode_cmdbuf, make_program, get_call_kernel_args
+from tinygrad.codegen.hcq2 import ccall, make_program, get_call_kernel_args, encode_words, patch, loopify_patches
 
 CC_CB = c.CFUNCTYPE[None, [c.POINTER[ctypes.c_char], c.POINTER[None], cl.size_t, c.POINTER[None]]]
 BP_CB = c.CFUNCTYPE[None, [cl.cl_program, c.POINTER[None]]]
@@ -46,38 +46,39 @@ def cl_run(buf:UOp, cmds:tuple) -> UOp: # one in-order queue, every call after t
     cb = buf.after(h)
   return buf.after(*calls).sink()
 
-class CLQueue(HWQueue):
-  def q64(self, *vals) -> int: return self.q(*[UOp.const(v, dtypes.uint64) if isinstance(v, int) else v.cast(dtypes.uint64) for v in vals])
-  def handle(self, name:str) -> UOp: return UOp.extern((), dtypes.u64, None, to_name(self.devs[0], name))
-  def call(self, fn, *args):
-    self.cmds.append((fn, *[UOp.const(a, dtypes.uint64) if isinstance(a, int) else self.q64(a) // 8 - 1 if isinstance(a, UOp) else a for a in args]))
+def cl_submit(s:UOp, q:UOp) -> UOp:
+  devs, words, cmds = (q.device,), list[UOp](), list[tuple]()
+  def q64(*vals) -> int:
+    words.extend(UOp.const(v, dtypes.uint64) if isinstance(v, int) else v.cast(dtypes.uint64) for v in vals)
+    return len(words) * 8
+  def handle(name:str) -> UOp: return UOp.extern((), dtypes.u64, None, to_name(devs[0], name))
+  def call(fn, *args):
+    cmds.append((fn, *[UOp.const(a, dtypes.uint64) if isinstance(a, int) else q64(a) // 8 - 1 if isinstance(a, UOp) else a for a in args]))
 
-  def exec(self, call:UOp, prg:UOp):
-    args, images = get_call_kernel_args(call, prg, self.devs), []
-    kernel = (p:=make_program(prg, 8, self.devs[0])).after(p.store(prg)).bitcast(dtypes.u64).index(0).load()
-    for i, (_, _, dt, shape) in enumerate(TinyELF.from_program(prg).signature):
-      if is_image_shape(shape): # [format][desc][errcode]
-        desc = (cl.CL_MEM_OBJECT_IMAGE2D, shape[1], shape[0], 0, 0, round_up(shape[1], 256 if OSX else 1) * 4 * dt.itemsize, 0, 0, args[i])
-        end = self.q64(cl.CL_RGBA | {2:cl.CL_HALF_FLOAT, 4:cl.CL_FLOAT}[dt.itemsize] << 32, *desc, 0)
-        self.call(cl.clCreateImage, self.handle("context"), cl.CL_MEM_READ_WRITE, (end - 88,), (end - 80,), 0, (end - 8,))
-        images.append((end - 8) // 8)
-      else: end = self.q64(args[i])
-      self.call(cl.clSetKernelArg, kernel, i, args[i].dtype.itemsize, (end - 8,))
-    global_size, local_size = prg.arg.launch_dims(call)
-    end = self.q64(*[g * l for g, l in zip(global_size, local_size)], *local_size) # [global][local]
-    self.call(cl.clEnqueueNDRangeKernel, self.handle("queue"), kernel, 3, 0, (end - 48,), (end - 24,), 0, 0, 0)
-    self.cmds += [(cl.clReleaseMemObject, w) for w in images]
+  for u in s.without_after.body.src: # the queue is in order
+    if u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
+      prg, args, images = u.body, get_call_kernel_args(u, u.body, devs), []
+      kernel = (p:=make_program(prg, 8, devs[0])).after(p.store(prg)).bitcast(dtypes.u64).index(0).load()
+      for i, (_, _, dt, shape) in enumerate(TinyELF.from_program(prg).signature):
+        if is_image_shape(shape): # [format][desc][errcode]
+          desc = (cl.CL_MEM_OBJECT_IMAGE2D, shape[1], shape[0], 0, 0, round_up(shape[1], 256 if OSX else 1) * 4 * dt.itemsize, 0, 0, args[i])
+          end = q64(cl.CL_RGBA | {2:cl.CL_HALF_FLOAT, 4:cl.CL_FLOAT}[dt.itemsize] << 32, *desc, 0)
+          call(cl.clCreateImage, handle("context"), cl.CL_MEM_READ_WRITE, (end - 88,), (end - 80,), 0, (end - 8,))
+          images.append((end - 8) // 8)
+        else: end = q64(args[i])
+        call(cl.clSetKernelArg, kernel, i, args[i].dtype.itemsize, (end - 8,))
+      global_size, local_size = prg.arg.launch_dims(u)
+      end = q64(*[g * l for g, l in zip(global_size, local_size)], *local_size) # [global][local]
+      call(cl.clEnqueueNDRangeKernel, handle("queue"), kernel, 3, 0, (end - 48,), (end - 24,), 0, 0, 0)
+      cmds += [(cl.clReleaseMemObject, w) for w in images]
+    elif u.op is Ops.STORE: call(libc.memcpy, u.src[0].src[0].getaddr(devs), (q64(u.src[1]) - 8,), 8) # synchronize finishes the queue
+    elif u.op is Ops.CALL and u.body is UOp.native("timestamp"): call(cl.clEnqueueMarkerWithWaitList, handle("queue"), 0, 0, u.src[1].getaddr(devs))
+  blob, patches = encode_words(words)
+  cmdbuf = UOp.alloc((len(blob),), dtypes.uint8, device=q.device, name=to_name("cmdbuf", q.arg.name)).after(*s.src[1:])
+  return cl_run(patch(cmdbuf, loopify_patches(patches), blob), tuple(cmds))
 
-  def wait(self, sig:UOp, val:UOp, eq=False): pass # the queue is in order
-  def signal(self, sig:UOp, val:UOp): self.call(libc.memcpy, sig.getaddr(self.devs), (self.q64(val) - 8,), 8) # synchronize finishes the queue
-  def timestamp(self, sig:UOp): self.call(cl.clEnqueueMarkerWithWaitList, self.handle("queue"), 0, 0, sig.getaddr(self.devs)) # [event][time]
-
-  def encode(self) -> UOp:
-    self.cmds:list[tuple] = []
-    return cl_run(encode_cmdbuf(self, self.lin), tuple(self.cmds))
-
-Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cl_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"),
-                                       lambda s: CLQueue(s).encode())])
+Compiled.pm_encode += PatternMatcher([
+  (UPat.sink(arg=KernelInfo("cl_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), cl_submit)])
 
 # *****************
 # device

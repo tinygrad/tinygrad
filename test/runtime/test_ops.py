@@ -301,6 +301,8 @@ class TestOps(TensorTestCase):
       [(100,)],
       lambda x: torch.where(x > 0.5, 4, 2).type(torch.int32),
       lambda x: (x > 0.5).where(4, 2).clone(), forward_only=True)
+    helper_test_op([(4,)], lambda x: 1/torch.where(torch.arange(4) < 2, x, -0.0),
+                   lambda x: 1/(Tensor.arange(4) < 2).where(x, -0.0), forward_only=True)
 
     for shps in [[(8,),(1,),(1,)], [(10,10),(10,),(10,)], [(100,)]*3, [(10,10)]*3]:
       helper_test_op(
@@ -1740,6 +1742,10 @@ class TestOps(TensorTestCase):
     helper_test_op([(4,4)], lambda x: x[1:3][1:2])
     helper_test_op([(4,4)], lambda x: x[:, 1:2][0:1])
     helper_test_op([(4,4)], lambda x: x[:, 1:2][:, 0:1])
+
+  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WGSL lets implementations ignore the sign of a zero")
+  def test_pad_negative_zero(self):
+    helper_test_op([(3,3)], lambda x: 1/torch.nn.functional.pad(x, (1,2,3,4), value=-0.0), lambda x: 1/x.pad(padding=(1,2,3,4),value=-0.0))
 
   def test_pad(self):
     helper_test_op([(3,3,3,3)], lambda x: torch.nn.functional.pad(x, (1,2,3,4)), lambda x: x.pad(padding=(1,2,3,4)))

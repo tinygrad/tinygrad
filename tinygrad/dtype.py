@@ -87,6 +87,7 @@ class DType(metaclass=DTypeMetaClass):
       return ConstFloat(truncate.get(self, float)(float(val)))
     # int is the default
     return bool(val) if dtypes.is_bool(self) else int(val)
+  def is_pos_zero(self, val:ConstType) -> bool: return val == 0 and math.copysign(1, self.const(val)) > 0
 
 
 class DTypes:

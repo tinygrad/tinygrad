@@ -370,6 +370,7 @@ class TracingKey:
   keys:tuple[Any, ...]=()                # optional keys to search for related traces
   ret:Any=None
   tb:tuple[tuple, ...]|None=field(default_factory=lambda: get_stacktrace(sys._getframe(1)) if VIZ else None)
+  parent:int|None=None                  # enclosing rewrite group
 
 class ProfileEvent: pass
 

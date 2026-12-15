@@ -5,12 +5,12 @@ from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, dedup, prod, panic, cpu_events, perf_counter_us, NULL_ALLOW_COPYOUT, PROFILE
-from tinygrad.codegen.hcq2 import HWQueue, layout_args, pack_args, get_call_kernel_args
+from tinygrad.codegen.hcq2 import QueueRenderer, assemble, layout_args, pack_args, get_call_kernel_args
 
 class NullRenderer(CStyleLanguage):
   has_local = False
   float4 = "float4"
-  barrier = "// BARRIER"
+  barrier = {**CStyleLanguage.barrier, None: "// BARRIER"}
   type_map = {**CStyleLanguage.type_map, **{dt:dt.name for dt in dtypes.fp8s}}
   code_for_op = {**CStyleLanguage.code_for_op, Ops.THREEFRY: lambda a,b,dtype: f"threefry({a},{b})", Ops.MAX: lambda a,b,dtype: f"max({a},{b})"}
   def asm(self, prg: UOp, lin: UOp) -> bytes:
@@ -24,18 +24,28 @@ null_events:dict[tuple[str, str, bytes|None], int] = {}
 @uopfunc
 def null_submit(cmdbuf:UOp, doorbell:UOp) -> UOp: return doorbell.index(0).store(cmdbuf.index(0).load()).sink()
 
-class NullQueue(HWQueue):
-  def cmd(self, op, *args): self.q(*[a.getaddr(self.devs) if isinstance(a, UOp) else UOp.const(a, dtypes.uint64) for a in (op, *args, 0, 0, 0)][:4])
-  def event(self, device:str, name:str, key:bytes|None=None) -> int: return null_events.setdefault((device, name, key), len(null_events))
-  def exec(self, call:UOp, prg:UOp):
-    args = get_call_kernel_args(call, prg, self.devs)
-    kernargs = UOp(Ops.LINEAR, src=tuple(pack_args(layout_args(args), 8 * max(len(args), 1))), arg="kernargs")
-    self.cmd(EXEC, kernargs, len(args), self.event(self.devs[0], prg.src[0].arg.function_name, prg.key))
-  def copy(self, dst:UOp, src:UOp, sz:int): self.cmd(COPY, dst, src, self.event(f"{src.device}:SDMA:0", f"{src.device} -> {dst.device}"))
-  def wait(self, signal:UOp, value:UOp, eq:bool=False): self.cmd(WAIT, signal, value, int(eq))
-  def signal(self, signal:UOp, value:UOp): self.cmd(STORE, signal, value)
-  def timestamp(self, signal:UOp): self.cmd(TIMESTAMP, signal.getaddr(self.devs) + UOp.const(8, dtypes.uint64))
-  def submit(self, cmdbuf): return null_submit(cmdbuf, UOp.alloc((1,), dtypes.uint8, device=self.devs[0], name="doorbell"))
+def null_cmd(devs:tuple[str, ...], op:int, *args:UOp|int) -> list[UOp]:
+  return [a.getaddr(devs) if isinstance(a, UOp) else UOp.const(a, dtypes.uint64) for a in (op, *args, 0, 0, 0)][:4]
+def null_event(device:str, name:str, key:bytes|None=None) -> int: return null_events.setdefault((device, name, key), len(null_events))
+
+def null_exec(ctx:tuple[str, ...], call:UOp, prg:UOp) -> list[UOp]:
+  args = get_call_kernel_args(call, prg, ctx)
+  kernargs = UOp(Ops.LINEAR, src=tuple(pack_args(layout_args(args), 8 * max(len(args), 1))), arg="kernargs")
+  return null_cmd(ctx, EXEC, kernargs, len(args), null_event(ctx[0], prg.src[0].arg.function_name, prg.key))
+
+pm_null = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), null_exec),
+  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
+   lambda ctx, dst, src: null_cmd(ctx, COPY, dst, src, null_event(f"{src.device}:SDMA:0", f"{src.device} -> {dst.device}"))),
+  (UPat.var("sig").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
+   lambda ctx, sig, x, r, val: null_cmd(ctx, WAIT, sig, val)),
+  (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, sig, val: null_cmd(ctx, STORE, sig, val)),
+  (UPat.native("timestamp").call(UPat.var("sig")), lambda ctx, sig: null_cmd(ctx, TIMESTAMP, sig.getaddr(ctx) + UOp.const(8, dtypes.uint64))),
+])
+
+class NullQueueRenderer(QueueRenderer): isel_matcher = pm_null
+def null_queue_submit(s:UOp, q:UOp) -> UOp:
+  return null_submit(assemble(s, NullQueueRenderer), UOp.alloc((1,), dtypes.uint8, device=q.device, name="doorbell"))
 
 class NullProgram(Program['NullDevice']):
   def __init__(self, dev, obj, links=None): self.streams = [(i,prod(s)) for i,(n,_,_,s) in enumerate(obj.signature) if (n or "").startswith("cmdbuf")]
@@ -56,8 +66,8 @@ class NullAllocator(HostAllocator):
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf._buf if buf.device.startswith("NULL") else buf.host.addr)
 
 Compiled.pm_encode += PatternMatcher([
-  (UPat.sink(arg=KernelInfo("null_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), lambda s: NullQueue(s).encode()),
-  (UPat.sink(arg=KernelInfo("null_copy_submit")).call(UPat()).after(allow_any_len=True, name="s"), lambda s: NullQueue(s).encode()),
+  (UPat.sink(arg=KernelInfo("null_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), null_queue_submit),
+  (UPat.sink(arg=KernelInfo("null_copy_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), null_queue_submit),
 ])
 
 class NullDevice(Compiled):
