@@ -287,6 +287,9 @@ def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|N
     mask = (Tensor.zeros(1, 1, T, S, dtype=q.dtype, buffer=False) if mask is None else mask).expand(B, H, T, S).cat(sink.expand(B, H, T, 1), dim=-1)
   return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
 
+def _ring_k_pos(sp:int|UOp, T:int|UOp, ring:int) -> Tensor:
+  return Tensor(sp + T - ring) + (Tensor.arange(ring) + Tensor(ring - (sp + T) % ring)) % ring
+
 def _causal_mask(x:Tensor, start_pos:StartPos, window:int=0, causal:bool=True, k_pos:Tensor|None=None) -> Tensor|None:
   T = x.shape[1]
   if len(start_pos) == 1 and not window and k_pos is None and (not causal or not resolve(T != 1)): return None
@@ -774,8 +777,9 @@ class TransformerBlock(FFNBlock):
     k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
-    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
-    sw, causal = self.config.sliding_window, self.config.causal
+    sw, causal, ring = self.config.sliding_window, self.config.causal, self.cache_len if self.cache_len < self.config.max_context else 0
+    assert not ring or x.max_shape[1] + sw <= ring, "chunk too big for the SWA ring cache"
+    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
     # optional custom flash attention speedup on the KV cache
     if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:
@@ -791,7 +795,8 @@ class TransformerBlock(FFNBlock):
         sw_eff = sw + sh_m - 1 if sw and not causal else sw
         c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
         attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
-                           n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m, causal=int(causal))
+                           n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
+                           causal=int(causal), ring=int(ring > 0))
       elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
         attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
                            T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
@@ -799,10 +804,10 @@ class TransformerBlock(FFNBlock):
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3).transpose(0, 1)
+    assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, sw, causal))
+            _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else None))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
@@ -811,8 +816,10 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
-  def _init_state(self, x:Tensor):
+  def _init_state(self, x:Tensor, ring:bool=False):
     if not hasattr(self, "cache_kv"):
+      if ring and (w:=self.config.sliding_window):
+        self.cache_len = min(round_up(max(2 * w, w + x.max_shape[1]), 64), self.config.max_context)
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
       self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, self.cache_len, self.config.head_dim,
                                    dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
@@ -829,13 +836,16 @@ class DFlashBlock(TransformerBlock):
     self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
     self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
 
+  def _init_state(self, x:Tensor, ring:bool=True): super()._init_state(x, ring)
+
   def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for dflash"
     self._init_state(ctx:=self.ctx_norm((feats * self.ctx_mix["weight"]).sum(-1)))
     (B, T, _), c = ctx.shape, self.config
     k, v = (w(ctx).reshape(B, T, c.n_kv_heads, c.head_dim).transpose(1, 2) for w in (self.attn_k_ctx, self.attn_v_ctx))
     k = apply_rope(self.attn_k_ctx_norm(k), self.freqs_cis[start_pos[0]:start_pos[0]+T])
-    return _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
+    ring = self.cache_len if self.cache_len < c.max_context else 0
+    return _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
 
 class DFlash:
   def __init__(self, config:TransformerConfig):
@@ -852,16 +862,19 @@ class DFlash:
   def cache_ctx(self, hiddens:list[Tensor], start_pos:StartPos) -> list[Tensor]:
     feats = Tensor.stack(*(s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[i] for i in self.dflash.target_layers)), dim=-1)
     if not hasattr(self, "markov_ctx"):
-      self.markov_ctx = Tensor.zeros(feats.shape[0], self.config.max_context, self.config.dim, dtype=dtypes.half, device=feats.device)
+      m_len = min(round_up(max(32, feats.max_shape[1], self.dflash.block_size) + 1, 64), self.config.max_context)
+      self.markov_ctx = Tensor.zeros(feats.shape[0], m_len, self.config.dim, dtype=dtypes.half, device=feats.device)
+    m_ring = m_len if (m_len:=int(self.markov_ctx.shape[1])) < self.config.max_context else 0
     markov = self.markov_ctx_norm((feats * self.markov_ctx_mix["weight"]).sum(-1))
-    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1)]
+    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1, m_ring)]
 
   def __call__(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor, token_embd:nn.Embedding, output:Linear) -> tuple[Tensor, Tensor]:
     anchor = Tensor(anchor_id, dtype=dtypes.int32, device=token_embd.weight.device).reshape(1)
     x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
     for b in self.blk: x = b(x, (anchor_pos,))[0]
     logits = output(h:=self.output_norm(x[:, 1:]))
-    ctx = self.markov_ctx[:, anchor_pos-1:anchor_pos].float().squeeze(1)
+    mp = (anchor_pos - 1) % int(self.markov_ctx.shape[1])
+    ctx = self.markov_ctx[:, mp:mp+1].float().squeeze(1)
     state, drafts, probs = Tensor.zeros(1, self.dflash.markov_rank, device=ctx.device), [anchor], []
     for i in range(self.dflash.n_draft):
       gate, cand, markov = self.joint_proj(state.cat(self.markov_w1(drafts[-1]).float(), h[:, i], ctx, dim=-1)).chunk(3, dim=-1)
@@ -915,7 +928,7 @@ class RelAttentionBlock(TransformerBlock):
     assert not ring or x.max_shape[1] + window <= ring, "chunk too big for the SWA ring cache"
     ckv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v, dim=1).transpose(2, 3), start_pos, 3, ring)
     kv = ckv if ring else _cache_prefix(ckv, start_pos, T, 3)
-    k_pos = Tensor(sp + T - ring) + (Tensor.arange(ring) + Tensor(ring - (sp + T) % ring)) % ring if ring else Tensor.arange(kv.shape[3])
+    k_pos = _ring_k_pos(sp, T, ring) if ring else Tensor.arange(kv.shape[3])
     rel_q = clip_norm(self.attn_rel(xq).reshape(B, T, H, -1).float() * self.attn_rel_clip["weight"], ra.rel_clip) * log_scale
     rel = (rel_q @ self.attn_rel_bias["weight"].T).transpose(1, 2)  # (B, H, T, E)
     dist = (pos.reshape(T, 1) - k_pos).clamp(0, rel.shape[-1])
@@ -935,13 +948,11 @@ class RelAttentionBlock(TransformerBlock):
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
-  def _init_state(self, x:Tensor):
-    if not hasattr(self, "cache_kv") and (w:=self.config.sliding_window):
-      self.cache_len = min(round_up(max(2 * w, w + x.max_shape[1]), 64), self.config.max_context)
+  def _init_state(self, x:Tensor, ring:bool=True):
     if not hasattr(self, "conv_states"):
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
-    super()._init_state(x)
+    super()._init_state(x, ring)
 
 class PLELayer:
   def __init__(self, config:TransformerConfig):
@@ -1686,6 +1697,7 @@ class Transformer:
       return len(self._cached_tokens) if self._cached_tokens and len(self._cached_tokens) < len(tokens) \
         and tokens[:len(self._cached_tokens)] == self._cached_tokens else 0
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
+    if self.config.dflash is not None and prefix_len != len(self._cached_tokens): return 0
     return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
 
   def _spec_step(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
