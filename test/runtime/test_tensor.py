@@ -392,6 +392,7 @@ class TestTinygrad(unittest.TestCase):
   def test_identity_movement_is_self(self):
     t = Tensor.empty(2, 3)
     for x in (t.reshape(2, 3), t.pad(((0,0),(0,0))), t.shrink(((0,2),(0,3))), t.permute(0, 1), t.pad_to(2, 3), t.expand(2, 3)): assert x is t
+    assert t.pad(((0,0),(0,0)), value=-0.0) is t
     t = Tensor.empty(v:=UOp.variable("v", 1, 10).bind(4), 3)
     assert t.shrink(((0, v), None)) is t and t.reshape(v, 3) is t
 
@@ -489,6 +490,9 @@ class TestZeroShapeTensor(unittest.TestCase):
     np.testing.assert_equal(Tensor([[1, 2]]).pad_to(None, 3).numpy(), [[1, 2, 0]])
     np.testing.assert_equal(Tensor([1, 2]).pad_to(4, value=2).numpy(), [1, 2, 2, 2])
     np.testing.assert_equal(Tensor([[1, 2]]).pad_to(2, 3, value=-1).numpy(), [[1, 2, -1], [-1, -1, -1]])
+    np.testing.assert_equal((1/Tensor([1.]).pad_to(2, value=-0.0)).numpy(), [1, -math.inf])
+    self.assertEqual(Tensor([1], dtype=dtypes.int32).pad_to(2, value=-0.0).dtype, dtypes.int32)
+    for v in (0.5, math.nan): np.testing.assert_equal(Tensor([1], dtype=dtypes.int32).pad_to(2, value=v).numpy(), [1, v])
     np.testing.assert_equal(Tensor([1, 2]).pad_to(None, value=5).numpy(), [1, 2])  # no-op pad ignores the fill
     with self.assertRaises(ValueError): Tensor([1, 2]).pad_to(2, 3)
     with self.assertRaises(ValueError): Tensor([[1, 2]]).pad_to(3)

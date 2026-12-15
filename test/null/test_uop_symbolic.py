@@ -1152,6 +1152,13 @@ class TestSymbolic(unittest.TestCase):
     r0 = UOp.range((Variable("a", 1, 10)<5).cast(dtypes.weakint), 0)
     self.helper_test_variable(r0, 0, 0, "r0")
 
+  def test_size1_range(self):
+    for dt in (dtypes.weakint, dtypes.int):
+      r0, r1 = UOp.range(1, 0, dtype=dt), UOp.range(4, 1, dtype=dt)
+      dst = UOp.param(0, dtypes.float, (4,)).index(r1)
+      self.assertIs(dst.store(r0.cast(dtypes.float)).end(r0, r1).simplify(), dst.store(0.).end(r1))
+      self.assertIs((r0+r1).reduce(r1, r0, arg=Ops.ADD).simplify(), r1.reduce(r1, arg=Ops.ADD))
+
   def test_trunc_noop(self):
     a = Variable("a", 1, 10, dtypes.int)
     self.helper_test_variable(a.trunc(), 1, 10, "a", test_z3=False)
@@ -1578,6 +1585,12 @@ class TestStoreLoadFolding(unittest.TestCase):
     self.assertEqual(graph_rewrite(index.store(index.load() + UOp.const(1)), sym).op, Ops.STORE)
 
 class TestMoveWhereOnLoad(unittest.TestCase):
+  def test_negative_zero_fnuz(self):
+    r = UOp.range(8, 0)
+    load = UOp.param(0, dtypes.fp8e4m3fnuz, 8).index(r)
+    self.assertIsNotNone(pm_move_where_on_load.rewrite((r < 4).where(load, -0.0)))  # fnuz has no -0.0
+    self.assertIsNone(pm_move_where_on_load.rewrite((r < 4).where(load.cast(dtypes.float), -0.0)))
+
   def test_bool_index_preserves_dtype(self):
     buf = UOp.param(0, dtypes.bool, 8)
     a = Variable("a", 0, 7)

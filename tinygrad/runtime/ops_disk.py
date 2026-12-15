@@ -6,7 +6,7 @@ from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, B
 from tinygrad.device import is_iface_usb
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, uopfunc
-from tinygrad.codegen.hcq2 import ccall, ins, patch
+from tinygrad.codegen.hcq2 import ccall, patch, poll, copy_bytes
 with contextlib.suppress(ImportError):
   import fcntl, _posixshmem
   from tinygrad.runtime.autogen import io_uring, libc
@@ -146,7 +146,8 @@ def disk_copy_rewriter(s:UOp) -> UOp|None:
       c, slot_base = copies[k], ready.getaddr(dev) + 4096 + words[2 * k] % 4096
       for chunk in range(ceildiv(c.src[2].nbytes(), CHUNK_SZ)):
         slot, dst, nb = chunk_idx % SLOTS, c.src[1].getaddr() + chunk * CHUNK_SZ, min(CHUNK_SZ, c.src[2].nbytes() - chunk * CHUNK_SZ)
-        gpu_ops[c] += [ins("wait", ready[slot:], 1), ins("copy", dst, slot_base + slot * SLOT_SZ, nb), ins("store", ready[slot:], 0)]
+        flag = ready[slot:]
+        gpu_ops[c] += [poll(flag, UOp.const(1, dtypes.uint64)), copy_bytes(dst, slot_base + slot * SLOT_SZ, nb), flag.index(0).store(0)]
         chunk_idx += 1
   return done.substitute({lin: lin.replace(src=tuple(flatten(gpu_ops.get(c, [c]) for c in lin.src)))}, enter_calls=True)
 Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),

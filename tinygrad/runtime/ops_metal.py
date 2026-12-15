@@ -150,7 +150,7 @@ class MetalQueue(HWQueue):
 
   def exec_barrier(self): self.barrier = True
 
-  def wait(self, dst:UOp, val:UOp, eq=False): pass # the fence orders the queue
+  def wait(self, dst:UOp, val:UOp): pass # the fence orders the queue
   def timestamp(self, dst:UOp): self.stamps.append(dst)
   def signal(self, dst:UOp, val:UOp): self.value = val
 

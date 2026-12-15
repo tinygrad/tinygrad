@@ -35,7 +35,7 @@ def _drop_valid_stmts(valid:UOp, idx:UOp, height:int, width:int) -> list[UOp]:
       terms = list(X.split_uop(Ops.ADD))
       v = next((u for u in terms if u.op in GroupOp.Irreducible and u.op is not Ops.CONST), None)
       if v is not None and (rest:=[u for u in terms if u is not v]): subs.append({v: fake - UOp.usum(*rest)})
-      if any((testidx:=graph_rewrite(coord.substitute(sub), sym)).vmin >= b or testidx.vmax < 0
+      if any((testidx:=graph_rewrite(coord.substitute(sub), sym, name="simplify image index")).vmin >= b or testidx.vmax < 0
              for sub in subs for coord,b in zip(idx.src, (width, height))):
         drop_stmt.append(stmt)
   return drop_stmt

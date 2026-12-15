@@ -10,7 +10,7 @@ from tinygrad.codegen.hcq2 import HWQueue, layout_args, pack_args, get_call_kern
 class NullRenderer(CStyleLanguage):
   has_local = False
   float4 = "float4"
-  barrier = "// BARRIER"
+  barrier = {**CStyleLanguage.barrier, None: "// BARRIER"}
   type_map = {**CStyleLanguage.type_map, **{dt:dt.name for dt in dtypes.fp8s}}
   code_for_op = {**CStyleLanguage.code_for_op, Ops.THREEFRY: lambda a,b,dtype: f"threefry({a},{b})", Ops.MAX: lambda a,b,dtype: f"max({a},{b})"}
   def asm(self, prg: UOp, lin: UOp) -> bytes:
@@ -32,7 +32,7 @@ class NullQueue(HWQueue):
     kernargs = UOp(Ops.LINEAR, src=tuple(pack_args(layout_args(args), 8 * max(len(args), 1))), arg="kernargs")
     self.cmd(EXEC, kernargs, len(args), self.event(self.devs[0], prg.src[0].arg.function_name, prg.key))
   def copy(self, dst:UOp, src:UOp, sz:int): self.cmd(COPY, dst, src, self.event(f"{src.device}:SDMA:0", f"{src.device} -> {dst.device}"))
-  def wait(self, signal:UOp, value:UOp, eq:bool=False): self.cmd(WAIT, signal, value, int(eq))
+  def wait(self, signal:UOp, value:UOp): self.cmd(WAIT, signal, value)
   def signal(self, signal:UOp, value:UOp): self.cmd(STORE, signal, value)
   def timestamp(self, signal:UOp): self.cmd(TIMESTAMP, signal.getaddr(self.devs) + UOp.const(8, dtypes.uint64))
   def submit(self, cmdbuf): return null_submit(cmdbuf, UOp.alloc((1,), dtypes.uint8, device=self.devs[0], name="doorbell"))

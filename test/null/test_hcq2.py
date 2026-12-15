@@ -1,5 +1,4 @@
 import unittest
-from types import SimpleNamespace
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
@@ -9,6 +8,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamAr
 from tinygrad.uop.uir import render_uir, parse_uir
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from types import SimpleNamespace
 import tinygrad.codegen.hcq2 as hcq2
 from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
 
@@ -52,8 +52,7 @@ def submits(batch:UOp) -> list[UOp]: # the submit calls of a batch sink in order
   return calls
 def queues(batch:UOp) -> dict[tuple[str, str], list[UOp]]:
   return {(q.device, q.arg.name): list(c.body.src) for c in submits(batch.body) for q in [c.src[1]]}
-def ins_name(c:UOp) -> str|None: return c.body.arg.code if c.op is Ops.CALL and c.body.op is Ops.NATIVE else None
-def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL and ins_name(c) is None]
+def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL]
 def devices_of(call:UOp) -> set[str]: return {to_tuple(a.device)[0] for a in get_call_arg_uops(call)}
 
 def is_slots(buf:UOp) -> bool: return (b:=buf.storage_base).op is Ops.ALLOC and b.arg.name == "slots"
@@ -77,11 +76,10 @@ def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[
     for q in (list(qs) if prio is None else prio):
       if not (cmds:=qs[q]): continue
       c = cmds[0]
-      if (name:=ins_name(c)) is not None and name.startswith("wait"):
-        sig, target = mem[word(c.src[1])], val(c.src[2])
-        if sig != target if name == "wait_eq" else sig < target: continue
-      elif name == "store":
-        mem[w:=word(c.src[1])] = val(c.src[2])
+      if c.op is Ops.BACKEDGE:
+        if mem[word(c.src[0].src[0])] < val(c.src[2].src[1]): continue
+      elif c.op is Ops.STORE:
+        mem[w:=word(c.src[0])] = val(c.src[1])
         if w[0].arg.name == "timeline": log.append(w[0].device)
       elif c in cs: log.append(cs.index(c))
       cmds.pop(0)
@@ -162,7 +160,8 @@ class TestHCQ2Schedule(unittest.TestCase):
   def scheduled(self, *ts:Tensor) -> list[UOp]: return [self.check(b) for b in scheduled(*ts)]
   def batch(self, *ts:Tensor) -> UOp: return unwrap(self.scheduled(*ts)[0])
   def kernels(self, batch:UOp) -> list[str]:
-    return [ins_name(c) or "kernel" for c in queues(batch)[("NULL", "COMPUTE:0")] if ins_name(c) in ("exec_barrier", None)]
+    return ["kernel" if c.op is Ops.CALL else "exec_barrier" for c in queues(batch)[("NULL", "COMPUTE:0")]
+            if c.op is Ops.CALL or (c.op is Ops.BARRIER and c.arg is None)]
 
   def test_kernels_run_in_order(self): self.assertEqual(orders(self.batch(chain(self.x, 3))), {(0, 1, 2)})
 

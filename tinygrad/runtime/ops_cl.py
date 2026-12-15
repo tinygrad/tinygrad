@@ -68,7 +68,7 @@ class CLQueue(HWQueue):
     self.call(cl.clEnqueueNDRangeKernel, self.handle("queue"), kernel, 3, 0, (end - 48,), (end - 24,), 0, 0, 0)
     self.cmds += [(cl.clReleaseMemObject, w) for w in images]
 
-  def wait(self, sig:UOp, val:UOp, eq=False): pass # the queue is in order
+  def wait(self, sig:UOp, val:UOp): pass # the queue is in order
   def signal(self, sig:UOp, val:UOp): self.call(libc.memcpy, sig.getaddr(self.devs), (self.q64(val) - 8,), 8) # synchronize finishes the queue
   def timestamp(self, sig:UOp): self.call(cl.clEnqueueMarkerWithWaitList, self.handle("queue"), 0, 0, sig.getaddr(self.devs)) # [event][time]
 
