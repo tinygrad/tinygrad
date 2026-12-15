@@ -58,7 +58,6 @@ def floordiv_to_idiv(a:UOp, b:UOp) -> UOp:
 def floormod_to_mod(a:UOp, b:UOp) -> UOp:
   if (a.vmin >= 0 and b.vmin >= 0) or (a.vmax <= 0 and b.vmax <= 0): return a.alu(Ops.TRUNCMOD, b)
   r = a.alu(Ops.TRUNCMOD, b)
-  # use where instead of mul to avoid being fused into MULACC (which int64 long-decomp doesn't handle)
   return r + (r.ne(0) & (a<0).ne(b<0)).where(b, b.const_like(0))
 
 powers_of_two: dict[int, int] = {2**i:i for i in range(64)}
