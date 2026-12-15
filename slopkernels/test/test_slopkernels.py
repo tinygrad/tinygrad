@@ -168,7 +168,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_flash_decode_block(self):
     dev, tgt = self._require_amd()
     rng = np.random.default_rng(29)
-    for sp, window, T, causal, voff, C, ring in ((100, 32, 4, 1, 1, 2, 0), (100, 35, 4, 0, 4, 1, 0), (200, 35, 4, 0, 4, 1, 1)):
+    for sp, window, T, causal, voff, C, ring in ((100, 32, 4, 1, 1, 2, 0), (100, 35, 4, 0, 4, 1, 0),
+                                                 (260, 35, 4, 0, 4, 1, 1), (260, 35, 4, 0, 4, 2, 1)):
       with self.subTest(sp=sp, window=window, T=T, causal=causal, C=C, ring=ring):
         kv_np = rng.standard_normal((2, 1, 1, sp + voff if ring else 128, 64)).astype(np.float16)
         kv = _rt(np.ascontiguousarray(kv_np[:, :, :, (np.arange(128) - sp - voff) % 128 + sp + voff - 128]) if ring else kv_np)

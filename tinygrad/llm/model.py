@@ -259,11 +259,12 @@ def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=Fal
   return x.rearrange("b h t (two d) -> b h t (d two)", two=2) if interleaved else x
 
 def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:int=0) -> Tensor:
+  assert not ring or value.max_shape[dim] <= ring, "chunk too big for the ring cache"
   def store(c:Tensor, v:Tensor, pos:int|UOp) -> UOp:
     p = pos % ring if ring else pos
     if not ring or v.max_shape[dim] == 1:
       return c.shrink(tuple((p, p+v.shape[dim]) if i == dim else None for i in range(c.ndim))).uop.store(v.cast(c.dtype).uop)
-    in_range = ((Tensor.arange(ring) - Tensor(pos)) % ring < Tensor(v.shape[dim])).reshape(tuple(ring if i == dim else 1 for i in range(c.ndim)))
+    in_range = ((Tensor.arange(ring) + Tensor(ring - p)) % ring < Tensor(v.shape[dim])).reshape(tuple(ring if i == dim else 1 for i in range(c.ndim)))
     vp = v.cast(c.dtype).pad_to(tuple(ring if i == dim else s for i, s in enumerate(v.shape)))
     rolled = vp.cat(vp, dim=dim).shrink(tuple((ring-p, 2*ring-p) if i == dim else None for i in range(c.ndim)))
     return c.uop.store(in_range.where(rolled, c).uop)
@@ -862,9 +863,10 @@ class DFlash:
     feats = Tensor.stack(*(s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[i] for i in self.dflash.target_layers)), dim=-1)
     if not hasattr(self, "markov_ctx"):
       m_len = min(round_up(max(32, feats.max_shape[1], self.dflash.block_size) + 1, 64), self.config.max_context)
+      self.markov_ring = m_len if m_len < self.config.max_context else 0
       self.markov_ctx = Tensor.zeros(feats.shape[0], m_len, self.config.dim, dtype=dtypes.half, device=feats.device)
     markov = self.markov_ctx_norm((feats * self.markov_ctx_mix["weight"]).sum(-1))
-    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1, int(self.markov_ctx.shape[1]))]
+    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1, self.markov_ring)]
 
   def __call__(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor, token_embd:nn.Embedding, output:Linear) -> tuple[Tensor, Tensor]:
     anchor = Tensor(anchor_id, dtype=dtypes.int32, device=token_embd.weight.device).reshape(1)
