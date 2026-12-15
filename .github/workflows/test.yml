@@ -625,6 +625,7 @@ jobs:
           DISK_TESTS="test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_offset test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_huge"
           # Exercise the shared runtime suites once across the LLVM jobs, not six times.
           case "${{ matrix.backend }}-${{ matrix.arch }}" in
+            amd-gfx950) TESTS="test/test_tiny.py test/runtime test/device/amd" ;; # cdna4 emulator runs all runtime tests
             amdllvm-gfx1100) TESTS+=" test/null/test_hcq2.py test/runtime/test_hcq2.py test/external/external_test_am.py $DISK_TESTS" ;;
             amdllvm-gfx950) TESTS="test/runtime/test_randomness.py test/runtime/test_jit.py test/runtime/test_search.py $TESTS" ;;
             amdllvm-gfx1201) TESTS="test/runtime/test_multitensor.py $TESTS" ;;
