@@ -67,7 +67,7 @@ from tinygrad.runtime.autogen.amd.cdna.str_pcode import PCODE as PCODE_CDNA
 from tinygrad.runtime.autogen.amd.rdna3 import ins as ir3
 from tinygrad.runtime.autogen.amd.rdna4 import ins as ir4
 from tinygrad.runtime.autogen.amd.cdna import ins as irc
-from tinygrad.renderer.amd.dsl import VCC_LO, EXEC_LO, SCC, M0, ttmp, Inst
+from tinygrad.renderer.amd.dsl import VCC_LO, EXEC_LO, SCC, M0, NULL, ttmp, Inst, Reg
 from tinygrad.runtime.autogen.amd.common import Fmt, OpType
 from test.amd.helpers import decode_dpp16
 from test.mockgpu.amd.pcode import parse_pcode, _FUNCS, _FP8_FNUZ_FUNCS, _set_bits, _to_bool, _to_u32, _val_to_bits, _ftz_f32, _bitreverse, _countbits
@@ -637,7 +637,8 @@ def _compile_smem(inst: ir3.SMEM | ir4.SMEM, ctx: _Ctx) -> UOp:
   soffset_val = _c(0).cast(dtypes.uint64)
   if not (isinstance(inst, irc.SMEM) and not inst.soffset_en):
     soffset_val = ctx.rsgpr_dyn(ctx.inst_field(type(inst).soffset)).cast(dtypes.uint64)
-  base = _u64(ctx.rsgpr_dyn(sbase), ctx.rsgpr_dyn(sbase + _c(1)))
+  hi_s = ctx.rsgpr_dyn(sbase + _c(1))
+  base = _u64(ctx.rsgpr_dyn(sbase), (hi_s & _c(0xFFFF)) if "BUFFER" in inst.op_name else hi_s)
   byte_offset = offset.cast(dtypes.uint64) + soffset_val
   srcs = {'ADDR': base + byte_offset, 'sgpr_base': base, 'offset': byte_offset,
           'SBASE': base, 'SOFFSET': soffset_val, 'OFFSET': offset, '_vmem': ctx.vmem}
@@ -1805,8 +1806,48 @@ def instruction_call(inst:Inst, arch:str) -> tuple[UOp, UOp|None]:
 # instructions that directly read/write PC
 PC_INSTS = ("S_GETPC", "S_SETPC")
 
+def _trace_alloc(vmem:UOp, tbase:UOp, need:int=4):
+  base, stride = tbase[0].load(), tbase[1].load()
+  cur = vmem.index(base.valid(base.ne(0))).load()
+  ok = base.ne(0) & (cur < stride.cast(dtypes.u32) - _c(need))
+  return base, cur, ok, base + _c(1, dtypes.u64) + cur.cast(dtypes.u64)
+
+def _trace_pair(vmem:UOp, tbase:UOp, tag:UOp, val:UOp) -> UOp:
+  base, cur, ok, idx = _trace_alloc(vmem, tbase, 2)
+  w0, w1 = vmem.index(idx.valid(ok)).store(tag), vmem.index((idx + _c(1, dtypes.u64)).valid(ok)).store(val)
+  return vmem.after(w0, w1).index(base.valid(ok)).store(cur + _c(2)).sink()
+
+@uopfunc
+def _trace_exec(vmem:UOp, tbase:UOp, sgpr:UOp, tag:UOp, reg_off:UOp) -> UOp:
+  return _trace_pair(vmem, tbase, tag, sgpr.index(reg_off.cast(dtypes.int)).load())
+
+@uopfunc
+def _trace_block(vmem:UOp, tbase:UOp, sgpr:UOp, bcond:UOp, bpc:UOp) -> UOp:
+  base, cur, ok, idx = _trace_alloc(vmem, tbase, 3)
+  w0, w1 = vmem.index(idx.valid(ok)).store(bpc), vmem.index((idx + _c(1, dtypes.u64)).valid(ok)).store(bcond[0].load())
+  w2 = vmem.index((idx + _c(2, dtypes.u64)).valid(ok)).store(sgpr[EXEC_LO.offset].load())
+  return vmem.after(w0, w1, w2).index(base.valid(ok)).store(cur + _c(3)).sink()
+
+@uopfunc
+def _trace_smem(vmem:UOp, tbase:UOp, sgpr:UOp, tag:UOp, sbase:UOp, soff:UOp, off_i:UOp, hi_mask:UOp) -> UOp:
+  sb = sbase.cast(dtypes.int)
+  addr = _u64(sgpr.index(sb).load(), sgpr.index(sb + _c(1, dtypes.int)).load() & hi_mask) + \
+    sgpr.index(soff.cast(dtypes.int)).load().cast(dtypes.u64) + off_i.cast(dtypes.int).cast(dtypes.u64)
+  line = addr >> _c(6, dtypes.u64)
+  return _trace_pair(vmem, tbase, tag, line.cast(dtypes.u32) ^ ((line >> _c(32, dtypes.u64)).cast(dtypes.u32) * _c(0x9e3779b1)))
+
+@uopfunc
+def _trace_ds(vmem:UOp, tbase:UOp, vgpr:UOp, tag:UOp, a_reg:UOp, ds_off:UOp) -> UOp:
+  base, cur, ok, idx = _trace_alloc(vmem, tbase, 17)
+  w0 = vmem.index(idx.valid(ok)).store(tag)
+  pair = UOp.range(16, 0, dtype=dtypes.int)
+  lo_w = ((vgpr.index(a_reg.cast(dtypes.int) + pair * _c(2, dtypes.int)).load() + ds_off) >> _c(2)) & _c(0xffff)
+  hi_w = ((vgpr.index(a_reg.cast(dtypes.int) + pair * _c(2, dtypes.int) + _c(1, dtypes.int)).load() + ds_off) >> _c(2)) & _c(0xffff)
+  wa = vmem.index((idx + _c(1, dtypes.u64) + pair.cast(dtypes.u64)).valid(ok)).store(lo_w | (hi_w << _c(16))).end(pair)
+  return vmem.after(w0, wa).index(base.valid(ok)).store(cur + _c(17)).sink()
+
 @rewrite_group(replay="emu_process_replay")
-def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
+def lift(code:bytes, arch:str, dispatch:tuple, name:str="", trace:bool=False) -> UOp:
   insts = amd_decode(code, "cdna" if arch.startswith("cdna") else arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
@@ -1829,6 +1870,14 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   ctx = _Ctx(wave_size)
   buffers = {ctx.sgpr:sgpr, ctx.vgpr:vgpr, ctx.vmem:ctx.vmem, ctx.lds:lds, ctx.scratch:scratch}
   if wave_size == 64: buffers[ctx.accvgpr] = accvgpr
+  trace_ctx = None
+  if trace:
+    from test.mockgpu.amd.sqtt import writes_exec
+    reg = AddrSpace.REG
+    tbase, tbase_p = UOp.alloc((2*n_waves,), dtypes.u64, addrspace=reg), UOp.param(-1, dtypes.u64, (2,), name="tbase", addrspace=reg)
+    bcond, bcond_p = UOp.alloc((n_waves,), dtypes.u32, addrspace=reg), UOp.param(-1, dtypes.u32, (1,), name="bcond", addrspace=reg)
+    buffers[tbase_p], buffers[bcond_p] = tbase, bcond
+    trace_ctx = (tbase, tbase_p, bcond_p, writes_exec)
   routes = UOp.alloc((n_waves,), dtypes.int, addrspace=AddrSpace.REG)
   active = UOp.alloc((1,), dtypes.bool, addrspace=AddrSpace.REG)
   route = UOp.param(-1, dtypes.int, (1,), name="route", addrspace=AddrSpace.REG)
@@ -1838,13 +1887,33 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   block_calls:dict[int, UOp] = {}
   for block_pc, offs in cfg["blocks"].items():
     cond, instructions = UOp.const(True), []
-    for off in offs:
-      call, branch_cond = instruction_call(insts[off], arch)
+    ex_wr_pcs = {off for off in offs if trace_ctx[3](insts[off])} if trace_ctx is not None else set()
+    if trace_ctx is not None and ex_wr_pcs and offs:
+      instructions.append(_trace_exec(ctx.vmem, trace_ctx[1], ctx.sgpr, _c(0x40000000 | offs[0]), _c(EXEC_LO.offset)))
+    for k, off in enumerate(offs):
+      ins = insts[off]
+      if trace_ctx is not None:
+        tbase_p = trace_ctx[1]
+        if isinstance(ins, ir3.DS) and "addr" in ins.operands and "SWIZZLE" not in ins.op_name and "PERMUTE" not in ins.op_name:
+          ds_off = 0 if "2ADDR" in ins.op_name else ((ins.offset1 << 8) | ins.offset0)
+          instructions.append(_trace_ds(ctx.vmem, tbase_p, ctx.vgpr, _c(0x80000000 | off), _c((ins.addr.offset - 256) * wave_size), _c(ds_off)))
+        elif isinstance(ins, ir3.SMEM) and not ins.op_name.endswith("_INV") and isinstance(ins.sbase, Reg) and isinstance(ins.soffset, Reg):
+          off_s = ins.offset - (1 << 21) if (ins.offset & (1 << 20)) else ins.offset
+          instructions.append(_trace_smem(ctx.vmem, tbase_p, ctx.sgpr, _c(0x80000000 | off), _c(ins.sbase.offset), _c(ins.soffset.offset),
+                                          _c(off_s, dtypes.int), _c(0xFFFF if "BUFFER" in ins.op_name else 0xFFFFFFFF)))
+        elif isinstance(ins, ir3.SOPK) and ins.op_name.startswith("S_WAITCNT_") and isinstance(ins.sdst, Reg) and ins.sdst.offset != NULL.offset:
+          instructions.append(_trace_exec(ctx.vmem, tbase_p, ctx.sgpr, _c(0xc0000000 | off), _c(ins.sdst.offset)))
+      call, branch_cond = instruction_call(ins, arch)
       if branch_cond is not None: cond = branch_cond
       instructions.append(call)
-    if routed:
-      target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
-      instructions.append(emit_instruction(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
+      if trace_ctx is not None and off in ex_wr_pcs and k + 1 < len(offs):
+        instructions.append(_trace_exec(ctx.vmem, trace_ctx[1], ctx.sgpr, _c(0x40000000 | offs[k + 1]), _c(EXEC_LO.offset)))
+    target = (cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken) if routed else _c(-1, dtypes.int)
+    if routed or trace_ctx is not None:
+      br_ops = ([route[0].store(target)] if routed else []) + ([trace_ctx[2][0].store(cond.cast(dtypes.u32))] if trace_ctx is not None else [])
+      instructions.append(emit_instruction(UOp.sink(*br_ops, arg=KernelInfo("emu_branch"))))
+    if trace_ctx is not None:
+      instructions.append(_trace_block(ctx.vmem, trace_ctx[1], ctx.sgpr, trace_ctx[2], _c(block_pc)))
     values = {_Ctx.scratch_stride:scratch_size}
     if routed:
       dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
@@ -1871,7 +1940,18 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   lane = UOp.range(wave_size, 5, dtype=dtypes.int)
   tid = wave*wave_size+lane
   init_vgpr = wave_vgpr.index(lane.valid(tid<total_threads)).store((((tid//(lx*ly))<<20)|(((tid//lx)%ly)<<10)|(tid%lx)).cast(dtypes.u32)).end(lane)
-  init = UOp.group(init_vgpr, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
+  if trace_ctx is not None:
+    tbase = trace_ctx[0]
+    tp, tmp = UOp.variable("trace_ptr", 0, dtypes.u64.max, dtypes.u64), UOp.variable("trace_map_ptr", 0, dtypes.u64.max, dtypes.u64)
+    tstr, tmax = UOp.variable("trace_wg_stride", 1, dtypes.u64.max, dtypes.u64), UOp.variable("trace_max_wgs", 0, dtypes.u64.max, dtypes.u64)
+    t_stride = UOp.variable("trace_stride", 1, dtypes.u64.max, dtypes.u64)
+    cu_slot, wg_slot = ctx.vmem.index(((tmp >> _c(2, dtypes.u64)) + (wg % tstr)).valid(tmp.ne(_c(0, dtypes.u64)))).load(), wg // tstr
+    on_cu = tmp.ne(_c(0, dtypes.u64)) & cu_slot.ne(_c(0xffffffff)) & (wg_slot < tmax)
+    sidx, t_off = (cu_slot.cast(dtypes.u64) + wg_slot) * _c(n_waves, dtypes.u64) + wave.cast(dtypes.u64), wave * _c(2, dtypes.int)
+    init_extra = [tbase.after(wg).index(t_off).store(on_cu.where((tp >> _c(2, dtypes.u64)) + sidx * t_stride, _c(0, dtypes.u64))),
+                  tbase.after(wg).index(t_off + _c(1, dtypes.int)).store(t_stride)]
+  else: init_extra = []
+  init = UOp.group(init_vgpr, *init_extra, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
   def emit_dispatch(regions:list[CFGRegion], scopes:tuple[UOp, ...], end:UOp) -> UOp:
@@ -1898,15 +1978,17 @@ RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
 REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
 
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
+            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", trace_out: list|None = None,
+            trace_wg_stride: int = 1, trace_max_wgs: int = 1, trace_wg_offsets: list[int]|None = None) -> int:
   """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
+  do_trace = trace_out is not None and arch == "rdna3"
   with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
     dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
     renderer = Device['CPU'].renderer
-    if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
-      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
+    if (key:=(code, arch, dispatch, name, do_trace, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
+      dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}", do_trace), renderer)
       relift_lib = code
       for relift_count in range(1, RELIFT.value+1):
         try:
@@ -1916,11 +1998,39 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
           break
         relift_lib = get_elf_section(ret.src[3].arg, ".text").content
     prg = dispatch_cache[key]
+  n_waves, n_wg = (lx * ly * lz + _wave_size(arch) - 1) // _wave_size(arch), gx * gy * gz
+  lim_wg = min(n_wg, trace_wg_stride)
+  uniq_offs = [o for o in dict.fromkeys([0] if trace_wg_offsets is None else trace_wg_offsets) if 0 <= o < lim_wg] if do_trace else []
+  tmap = (ctypes.c_uint32 * trace_wg_stride)(*([0xffffffff] * trace_wg_stride)) if uniq_offs else None
+  tot_wgs = 0
+  if tmap is not None:
+    for off in uniq_offs: tmap[off], tot_wgs = tot_wgs, tot_wgs + min((n_wg - 1 - off) // trace_wg_stride + 1, trace_max_wgs)
+    assert tot_wgs * n_waves * 64 * 4 <= (384 << 20), f"SQTT trace buffer exceeds 384 MiB for {tot_wgs} WGs x {n_waves} waves"
   vmem_buf = UOp.from_buffer(Buffer('CPU', 1 << 48, options=BufferSpec(external_ptr=0), opaque=0), dtypes.u32)
+  tmm = tmv = unpack_fn = None
+  stride = 1 << 21
+  if tot_wgs > 0:
+    import mmap
+    from test.mockgpu.amd.sqtt import TRACE_STRIDE, unpack_trace
+    insts = amd_decode(code, "rdna3")
+    has_loop = any(isinstance(ins, ir3.SOPP) and "BRANCH" in _op_name(ins) and bool(ins.simm16 & 0x8000) for ins in insts.values())
+    acyclic_dw = sum(19 if isinstance(ins, ir3.DS) else 6 for ins in insts.values()) + 32
+    stride = min(TRACE_STRIDE if has_loop else min(TRACE_STRIDE, max(64, acyclic_dw)), max(64, (384 << 20) // max(1, tot_wgs * n_waves * 4)))
+    tmm = mmap.mmap(-1, tot_wgs * n_waves * stride * 4)
+    tmv, unpack_fn = memoryview(tmm).cast("I"), unpack_trace
   args = [vmem_buf.as_extern(0)] * (max(p.arg.slot for p in prg.kernel_params) + 1)
+  tvals = {"trace_ptr": ctypes.addressof(ctypes.c_char.from_buffer(tmm)) if tmm is not None else 0, "trace_stride": stride,
+           "trace_map_ptr": ctypes.addressof(tmap) if tmap is not None and tot_wgs > 0 else 0,
+           "trace_wg_stride": trace_wg_stride, "trace_max_wgs": trace_max_wgs if tot_wgs > 0 else 0}
+  var_vals: dict[str, int] = {}
   for p in prg.kernel_params:
-    if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(args_ptr)
-  with _MXCSRContext():
-    linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
-    run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
+    if p.addrspace is AddrSpace.ALU: args[p.arg.slot], var_vals[p.expr] = p, tvals.get(p.expr, args_ptr)
+  try:
+    with _MXCSRContext():
+      linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
+      run_linear(link_linear(linear, inputs:=[vmem_buf]), var_vals=var_vals, input_uops=inputs, update_stats=False)
+    if tmv is not None and trace_out is not None and unpack_fn: trace_out.extend(unpack_fn(code, tmv, tot_wgs * n_waves, stride=stride))
+  finally:
+    if tmv is not None: tmv.release()
+    if tmm is not None: tmm.close()
   return 0
