@@ -79,10 +79,10 @@ def qcom_kernargs(devs:tuple[str, ...], call:UOp, prg:UOp, data:QCOMProgramData)
     imgdt, shape, addr = b
     pitch = shape[1] * 4 * imgdt.itemsize
     fmt = mesa.FMT6_32_32_32_32_FLOAT if imgdt.itemsize == 4 else mesa.FMT6_16_16_16_16_FLOAT
-    return [qreg.a6xx_tex_const_0(fmt=fmt) if ibo else qreg.a6xx_tex_const_0(0x8, swiz_x=0, swiz_y=1, swiz_z=2, swiz_w=3, fmt=fmt),
-            qreg.a6xx_tex_const_1(width=shape[1], height=shape[0]),
-            qreg.a6xx_tex_const_2(type=mesa.A6XX_TEX_2D, pitch=pitch, pitchalign=ctz(pitch)-6), 0, addr,
-            qreg.a6xx_tex_const_6(plane_pitch=0x400000), qreg.a6xx_tex_const_7(13), 0, 0, 0, 0, 0, 0, 0, 0]
+    return [qreg.a6xx_tex_memobj_0(fmt=fmt) if ibo else qreg.a6xx_tex_memobj_0(0x8, swiz_x=0, swiz_y=1, swiz_z=2, swiz_w=3, fmt=fmt),
+            qreg.a6xx_tex_memobj_1(width=shape[1], height=shape[0]),
+            qreg.a6xx_tex_memobj_2(type=mesa.A6XX_TEX_2D, pitch=pitch, pitchalign=ctz(pitch)-6), 0, addr,
+            qreg.a6xx_tex_memobj_6(plane_pitch=0x400000), qreg.a6xx_tex_memobj_7(13), 0, 0, 0, 0, 0, 0, 0, 0]
   args += layout_args(flatten(map(_tex, texs)), data.tex_off) + layout_args(flatten(map(functools.partial(_tex, ibo=True), ibos)), data.ibo_off)
   return UOp(Ops.LINEAR, src=tuple(pack_args(args, data.kernargs_alloc_size)), arg="kernargs")
 
@@ -117,7 +117,8 @@ def qcom_exec(ctx:tuple[str, ...], call:UOp, prg:UOp) -> list[sint]:
            cast_int(global_size[0], ceil=True), cast_int(global_size[1], ceil=True), cast_int(global_size[2], ceil=True))
 
   pkts += pkt4(mesa.REG_A6XX_SP_CS_CNTL_0,
-           qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64, halfregfootprint=data.hregs, fullregfootprint=data.fregs, branchstack=data.brnchstck),
+           qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64, halfregfootprint=data.hregs, fullregfootprint=data.fregs,
+                                  branchstack=data.brnchstck, mergedregs=data.mergedregs),
            qreg.a6xx_sp_cs_cntl_1(constantrammode=mesa.CONSTLEN_256, shared_size=data.shared_size), # should this be CONSTLEN_512?
            0, data.prg_offset, lib_addr,
            qreg.a6xx_sp_cs_pvt_mem_param(memsizeperitem=data.pvtmem_size_per_item), stack_addr,
@@ -192,10 +193,13 @@ class QCOMProgramData:
   def __init__(self, dev:str, obj:TinyELF):
     self.signature, self.name, self.NIR = obj.signature, obj.name, isinstance(Device.renderer_for(dev), IR3Renderer)
 
+    # Match IR3's register allocation. QCOMCL keeps separate half and full registers.
     if self.NIR:
       from tinygrad.runtime.support.compiler_mesa import IR3Compiler
       v, cs, imm_vals, self.image = IR3Compiler.unpack_lib(obj.lib)
-      self.prg_offset, self.brnchstck, self.image_size, self.pvtmem, self.shmem = 0, v.branchstack, v.info.size, v.pvtmem_size, v.shared_size
+      self.mergedregs = v.mergedregs
+      self.brnchstck = round_up(min(v.branchstack, 64), 2)
+      self.prg_offset, self.image_size, self.pvtmem, self.shmem = 0, v.info.size, v.pvtmem_size, v.shared_size
       self.wgsz = alloc.offset_vec4 * 4 + 8 if (alloc:=cs.allocs.consts[mesa.IR3_CONST_ALLOC_DRIVER_PARAMS]).size_vec4 else 0xfc
 
       self.wgid, self.lid = v.cs.work_group_id, v.cs.local_invocation_id # register ids
@@ -212,7 +216,9 @@ class QCOMProgramData:
 
       self.tex_off, self.ibo_off, self.samp_off = 2048, 2048 + 0x40 * self.tex_cnt, 2048 + 0x40 * (self.tex_cnt + self.ibo_cnt)
       self.fregs, self.hregs = v.info.max_reg + 1, v.info.max_half_reg + 1
-    else: self._parse_lib(obj.lib)
+    else:
+      self.mergedregs = False
+      self._parse_lib(obj.lib)
 
     self.pvtmem_size_per_item: int = round_up(self.pvtmem, 512) >> 9
     self.pvtmem_size_total: int = self.pvtmem_size_per_item * 128 * 2
@@ -228,7 +234,7 @@ class QCOMProgramData:
 
     # Parse image descriptors
     image_desc_off = _read_lib(lib, 0x110)
-    self.prg_offset, self.brnchstck = _read_lib(lib, image_desc_off+0xc4), _read_lib(lib, image_desc_off+0x108) // 2
+    self.prg_offset, self.brnchstck = _read_lib(lib, image_desc_off+0xc4), _read_lib(lib, image_desc_off+0x108)
     self.pvtmem, self.shmem = _read_lib(lib, image_desc_off+0xc8), _read_lib(lib, image_desc_off+0xd8)
 
     # Fill up constants and buffers info

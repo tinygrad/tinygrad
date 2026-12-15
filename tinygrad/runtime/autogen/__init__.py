@@ -28,6 +28,7 @@ llvm_lib = (
 clang_lib = (mac_llvm + other_llvm).replace("LLVM", "clang")
 
 webgpu_lib = "'webgpu_dawn'"
+mesa_version = "26.2.5"
 tinymesa_path = "os.path.join(sysconfig.get_paths()['platlib'], 'tinymesa')"
 nv_lib_path = ("[f'/{pre}/cuda/targets/{tgt}/lib' for pre in ['opt', 'usr/local'] for tgt in "
                "[sysconfig.get_config_vars().get(\"MULTIARCH\", \"\").rsplit(\"-\", 1)[0], 'sbsa-linux']]")
@@ -152,7 +153,7 @@ def __getattr__(nm):
         *[f"{{}}/src/compiler/nir/{s}.h" for s in ["nir", "nir_builder", "nir_shader_compiler_options", "nir_serialize"]], "{}/gen/nir_intrinsics.h",
         *[f"{{}}/src/nouveau/{s}.h" for s in ["headers/nv_device_info", "compiler/nak"]],
         *[f"{{}}/src/gallium/auxiliary/gallivm/lp_bld{s}.h" for s in ["", "_passmgr", "_misc", "_type", "_init", "_nir", "_struct", "_jit_types",
-                                                                     "_flow", "_const"]],
+                                                                     "_flow", "_const", "_tgsi"]],
         *[f"{{}}/src/freedreno/{s}.h" for s in ["common/freedreno_dev_info", "ir3/ir3_compiler", "ir3/ir3_shader", "ir3/ir3_nir"]],
         "{}/src/compiler/glsl_types.h", "{}/src/util/blob.h", "{}/src/util/ralloc.h", "{}/gen/ir3-isa.h", "{}/gen/builtin_types.h",
         "{}/gen/a6xx.xml.h", "{}/gen/adreno_pm4.xml.h", "{}/gen/a6xx_enums.xml.h", "{}/gen/a6xx_descriptors.xml.h"], args=lambda:[
@@ -165,10 +166,11 @@ def __getattr__(nm):
           *["python3 src/freedreno/registers/gen_header.py --rnn src/freedreno/registers/ --xml " +
             f"src/freedreno/registers/adreno/{s}.xml c-defines > gen/{s}.xml.h" for s in ["a6xx", "adreno_pm4", "a6xx_enums", "a6xx_descriptors"]],
           *[f"python3 src/compiler/{s}_h.py > gen/{s.split('/')[-1]}.h" for s in ["nir/nir_opcodes", "nir/nir_builder_opcodes"]],
-          *[f"python3 src/compiler/nir/nir_{s}_h.py --outdir gen" for s in ["intrinsics", "intrinsics_indices"]]]), cwd=path, shell=True, check=True),
-  srcs="https://gitlab.freedesktop.org/mesa/mesa/-/archive/mesa-25.2.7/mesa-25.2.7.tar.gz",
-  dll=f"'tinymesa_cpu' if DEV.renderer == 'LVP' else 'tinymesa', {tinymesa_path}, emsg='pip install tinymesa==25.2.7.2'",
-  prolog=["from tinygrad.helpers import DEV", "import gzip, base64, sysconfig, os"],
+          *[f"python3 src/compiler/nir/nir_{s}_h.py --out gen/nir_{s}.h" for s in ["intrinsics", "intrinsics_indices"]]]), cwd=path, shell=True, check=True),
+  srcs=f"https://gitlab.freedesktop.org/mesa/mesa/-/archive/mesa-{mesa_version}/mesa-{mesa_version}.tar.gz",
+  rules=[(r'\b__FD_DEPRECATED\b', ''), (r'_Pragma\s*\("GCC warning \\"Deprecated reg builder\\""\)', '')],
+  dll=f"'tinymesa_cpu' if DEV.renderer == 'LVP' else 'tinymesa', {tinymesa_path}, emsg='pip install tinymesa=={mesa_version}.3'",
+  prolog=["from tinygrad.helpers import DEV", "import gzip, base64, sysconfig, os", f'VERSION = "{mesa_version}"'],
   epilog=lambda path: [system(f"{root}/extra/mesa/lvp_nir_options.sh {path}")])
     case "libclang":
       return load("libclang",
