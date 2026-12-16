@@ -7,7 +7,7 @@ from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, U
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
-from tinygrad.dtype import dtypes, AddrSpace, truncate
+from tinygrad.dtype import dtypes, AddrSpace, truncate, CTYPES_DICT
 from tinygrad.renderer import Estimates, TinyELF, Renderer
 from tinygrad.runtime.support.c import Struct
 
@@ -148,7 +148,7 @@ def pack_args(args:list[tuple[int, UOp]], size:int, base:bytes=b"") -> list[UOp]
   return words + [UOp(Ops.BINARY, arg=base[end:])]
 
 def ccall(fn:Any, *args:UOp|int) -> UOp:
-  ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
+  ret = CTYPES_DICT.get(fn.restype, dtypes.u64)  # pointers are passed as u64
   return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
 def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:

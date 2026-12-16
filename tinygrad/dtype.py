@@ -293,11 +293,14 @@ def from_storage_scalar(x, dtype:DType):
   if dtype == dtypes.bool: return bool(x)
   return x
 
-truncate: dict[DType, Callable] = {dtypes.bool: bool,
-  dtypes.float16: float_to_fp16, dtypes.bfloat16: lambda x: float_to_bf16(float(x)),
-  **{fp8: (lambda x, dtype=fp8: fp8_to_float(float_to_fp8(x, dtype), dtype)) for fp8 in dtypes.fp8s},
-  **{getattr(dtypes, n): (lambda x, c=getattr(ctypes, f'c_{n}'): c(x).value)
-     for n in ('float', 'double', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64')}}
+# A ctypes class name can be an alias (e.g. c_uint32 is c_ulong on Windows). Use the fixed-width types directly.
+CTYPES_DICT = {None: dtypes.void, ctypes.c_bool: dtypes.bool, ctypes.c_char: dtypes.char}
+truncate: dict[DType, Callable] = {dtypes.bool: bool, dtypes.float16: float_to_fp16, dtypes.bfloat16: lambda x: float_to_bf16(float(x))}
+for _fp8 in dtypes.fp8s: truncate[_fp8] = lambda x, dtype=_fp8: fp8_to_float(float_to_fp8(x, dtype), dtype)
+for _name in ('float', 'double', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64'):
+  _ctype, _dt = getattr(ctypes, f'c_{_name}'), getattr(dtypes, _name)
+  CTYPES_DICT[_ctype] = _dt
+  truncate[_dt] = lambda x, c=_ctype: c(x).value
 
 def bitcast(x, in_dtype:DType, out_dtype:DType):
   assert in_dtype.itemsize == out_dtype.itemsize, "bitcast itemsize mismatch"
