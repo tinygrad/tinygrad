@@ -950,7 +950,7 @@ class RelAttentionBlock(TransformerBlock):
 
   def _init_state(self, x:Tensor, use_ring:bool=True):
     if not hasattr(self, "conv_states"):
-      self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device).clone()
+      self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device)
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
     super()._init_state(x, use_ring)
 
@@ -968,7 +968,7 @@ class PLELayer:
 
   def _init_state(self, x:Tensor):
     if self.ple.conv_kernel and not hasattr(self, "conv_state"):
-      self.conv_state = Tensor.zeros(x.shape[0], self.hist, self.count*self.dim, device=x.device).clone()
+      self.conv_state = Tensor.zeros(x.shape[0], self.hist, self.count*self.dim, device=x.device)
 
   def write_rows(self, tokens:list[int], start_pos:int, n_toks:int, chunk_size:int):
     # hash the n-grams ending at each token (t0*m0 ^ t1*m1 ^ ..., pad before the start or a pad)
@@ -1070,7 +1070,7 @@ class Compressor:
       self.cache_kg = Tensor.empty(x.shape[0], self.ratio * self.span, 2, self.dim * self.span, device=x.device)
       # zeroed: a NaN in the masked incomplete pools would still poison the attention
       self.cache_pools = Tensor.zeros(x.shape[0], ceildiv(self.max_context + x.max_shape[1], self.stride) + 2, self.dim,
-                                      dtype=dtypes.half, device=x.device).clone()
+                                      dtype=dtypes.half, device=x.device)
 
   def pool(self, x:Tensor, start_pos:StartPos) -> Tensor:
     B, d, r, pos = x.shape[0], self.dim, self.ratio, start_pos[0]
@@ -1326,10 +1326,10 @@ class GatedDeltaNetBlock(FFNBlock):
   def _init_state(self, x):
     if not hasattr(self, "recurrent_state"):
       if kda:=unwrap(self.config.ssm).kda:
-        self.conv_states = [Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, d, device=x.device, axis=-1).clone() for d in self.qkv_dims]
-      else: self.conv_state = Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, self.conv_channels, device=x.device).clone()
+        self.conv_states = [Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, d, device=x.device, axis=-1) for d in self.qkv_dims]
+      else: self.conv_state = Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, self.conv_channels, device=x.device)
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
-                                          axis=1 if kda else None).clone()
+                                          axis=1 if kda else None)
 
 class Transformer:
   def __init__(self, config:TransformerConfig):
