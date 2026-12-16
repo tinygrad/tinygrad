@@ -131,21 +131,33 @@ pm_reduce_load_collapse = pm_reduce_collapse + PatternMatcher([
    (v:=(idx.cast(r.dtype) >= 0) & (idx.cast(r.dtype) < r.src[0])).where(expr.substitute({r:idx.cast(r.dtype).valid(v)}),0)),
 ])
 
+def _has_data_invalid(x:UOp) -> bool:
+  return any(y.is_invalid for y in x.toposort(gate=lambda y: y.op not in {Ops.STAGE, Ops.LOAD, Ops.INDEX}))
+
 def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp|None:
   for r in red.src[1:]:
     included = u.toposort(gate=lambda x: r in x.ranges)
     if any(x.op in GroupOp.Effect|{Ops.REDUCE} for x in included): return None
     replaces: dict[UOp, UOp] = {}
-    for u in included:
-      for s in u.src:
+    rev_replaces: dict[UOp, UOp] = {}
+    def var_for(x:UOp) -> UOp:
+      if x.op in GroupOp.Defines|{Ops.CONST}: return x
+      if x not in replaces:
+        replaces[x] = v = UOp.variable(f'in{len(rev_replaces)}', x.vmin, x.vmax, x.dtype)
+        rev_replaces[v] = x
+      return replaces[x]
+    for node in included:
+      for s in node.src:
         if s in included or s in replaces or s.op in GroupOp.Defines|{Ops.CONST}: continue
-        # a variable is never Invalid, so symbolic can rewrite (e.g. a|(~a&b) -> a|b) in ways that are wrong where s is Invalid
-        if any(x.is_invalid for x in s.backward_slice): return None
-        replaces[s] = UOp.variable(f'in{len(replaces)}', s.vmin, s.vmax, s.dtype)
+        # a variable is never Invalid; keep gated Invalid gates explicit and decline other Invalid-bearing subtrees
+        if not _has_data_invalid(s): var_for(s)
+        elif s.op is Ops.WHERE and s.src[2].is_invalid and not _has_data_invalid(s.src[0]) and not _has_data_invalid(s.src[1]):
+          replaces[s] = var_for(s.src[0]).where(var_for(s.src[1]), s.src[2])
+        else: return None
     collapse_fxn = u.substitute(replaces).reduce(r, arg=Ops.ADD)
     sink = graph_rewrite(collapse_fxn, pm_flatten_range+pm, name="reduce_collapse")
     if not no_range(sink): return None
-    u = sink.substitute({v:k for k,v in replaces.items()})
+    u = sink.substitute(rev_replaces)
   return u
 
 def reduce_load_collapse(red:UOp, u:UOp) -> UOp|None: return reduce_collapse(red, u, pm=pm_reduce_load_collapse)
