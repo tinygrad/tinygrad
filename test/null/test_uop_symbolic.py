@@ -1820,11 +1820,12 @@ class TestBounds(unittest.TestCase):
   def test_strong_invalid_where(self):
     c, g = UOp.variable("f", 0, 1) < 1, UOp.variable("g", 0, 1) < 1
     for dt in (dtypes.uint8, dtypes.int32):
-      inner = UOp.invalid().where(UOp.const(2, dt), UOp.const(0))
-      self.assertIs(graph_rewrite(inner, symbolic), inner)
-      for choice in (c.where(inner, UOp.const(3)), c.where(UOp.const(3), inner)):
-        for node in (choice, g.where(choice, UOp.const(7)), g.where(UOp.const(7), choice)):
-          self.assertIs(graph_rewrite(node, symbolic).dtype, dt)
+      for inner in (UOp.invalid().where(UOp.const(2, dt), UOp.const(0)), UOp.invalid() + UOp.variable("x", 0, 5, dt),
+                    UOp.const(False).where(UOp.const(2, dt), UOp.invalid())):
+        self.assertIs(graph_rewrite(inner, symbolic), UOp.invalid().cast(dt))
+        for choice in (c.where(inner, UOp.const(3)), c.where(UOp.const(3), inner)):
+          for node in (choice, g.where(choice, UOp.const(7)), g.where(UOp.const(7), choice)):
+            self.assertIs(graph_rewrite(node, symbolic).dtype, dt)
 
 if __name__ == '__main__':
   unittest.main()
