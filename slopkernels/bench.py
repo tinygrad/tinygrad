@@ -519,8 +519,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     if is_gemm:
       mt = 8 if m % 128 == 0 and m >= 256 else 4 if m % 64 == 0 else 2 if m % 32 == 0 else 1
       kw: dict[str, int | float] = dict(qtype=qtype, m_blks=m // (mt * 16), m_tiles=mt, out_features=n, in_features=k, raw_bytes=raw_bytes)
-      spec = KernelSpec(f"{arch}_gemm_f16", (m, n), (((raw_bytes,), dtypes.uint8), ((m, k), dtypes.float16), ((lut_len,), dtypes.uint32),
-                        ("valid_tokens", 1, m)), tuple(sorted(kw.items())))
+      spec = KernelSpec(f"{arch}_gemm_f16", (m, n), (((raw_bytes,), dtypes.uint8), ((m, k), dtypes.float16), ((lut_len,), dtypes.uint32), m),
+                        tuple(sorted(kw.items())))
     else:
       kw = dict(qtype=qtype, tokens=tot_m, x_rows=tot_m, out_features=n, in_features=k, raw_bytes=raw_bytes,
                 group_rows=group_rows, use_sel=0, x_share=1, ndev=1, arch=target[0] if arch_override is None else arch_override, num_experts=0)
@@ -729,7 +729,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
                                       C=c, valid_kv_offset=1, window=window, extent=ext, T=T, ring=0)
     spec = KernelSpec("amd_flash_decode_rel", (1, fh, T, fd), (((1, fh, T, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
-                      ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx), ("q_len", 1, T)),
+                      ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx), T),
                       tuple(sorted(kw.items())))
     nkv = min(vlen, window) if window else vlen
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
@@ -748,7 +748,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     spec = KernelSpec("amd_gated_delta", (b, gh, gt, gv),
                       (((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gv), dtypes.float32),
                        ((b, gh, gt), dtypes.float32), ((b, gh, gt, ak), dtypes.float32), ((b, gh, gv, gd_k), dtypes.float32),
-                       ("start_pos", 0, 1024), ("valid_tokens", 1, gt)), tuple(sorted(kw.items())))
+                       ("start_pos", 0, 1024), gt), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       q = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.043, phase=0.3)
       k = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.047, phase=0.5)
