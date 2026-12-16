@@ -385,14 +385,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, pm_number_params, ctx=(num_params, {}), name="number variables", walk=True)
 
   if VIZ: graph_rewrite(sink, PatternMatcher([]), name="View Output AST")
-  if SPEC:
-    import os
-    if os.environ.get("DBGTV"):
-      try: type_verify(sink, spec_program)
-      except RuntimeError:
-        print(render_uir(sink))
-        raise
-    else: type_verify(sink, spec_program)
+  if SPEC: type_verify(sink, spec_program)
 
   # return the rewritten sink
   return sink
