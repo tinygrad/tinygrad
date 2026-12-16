@@ -8,7 +8,7 @@ from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
 
 def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
-  return UOp(Ops.STACK, src=choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
+  return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
@@ -211,15 +211,13 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 # a value moved into a register constrained to cons
-def reg_req(cons:tuple[UOp, ...]) -> UOp: return UOp(Ops.STACK, src=cons)
-def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, reg_req(cons))
+def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, UOp.stack(*cons))
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
 def to_imm(c:UOp) -> UOp|None:
   if not (c.op is Ops.CAST and (v:=c.src[0]).op is Ops.CONST): return None
   if c.dtype in dtypes.int64s: return UOp.cconst(v.val, dtypes.i32) if not v.overflows(dtypes.i32) else None
-  if c.dtype in dtypes.ints+(dtypes.bool,): return UOp.cconst(v.val, c.dtype)
-  return None
+  return c if c.dtype in dtypes.ints+(dtypes.bool,) else None
 # the flag path, which only an integer comparison can take: an x86 float compare sets carry, zero and parity together when an
 # operand is NaN, so a NaN reads as "below" and as "equal", and it clears sign and overflow, so nothing reads as "less"
 def cmp(x:UOp) -> UOp:
@@ -254,7 +252,7 @@ def idiv(x:UOp) -> UOp:
   ext = [] if x.dtype in dtypes.int8s else [pin(val, (RDX,))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
   dividend = pin(x.src[0].cast(dividend_dtype), (RAX,))
-  defs = (reg_req((RAX,)),) + ((reg_req((RDX,)),) if ext else ())
+  defs = (UOp.stack(RAX),) + ((UOp.stack(RDX),) if ext else ())
   divisor = pin(x.src[1], tuple(r for r in WGPR if r not in (RAX, RDX)))
   idiv = UOp.ins(op, (dividend, divisor) + tuple(ext), x.dtype, *defs)
   # this move "cleanses" the register constraints (rax/rdx) of idiv
@@ -426,7 +424,7 @@ isel_matcher = PatternMatcher([
   (UPat(dtype=dtypes.float32).bitcast(dtypes.int32s).named("x"), lambda x: UOp.ins(X86Ops.VMOVDm, x.src, x.dtype)),
   (UPat(dtype=dtypes.float64).bitcast(dtypes.int64s).named("x"), lambda x: UOp.ins(X86Ops.VMOVQm, x.src, x.dtype)),
   (UPat.var("a").store(UPat.var("val")), lambda a,val:
-   UOp(Ops.STACK).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, regbuf_reg(buf.without_after)))
+   UOp(Ops.NOOP).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, regbuf_reg(buf.without_after)))
    if (buf := a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   (UPat.var("a").load().named("x"), lambda a,x:
    UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if (buf:=a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
@@ -490,11 +488,11 @@ def label(x:UOp) -> UOp: return UOp.ins(X86Ops.LABEL, (x,), dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, vreg(next(ctx.vregs), x.dtype, WGPR))
+  idx = UOp.ins(X86Ops.MOVi, (UOp.cconst(0, dtypes.i32),), x.dtype, vreg(next(ctx.vregs), x.dtype, WGPR))
   return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx < bound), UOp.ins(X86Ops.JGE, (start, c), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
-  inc = UOp.ins(X86Ops.ADDi, (c, unwrap(to_imm(UOp.cconst(1, c.dtype)))), c.dtype, *regs(c.src[0]))
+  inc = UOp.ins(X86Ops.ADDi, (c, UOp.cconst(1, dtypes.i32)), c.dtype, *regs(c.src[0]))
   return (end:=x.replace(src=(x.src[0], c.src[1]))), [inc, end]
 
 pre_regalloc_matcher = PatternMatcher([
@@ -694,9 +692,8 @@ class X86Renderer(ISARenderer):
   def copy(self, x:UOp, reg:UOp) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, reg)
 
   def spill(self, spill_slot:int, x:UOp) -> UOp:
-    op = X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm
     disp = UOp.cconst(spill_slot, dtypes.int32)
-    return UOp.ins(op, fold_address(RSP.index(disp)) + (x,), dtypes.void)
+    return UOp.ins(X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm, fold_address(RSP.index(disp)) + (x,), dtypes.void)
 
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)
