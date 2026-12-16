@@ -384,13 +384,15 @@ class MSMIface:
     deadline = msm_drm.struct_drm_msm_timespec(*divmod(time.monotonic_ns() + tm * 1000000, 1000000000))
     with contextlib.suppress(OSError, RuntimeError): msm_drm.DRM_IOCTL_MSM_WAIT_FENCE(self.fd, fence=fence, timeout=deadline, queueid=self.ctx)
 
+class MOCKIface(KGSLIface): pass
+
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("qcom_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), qcom_compute_submit),
 ])
 
 class QCOMDevice(Compiled):
   renderers = [QCOMCLRenderer, IR3Renderer]
-  ifaces = [KGSLIface, MSMIface]
+  ifaces = [KGSLIface, MSMIface, MOCKIface]
   timestamp_divider = 19.2
 
   def __init__(self, device:str=""):
@@ -401,7 +403,7 @@ class QCOMDevice(Compiled):
     # a7xx start with 730x or 'Cxxx', a8xx starts 'Exxx'
     if self.gpu_id[:2] >= (7, 3): raise RuntimeError(f"Unsupported GPU: chip_id={chip_id:#x}")
 
-    if PROFILE and isinstance(self.iface, KGSLIface):
+    if PROFILE and type(self.iface) is KGSLIface:
       System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
 
     super().__init__(device, QCOMAllocator(self), None,
@@ -426,5 +428,5 @@ class QCOMDevice(Compiled):
 
   def _at_profile_finalize(self):
     super()._at_profile_finalize()
-    if isinstance(self.iface, KGSLIface):
+    if type(self.iface) is KGSLIface:
       with contextlib.suppress(RuntimeError): System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", "10", "Failed to reenable suspend mode")
