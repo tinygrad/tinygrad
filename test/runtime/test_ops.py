@@ -2766,6 +2766,12 @@ class TestOpsUint8(unittest.TestCase):
       lambda x: torch.nn.functional.interpolate((10*x).relu().type(torch.uint8), size=out_sz, mode="bilinear"),
       lambda x: Tensor.interpolate((10*x).relu().cast('uint8'), size=out_sz, mode="linear"), forward_only=True)
 
+  def test_interpolate_bilinear_full_range(self):
+    helper_test_op(None,
+      lambda x: torch.nn.functional.interpolate(x.type(torch.uint8), size=(1,7), mode="bilinear", align_corners=True),
+      lambda x: Tensor.interpolate(x.cast('uint8'), size=(1,7), mode="linear", align_corners=True),
+      forward_only=True, vals=[[[[[0., 200., 0., 255.]]]]])
+
   def test_interpolate_nearest(self):
     out_sz = (5, 5)
     helper_test_op([(1,2,12,14)],
