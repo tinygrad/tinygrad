@@ -97,6 +97,8 @@ class IR3Compiler(Compiler):
     self.cc = mesa.ir3_compiler_create(None, self.dev_id, self.dev_info,
                                        mesa.struct_ir3_compiler_options(disable_cache=True)).contents
     self.cc.has_preamble = False
+    # mesa 26 discounts fmul->fadd in loop cost, causing over-unrolling and spills on openpilot
+    self.cc.nir_options.max_unroll_iterations = 16
     self.nir_options = bytes(mesa.ir3_get_compiler_options(self.cc).contents)
     super().__init__(f"compile_ir3_{mesa.VERSION}_{arch}")
 
