@@ -2169,14 +2169,15 @@ def _lds_st2(ptr:UOp, v0:UOp, v1:UOp, sink_r:UOp, *deps:UOp) -> UOp:
 def _rfl(v:UOp) -> UOp: return _nat("__builtin_amdgcn_readfirstlane((int)({0}))", dtypes.int32, v.cast(dtypes.int32), inline=False)
 
 @functools.cache
-def _rdna4_quant_x_rm_lg_kernel(xt:UOp, xsc:UOp, x:UOp) -> UOp:
+def _rdna4_quant_x_rm_lg_kernel(xt:UOp, xsc:UOp, x:UOp, *, valid_tokens:UOp|None=None) -> UOp:
   # 1-kernel register-cached row amax + 100% coalesced b128 w_cnt=8 direct f16->f32->fp8 quantizer (for bk=128).
   tok, k_tiles = xt.shape[0], xt.shape[1]
   assert isinstance(tok, UOp) and isinstance(k_tiles, UOp)
+  v_tok = valid_tokens.minimum(tok).maximum(1) if valid_tokens is not None else tok
   n_c128, w_cnt = k_tiles * 16, 8
   threads = w_cnt * 32
   iters_c = (n_c128 + threads - 1) // threads
-  gid = UOp.range(tok, 0, AxisType.GLOBAL)
+  gid = UOp.range(v_tok, 0, AxisType.GLOBAL)
   wave, lane = UOp.range(w_cnt, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid = wave * 32 + lane
   x_u32, z32 = x.flatten().bitcast(dtypes.uint32), UOp.const(0, dtypes.uint32)

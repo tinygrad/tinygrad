@@ -155,14 +155,19 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_gemm_valid_tokens(self):
     dev, tgt = self._require_amd()
+    from tinygrad.llm.model import TransformerConfig, _default_chunk_size
     arch = "cdna" if tgt[0] == 9 else "rdna4" if tgt[0] == 12 else "rdna3"
-    rng = np.random.default_rng(19)
+    rng, g0 = np.random.default_rng(19), Tensor([0], dtype=dtypes.uint32).realize()
     w_u8, w_ref = _make_q8_0(rng, 64, 1280)
-    x64, g0 = rng.standard_normal((64, 1280)).astype(np.float16), Tensor([0], dtype=dtypes.uint32).realize()
-    vt = UOp.variable("valid_tokens", 1, 64)
-    got = _krun(f"{arch}_gemm_f16", (64, 64), dev, w_u8, _rt(x64), g0, vt.bind(19), qtype=8, m_blks=1, m_tiles=4,
-                out_features=64, in_features=1280, raw_bytes=int(w_u8.numel())).numpy()
-    _close(got[:19], x64[:19].astype(np.float32) @ w_ref.T, 2e-2)
+    x64, vt = _rt(x64_np := rng.standard_normal((64, 1280)).astype(np.float16)), UOp.variable("valid_tokens", 1, 64)
+    for nt in (19, 37):  # m_blks=4, m_tiles=1 exercises CDNA m_blks shrinking + symbolic reuse
+      got = _krun(f"{arch}_gemm_f16", (64, 64), dev, w_u8, x64, g0, vt.bind(nt), qtype=8, m_blks=4, m_tiles=1,
+                  out_features=64, in_features=1280, raw_bytes=int(w_u8.numel())).numpy()
+      _close(got[:nt], x64_np[:nt].astype(np.float32) @ w_ref.T, 2e-2)
+    cfg_kw = dict(num_blocks=1, dim=256, hidden_dim=256, n_heads=4, n_kv_heads=2, norm_eps=1e-5, vocab_size=64,
+                  head_dim=64, rope_theta=10000.0, rope_dim=64, v_head_dim=64, max_context=512)
+    self.assertEqual(_default_chunk_size(TransformerConfig(**cfg_kw), dev), 256 if tgt[0] in (11, 12) else 32)
+    self.assertEqual(_default_chunk_size(TransformerConfig(**cfg_kw, attn_sinks=True), dev), 32)
 
   def test_exact_flash_decode(self):
     dev, tgt = self._require_amd()
@@ -365,8 +370,9 @@ class TestSlopKernelsUIR(unittest.TestCase):
       rt[:, 0, :2], rt[:, 0, 106:110] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8), 0x00
       rt[:, 1, :2], rt[:, 1, 106:110] = np.frombuffer(np.float16(0.075).tobytes(), dtype=np.uint8), 0xff
       w_np = np.broadcast_to(rt.reshape(16, -1)[None], (n // 16, 16, (k // 256) * 110)).reshape(-1).copy()
-      out = _krun("rdna4_gemm_f16", (m, n), dev, _rt(w_np), _rt(np.eye(m, k, k=256, dtype=np.float16)), _iq_lut(qtype, dev)[0], UOp.const(m),
-                  qtype=qtype, m_blks=1, m_tiles=4, out_features=n, in_features=k, raw_bytes=w_len * w_dt.itemsize)[:, :4].numpy()
+      out = _krun("rdna4_gemm_f16", (m, n), dev, _rt(w_np), _rt(np.eye(m, k, k=256, dtype=np.float16)), _iq_lut(qtype, dev)[0],
+                  UOp.variable("vt", 1, m).bind(m), qtype=qtype, m_blks=1, m_tiles=4, out_features=n, in_features=k,
+                  raw_bytes=w_len * w_dt.itemsize)[:, :4].numpy()
       np.testing.assert_allclose(out, dequantize(rt[:4].reshape(-1), GGMLQuantizationType(qtype)).reshape(4, k)[:, 256:320].T, rtol=8e-2, atol=1e-2)
     # Unused PARAM slots must not emit extra copy kernels; lazy f32->f16 must fuse; realized/bitcast f16 uses linear_f16_gemv
     w_u8, _ = _make_q8_0(rng, 64, 256)
@@ -439,21 +445,21 @@ class TestSlopKernelsUIR(unittest.TestCase):
                   arch=tgt[0], window=0, T=1, causal=1, ring=0).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, vl), rtol=5e-3, atol=5e-3)
     if tgt[0] != 9:
-      qp_np, v_pre = rng.standard_normal((1, 2, 32, 64)).astype(np.float16), UOp.variable("valid_kv_len", 32, 128)
-      qp = _rt(qp_np)
-      for vl in (33, 96):
-        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 32, 64), dev, qp, kv, v_pre.bind(vl), UOp.const(32),
-                    B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=1).numpy()
-        np.testing.assert_allclose(got, _sdpa_ref(qp_np, kv_np, vl, causal=True), rtol=5e-3, atol=5e-3)
-    qg, kg = rng.normal(0, 0.1, (1, 1, 16, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 16, 64)).astype(np.float32)
-    vg, bg = rng.normal(0, 0.2, (1, 1, 16, 16)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 16)).astype(np.float32)
-    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 16, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 16, 64)).astype(np.float32)
-    sp_v, vt_v, gargs = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 16), tuple(_rt(x) for x in (qg, kg, vg, bg, ag))
-    for sp, nt in ((0, 16), (16, 16), (16, 7)):
+      qp64_np, v_sp, v_ql = rng.standard_normal((1, 2, 64, 64)).astype(np.float16), UOp.variable("sp", 0, 64), UOp.variable("ql", 1, 64)
+      qp64 = _rt(qp64_np)
+      for vl, ql in ((33, 19), (16, 45)):
+        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 64, 64), dev, qp64, kv, v_sp.bind(vl), v_ql.bind(ql),
+                    B=1, H=2, H_KV=1, m_blks=2, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=0).numpy()
+        np.testing.assert_allclose(got[:, :, :ql], _sdpa_ref(qp64_np[:, :, :ql], kv_np, vl + ql, causal=True), rtol=5e-3, atol=5e-3)
+    qg, kg = rng.normal(0, 0.1, (1, 1, 32, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 32, 64)).astype(np.float32)
+    vg, bg = rng.normal(0, 0.2, (1, 1, 32, 32)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 32)).astype(np.float32)
+    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 32, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 32, 64)).astype(np.float32)
+    sp_v, vt_v, gargs = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 32), tuple(_rt(x) for x in (qg, kg, vg, bg, ag))
+    for sp, nt in ((0, 32), (16, 19)):  # v_tiles=8 hits gated_delta_wmma on RDNA3/4
       st = _rt(s0.copy())
       out_r, st_r = _gdn_ref(qg[:, :, :nt], kg[:, :, :nt], vg[:, :, :nt], bg[:, :, :nt], ag[:, :, :nt], s0, sp)
-      got = _krun("amd_gated_delta", (1, 1, 16, 16), dev, *gargs, st, sp_v.bind(sp), vt_v.bind(nt),
-                  batch=1, heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+      got = _krun("amd_gated_delta", (1, 1, 32, 32), dev, *gargs, st, sp_v.bind(sp), vt_v.bind(nt),
+                  batch=1, heads=1, tokens=32, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got[:, :, :nt], out_r, rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 

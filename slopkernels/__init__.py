@@ -206,7 +206,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   mt_tot, kc_d, kt_128 = mb * mt, (inf // 64).maximum(1), (inf // 128).maximum(1)
   xt_d, xsc_d = UOp.alloc((mt_tot, kc_d * 4, 32, 2), dtypes.uint32, slot=0), UOp.alloc((mt_tot, 16), dtypes.float32, slot=1)
   xt_rm, xsc_rm = UOp.alloc((tok, kt_128, 2, 8, 2), dtypes.uint32, slot=2), UOp.alloc((tok,), dtypes.float32, slot=3)
-  k_qx_rm = _gguf._rdna4_quant_x_rm_lg_kernel(_p(0, (tok, kt_128, 2, 8, 2), "u32"), _p(1, (tok,), "f32"), _p(2, (tok, kt_128 * 128), "f16"))
+  k_qx_rm = _gguf._rdna4_quant_x_rm_lg_kernel(_p(0, (tok, kt_128, 2, 8, 2), "u32"), _p(1, (tok,), "f32"), _p(2, (tok, kt_128 * 128), "f16"),
+                                              valid_tokens=_v(3, "valid_tokens"))
   k_ramax = _gguf._rdna4_row_amax_kernel(_p(0, (mt_tot, 16), "f32"), _p(1, (tok, kc_d * 64), "f16"))
   k_qapp = _gguf._rdna4_quant_x_apply_kernel(_p(0, (mt_tot, kc_d * 4, 32, 2), "u32"), _p(1, (mt_tot, 16), "f32"),
                                              _p(2, (tok, kc_d * 64), "f16"))
@@ -233,7 +234,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   k_fp8_w = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8, out_features=outf, in_features=kc_d * 64,
                                                ggml_type=qt, wm=8, tm=4, tn=4, bk=64, qtypes=fp8_w_qts, valid_tokens=_v(5, "valid_tokens"))
   use_w = (tok >= 1024) & ((tok % 512).eq(0) | (tok >= 2048)) & qt.ne(_gguf.IQ2_XS) & qt.ne(_gguf.IQ2_XXS)
-  cqrm = k_qx_rm.call(xt_rm, xsc_rm, p_x)
+  cqrm = k_qx_rm.call(xt_rm, xsc_rm, p_x, vt_in)
   cra = k_ramax.call(xsc_d, p_x)
   xsc_r = xsc_d.after(cra)
   cqa = k_qapp.call(xt_d, xsc_r, p_x)
@@ -307,8 +308,8 @@ def _b_fa(rdna4:bool) -> UOp:
   args = (_p(0, (B, H, mb * 32, D), "f32").reshape((B * H, mb * 32, D)),
           _p(1, (B, H, mb * 32, D), "f16").reshape((B * H, mb * 32, D)), _p(2, (2, B, H_KV, nb * 32, D), "f16"))
   vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
-  k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
-  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
+  k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql)
+  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql)
   return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
 
 def _b_hc() -> UOp:
