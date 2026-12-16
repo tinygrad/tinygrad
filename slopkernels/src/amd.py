@@ -195,14 +195,13 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   dpl, scale_l2 = u32_pl * 2, D.cast(dtypes.float32).rsqrt() * LOG2E
   part_cap = PARTIALS.minimum(c_cap) if isinstance(PARTIALS, UOp) else PARTIALS
   live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen + causal * (ql - 1), part_cap)
-  block_bhkv = UOp.range(B * H_KV * ql, 0, AxisType.GLOBAL)
-  tok, bk = block_bhkv % ql, block_bhkv // ql
+  tok, bk = UOp.range(ql, 0, AxisType.GLOBAL), UOp.range(B * H_KV, 1, AxisType.GLOBAL)
   is_ring = ring > 0 if ring is not None else UOp.const(False)
   vlen = is_ring.where(v := vlen + causal * tok, v.minimum(max_n))
   nkv = vlen if window is None else (window > 0).where(vlen.minimum(window), vlen)
   nkv = is_ring.where(nkv.minimum(max_n), nkv)
   kv0, total_steps = vlen - nkv, (nkv + step_stride - 1) // step_stride
-  block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(live_chunks, 1, AxisType.GLOBAL)
+  block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(live_chunks, 2, AxisType.GLOBAL)
   lane, wave = UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP), UOp.range(waves, 3, axis_type=AxisType.LOCAL)
   b, kv_head = bk // H_KV, bk % H_KV
   zerof, neg_inf = UOp.const(0.0, dtypes.float32), UOp.const(-1e30, dtypes.float32)
@@ -308,7 +307,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   if stats is not None:
     sts += [stats[b, q_h.valid(vf & d2_f.eq(0)), out_c, 0].store(M_val),
             stats[b, q_h.valid(vf & d2_f.eq(0)), out_c, 1].store(lsum)]
-  end_axes = (fi, lane, wave, block_bhkv) if single_chunk else (fi, lane, wave, block_chunk, block_bhkv)
+  end_axes = (fi, lane, wave, tok, bk) if single_chunk else (fi, lane, wave, block_chunk, tok, bk)
   return UOp.group(*sts).end(*end_axes).sink(
     arg=KernelInfo(name="flash_decode_direct" if single_chunk else "flash_decode_partial", opts_to_apply=()))
 
@@ -319,9 +318,9 @@ def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp
   ql = _unbind(q_len).minimum(T).maximum(1) if q_len is not None else T
   assert isinstance(D, UOp)
   C, w_c = C // T, 4
-  block_bh, block_dt = UOp.range(B * H * ql, 0, AxisType.GLOBAL), UOp.range(D // (WARP_SIZE * epl), 1, AxisType.GLOBAL)
-  wave, lane = UOp.range(w_c, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
-  tok, bh = block_bh % ql, block_bh // ql
+  tok, bh = UOp.range(ql, 0, AxisType.GLOBAL), UOp.range(B * H, 1, AxisType.GLOBAL)
+  block_dt = UOp.range(D // (WARP_SIZE * epl), 2, AxisType.GLOBAL)
+  wave, lane = UOp.range(w_c, 3, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   b, h, d0, c0 = bh // H, bh % H, block_dt * (WARP_SIZE * epl) + lane * epl, tok * C
   live_c = _live_decode_chunks(vlen + causal * (ql - 1), C.minimum(c_cap) if isinstance(C, UOp) else C)
   ninf, zf = UOp.const(-1e30, dtypes.float32), UOp.const(0.0, dtypes.float32)
@@ -349,7 +348,7 @@ def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp
   lds_r, wr = lds.after(UOp.group(*[lds[wave, lane, i].store(acc_f[i].load()) for i in range(epl)]).barrier()), UOp.range(w_c, 102)
   return UOp.group(*[o[b, h, tok, (d0 + i).valid(wave.eq(0))].store(
     lds_r[wr, lane, i].load().reduce(wr, arg=(Ops.ADD, 0)).cast(o.dtype)) for i in range(epl)]).end(
-    lane, wave, block_dt, block_bh).sink(arg=KernelInfo(name="flash_decode_combine", opts_to_apply=()))
+    lane, wave, block_dt, tok, bh).sink(arg=KernelInfo(name="flash_decode_combine", opts_to_apply=()))
 
 # ******** flash attention prefill: unified M=32 Split-N + general pipelined WMMA ********
 

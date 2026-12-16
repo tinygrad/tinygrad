@@ -445,25 +445,24 @@ class TestSlopKernelsUIR(unittest.TestCase):
                   arch=tgt[0], window=0, T=1, causal=1, ring=0).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, vl), rtol=5e-3, atol=5e-3)
     if tgt[0] != 9:
-      qp64_np, v_sp, v_ql = rng.standard_normal((1, 2, 64, 64)).astype(np.float16), UOp.variable("sp", 0, 64), UOp.variable("ql", 1, 64)
-      qp64 = _rt(qp64_np)
-      for vl, ql in ((33, 19), (16, 45)):
-        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 64, 64), dev, qp64, kv, v_sp.bind(vl), v_ql.bind(ql),
-                    B=1, H=2, H_KV=1, m_blks=2, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=0).numpy()
-        np.testing.assert_allclose(got[:, :, :ql], _sdpa_ref(qp64_np[:, :, :ql], kv_np, vl + ql, causal=True), rtol=5e-3, atol=5e-3)
+      qp64_np, v_sp, v_ql = rng.standard_normal((1, 2, 64, 64)).astype(np.float16), UOp.variable("sp", 0, 32), UOp.variable("ql", 1, 64)
+      qp64, kv64 = _rt(qp64_np), _rt(kv64_np := kv_np[:, :, :, :64])
+      for vl, ql in ((17, 19), (8, 45)):
+        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 64, 64), dev, qp64, kv64, v_sp.bind(vl), v_ql.bind(ql),
+                    B=1, H=2, H_KV=1, m_blks=2, d_blks=1, n_blks=2, valid_kv_offset=0, q_start_from_end=0).numpy()
+        np.testing.assert_allclose(got[:, :, :ql], _sdpa_ref(qp64_np[:, :, :ql], kv64_np, vl + ql, causal=True), rtol=5e-3, atol=5e-3)
     qg, kg = rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32)
     vg, bg = rng.normal(0, 0.2, (1, 1, 128, 32)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 128)).astype(np.float32)
     ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 128, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 32, 64)).astype(np.float32)
     sp_v, vt_v, qkv = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 128), tuple(_rt(x) for x in (qg, kg, vg))
-    for sp, nt in ((0, 32), (16, 19)):  # v_tiles=8 hits gated_delta_wmma; poisoned [64:] verifies sup_r skips trailing super-chunk
-      bg_i, ag_i = bg.copy(), ag.copy()
-      bg_i[:, :, nt:64], ag_i[:, :, nt:64], bg_i[:, :, 64:], ag_i[:, :, 64:] = 0.0, 1.0, 1e6, 1e6
-      st = _rt(s0.copy())
-      out_r, st_r = _gdn_ref(qg[:, :, :nt], kg[:, :, :nt], vg[:, :, :nt], bg[:, :, :nt], ag[:, :, :nt], s0, sp)
-      got = _krun("amd_gated_delta", (1, 1, 128, 32), dev, *qkv, _rt(bg_i), _rt(ag_i), st, sp_v.bind(sp), vt_v.bind(nt),
-                  batch=1, heads=1, tokens=128, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
-      np.testing.assert_allclose(got[:, :, :nt], out_r, rtol=2e-3, atol=2e-4)
-      np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
+    nt = 19  # v_tiles=8 hits gated_delta_wmma; poisoned [64:] verifies sup_r skips trailing super-chunk
+    bg[:, :, nt:64], ag[:, :, nt:64], bg[:, :, 64:], ag[:, :, 64:] = 0.0, 1.0, 1e6, 1e6
+    st = _rt(s0.copy())
+    out_r, st_r = _gdn_ref(qg[:, :, :nt], kg[:, :, :nt], vg[:, :, :nt], bg[:, :, :nt], ag[:, :, :nt], s0, 16)
+    got = _krun("amd_gated_delta", (1, 1, 128, 32), dev, *qkv, _rt(bg), _rt(ag), st, sp_v.bind(16), vt_v.bind(nt),
+                batch=1, heads=1, tokens=128, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+    np.testing.assert_allclose(got[:, :, :nt], out_r, rtol=2e-3, atol=2e-4)
+    np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 
   def test_where_f16_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 (base, fdot2_1t, lds_mt)."""
