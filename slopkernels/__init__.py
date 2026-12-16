@@ -177,6 +177,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   rb, gl = _t("raw_bytes", 1, 1 << 40), _grid_len(qt)
   tok = mb * (mt * 16)
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
+  vt_in, vtok = (vt_raw := _v(4, "valid_tokens")), vt_raw.minimum(tok).maximum(1)
   if kg == 1:  # RDNA3: Direct-A + Single-Buffered-B + 1-Stage Reg Prefetch 2D FP16 WMMA + in-WG K-split (wk=2,4,8)
     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
@@ -196,11 +197,11 @@ def _b_gemm(kg:int, ln:int) -> UOp:
       c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
     wk = use_wk.where(use_w8.where(8, use_w4.where(4, 2)), 1)
     bm_r3 = wm * tm * 16
-    return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(tok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
+    return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
                                        wm=wm, wn=wn, tm=tm, tn=tn, bk=bk, out_features=outf, in_features=inf, ggml_type=qt, wk=wk)
   if kg != 2:
-    return _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=mb, m_tiles=mt, out_features=outf, in_features=inf,
-                                               ggml_type=qt, kgroups=kg, lanes=ln)
+    return _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + mt * 16 - 1) // (mt * 16), m_tiles=mt,
+                                               out_features=outf, in_features=inf, ggml_type=qt, kgroups=kg, lanes=ln)
   # RDNA4: 2/3-stage OTF FP8 2D WMMA (M>=48, N>=2048): quant_x_rm_lg (bk=128) or row_amax+apply (bk=64) -> dense FP8 WMMA -> ZLDS F16 -> F16 WMMA
   mt_tot, kc_d, kt_128 = mb * mt, (inf // 64).maximum(1), (inf // 128).maximum(1)
   xt_d, xsc_d = UOp.alloc((mt_tot, kc_d * 4, 32, 2), dtypes.uint32, slot=0), UOp.alloc((mt_tot, 16), dtypes.float32, slot=1)
@@ -223,23 +224,23 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   k_fp8_sm = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8_rm, out_features=outf, in_features=kt_128 * 128,
                                                 ggml_type=qt, wm=use_wn1.where(4, use_m.where(4, 2)), wn=use_wn1.where(1, 2),
                                                 wk=wk_sm, single_buf=use_sbuf, tm=tm_sm,
-                                                tn=use_wn1.where(2, use_m.where(2, 1)), bk=128, qtypes=fp8_qts)
+                                                tn=use_wn1.where(2, use_m.where(2, 1)), bk=128, qtypes=fp8_qts, valid_tokens=_v(5, "valid_tokens"))
   wn_sm64 = (tok.eq(256) & (outf < 8192)).where(1, 2)
   tm_sm64 = (tok.eq(256) & (outf < 8192)).where(4, tm_sm)
   k_fp8_sm64 = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8, out_features=outf, in_features=kc_d * 64,
                                                   ggml_type=qt, wm=use_m.where(4, 2), wn=wn_sm64, tm=tm_sm64, tn=use_m.where(2, 1), bk=64,
-                                                  qtypes=(_gguf.MXFP4,))
+                                                  qtypes=(_gguf.MXFP4,), valid_tokens=_v(5, "valid_tokens"))
   k_fp8_w = _gguf._rdna4_gemm_fp8_dense_kernel(*p_fp8, out_features=outf, in_features=kc_d * 64,
-                                               ggml_type=qt, wm=8, tm=4, tn=4, bk=64, qtypes=fp8_w_qts)
+                                               ggml_type=qt, wm=8, tm=4, tn=4, bk=64, qtypes=fp8_w_qts, valid_tokens=_v(5, "valid_tokens"))
   use_w = (tok >= 1024) & ((tok % 512).eq(0) | (tok >= 2048)) & qt.ne(_gguf.IQ2_XS) & qt.ne(_gguf.IQ2_XXS)
   cqrm = k_qx_rm.call(xt_rm, xsc_rm, p_x)
   cra = k_ramax.call(xsc_d, p_x)
   xsc_r = xsc_d.after(cra)
   cqa = k_qapp.call(xt_d, xsc_r, p_x)
-  k_fp8_64 = UOp(Ops.WHERE, src=(use_w, UOp.sink(k_fp8_w.call(p_out, p_raw, xt_d.after(cqa), xsc_r, p_grid)),
-                                 UOp.sink(k_fp8_sm64.call(p_out, p_raw, xt_d.after(cqa), xsc_r, p_grid))))
+  k_fp8_64 = UOp(Ops.WHERE, src=(use_w, UOp.sink(k_fp8_w.call(p_out, p_raw, xt_d.after(cqa), xsc_r, p_grid, vt_in)),
+                                 UOp.sink(k_fp8_sm64.call(p_out, p_raw, xt_d.after(cqa), xsc_r, p_grid, vt_in))))
   k_fp8_pipe = UOp(Ops.WHERE, src=(use_w.logical_not() & (inf % 128).eq(0),
-                                   UOp.sink(k_fp8_sm.call(p_out, p_raw, xt_rm.after(cqrm), xsc_rm.after(cqrm), p_grid)),
+                                   UOp.sink(k_fp8_sm.call(p_out, p_raw, xt_rm.after(cqrm), xsc_rm.after(cqrm), p_grid, vt_in)),
                                    k_fp8_64))
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   k_align_fp8 = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4) | qt.eq(_gguf.IQ4_NL)).where(128, 256))
@@ -247,17 +248,18 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   k_sb = inf // 256
   wk_z = ((k_sb >= 4) & (k_sb % 4).eq(0)).where(4, ((k_sb >= 2) & (k_sb % 2).eq(0)).where(2, 1))
   tn_z = (tok <= 16).where(1, (outf >= 32).where(2, 1))
-  k_zlds = _gguf._rdna4_zlds_f16_kernel(p_out, p_raw, p_x, p_grid, tok=tok, out_features=outf, in_features=inf,
+  k_zlds = _gguf._rdna4_zlds_f16_kernel(p_out, p_raw, p_x, p_grid, tok=vtok, out_features=outf, in_features=inf,
                                         ggml_type=qt, waves_k=wk_z, tm=(tok <= 16).where(1, 2), tn=tn_z)
   f16_qts = tuple(sorted(_gguf.SMALL_BLOCK_QUANTS))
-  k_f16 = _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=mb, m_tiles=mt, out_features=outf, in_features=inf,
-                                              ggml_type=qt, kgroups=kg, lanes=ln, qtypes=f16_qts)
+  k_f16 = _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + mt * 16 - 1) // (mt * 16), m_tiles=mt,
+                                              out_features=outf, in_features=inf, ggml_type=qt, kgroups=kg, lanes=ln, qtypes=f16_qts)
   cond_zlds = (inf >= 256) & (inf % 256).eq(0) & (outf >= 16) & (tok >= 16)
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
 
 def _b_flash_decode(rel:bool=False) -> UOp:
   B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
   voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
+  ql_args, ql5 = ((_v(6, "q_len"),), _v(5, "q_len")) if rel else ((), None)
   W, E, T, causal, ring = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1), _t("ring", 0, 1)
   bhkv = B * H_KV
   c_eff = (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
@@ -283,19 +285,19 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   k_part = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, TC, D), "f16"), _p(1, (B, H, TC, 2), "f32"), _p(2, (B, H, T, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
     valid_kv_len=_v(4 + rel, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
-    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp, ring=ring)
+    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp, ring=ring, q_len=_v(6, "q_len") if rel else None)
   k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=4,
-                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp, q_len=ql5)
   k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=2,
-                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp, q_len=ql5)
   partial, stats = UOp.alloc((B, H, TC, D), dtypes.half, slot=0), UOp.alloc((B, H, TC, 2), dtypes.float32, slot=1)
   rel_args, sink_args = ((_p(3, (B, H, T, E), "f32"),), (_p(4, (B, H, T), "f32"),)) if rel else ((), ())
-  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl)
+  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl, *ql_args)
   k_split = UOp(Ops.WHERE, src=((db % 2).eq(0),
-                                UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
-                                UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
+                                UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl, *ql_args)),
+                                UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl, *ql_args))))
   if rel: return k_split
   return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
 
@@ -323,7 +325,7 @@ def _b_gd() -> UOp:
   args = (_p(0, (ba, hd, tok, vt * 4), "f32"), _p(1, (ba, hd, tok, K), "f32"), _p(2, (ba, hd, tok, K), "f32"),
           _p(3, (ba, hd, tok, vt * 4), "f32"), _p(4, (ba, hd, tok), "f32"), _p(5, (ba, hd, tok, ak), "f32"),
           _p(6, (ba, hd, vt * 4, K), "f32"))
-  return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
+  return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch, valid_tokens=_v(8, "valid_tokens"))
 
 def _b_attn_res() -> UOp:
   tok, ns, nq, f = _t("tokens"), _t("n_streams", 1, 16), _t("n_queries", 1, 16), _t("features", 4)

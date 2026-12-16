@@ -90,7 +90,7 @@ def gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor,
   srcs += [alpha.uop.reshape(B, H, T, ak) if alpha.uop.op is Ops.AFTER else alpha.contiguous().reshape(B, H, T, ak).uop]
   srcs += [state.uop if state.uop.op is Ops.AFTER else state.contiguous().uop]
   sp = start_pos.uop if start_pos is not None else UOp.const(1)
-  return Tensor(out.after(kern.call(out, *srcs, sp)))
+  return Tensor(out.after(kern.call(out, *srcs, sp, UOp.const(T))))
 
 def reference_weight(packed:np.ndarray, ggml_type:int, *shape:int) -> np.ndarray:
   from gguf import GGMLQuantizationType, dequantize
