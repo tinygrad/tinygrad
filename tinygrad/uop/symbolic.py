@@ -96,7 +96,10 @@ pm_data_invalid = PatternMatcher([
   (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
-  (invalid_pat.where(UPat(), UPat()), lambda i: i),
+  # a strong where waits for its where parent, which casts the other branch to the strong dtype
+  (UPat.var("c").where(invalid_pat.where(UPat(), UPat()).named("w"), UPat.var("z")), lambda c,i,w,z: c.where(i, z.ccast(promo_dtype((w, z))))),
+  (UPat.var("c").where(UPat.var("z"), invalid_pat.where(UPat(), UPat()).named("w")), lambda c,i,w,z: c.where(z.ccast(promo_dtype((w, z))), i)),
+  (invalid_pat.where(UPat(), UPat()).named("w"), lambda i,w: i if w.dtype in dtypes.weaks or w.dtype is dtypes.bool else None),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),
   # normalize where(cond, Invalid, val) -> where(~cond, val, Invalid)
   (UPat.var("cond").where(invalid_pat, UPat.var("val")), lambda cond, i, val: cond.logical_not().where(val, i) if not val.is_invalid else i),
@@ -112,8 +115,9 @@ pm_data_invalid = PatternMatcher([
     lambda x,i: x.src[1] if len(x.src) > 1 else x.const_like(0)),
 ])
 
-def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp:
+def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp|None:
   # folding a strong dtype WHERE to a weak const branch keeps the strong dtype
+  if gate.arg is Invalid: return None
   ret = c0 if gate.val else c1
   return ret.ccast(w.dtype) if ret.op is Ops.CONST and ret.dtype in dtypes.weaks and w.dtype not in dtypes.weaks else ret
 

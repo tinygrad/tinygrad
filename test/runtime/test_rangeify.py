@@ -74,6 +74,17 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     result = (node_val + node_val2).numpy()
     self.assertEqual(result.tolist(), [1, 1])
 
+  def test_pad_fill_keeps_dtype(self):
+    t = Tensor([2], dtype=dtypes.int32).realize()
+    self.assertEqual(t.cat(t).pad(((0, 1),), value=1).shrink(((2, 3),)).reshape(1, 1).expand((3, 1)).pad(((1, 0), (0, 1)), value=5).min().item(), 1)
+    u = Tensor([2], dtype=dtypes.uint8).realize()
+    self.assertEqual((-u.cat(u).pad((0, 1), value=3)[2:]).maximum(7).tolist(), [253])
+
+  def test_invalid_reduce_collapse(self):
+    t = Tensor.zeros(2,31,9,dtype=dtypes.int32).contiguous().realize().permute(0,2,1).pad(((0,0),(3,1),(1,4))).pad(((0,2),(2,4),(0,1)),value=3)
+    t = (t+t.flip(2)).permute(1,0,2).pad(((3,0),(3,4),(0,0)),value=3)[17:21,4:8,3:22].sum(axis=2)
+    self.assertEqual(t.tolist(), [[0,114,114,57]] + [[114,114,114,57]]*3)
+
 # contiguous + reduce can support ranges?
 
 if __name__ == '__main__':

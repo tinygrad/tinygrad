@@ -139,6 +139,8 @@ def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp
     for u in included:
       for s in u.src:
         if s in included or s in replaces or s.op in GroupOp.Defines|{Ops.CONST}: continue
+        # a variable is never Invalid, so symbolic can rewrite (e.g. a|(~a&b) -> a|b) in ways that are wrong where s is Invalid
+        if any(x.is_invalid for x in s.backward_slice): return None
         replaces[s] = UOp.variable(f'in{len(replaces)}', s.vmin, s.vmax, s.dtype)
     collapse_fxn = u.substitute(replaces).reduce(r, arg=Ops.ADD)
     sink = graph_rewrite(collapse_fxn, pm_flatten_range+pm, name="reduce_collapse")
