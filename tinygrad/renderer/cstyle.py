@@ -2,7 +2,7 @@ from typing import Literal, Callable
 import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
-from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, range_str, axis_letters, promo_dtype
+from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
 from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
@@ -65,6 +65,9 @@ base_rewrite = PatternMatcher([
     *([strip_parens(ctx[v]) if v.op == x.op and x.op in {Ops.ADD, Ops.MUL, Ops.XOR, Ops.OR, Ops.AND} and (i == 0 or x.dtype not in dtypes.sints)
        else ctx[v] for i,v in enumerate(x.src)]), x.dtype)),
 
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=NativeInfo(None)), UPat.var("fn")), allow_any_len=True, name="x"), lambda ctx,x,fn:
+   f"(({ctx.abi}{ctx.render_dtype(x.dtype)}(*)({', '.join(map(ctx.render_type, x.src[2:]))}))({ctx[fn]}))"
+   f"({', '.join(f'({ctx.render_type(y)})({ctx[y]})' for y in x.src[2:])})" + (";" if x.dtype is dtypes.void else "")),
   # call native code or an external function by symbol: the NATIVE body names the callee, the srcs are the args and set the types
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
    f.arg.code.format(*[ctx[y] for y in x.src[1:]]) if f.arg.fmt else
@@ -273,7 +276,7 @@ class CStyleLanguage(Renderer):
   def param_type(self, p:UOp): return "volatile "*p.arg.volatile + self._render_dtype(p.dtype, 1, p.addrspace, True, p.addrspace != AddrSpace.ALU)
   def render(self, uops:list[UOp]) -> str:
     bodies = dedup(u.body for u in UOp.sink(*uops).toposort(enter_calls=bool(self.inline_prefix)) if u.op is Ops.CALL
-                   and not (u.body.op is Ops.NATIVE and u.body.arg.fmt))
+                   and not (u.body.op is Ops.NATIVE and (u.body.arg.fmt or u.body.arg.code is None)))
     inlines = {b:self._render(list(b.src)) for b in bodies if b.op is Ops.LINEAR}
     prefix = [f"extern void {b.arg.code}();" if b.op is Ops.NATIVE else
               f"extern void {b.src[0].arg.function_name}({', '.join(self.param_type(p) for p in b.arg.params)});" if b.op is Ops.PROGRAM else
