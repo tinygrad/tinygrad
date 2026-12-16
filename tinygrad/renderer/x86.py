@@ -7,9 +7,6 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
-  return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
-
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
@@ -24,7 +21,7 @@ def vdef(u:UOp) -> UOp|None:
   if not (operands:=regs(u)): return None
   return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
 
-def rdef(u:UOp) -> UOp|None: return p if (p:=vdef(u)) in physical_regs else None
+def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) in physical_regs else None)
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   operands = regs(u)
@@ -207,6 +204,7 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 # a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
@@ -454,7 +452,7 @@ isel_matcher = PatternMatcher([
 class X86LinearContext(LinearContext):
   # stack alloc/dealloc and callee saved handling
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]:
-    before, after, used = [], [], {rdef(u) for u in uops}
+    before, after, used = [], [], {vdef(u) for u in uops} & physical_regs
     for r in CALLEE_SAVED:
       if r in used:
         slot = self.assign_spill_slot(r)
@@ -521,9 +519,9 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
               vvvv_uop:UOp|None=None, imm_uop:UOp|None=None) -> bytes:
     nonlocal reg, opc
     # get the encoding values of the different fields
-    reg = unwrap(rdef(reg_uop)).arg.slot & REG_MASK if reg_uop is not None else unwrap(reg)
-    rm = unwrap(rdef(rm_uop)).arg.slot & REG_MASK
-    idx = unwrap(rdef(idx_uop)).arg.slot & REG_MASK if idx_uop is not None and rdef(idx_uop) is not None else 4
+    reg = rdef(reg_uop).arg.slot & REG_MASK if reg_uop is not None else unwrap(reg)
+    rm = rdef(rm_uop).arg.slot & REG_MASK
+    idx = rdef(idx_uop).arg.slot & REG_MASK if idx_uop is not None and not is_imm(idx_uop) else 4
     # for a memory operand the rm size is the element size carried by the address, otherwise it's the size of the value in the register
     rm_sz = scale_uop.src[0].val if scale_uop is not None else rm_uop.dtype.itemsize
     reg_sz = reg_uop.dtype.itemsize if reg_uop is not None else 0
@@ -535,7 +533,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # r extends reg field, x extends index field, b extends rm or base field
     r, _x, b = reg >> 3, idx >> 3, rm >> 3
     if sel: # VEX bytes
-      vvvv = (vd.arg.slot & REG_MASK if (vd:=rdef(vvvv_uop)) is not None else reg) if vvvv_uop is not None else 0
+      vvvv = (rdef(vvvv_uop).arg.slot & REG_MASK if vvvv_uop.op is not Ops.NOOP else reg) if vvvv_uop is not None else 0
       if sel == 1 and _x == b == we == 0: inst += bytes([0xC5, (~r & 0b1) << 7 | (~vvvv & REG_MASK) << 3 | pp])
       else: inst += bytes([0xC4, (~r & 0b1) << 7 | (~_x & 0b1) << 6 | (~b & 0b1) << 5 | sel, we << 7 | (~vvvv & REG_MASK) << 3 | pp])
     else: # optional PREFIX and REX bytes
@@ -580,7 +578,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     # IMM byte
     if imm_uop is not None:
       if is_imm(imm_uop): inst += struct.pack(unwrap(imm_uop.dtype.fmt), imm_uop.src[0].val)
-      elif (r:=rdef(imm_uop)) is not None: inst += bytes([(r.arg.slot & REG_MASK) << 4 | 0b0000])
+      elif imm_uop.op is not Ops.NOOP: inst += bytes([(rdef(imm_uop).arg.slot & REG_MASK) << 4 | 0b0000])
     return inst
 
   # get the encoding structure of the uop
@@ -614,7 +612,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
 encodings = {
   # moves
   X86Ops.MOVABS: lambda x:
-   bytes([0x48 | (slot:=unwrap(rdef(x)).arg.slot & REG_MASK) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
+   bytes([0x48 | (slot:=rdef(x).arg.slot & REG_MASK) >> 3, 0xB8 + (slot & 7)]) + struct.pack(x.dtype.fmt, x.src[1].src[0].val),
   X86Ops.MOV: lambda x: encode(x, 0x8B), X86Ops.MOVi: lambda x: encode(x, 0xC7, reg=0),
   X86Ops.MOVm: lambda x: encode(x, 0x89), X86Ops.LEA: lambda x: encode(x, 0x8D),
   X86Ops.VMOVSS: lambda x: encode(x, 0x10, pp=2, sel=1), X86Ops.VMOVSSm: lambda x: encode(x, 0x11, pp=2, sel=1),
