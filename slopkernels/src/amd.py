@@ -1003,8 +1003,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
     s_reg.after(s_zeroed, r_ld)[j_i, i_s + 4].store(is_g0.where(_lane_xor(sv_r[2 * i_s].load(), 16), sv_r[2 * i_s + 1].load()))).end(i_s)
   s_cur_init = s_reg.after(s_zeroed, _sel(s_ld_r4, s_ld_r3).end(j_i, r_ld))
 
-  if valid_tokens is not None: tokens = _unbind(valid_tokens).minimum(tokens).maximum(1)
-  sup_r = UOp.range((tokens + sup_tok - 1) // sup_tok, 15)
+  sup_r = UOp.range(((_unbind(valid_tokens).minimum(tokens).maximum(1) if valid_tokens is not None else tokens) + sup_tok - 1) // sup_tok, 15)
   t_base, s_cur_super = sup_r * sup_tok, s_cur_init.after(sup_r)
   n_ch, n_ch8 = ((tokens - t_base + 15) // 16).minimum(sup_ch), D // 8
 

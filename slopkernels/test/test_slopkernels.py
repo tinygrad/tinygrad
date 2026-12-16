@@ -451,15 +451,17 @@ class TestSlopKernelsUIR(unittest.TestCase):
         got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 64, 64), dev, qp64, kv, v_sp.bind(vl), v_ql.bind(ql),
                     B=1, H=2, H_KV=1, m_blks=2, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=0).numpy()
         np.testing.assert_allclose(got[:, :, :ql], _sdpa_ref(qp64_np[:, :, :ql], kv_np, vl + ql, causal=True), rtol=5e-3, atol=5e-3)
-    qg, kg = rng.normal(0, 0.1, (1, 1, 32, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 32, 64)).astype(np.float32)
-    vg, bg = rng.normal(0, 0.2, (1, 1, 32, 32)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 32)).astype(np.float32)
-    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 32, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 32, 64)).astype(np.float32)
-    sp_v, vt_v, gargs = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 32), tuple(_rt(x) for x in (qg, kg, vg, bg, ag))
-    for sp, nt in ((0, 32), (16, 19)):  # v_tiles=8 hits gated_delta_wmma on RDNA3/4
+    qg, kg = rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32)
+    vg, bg = rng.normal(0, 0.2, (1, 1, 128, 32)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 128)).astype(np.float32)
+    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 128, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 32, 64)).astype(np.float32)
+    sp_v, vt_v, qkv = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 128), tuple(_rt(x) for x in (qg, kg, vg))
+    for sp, nt in ((0, 32), (16, 19)):  # v_tiles=8 hits gated_delta_wmma; poisoned [64:] verifies sup_r skips trailing super-chunk
+      bg_i, ag_i = bg.copy(), ag.copy()
+      bg_i[:, :, nt:64], ag_i[:, :, nt:64], bg_i[:, :, 64:], ag_i[:, :, 64:] = 0.0, 1.0, 1e6, 1e6
       st = _rt(s0.copy())
       out_r, st_r = _gdn_ref(qg[:, :, :nt], kg[:, :, :nt], vg[:, :, :nt], bg[:, :, :nt], ag[:, :, :nt], s0, sp)
-      got = _krun("amd_gated_delta", (1, 1, 32, 32), dev, *gargs, st, sp_v.bind(sp), vt_v.bind(nt),
-                  batch=1, heads=1, tokens=32, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+      got = _krun("amd_gated_delta", (1, 1, 128, 32), dev, *qkv, _rt(bg_i), _rt(ag_i), st, sp_v.bind(sp), vt_v.bind(nt),
+                  batch=1, heads=1, tokens=128, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got[:, :, :nt], out_r, rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 

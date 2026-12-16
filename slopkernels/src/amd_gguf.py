@@ -1298,10 +1298,11 @@ def _h2x2_to_fp8_pk(u0:UOp, u1:UOp, inv_h2:UOp) -> UOp:
 @functools.cache
 def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_features:UOp, in_features:UOp,
                            ggml_type:int|UOp, waves_k:int|UOp=4, tm:int|UOp=2, tn:int|UOp=2,
-                           qtypes:tuple[int, ...]|None=None) -> UOp:
+                           qtypes:tuple[int, ...]|None=None, valid_tokens:UOp|None=None) -> UOp:
   qts = qtypes if qtypes is not None else ((ggml_type,) if isinstance(ggml_type, int) else tuple(QUANT_NAMES))
   bm, bn = tm * 16, tn * 16
-  m_blks, n_blks, k_sb = (tok + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // 256
+  v_tok = valid_tokens.minimum(tok).maximum(1) if valid_tokens is not None else tok
+  m_blks, n_blks, k_sb = (v_tok + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // 256
   raw_u32 = _qraw_u32(raw)
   x_u32, grid = x.flatten().bitcast(dtypes.uint32), grids[0] if grids else None
   gid, lane, wk = UOp.range(m_blks * n_blks, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP), UOp.range(waves_k, 2, AxisType.LOCAL)
@@ -2271,8 +2272,7 @@ def _rdna4_quant_x_apply_kernel(xt:UOp, xsc:UOp, x:UOp) -> UOp:
 @functools.cache
 def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *, out_features:UOp, in_features:UOp,
                                  ggml_type:int|UOp, tm:int|UOp, tn:int|UOp, bk:int, wm:int|UOp=4, wn:int|UOp=2,
-                                 wk:int|UOp=1, single_buf:bool|UOp=False, qtypes:tuple[int, ...]|None=None,
-                                 valid_tokens:UOp|None=None) -> UOp:
+                                 wk:int|UOp=1, single_buf:bool|UOp=False, qtypes:tuple[int, ...]|None=None) -> UOp:
   # Double/single-buffered W_lds, 1-2 LDS-only barriers/slab (ZERO s_wait_loadcnt!), online register wRef, per-row xsc, optional in-WG split-K (wk=2).
   # Exact 1:1 thread mapping per wave_k group: (wm * wn * 32) == bn * 4 (16 wts/thr for bk=64, 32 wts/thr for bk=128; ZERO idle waves!).
   qts = qtypes if qtypes is not None else ((ggml_type,) if isinstance(ggml_type, int) else tuple(sorted(OTF_FP8_QUANTS)))
@@ -2281,8 +2281,7 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
   assert bk in (64, 128)
   m_tiles_tot, tok_out = xt.shape[0], out.shape[0]
   assert isinstance(m_tiles_tot, UOp) and isinstance(tok_out, UOp)
-  v_tok = valid_tokens.minimum(tok_out).maximum(1) if valid_tokens is not None else tok_out
-  m_blks, n_blks, k_tiles, k_sb = (v_tok + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // bk, in_features // 256
+  m_blks, n_blks, k_tiles, k_sb = (tok_out + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // bk, in_features // 256
   kt_pw = k_tiles // wk
   gid = UOp.range(m_blks * n_blks, 0, AxisType.GLOBAL)
   swz = (m_blks % 4).eq(0).where(4, (m_blks % 2).eq(0).where(2, 1))
