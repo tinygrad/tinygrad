@@ -65,7 +65,7 @@ def qcom_kernargs(devs:tuple[str, ...], call:UOp, prg:UOp, data:QCOMProgramData)
   kargs = list(zip(get_call_kernel_args(call, prg, devs), data.signature))
   uavs = [(dt,shape,a) for a,(_,_,dt,shape) in kargs if is_image_shape(shape)]
   # NIR can reorder images to different texture slots
-  ibos, texs = uavs[:data.ibo_cnt], [uavs[data.ibo_cnt + (data.tex_to_image[i] if data.NIR else i)] for i in range(data.tex_cnt)]
+  ibos, texs = uavs[:data.ibo_cnt], [uavs[data.tex_base + (data.tex_to_image[i] if data.NIR else i)] for i in range(data.tex_cnt)]
 
   args = [(off, UOp.const(val, dtypes.uint32 if sz == 4 else dtypes.uint16)) for val,off,sz in data.consts_info]
   args += layout_args(data.samplers, data.samp_off)
@@ -117,7 +117,8 @@ def qcom_exec(ctx:tuple[str, ...], call:UOp, prg:UOp) -> list[sint]:
            cast_int(global_size[0], ceil=True), cast_int(global_size[1], ceil=True), cast_int(global_size[2], ceil=True))
 
   pkts += pkt4(mesa.REG_A6XX_SP_CS_CNTL_0,
-           qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64, halfregfootprint=data.hregs, fullregfootprint=data.fregs, branchstack=data.brnchstck),
+           qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64, halfregfootprint=data.hregs, fullregfootprint=data.fregs, branchstack=data.brnchstck,
+                                  mergedregs=data.mergedregs),
            qreg.a6xx_sp_cs_cntl_1(constantrammode=mesa.CONSTLEN_256, shared_size=data.shared_size), # should this be CONSTLEN_512?
            0, data.prg_offset, lib_addr,
            qreg.a6xx_sp_cs_pvt_mem_param(memsizeperitem=data.pvtmem_size_per_item), stack_addr,
@@ -132,7 +133,7 @@ def qcom_exec(ctx:tuple[str, ...], call:UOp, prg:UOp) -> list[sint]:
   const_config = qreg.a6xx_sp_cs_const_config(constlen=1024 // 4, enabled=True)
   pkts += pkt4(mesa.REG_A6XX_SP_REG_PROG_ID_0, 0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc, 0xfc, const_config)
 
-  pkts += pkt4(mesa.REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET, qreg.a6xx_sp_cs_pvt_mem_stack_offset(data.hw_stack_offset))
+  pkts += pkt4(mesa.REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET, qreg.a6xx_sp_cs_pvt_mem_stack_offset(data.hw_stack_offset >> 11))
   # image_size is in bytes, but INSTR_SIZE is measured in units of instruction groups (16 instructions, 8 bytes each)
   # https://elixir.bootlin.com/mesa/mesa-26.1.5/source/src/freedreno/ir3/ir3_shader.h#L719-L723
   pkts += pkt4(mesa.REG_A6XX_SP_CS_INSTR_SIZE, qreg.a6xx_sp_cs_instr_size(ceildiv(data.image_size, 128)))
@@ -204,22 +205,24 @@ class QCOMProgramData:
 
       # see https://elixir.bootlin.com/mesa/mesa-25.3.0/source/src/freedreno/ir3/ir3_shader.h#L525
       # and https://elixir.bootlin.com/mesa/mesa-25.3.0/source/src/freedreno/ir3/ir3_compiler_nir.c#L5389
-      self.samp_cnt, self.tex_cnt, self.ibo_cnt = (nt:=v.image_mapping.num_tex), nt, v.num_uavs - nt
+      self.samp_cnt, self.tex_cnt, self.ibo_cnt, self.tex_base = (nt:=v.image_mapping.num_tex), nt, v.num_uavs, v.num_uavs - nt
       self.tex_to_image = v.image_mapping.tex_to_image[:]
       # IR3 outputs a sampler for every texture (https://elixir.bootlin.com/mesa/mesa-25.3.0/source/src/freedreno/ir3/ir3_compiler_nir.c#L1714)
       self.samplers = [qreg.a6xx_tex_samp_0(wrap_s=(clamp_mode:=mesa.A6XX_TEX_CLAMP_TO_BORDER), wrap_t=clamp_mode, wrap_r=clamp_mode),
                        qreg.a6xx_tex_samp_1(unnorm_coords=True, cubemapseamlessfiltoff=True), 0, 0] * self.samp_cnt
 
-      self.tex_off, self.ibo_off, self.samp_off = 2048, 2048 + 0x40 * self.tex_cnt, 2048 + 0x40 * (self.tex_cnt + self.ibo_cnt)
-      self.fregs, self.hregs = v.info.max_reg + 1, v.info.max_half_reg + 1
+      desc = max(2048, round_up(imm_off + len(imm_vals), 0x40))
+      self.tex_off, self.ibo_off, self.samp_off = desc, desc + 0x40 * self.tex_cnt, desc + 0x40 * (self.tex_cnt + self.ibo_cnt)
+      self.fregs, self.hregs, self.mergedregs = v.info.max_reg + 1, v.info.max_half_reg + 1, bool(v.mergedregs)
     else: self._parse_lib(obj.lib)
 
+    fibers_per_sp = Device.target_for(dev).get("fibers_per_sp", 128 * 16)
     self.pvtmem_size_per_item: int = round_up(self.pvtmem, 512) >> 9
-    self.pvtmem_size_total: int = self.pvtmem_size_per_item * 128 * 2
-    self.hw_stack_offset: int = round_up(next_power2(round_up(self.pvtmem, 512)) * 128 * 16, 0x1000)
+    self.pvtmem_size_total: int = self.pvtmem_size_per_item * fibers_per_sp // 8
+    self.hw_stack_offset: int = round_up(next_power2(round_up(self.pvtmem, 512)) * fibers_per_sp, 0x1000)
     self.shared_size: int = max(1, (self.shmem - 1) // 1024)
     self.max_threads = min(1024, ((384 * 32) // (max(1, (self.fregs + round_up(self.hregs, 2) // 2)) * 128)) * 128)
-    self.kernargs_alloc_size = round_up(2048 + (self.tex_cnt + self.ibo_cnt) * 0x40 + len(self.samplers) * 4, 0x100)
+    self.kernargs_alloc_size = round_up(min(self.tex_off, self.ibo_off) + (self.tex_cnt + self.ibo_cnt) * 0x40 + len(self.samplers) * 4, 0x100)
 
   def _parse_lib(self, lib):
     # Extract image binary
@@ -255,6 +258,7 @@ class QCOMProgramData:
     # Setting correct offsets to textures/ibos.
     self.tex_cnt, self.ibo_cnt = sum(typ is BUFTYPE_TEX for _,typ in binfos), sum(typ is BUFTYPE_IBO for _,typ in binfos)
     self.ibo_off, self.tex_off, self.samp_off = 2048, 2048 + 0x40 * self.ibo_cnt, 2048 + 0x40 * self.tex_cnt + 0x40 * self.ibo_cnt
+    self.tex_base = self.ibo_cnt
 
     if _read_lib(lib, 0xb0) != 0: # check if we have constants.
       cdoff = _read_lib(lib, 0xac)
@@ -265,7 +269,7 @@ class QCOMProgramData:
 
     # Registers info
     reg_desc_off = _read_lib(lib, 0x34)
-    self.fregs, self.hregs = _read_lib(lib, reg_desc_off + 0x14), _read_lib(lib, reg_desc_off + 0x18)
+    self.fregs, self.hregs, self.mergedregs = _read_lib(lib, reg_desc_off + 0x14), _read_lib(lib, reg_desc_off + 0x18), False
 
 def qcom_build_program(prg:UOp, devs:tuple[str, ...]) -> tuple[QCOMProgramData, UOp]:
   image = bytes((data:=QCOMProgramData(devs[0], TinyELF.from_program(prg))).image).ljust(round_up(len(data.image), 4), b"\x00")
@@ -279,6 +283,8 @@ class QCOMAllocator(Allocator['QCOMDevice']):
     self.dev.synchronize()
     self.dev.iface.free(storage)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
+  def _map(self, buf:Buffer) -> BufferStorage: return self.dev.iface.map(buf.host.addr, buf.nbytes)
+  def _unmap(self, mapping:BufferStorage): self._free(mapping, BufferSpec())
 
 def flag(nm, val): return (val << getattr(kgsl, f"{nm}_SHIFT")) & getattr(kgsl, f"{nm}_MASK")
 
@@ -404,8 +410,13 @@ class QCOMDevice(Compiled):
     if PROFILE and isinstance(self.iface, KGSLIface):
       System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
 
+    dev_id = mesa.struct_fd_dev_id(self.gpu_id[0] * 100 + self.gpu_id[1] * 10 + self.gpu_id[2], chip_id)
+    self.fibers_per_sp = 128 * 16
+    try: self.fibers_per_sp = mesa.fd_dev_info(dev_id).fibers_per_sp or self.fibers_per_sp
+    except AttributeError: pass
     super().__init__(device, QCOMAllocator(self), None,
-                     arch=("a%d%d%d" + (",IMAGE_PITCH_ALIGNMENT=64" if IMAGE else "")) % self.gpu_id, props={"copy": 0})
+                     arch=("a%d%d%d" + (",IMAGE_PITCH_ALIGNMENT=64" if IMAGE else "")) % self.gpu_id,
+                     props={"copy": 0, "fibers_per_sp": self.fibers_per_sp})
 
     # the cache flush target, and zeros: the samplers clamp to a black border
     dummy = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), preallocate=True, allocator=self.allocator)
