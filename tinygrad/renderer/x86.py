@@ -7,9 +7,6 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
 
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
-  return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
-
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
@@ -207,6 +204,7 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 # a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
