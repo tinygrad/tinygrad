@@ -58,7 +58,7 @@ def next_user(link:UOp, node:Node, listener:UOp) -> UOp:
   closed = node.close(link[CONN].load())
   return link[CONN].store(node.accept(listener.after(closed)))
 
-def call(link:UOp, code:UOp) -> UOp: return UOp.native("((void(*)(unsigned long*)){0})({1});", fmt=True).call(code, link[0])
+def call(link:UOp, code:UOp) -> UOp: return UOp.native(None, dtype=dtypes.void).call(code, link[0])
 def run(link:UOp, node:Node, code:UOp) -> UOp:
   loaded = node.recv(link[CONN].load(), code, link[SIZE].load())
   return when(link, loaded.cast(dtypes.uint64).eq(link[SIZE]), call, code)
