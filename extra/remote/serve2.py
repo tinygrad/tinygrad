@@ -25,7 +25,6 @@ def when(link:UOp, cond:UOp, effect:Callable[..., UOp], *args) -> UOp:
 
 # *** linux: libc sockets, an executable mapping, dlsym
 
-RWX, PRIVATE = mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
 LIBC_DLSYM, SYS_BIND = libc.dll.bind(ctypes.c_void_p)(libc.dll.dlsym), {"x86_64": 49, "aarch64": 200}[platform.machine()]
 
 def c_listen(port:int) -> UOp:
@@ -39,7 +38,8 @@ def c_accept(listener:UOp) -> UOp: return ccall(libc.dll.accept, listener, 0, 0)
 def c_recv(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return ccall(libc.dll.recv, conn.cast(dtypes.int), buf, size, socket.MSG_WAITALL)
 def c_send(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return ccall(libc.dll.send, conn.cast(dtypes.int), buf, size, socket.MSG_NOSIGNAL)
 def c_close(conn:UOp) -> UOp: return ccall(libc.close, conn.cast(dtypes.int))
-def c_code(size:int) -> UOp: return ccall(libc.mmap, 0, size, RWX, PRIVATE, -1, 0)
+def c_code(size:int) -> UOp:
+  return ccall(libc.mmap, 0, size, mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
 def c_dlsym() -> UOp: return ccall(LIBC_DLSYM, 0, blob(b"dlsym\0"))
 
 @dataclasses.dataclass(frozen=True)
