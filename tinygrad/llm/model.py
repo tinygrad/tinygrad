@@ -1705,6 +1705,7 @@ class Transformer:
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
 
   def generate(self, tokens:list[int], chunk_size:int=32, temperature:float=0.0):
+    if len(tokens) > self.max_context: raise ValueError(f"prompt length {len(tokens)} exceeds maximum context {self.max_context}")
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
     v_toks = UOp.variable("toks", 1, chunk_size)
