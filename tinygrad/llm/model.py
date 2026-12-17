@@ -1068,7 +1068,7 @@ class Indexer:
       cand = idx_mask[..., k_sel:] if idx_mask is not None and int(idx_mask.shape[-1]) > k_sel else None
       if cand is not None:
         cp = cand.pad_to((B, 1, Tq, int(cand.shape[-1])), value=-1)
-        cm = scores[..., :(nb:=ceildiv(P, bs))].zeros_like(dtype=dtypes.bool).pad((0, 1)).scatter(-1, (cp >= 0).where(cp, nb), True)[..., :nb]
+        cm = (cp.unsqueeze(-1) == Tensor.arange(ceildiv(P, bs))).any(-2)
         scores = cm.repeat_interleave(bs, dim=-1)[..., :P].where(scores, -math.inf)
       picked = topk_idx(scores := scores.contiguous(), k_sel)[:, :, :T]
       if cand is not None: return picked.cat(cand, dim=-1)

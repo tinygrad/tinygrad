@@ -220,14 +220,14 @@ class TestAttention(unittest.TestCase):
     np.testing.assert_array_equal(indexer(x, q, (0,), freqs).numpy(), np.where(allowed, 0., -np.inf)[None, None])
 
   def test_indexer_candidates(self):
-    # deepseek-v4.1: later layers pick only from candidate blocks {1} -> pools {2, 3}, skipping global best pools 0, 1
-    cand = IndexerCandsConfig(source_layer=0, top_k_blocks=1, block_size=2)
+    # deepseek-v4.1: later layers pick only from candidate blocks {1} -> pools {2, 3}, skipping global best pools 0, 1 and ignoring -1 cand slots
+    cand = IndexerCandsConfig(source_layer=0, top_k_blocks=2, block_size=2)
     cfg = self._make_config(dim=1, q_lora_rank=1, max_context=8, compress_ratios=(2, 2), indexer_candidates=cand,
                             indexer=IndexerConfig(n_heads=1, head_dim=1, top_k=2, kpool=2, norm_eps=1e-5, rope_dim=0))
     indexer = Indexer(cfg)
     indexer.attn_q_b.weight = indexer.proj.weight = Tensor.ones(1, 1)
-    x, keys, prev = Tensor.ones(1, 1, 1), Tensor([[[6.], [5.], [1.], [4.]]], dtype=dtypes.half), Tensor([[[[0, 1]]]], dtype=dtypes.int32)
-    np.testing.assert_array_equal(indexer(x, x, (7,), None, keys, prev).numpy(), [[[[3, 1]]]])
+    x, keys, prev = Tensor.ones(1, 1, 1), Tensor([[[6.], [5.], [1.], [4.]]], dtype=dtypes.half), Tensor([[[[0, 1, -1]]]], dtype=dtypes.int32)
+    np.testing.assert_array_equal(indexer(x, x, (7,), None, keys, prev).numpy(), [[[[3, 1, -1]]]])
 
   def test_topk_idx_inf(self):
     # topk_idx returns -1 for -inf slots and topk_mask excludes them
@@ -249,21 +249,20 @@ class TestAttention(unittest.TestCase):
 
   def test_compressed_attention_sparse(self):
     # sparse pool gather in CompressedAttentionBlock._attention matches numpy sink_attention (with -1 slots, NaN unselected pool, zero cache_kv)
-    cfg = self._make_config(dim=2, hidden_dim=2, n_heads=1, n_kv_heads=1, head_dim=2, v_head_dim=2, rope_dim=2, q_lora_rank=2, o_groups=1,
-                            o_lora_rank=2, sliding_window=1, max_context=4, compress_ratios=(2,), kv_source_layers=(0,))
+    cfg = self._make_config(dim=2, hidden_dim=1, n_heads=1, n_kv_heads=1, head_dim=2, v_head_dim=2, rope_dim=2, q_lora_rank=1, o_groups=1,
+                            o_lora_rank=1, sliding_window=1, max_context=4, compress_ratios=(2,), kv_source_layers=(0,))
     blk = CompressedAttentionBlock(cfg, 2, None)
-    eye = Tensor.eye(2)
-    blk.attn_q_b.weight = blk.attn_kv.weight = blk.attn_output_a.weight = blk.attn_output_b.weight = eye
-    x, pools = Tensor([[[1., 2.]]]), Tensor([[[2., 0.], [math.nan, math.nan]]], dtype=dtypes.half)
-    blk._init_state(x)
+    def ident(t): return t
+    blk.attn_q_b = blk.attn_kv = blk.attn_kv_a_norm = blk.attn_output_a = blk.attn_output_b = ident  # type: ignore[assignment]
+    blk.cache_kv, blk.freqs_cis = Tensor.empty(1, 1, 2), Tensor(1.).reshape(1, 1).cat(Tensor(0.).reshape(1, 1), dim=-1)
+    blk.attn_sinks["weight"] = Tensor(0.).reshape(1)
+    x, pools = Tensor([[[1., 2.]]]), Tensor([[[2., 0.], [math.nan, math.nan]]])
     # pos=0 uses freqs_cis[0]=[1, 0] (identity rope); pool 1 is NaN and must be ignored via top_idx=-1
     out = blk._attention(x, (0,), Tensor([[[[0, -1]]]], dtype=dtypes.int32), pools, q_a=x).numpy()[0, 0]
-    kv_np = np.array([[1., 2.]], np.float32)
-    kv_np = kv_np / np.sqrt((kv_np ** 2).mean(-1, keepdims=True) + 1e-5)
-    k_all = np.concatenate([kv_np, np.array([[2., 0.]], np.float32)], axis=0)
+    k_all = np.array([[1., 2.], [2., 0.]], np.float32)
     logits = np.concatenate([np.array([1., 2.], np.float32) @ k_all.T * (2.0 ** -0.5), [0.0]])
     probs = np.exp(logits - logits.max())
-    np.testing.assert_allclose(out, (probs / probs.sum())[:-1] @ k_all, rtol=3e-3, atol=3e-3)
+    np.testing.assert_allclose(out, (probs / probs.sum())[:-1] @ k_all, rtol=1e-5, atol=1e-5)
 
   def test_compressor(self):
     # ratio 4 (overlap): pool j weighs the first half of pool j-1's keys and the second half of its own, tokens 0-1 come from the rolling state
