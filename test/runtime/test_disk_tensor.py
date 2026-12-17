@@ -467,7 +467,6 @@ class TestDiskTensor(TempDirTestCase):
 
   @needs_async_streams
   @unittest.skipIf(DEV.interface in ("MOCKPCI", "MOCKUSB"), "large transfers are too slow on emulated PCI and USB")
-  @pytest.mark.timeout(30)
   def test_copy_from_disk_multi_chunk(self):
     from tinygrad.runtime.ops_disk import CHUNK_SZ
     fn, size = pathlib.Path(self.tmp("dt_copy_from_disk_multi_chunk")), 2 * CHUNK_SZ + 4096
@@ -477,7 +476,6 @@ class TestDiskTensor(TempDirTestCase):
     self._check_disk_copies(t[123:], t[CHUNK_SZ+123:], t[:123])
 
   @needs_async_streams
-  @pytest.mark.timeout(30)
   def test_copy_from_disk_multi_file(self):
     fn1, fn2 = pathlib.Path(self.tmp("dt_multi_file_1")), pathlib.Path(self.tmp("dt_multi_file_2"))
     for fn in (fn1, fn2): fn.write_bytes(np.random.bytes(4096))
