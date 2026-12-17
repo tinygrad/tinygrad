@@ -480,7 +480,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     q_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float16)
     rel_np, sink_np = rng.standard_normal((1, 1, 64, 16)).astype(np.float32), rng.standard_normal((1, 1, 64)).astype(np.float32)
     q, rel, sink = _rt(q_np), _rt(rel_np), _rt(sink_np)
-    for sp, ql, nan_tail in [(10, 5, True), (224, 5, False)]:
+    for sp, ql, nan_tail in [(10, 5, True), (224, 53, False)]:
       kv_np = rng.standard_normal((2, 1, 1, max(192, sp + 64), 64)).astype(np.float16)
       if nan_tail: kv_np[:, :, :, sp + ql:] = np.nan
       kv_r = kv_np[:, :, :, :192] if nan_tail else kv_np[:, :, :, (np.arange(192) - sp - 64) % 192 + sp + 64 - 192]

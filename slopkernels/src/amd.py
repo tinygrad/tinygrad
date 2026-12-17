@@ -568,7 +568,7 @@ def _fa_mask_score(v:UOp, qp:UOp, q_row:UOp, k_idx:UOp, valid_kv_len:UOp,
   if rel is not None and extent is not None:
     dist = qp - k_idx
     in_rel = (extent > 0) & (dist >= 0) & (dist < extent)
-    v = v + in_rel.where(rel[bh, q_row, dist.maximum(0).minimum((extent - 1).maximum(0)).valid(in_rel)].load() * LOG2E, zf)
+    v = v + in_rel.where(rel[bh, q_row.valid(in_rel), dist.maximum(0).minimum((extent - 1).maximum(0))].load() * LOG2E, zf)
   ok = (k_idx <= qp) & (k_idx < valid_kv_len) & ((window <= 0) | (k_idx > qp - window) if window is not None else UOp.const(True))
   return ok.where(v, UOp.const(-math.inf, dtypes.float32))
 
