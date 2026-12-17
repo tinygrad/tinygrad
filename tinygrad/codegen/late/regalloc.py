@@ -50,10 +50,11 @@ class LinearScanRegallocContext:
 
     for i,u in enumerate(uops):
       # allocate uses
-      for s in u.src:
-        if (v:=vdef(s)) is None: continue
-        if v not in live: live[v] = fill(v, i)
-        self.reals.setdefault(i, {})[v] = live[v]
+      use_vregs = [v for s in u.src if (v:=vdef(s)) is not None]
+      while any(v not in live for v in use_vregs):
+        for v in use_vregs:
+          if v not in live: live[v] = fill(v, i)
+      for v in use_vregs: self.reals.setdefault(i, {})[v] = live[v]
 
       # allocate defs
       if self.defs[i]:
