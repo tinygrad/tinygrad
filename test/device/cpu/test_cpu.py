@@ -38,15 +38,16 @@ class TestX86(unittest.TestCase):
     in plain tensor language:
     target, count = 0x1234, 3
     out[:] = [target, count + 1, target >> count]
+    with custom register allocation constraints
     """
     slots = iter(range(-1, -5, -1))
     def c(n:int): return UOp.cconst(n, dtypes.i32)
-    def r(cons): return vreg(next(slots), dtypes.i32, cons)
+    def r(*cons:UOp): return vreg(next(slots), dtypes.i32, tuple(cons))
     def custom_shift(out:UOp) -> UOp:
-      target = c(0x1234).ins(X86Ops.MOVi, regs=(r((RCX, RAX)),))
-      count = c(3).ins(X86Ops.MOVi, regs=(r((RCX,)),))
-      inc = count.ins(X86Ops.ADDi, c(1), regs=(r((RCX,)),))
-      shift = target.ins(X86Ops.SHR, count, regs=(r((RCX, RAX)),))
+      target = c(0x1234).ins(X86Ops.MOVi, regs=(r(RCX, RAX),))
+      count = c(3).ins(X86Ops.MOVi, regs=(r(RCX),))
+      inc = count.ins(X86Ops.ADDi, c(1), regs=(r(RCX),))
+      shift = target.ins(X86Ops.SHR, count, regs=(r(RCX, RAX),))
       # TODO: this almost works
       #return out.store(UOp.stack(target, inc, shift)).sink(arg=KernelInfo("custom_shift"))
       return out.store(UOp.stack(target.index(0, 0), inc.index(0, 0), shift.index(0, 0))).sink(arg=KernelInfo("custom_shift"))
