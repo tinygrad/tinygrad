@@ -239,9 +239,15 @@ pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
-# float ALUs need a float operand
-# make that cast explicit before the decomps, which expand SIN/LOG2/EXP2 into float polynomials and assert a float operand
-pm_cast_float_alu = PatternMatcher([
+def guard_zero_divisor(u:UOp, a:UOp, b:UOp) -> UOp|None:
+  if not b.vmin <= 0 <= b.vmax: return None
+  zero = b.eq(0)
+  return zero.where(a if u.op in (Ops.MOD, Ops.TRUNCMOD) else 0, u.replace(src=(a, zero.where(1, b))))
+
+pm_prepare_alu = PatternMatcher([
+  # target integer division by 0 is undefined and both WHERE arms execute, so divide by 1 there and select the defined result
+  (UPat((Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD), src=(UPat.var("a"), UPat.var("b")), name="u"), guard_zero_divisor),
+  # float ALUs need a float operand: the decomps expand SIN/LOG2/EXP2 into float polynomials and assert one
   (UPat((Ops.SIN, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
 ])
@@ -346,7 +352,10 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # final symbolic before decomp
   sink = graph_rewrite(sink, symbolic, name="final symbolic")
 
-  sink = graph_rewrite(sink, pm_cast_float_alu, name="cast float alu operands")
+  # after the last full symbolic, whose fold_where_closure would strip the divisor guard, and before floordiv_to_idiv, whose
+  # correction term reads TRUNCMOD and must see the guarded divisor
+  # walk: a guarded divisor's bounds still span zero, it must not be guarded again
+  sink = graph_rewrite(sink, pm_prepare_alu, name="prepare alu operands", walk=True)
 
   # **** decomps ****
 

@@ -50,10 +50,11 @@ class LinearScanRegallocContext:
 
     for i,u in enumerate(uops):
       # allocate uses
-      for s in u.src:
-        if (v:=vdef(s)) is None: continue
-        if v not in live: live[v] = fill(v, i)
-        self.reals.setdefault(i, {})[v] = live[v]
+      use_vregs = [v for s in u.src if (v:=vdef(s)) is not None]
+      while any(v not in live for v in use_vregs):
+        for v in use_vregs:
+          if v not in live: live[v] = fill(v, i)
+      for v in use_vregs: self.reals.setdefault(i, {})[v] = live[v]
 
       # allocate defs
       if self.defs[i]:
@@ -101,8 +102,8 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     else: nsrc.append(s)
   nx = x.replace(src=tuple(nsrc))
   if (defs:=ctx.defs[i]):
-    r = tuple(ctx.reals[i][v] for v in defs)
-    nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else UOp.ins(nx.body.arg.code, nx.src_without_body, nx.dtype, *r)
+    r, src = tuple(ctx.reals[i][v] for v in defs), nx.src_without_body
+    nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
   before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
   after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]

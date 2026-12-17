@@ -47,6 +47,12 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_pad_inlined_stage(self):
+    # a padded lane reads 0 from an inlined stage that uses its range as data and loads at it
+    with Context(NOOPT=1):
+      x = ((Tensor([5, 6]) + Tensor.arange(2)) == 7).where(0, 1).pad((1, 0)).expand(2, 3)
+      self.assertListEqual(Tensor.full((2, 3), 42).contiguous().realize().assign(x).tolist(), [[0, 1, 0]]*2)
+
   def test_variable_data_and_shape(self):
     # the same Variable has a data edge through CAST and a structural edge through SHRINK
     v = Variable("shared_v", 1, 10).bind(3)

@@ -601,6 +601,12 @@ class TestOps(TensorTestCase):
         helper_test_op(None, lambda x: 100%x, forward_only=True, vals=[va])
         helper_test_op(None, lambda x: 100.5%x, lambda x: (100.5%x).clone(), forward_only=True, vals=[va])
 
+  @unittest.skipIf(COMPILE_ONLY, "test requires runtime")
+  def test_div_mod_zero(self):
+    x = Tensor([0, 2, 0, 5]).realize()
+    self.assertEqual((x != 0).where(10 % x, 7).tolist(), [7, 0, 7, 0])
+    self.assertEqual((-10 // x).tolist(), [0, -5, 0, -2])
+
   def test_fmod(self):
     a = [-4, 7, 5, 4, -7, 8, -9]
     b = [2, -3, 8, -2, 3, 5, -5]

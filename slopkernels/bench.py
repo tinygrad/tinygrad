@@ -519,7 +519,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     if is_gemm:
       mt = 8 if m % 128 == 0 and m >= 256 else 4 if m % 64 == 0 else 2 if m % 32 == 0 else 1
       kw: dict[str, int | float] = dict(qtype=qtype, m_blks=m // (mt * 16), m_tiles=mt, out_features=n, in_features=k, raw_bytes=raw_bytes)
-      spec = KernelSpec(f"{arch}_gemm_f16", (m, n), (((raw_bytes,), dtypes.uint8), ((m, k), dtypes.float16), ((lut_len,), dtypes.uint32)),
+      spec = KernelSpec(f"{arch}_gemm_f16", (m, n), (((raw_bytes,), dtypes.uint8), ((m, k), dtypes.float16), ((lut_len,), dtypes.uint32), m),
                         tuple(sorted(kw.items())))
     else:
       kw = dict(qtype=qtype, tokens=tot_m, x_rows=tot_m, out_features=n, in_features=k, raw_bytes=raw_bytes,
@@ -552,7 +552,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
             gs.append(np.concatenate([out_np[g_i * m:(g_i + 1) * m, s:s + cnt] for s, cnt in col_slices], axis=1))
             rs.append(_eval_nonuniform_np(g_i * m * k, m * k, x_dt, 0.5, 0.013, 0.3, bias=0.15).reshape(m, k) @ w_ref.T)
           _assert_close(np.concatenate(gs, axis=0), np.concatenate(rs, axis=0), rtol=rtol, atol=atol)
-      return ((w_u8, x, lut) if is_gemm else (w_u8, x, lut, lut)), _verify
+      return ((w_u8, x, lut, UOp.const(m)) if is_gemm else (w_u8, x, lut, lut)), _verify
     kind = "gemm" if is_gemm else ("gquant" if groups > 1 else "gemv")
     _add(f"quant_{kind}_{qname}_{f'G{groups}_' if groups > 1 else ''}{m}x{n}x{k}{'_zrow' if zero_row else ''}{label_suffix}",
          raw_bytes + tot_m * k * (2 if is_gemm else x_dt.itemsize) + tot_m * n * 4, 2 * tot_m * n * k, _setup, spec)
@@ -658,7 +658,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = fn if valid_len is None else valid_len
     v_hi, q_spec = max(fn, vlen_arg, 1), (("q_len", 1, fm) if q_start_from_end == 0 else fm)
     kw: dict[str, int | float] = dict(B=b, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=fn // 32,
-                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end)
+                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end, window=0, ring=0, extent=0)
     spec = KernelSpec(f"{arch}_flash_attn", (b, fh, fm, fd),
                       (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), ("valid_kv_len", 0, v_hi), q_spec),
                       tuple(sorted(kw.items())))
@@ -729,14 +729,15 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     kw: dict[str, int | float] = dict(B=1, H_KV=fhkv, G=fh // fhkv, d_blks=fd // 64, n_blks=ctx // 64, arch=target[0],
                                       C=c, valid_kv_offset=1, window=window, extent=ext, T=T, ring=0)
     spec = KernelSpec("amd_flash_decode_rel", (1, fh, T, fd), (((1, fh, T, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
-                      ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx)), tuple(sorted(kw.items())))
+                      ((1, fh, T, ext), dtypes.float32), ((1, fh, T), dtypes.float32), ("valid_kv_len", 0, ctx), T),
+                      tuple(sorted(kw.items())))
     nkv = min(vlen, window) if window else vlen
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       rng_r = np.random.default_rng(137 + ctx + window + T)
       q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, T, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
       rel_np, sink_np = rng_r.normal(0, 1, (1, fh, T, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, T)).astype(np.float32)
       args = tuple(Tensor(a, device=dev).realize() for a in (q_np, kv_np, rel_np, sink_np))
-      return (*args, UOp.variable("valid_kv_len", 0, ctx).bind(vlen - 1)), lambda out: _assert_close(
+      return (*args, UOp.variable("valid_kv_len", 0, ctx).bind(vlen - 1), UOp.const(T)), lambda out: _assert_close(
         out.numpy(), _rel_attn_ref(q_np, kv_np, rel_np, sink_np, vlen - 1, window), 5e-3, 5e-3)
     _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}{f'_T{T}' if T > 1 else ''}",
          2 * fhkv * nkv * fd * 2 + T * fh * (fd * 6 + ext * 4), 4 * T * fh * nkv * fd, _setup, spec)
@@ -747,7 +748,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     spec = KernelSpec("amd_gated_delta", (b, gh, gt, gv),
                       (((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gv), dtypes.float32),
                        ((b, gh, gt), dtypes.float32), ((b, gh, gt, ak), dtypes.float32), ((b, gh, gv, gd_k), dtypes.float32),
-                       ("start_pos", 0, 1024)), tuple(sorted(kw.items())))
+                       ("start_pos", 0, 1024), gt), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       q = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.043, phase=0.3)
       k = ws.nonuniform((b, gh, gt, gd_k), dtypes.float32, scale=0.05, freq=0.047, phase=0.5)
@@ -774,7 +775,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
             ref[t] = st @ q0[t]
           _assert_close(out_np[bi, hi], ref, rtol=3e-3, atol=5e-4)
           _assert_close(st_np[bi, hi], st, rtol=3e-3, atol=5e-4)
-      return (q, k, v, beta, alpha, state, UOp.variable("start_pos", 0, 1024).bind(start_pos)), _verify
+      return (q, k, v, beta, alpha, state, UOp.variable("start_pos", 0, 1024).bind(start_pos), UOp.const(gt)), _verify
     _add(f"gated_delta_{'kda_' if ak > 1 else ''}{f'B{b}_' if b > 1 else ''}H{gh}_T{gt}_{f'D{gd_k}' if gv == gd_k else f'K{gd_k}_V{gv}'}"
          f"{'_sp0' if start_pos == 0 else ''}{'_wa' if wide_alpha else ''}",
          b * gh * (2 * gv * gd_k + gt * (2 * gd_k + 2 * gv + ak + 1)) * 4, b * gh * gt * 6 * gv * gd_k, _setup, spec)
