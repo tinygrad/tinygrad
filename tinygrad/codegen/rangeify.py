@@ -18,6 +18,11 @@ def broadcast_ranges(x:UOp, s:UOp, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
   if x.op not in GroupOp.Broadcastable: return rngs
   return tuple(UOp.const(0) if sz == 1 else r for sz,r in zip(s.shape, rngs[len(x.shape)-len(s.shape):]))
 
+def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
+  # reading through an invalid index gives 0, as a load from a buffer does
+  gates = [g for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
+  return UOp.uand(*gates).where(ret, ret.dtype.const(0)) if gates else ret
+
 pm_add_ranges = PatternMatcher([
   (UPat.var("dst").store(UPat.var("src")), lambda dst, src: dst.index(*(r:=new_ranges(dst.shape))).store(src.index(*r)).end(*r)),
   (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x: x.reduce(*new_ranges(x.shape[:r.arg[1]]), *r.src[1:], arg=r.arg)),
@@ -44,9 +49,8 @@ def _stack_select(rcmp:UOp, srcs:list[UOp]) -> UOp:
 def convert_stack_to_where(ind:UOp, x:UOp) -> UOp: return _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])
 
 def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
-  ret = x.src[0].index(*(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]))) if x.op is Ops.PAD else ind
-  gates = [r.get_valid() for r in (axes if x.op is Ops.PAD else ind.src[1:])]
-  return UOp.const(True).uprod(*gates).where(ret, UOp.const(x.dtype.const(0))) if any(g is not UOp.const(True) for g in gates) else ret
+  if x.op is not Ops.PAD: return gate_index(ind.src[1:], ind)
+  return gate_index(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]), x.src[0].index(*axes))
 
 def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
   covered = all(r in UOp.sink(*ind.src[1:]).ranges for r in e.src[1:])
@@ -141,7 +145,8 @@ pm_stage_to_store = PatternMatcher([
   (UPat(Ops.STAGE, name="st"), stage_to_store),
   (UPat.var("dst").index(name="ind", allow_any_len=True).store(UPat.var("src")), fix_store_hazard),
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, st, x: x.substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges) if st.arg is None or st.arg.removable else ind),
+  lambda ind, st, x: gate_index(ind.src[1:], x.substitute(dict(zip(st.src[1:], ind.src[1:])), extra_pm=pm_gate_ranges))
+   if st.arg is None or st.arg.removable else ind),
   (UPat(Ops.MSELECT, src=(UPat(Ops.MSTACK, name="mstk"),), name="msel"), lambda msel, mstk: mstk.src[msel.arg]),
   (UPat((Ops.MSELECT,Ops.MSTACK), name="m"), lambda m: m.replace(src=tuple(s.base for s in m.src)).view_as(m.shape))
 ])

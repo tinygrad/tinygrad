@@ -47,6 +47,14 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_pad_of_inlined_stage(self):
+    # an inlined stage reads 0 at a padded index, like the buffer it replaces
+    self.assertEqual(((Tensor.arange(2) == Tensor([0, 0])).where(0, 1).pad((1, 0)).expand(2, 3) + 1).tolist(), [[1, 1, 2], [1, 1, 2]])
+    a = Tensor.arange(4) == Tensor([0, 1, 0, 0])
+    self.assertEqual(((a[1:] & a[:-1]).where(0, 1).pad((1, 0)).expand(2, 4) + 1).tolist(), [[1, 1, 2, 2], [1, 1, 2, 2]])
+    self.assertEqual((Tensor([2, 0, 1]).one_hot(3).pad(((1, 0), (0, 1))).expand(2, 4, 4) + 1)[0].tolist(),
+                     [[1, 1, 1, 1], [1, 1, 2, 1], [2, 1, 1, 1], [1, 2, 1, 1]])
+
   def test_variable_data_and_shape(self):
     # the same Variable has a data edge through CAST and a structural edge through SHRINK
     v = Variable("shared_v", 1, 10).bind(3)
