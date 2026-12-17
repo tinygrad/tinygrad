@@ -1,11 +1,12 @@
 import os, pathlib, tempfile, unittest
 import multiprocessing.shared_memory as shared_memory
-import numpy as np
-from tinygrad import Tensor, Device, dtypes
+import numpy as np, pytest
+from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.dtype import DType, DTYPES_DICT
 from tinygrad.nn.state import safe_load, safe_save, get_state_dict, torch_load
 from tinygrad.function import function
-from tinygrad.helpers import Timing, fetch, OSX, dedup, Context, GlobalCounters
+from tinygrad.helpers import Timing, fetch, OSX, dedup, Context, GlobalCounters, DEV
+from test.helpers import needs_devices
 
 class TempDirTestCase(unittest.TestCase):
   def setUp(self):
@@ -424,6 +425,76 @@ class TestDiskTensor(TempDirTestCase):
       t = Tensor.empty(size, device=f"disk:{self.tmp('dt_copy_from_disk_huge')}", dtype=dtypes.uint8)[off:]
       on_dev = t.to(Device.DEFAULT).realize()
       np.testing.assert_equal(on_dev.numpy(), t.numpy())
+
+  def _check_disk_copies(self, *srcs:Tensor):
+    outs = [t.to(Device.DEFAULT) for t in srcs]
+    Tensor.realize(*outs)
+    for out, src in zip(outs, srcs): np.testing.assert_equal(out.numpy(), src.numpy())
+
+  needs_async_streams = unittest.skipIf(DEV.interface.startswith("MOCK") and Device.DEFAULT in ("CUDA", "HIP"), "requires asynchronous streams")
+
+  # Both deadlock tests use SLOTS + 2 reads: the first copy can finish, SLOTS reads fill the stage, then the host waits on the second copy.
+  @needs_async_streams
+  @pytest.mark.timeout(30)
+  def test_copy_from_disk_with_compute(self):
+    # Reusing w makes the second copy wait for COMPUTE:0. Blocking the host before submitting COMPUTE:0 deadlocks.
+    from tinygrad.runtime.ops_disk import SLOTS
+    n, fn = SLOTS + 2, pathlib.Path(self.tmp("dt_compute_deadlock"))
+    arr = np.arange(n * 16, dtype=np.float32)
+    fn.write_bytes(arr.tobytes())
+    t = Tensor.empty(n * 16, dtype=dtypes.float32, device=f"disk:{fn}")
+    w = Tensor.zeros(16, dtype=dtypes.float32).contiguous().realize()
+    x = Tensor.zeros(16, dtype=dtypes.float32).contiguous().realize()
+    for i in range(n): x = (x + w.assign(t[i*16:(i+1)*16])).contiguous()
+    np.testing.assert_allclose(x.numpy(), arr.reshape(n, 16).sum(axis=0))
+
+  @needs_devices(2)
+  @needs_async_streams
+  @pytest.mark.timeout(30)
+  def test_copy_from_disk_multi_device(self):
+    # The second copy on d0 waits for compute using d1's disk read. Feeding all of d0 before d1 deadlocks.
+    from tinygrad.runtime.ops_disk import SLOTS
+    n, d0, d1 = SLOTS + 2, Device.DEFAULT, f"{Device.DEFAULT}:1"
+    fn0, fn1 = pathlib.Path(self.tmp("dt_multi_0")), pathlib.Path(self.tmp("dt_multi_1"))
+    a0, a1 = np.arange(n * 16, dtype=np.float32), np.arange(100, 116, dtype=np.float32)
+    fn0.write_bytes(a0.tobytes())
+    fn1.write_bytes(a1.tobytes())
+    t0, t1 = Tensor.empty(n * 16, dtype=dtypes.float32, device=f"disk:{fn0}"), Tensor.empty(16, dtype=dtypes.float32, device=f"disk:{fn1}")
+    w = Tensor.zeros(16, dtype=dtypes.float32, device=d0).contiguous().realize()
+    x = (w.assign(t0[0:16]) + t1.to(d1).to(d0)).contiguous()
+    for i in range(1, n): x = (x + w.assign(t0[i*16:(i+1)*16])).contiguous()
+    np.testing.assert_allclose(x.numpy(), a0.reshape(n, 16).sum(axis=0) + a1)
+
+  @needs_async_streams
+  @unittest.skipIf(DEV.interface in ("MOCKPCI", "MOCKUSB"), "large transfers are too slow on emulated PCI and USB")
+  @pytest.mark.timeout(30)
+  def test_copy_from_disk_multi_chunk(self):
+    from tinygrad.runtime.ops_disk import CHUNK_SZ
+    fn, size = pathlib.Path(self.tmp("dt_copy_from_disk_multi_chunk")), 2 * CHUNK_SZ + 4096
+    fn.write_bytes(np.random.bytes(size))
+    t = Tensor.empty(size, device=f"disk:{fn}", dtype=dtypes.uint8)
+    # Three chunks wrap within one copy. Two more leave the next copy on the same starting slot.
+    self._check_disk_copies(t[123:], t[CHUNK_SZ+123:], t[:123])
+
+  @needs_async_streams
+  @pytest.mark.timeout(30)
+  def test_copy_from_disk_multi_file(self):
+    fn1, fn2 = pathlib.Path(self.tmp("dt_multi_file_1")), pathlib.Path(self.tmp("dt_multi_file_2"))
+    for fn in (fn1, fn2): fn.write_bytes(np.random.bytes(4096))
+    t1, t2 = Tensor.empty(4096, device=f"disk:{fn1}", dtype=dtypes.uint8), Tensor.empty(4096, device=f"disk:{fn2}", dtype=dtypes.uint8)
+    self._check_disk_copies(t1[123:], t2[456:], t2[:1000])  # file 2 starts at slot 1 and wraps to slot 0
+
+  def test_copy_from_disk_jit(self):
+    fn = pathlib.Path(self.tmp("dt_copy_from_disk_jit"))
+    fn.write_bytes(bytes(256))
+    t = Tensor.empty(256, device=f"disk:{fn}", dtype=dtypes.uint8)[7:]
+
+    @TinyJit
+    def copy(x:Tensor): return x.to(Device.DEFAULT).realize()
+    for _ in range(4):
+      data = np.random.bytes(256)
+      with fn.open("r+b") as f: f.write(data)
+      np.testing.assert_equal(copy(t).numpy(), np.frombuffer(data, np.uint8)[7:])
 
   @unittest.skip("this allocates a lot of RAM")
   @unittest.skipUnless(OSX, "seems to only be an issue on macOS with file size >2 GiB")

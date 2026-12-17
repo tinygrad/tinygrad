@@ -313,6 +313,11 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
       if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
   for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
 
+  # Submit all GPU queues before the host can block on a busy staging slot.
+  # Keep reads in batch order: freeing a slot on one device can depend on a read on another.
+  from tinygrad.runtime.ops_disk import is_disk_read
+  if reads:=[c for c in calls if is_disk_read(c)]: lines[host_of(), "DISK:0"] = reads
+
   # the host submits the queues one after another, behind the previous run of this batch
   fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
   submits:list[UOp] = []
