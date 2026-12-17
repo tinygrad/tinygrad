@@ -254,14 +254,19 @@ def xlog2(d:UOp) -> UOp:
   return d.ne(d).where(r.const_like(math.nan), r)
 
 def xpow(base:UOp, exponent:UOp) -> UOp:
-  # start with b ** e = exp2(e * log2(b))
-  ret = (base < 0).where(-base, base).log2().mul(exponent).exp2()
+  # start with b ** e = exp2(e * log2(|b|)), preserving -0.0 parity separately
+  is_neg = (base < 0) | (base.eq(0) & (base.reciprocal() < 0))
+  abs_base = (base < 0).where(-base, base.eq(0).where(base.const_like(0.0), base))
+  ret = abs_base.log2().mul(exponent).exp2()
   # negative base: nan for non-integer exponent, negate for odd integer exponent. -inf is never nan, it stays |base| ** exponent
-  non_int = exponent != exponent.cast(dtypes.int32).cast(exponent.dtype)
-  is_odd = (exponent < 0).where(-exponent, exponent).cast(dtypes.int32).mod(2).cast(dtypes.bool)
+  is_fin_exp = exponent.ne(math.inf) & exponent.ne(-math.inf)
+  non_int = is_fin_exp & exponent.ne(exponent.trunc())
+  half = exponent * exponent.const_like(0.5)
+  is_odd = is_fin_exp & exponent.eq(exponent.trunc()) & half.ne(half.trunc())
   neg_base = non_int.where(base.ne(-math.inf).where(ret.const_like(math.nan), ret), is_odd.where(-ret, ret))
-  # x ** 0 = 1, including 0 ** 0 and inf ** 0
-  return exponent.eq(0).where(ret.const_like(1), (base < 0).where(neg_base, ret))
+  # x ** 0 = 1, 1 ** y = 1, and (-1) ** +/-inf = 1
+  is_one = exponent.eq(0) | base.eq(1) | (base.eq(-1) & (exponent.eq(math.inf) | exponent.eq(-math.inf)))
+  return is_one.where(ret.const_like(1), is_neg.where(neg_base, ret))
 
 def xpow_int(base:UOp, exponent:UOp, dt:DType) -> UOp|None:
   if dt not in dtypes.ints: return None

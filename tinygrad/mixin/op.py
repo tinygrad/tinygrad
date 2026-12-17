@@ -646,7 +646,11 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.normalize(p=1, dim=0).numpy())
     ```
     """
-    den = self.ne(0).sum(dim, keepdim=True) if p == 0 else self.abs().pow(p).sum(dim, keepdim=True).pow(1/p)
+    if p == 0:
+      den = self.ne(0).sum(dim, keepdim=True)
+    else:
+      s = self.abs().pow(p).sum(dim, keepdim=True)
+      den = (g := s > 0).where(g.where(s, 1).pow(1/p), 0)
     return self / den.maximum(eps)
 
   def logsumexp(self, axis=None, keepdim=False) -> Self:
