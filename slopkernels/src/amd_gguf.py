@@ -1506,7 +1506,7 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
 
 @functools.cache
 def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, sel:UOp, *,
-                          num_experts:UOp, ndev:UOp, bm:int|UOp=16, wave64:UOp) -> UOp:
+                          num_experts:UOp, ndev:UOp, bm:int|UOp=16, wave64:bool|UOp=False) -> UOp:
   m_tot, max_tiles = sel.shape[0], tile_exp.shape[0]
   assert isinstance(m_tot, UOp) and isinstance(max_tiles, UOp)
   bm_i = UOp.const(bm, dtypes.int32) if isinstance(bm, int) else bm.cast(dtypes.int32)
@@ -1530,7 +1530,7 @@ def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp,
   c_val = (tid < num_experts).where(cnt_lds.after(c1)[tid].load(), z)
   t_val = (c_val + bm_i - UOp.const(1, dtypes.int32)) // bm_i
   lc = lane.cast(dtypes.int32)
-  hw_off = wave64.where((wave & 1).cast(dtypes.int32) * 32, z)
+  hw_off = (UOp.const(wave64, dtypes.bool) if isinstance(wave64, bool) else wave64).where((wave & 1).cast(dtypes.int32) * 32, z)
   def _wscan(v:UOp, steps:tuple[int, ...]) -> UOp:
     for d in steps:
       p = _nat("__builtin_amdgcn_ds_bpermute({0}, {1})", dtypes.int32, (hw_off + (lc - d).maximum(0)) << 2, v, inline=False)
@@ -2766,7 +2766,7 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
 _CDNA_MOE_QUANTS = (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ1_S)
 
 def _ld_u32_a2(rq_u16:UOp, off:UOp) -> UOp:
-  return _nat("({{ unsigned int _v; __builtin_memcpy(&_v, (const void*)({0}), 4); _v; }})", dtypes.uint32, rq_u16[off], inline=True)
+  return _nat("({{ unsigned int _v; __builtin_memcpy(&_v, (const void*)({0}), 4); _v; }})", dtypes.uint32, rq_u16[off], inline=False)
 
 def _cdna_dequant_sub32(q:int, raw:UOp, e_off:UOp, gn:UOp, grp:UOp, in_features:UOp, lg:UOp, grid:UOp) -> tuple[UOp, UOp]:
   rq, c64, c4b, z32 = _qraw(raw, q), UOp.const(0x64006400, dtypes.uint32), UOp.const(0x4b000000, dtypes.uint32), UOp.const(0, dtypes.uint32)
@@ -2835,8 +2835,9 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   raw, x, grid, tok_idx, out, tile_exp, tile_off, tile_cnt = (
     u.after(early) for u in (raw, x, grid, tok_idx, out, tile_exp, tile_off, tile_cnt))
   exp_i, t_off, t_cnt = (u[tile_id].load().cast(dtypes.weakint) for u in (tile_exp, tile_off, tile_cnt))
+  max_t = tok_idx.shape[0] - 1
   idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
-  tok_in_tile = tok_idx[(t_off + tid).minimum(tok_idx.shape[0] - 1)].load()
+  tok_in_tile = tok_idx[(t_off + tid).minimum(max_t)].load()
   idx_r = idx_lds.after(idx_lds[tid.valid(tid < bm)].store((tid < t_cnt).where(tok_in_tile, UOp.const(0, dtypes.int32))).barrier())
   en1, en2 = ggml_type.eq(IQ1_S), ggml_type.eq(IQ2_XXS)
   g_lds1, gi1 = UOp.alloc((en1.where(4096, 1),), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(en1.where(16, 0), 4)
@@ -2854,7 +2855,8 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   a_lds, acc = UOp.alloc((bm, bk4 + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), _reg((tm, tn, 4), 0.0, idx_r)
   kb, la, z_h = UOp.range(n_kb, 10), UOp.range((bm * bk4) // 256, 11), UOp.const(0.0, dtypes.half)
   ar, ad4 = (tid + la * 256) // bk4, (tid + la * 256) % bk4
-  xv = _amd_load(x[(idx_r[ar].load().cast(dtypes.weakint) // x_share).minimum(x.shape[0] - 1), kb * bk + ad4 * 4], 4)
+  ti_r = idx_r[ar].load().cast(dtypes.weakint).maximum(0).minimum(max_t)
+  xv = _amd_load(x[(ti_r // x_share).minimum(x.shape[0] - 1), kb * bk + ad4 * 4], 4)
   a_r = a_lds.after(UOp.group(*(a_lds.after(kb)[ar, ad4, j].store((ar < t_cnt).where(xv[j].cast(dtypes.half), z_h))
                                 for j in range(4))).end(la).barrier())
   sub, nj, ti = UOp.range(n_sub, 12), UOp.range(tn, 13), UOp.range(tm, 14)
@@ -2869,7 +2871,7 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   af = acc.after(_qswitch(ggml_type, [(q, _run_q(q)) for q in _CDNA_MOE_QUANTS]).end(sub).barrier().end(kb))
   ti_o, nj_o = UOp.range(tm, 15), UOp.range(tn, 16)
   gn_o = nb * bn + (wave * tn + nj_o) * 16 + col
-  st = UOp.group(*(out[idx_r[ti_o * 16 + lg * 4 + r].load().cast(dtypes.weakint).valid((ti_o * 16 + lg * 4 + r) < t_cnt),
+  st = UOp.group(*(out[idx_r[ti_o * 16 + lg * 4 + r].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((ti_o * 16 + lg * 4 + r) < t_cnt),
                        gn_o.minimum(out_features - 1).valid(gn_o < out_features)].store(
     af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
   return st.end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_mfma", opts_to_apply=()))

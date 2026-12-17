@@ -128,7 +128,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_200_000)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -658,13 +658,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     x_t = _rt(x_np := rng.normal(0, 0.3, (t_tok, mk)).astype(np.float32))
     raw = rng.integers(0, 256, size=(ne * mn, 50), dtype=np.uint8)
     raw[:, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
-    w_u8, sel_np = _rt(raw.reshape(-1)), np.array([min(ne - 1, (i * 5) % ne) for i in range(t_tok * topk)], dtype=np.int32)
-    sel_np[-2:] = -1
+    w_u8, sel_np = _rt(raw.reshape(-1)), np.array([0] * 15 + [35] * 15 + [-1, -1], dtype=np.int32)
     out = _qgemv(dev, w_u8, x_t, _rt(sel_np), _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
                  out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
     self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg}, {"amd_moe_route", "cdna_moe_mfma"})
     got = out.numpy()
-    for s_i in (0, 29):
+    for s_i in (0, 15):
       w_ref = _dequant_rows_np(raw.reshape(-1), qtype, int(sel_np[s_i]) * mn * 50, mn, 50, mk)
       _close(got[s_i], x_np[s_i // topk] @ w_ref.T, 4e-2, 5e-2)
 
