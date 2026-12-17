@@ -424,8 +424,8 @@ isel_matcher = PatternMatcher([
   (UPat.var("a").store(UPat.var("val")), lambda a,val:
    UOp(Ops.NOOP).after(UOp.ins(copy_op(val.dtype), (val.after(buf),), buf.dtype, regbuf_reg(buf.without_after)))
    if (buf := a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
-  (UPat.var("a").load().named("x"), lambda a,x:
-   UOp.ins(copy_op(x.dtype), (buf,), x.dtype) if (buf:=a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
+  (UPat.var("a").load(), lambda a:
+   UOp.ins(copy_op(a.dtype), (buf,), a.dtype) if (buf:=a.src[0] if a.op is Ops.INDEX else a).addrspace is AddrSpace.REG else None),
   # index on a buffer (or the stack pointer) computes an address, addresses are 64bit values
   (UPat((Ops.INDEX, Ops.SHRINK), name="x"), lambda x: lea(x) if not _is_vec_xmm(x.src[0]) and x.addrspace is not AddrSpace.REG else None),
   # TODO: fuse stores, very few cases -- store cmp becomes setcc, store gep int becomes vpextr, store bitcast to int becomes vmovd/q
