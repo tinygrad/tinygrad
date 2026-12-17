@@ -475,17 +475,19 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_prefill_rel(self):
     dev, tgt = self._require_amd(no_cdna=True)
-    rng, arch = np.random.default_rng(63), ("rdna4" if tgt[0] == 12 else "rdna3")
-    sp, ql, window, ring, N, T, E, H, Hkv, D = 100, 19, 60, 1, 96, 32, 16, 1, 1, 64
-    kv_np = rng.standard_normal((2, 1, Hkv, sp + T, D)).astype(np.float16)
-    kv = _rt(np.ascontiguousarray(kv_np[:, :, :, (np.arange(N) - sp - T) % N + sp + T - N]))
-    q_np = rng.standard_normal((1, H, T, D)).astype(np.float16)
-    rel_np, sink_np = rng.standard_normal((1, H, T, E)).astype(np.float32), rng.standard_normal((1, H, T)).astype(np.float32)
-    got = _krun(f"{arch}_flash_attn", (1, H, T, D), dev, _rt(q_np), kv, UOp.variable("sp", 0, 256).bind(sp), UOp.variable("ql", 1, T).bind(ql),
-                _rt(rel_np), _rt(sink_np), B=1, H=H, H_KV=Hkv, m_blks=T // 32, d_blks=D // 64, n_blks=N // 32,
-                valid_kv_offset=0, q_start_from_end=0, window=window, ring=ring, extent=E).numpy()
-    np.testing.assert_allclose(got[:, :, :ql], _rel_attn_ref(q_np[:, :, :ql], kv_np, rel_np[:, :, :ql], sink_np[:, :, :ql], sp, window),
-                               rtol=5e-3, atol=5e-3)
+    rng, arch, vsp, vql = np.random.default_rng(63), ("rdna4" if tgt[0] == 12 else "rdna3"), UOp.variable("sp", 0, 256), UOp.variable("ql", 1, 64)
+    # T=64, N=192, W=128, E=16: one compiled kernel covers RDNA3 w_per_head=4, ring NaN-tail (sp=10), wrap + n_rel_start skip (sp=224)
+    q_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float16)
+    rel_np, sink_np = rng.standard_normal((1, 1, 64, 16)).astype(np.float32), rng.standard_normal((1, 1, 64)).astype(np.float32)
+    q, rel, sink = _rt(q_np), _rt(rel_np), _rt(sink_np)
+    for sp, ql, nan_tail in [(10, 5, True), (224, 5, False)]:
+      kv_np = rng.standard_normal((2, 1, 1, max(192, sp + 64), 64)).astype(np.float16)
+      if nan_tail: kv_np[:, :, :, sp + ql:] = np.nan
+      kv_r = kv_np[:, :, :, :192] if nan_tail else kv_np[:, :, :, (np.arange(192) - sp - 64) % 192 + sp + 64 - 192]
+      got = _krun(f"{arch}_flash_attn", (1, 1, 64, 64), dev, q, _rt(np.ascontiguousarray(kv_r)), vsp.bind(sp), vql.bind(ql), rel, sink,
+                  B=1, H=1, H_KV=1, m_blks=2, d_blks=1, n_blks=6, valid_kv_offset=0, q_start_from_end=0, window=128, ring=1, extent=16).numpy()
+      np.testing.assert_allclose(got[:, :, :ql], _rel_attn_ref(q_np[:, :, :ql], kv_np[:, :, :, :sp + ql], rel_np[:, :, :ql],
+                                                               sink_np[:, :, :ql], sp, 128), rtol=5e-3, atol=5e-3)
 
   def test_where_f16_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 (base, fdot2_1t, lds_mt)."""
