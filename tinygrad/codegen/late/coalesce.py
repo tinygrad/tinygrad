@@ -144,7 +144,7 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
-    if buf.buf_uop.op is Ops.PARAM and (align:=buf.buf_uop.arg.align) is not None:
+    if buf.buf_uop.op is Ops.PARAM and (align:=buf.buf_uop.arg.align) is not None and must_divide:
       lengths = [l for l in lengths if align % (l*buf.dtype.itemsize) == 0]
     lengths.append(1)  # worst case, it's not folded
     # do the grouping
