@@ -808,7 +808,8 @@ class TransformerBlock(FFNBlock):
       elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
         attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
                            T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
+                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1,
+                           window=0, ring=0, extent=0)
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
@@ -946,12 +947,18 @@ class RelAttentionBlock(TransformerBlock):
     N, Hkv, D, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, rel.max_shape[2], None
     if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 \
        and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv, sink)):
-      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), ckv.transpose(0, 1),
-                         rel.pad_to((B, H, T_pad, rel.shape[-1])), sink.reshape(B, H, T).pad_to((B, H, T_pad)),
-                         sp if isinstance(sp, UOp) else UOp.const(sp), T if isinstance(T, UOp) else UOp.const(int(T)),
-                         B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
-                         C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
-                         valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad, ring=int(ring > 0))
+      q_in, rel_in = q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), rel.pad_to((B, H, T_pad, rel.shape[-1]))
+      sink_in, sp_u = sink.reshape(B, H, T).pad_to((B, H, T_pad)), sp if isinstance(sp, UOp) else UOp.const(sp)
+      ql_u = T if isinstance(T, UOp) else UOp.const(int(T))
+      if target[0] != 9 and T_pad % 32 == 0 and D <= 256:
+        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", (B, H, T_pad, D), x.device, q_in, ckv.transpose(0, 1),
+                           sp_u, ql_u, rel_in, sink_in, B=B, H=H, H_KV=Hkv, m_blks=T_pad // 32, d_blks=D // 64, n_blks=N // 32,
+                           valid_kv_offset=0, q_start_from_end=0, window=window, ring=int(ring > 0), extent=int(rel.shape[-1]))
+      else:
+        attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q_in, ckv.transpose(0, 1), rel_in, sink_in, sp_u, ql_u,
+                           B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
+                           C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
+                           valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad, ring=int(ring > 0))
     attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn[:, :, :T]).transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
