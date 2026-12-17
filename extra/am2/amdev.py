@@ -1,6 +1,6 @@
 from __future__ import annotations
-import ctypes, collections, dataclasses, functools, hashlib, array, time, struct
-from tinygrad.helpers import mv_address, getenv, DEBUG, lo32, hi32, fetch_fw, to_mv, unwrap, to_function_name, wait_cond, to_name
+import ctypes, collections, contextlib, dataclasses, functools, hashlib, array, time, struct
+from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, unwrap, to_function_name, wait_cond, to_name
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, BufferSpec, Compiled
@@ -13,7 +13,8 @@ from tinygrad.runtime.support.memory import MemoryManager, AddrSpace, MMIOInterf
 from tinygrad.runtime.support.system import PCIDevice
 from tinygrad.codegen.hcq2 import HCQInfo, lower_call
 from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE, usb_host
-from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, am_reset, am_boot, am_fini, am_recover
+from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, smu_set_clocks, gfx_fini_hw
+from extra.am2.ip import am_reset, am_boot, am_fini, am_recover
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -21,11 +22,10 @@ AM_DEBUG = getenv("AM_DEBUG", 0)
 class AMRegister(AMDReg):
   adev:AMDev
 
-  def read(self, inst=0, direct=False): return self.adev.rreg(self.addr[inst], inst=inst, direct=direct)
+  def read(self, inst=0): return self.adev.rreg(self.addr[inst])
   def read_bitfields(self, inst=0) -> dict[str, int]: return self.decode(self.read(inst=inst))
 
-  def write(self, _am_val:int=0, inst=0, direct=False, **kwargs):
-    self.adev.wreg(self.addr[inst], _am_val|self.encode(**kwargs), inst=inst, direct=direct)
+  def write(self, _am_val:int=0, inst=0, **kwargs): self.adev.wreg(self.addr[inst], _am_val|self.encode(**kwargs))
 
   def update(self, inst=0, **kwargs): self.write(self.read(inst=inst) & ~self.fields_mask(*kwargs.keys()), inst=inst, **kwargs)
 
@@ -201,12 +201,16 @@ class AMDev:
         if self.is_hive():
           if reset_mode: return # in reset mode, do not raise
           raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
+        self.run(gfx_fini_hw)
+        if self.reg("regSCRATCH_REG7").read() == AMDev.Version:
+          with contextlib.suppress(TimeoutError): self.run(smu_set_clocks, level=0)
         self.run(am_reset)
         time.sleep(0.5) # 500ms
         # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
         # completion timeout, so check config space before touching mmio.
         wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
           msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
+      self._disable_aspm()
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
     self.psp.tmr_init(self.run(am_boot)[2])
@@ -254,11 +258,11 @@ class AMDev:
       link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
       Compiled.link_bufs[to_name(dev:=f"USB:{self.tag}", "usb_host")] = link
       self.bus, self.words = usb_host(dev)[:8 * 16].bitcast(dtypes.uint64), link.host.view(0, 8 * 16, fmt='Q')
-    self.rvram, self.rmmio = (self.mem(io) for io in (self.vram, self.mmio))
+    self.rvram, self.rmmio = self.mem(self.vram, "vram"), self.mem(self.mmio, "mmio")
 
-  def mem(self, io:MMIOInterface) -> UOp: # memory python mapped, as a program reaches it
+  def mem(self, io:MMIOInterface, name:str) -> UOp: # memory python mapped, as a program reaches it
     dev = f"USB:{self.tag}" if isinstance(io, USBMMIOInterface) else self.cpu
-    Compiled.link_bufs[name:=f"{self.tag}_mem{io.addr:x}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
+    Compiled.link_bufs[name:=f"{self.tag}_{name}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
     return UOp.extern((io.nbytes,), dtypes.uint8, dev, name)
 
   def run(self, fn, *args, cache=False, **kwargs): # a uop function of ip.py as a program, now. gives the numbers it left for python
@@ -297,20 +301,16 @@ class AMDev:
 
   def reg(self, reg:str) -> AMRegister: return self.__dict__[reg]
 
-  def rreg(self, reg:int, inst=0, direct=False) -> int:
+  def rreg(self, reg:int) -> int:
     val = self.indirect_rreg(reg) if reg >= len(self.mmio) else self.mmio[reg]
     if AM_DEBUG >= 4 and getattr(self, '_prev_rreg', None) != (reg, val): print(f"am {self.devfmt}: Reading register {reg:#x} with value {val:#x}")
     self._prev_rreg = (reg, val)
     return val
 
-  def wreg(self, reg:int, val:int, inst=0, direct=False):
+  def wreg(self, reg:int, val:int):
     if AM_DEBUG >= 4: print(f"am {self.devfmt}: Writing register {reg:#x} with value {val:#x}")
     if reg >= len(self.mmio): self.indirect_wreg(reg, val)
     else: self.mmio[reg] = val
-
-  def wreg_pair(self, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst:int=0, direct=False):
-    self.reg(f"{reg_base}{lo_suffix}").write(lo32(val), inst=inst, direct=direct)
-    self.reg(f"{reg_base}{hi_suffix}").write(hi32(val), inst=inst, direct=direct)
 
   def indirect_rreg(self, reg:int) -> int:
     self.reg("regBIF_BX_PF0_RSMU_INDEX").write(reg * 4)

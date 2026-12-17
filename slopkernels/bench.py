@@ -658,7 +658,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = fn if valid_len is None else valid_len
     v_hi, q_spec = max(fn, vlen_arg, 1), (("q_len", 1, fm) if q_start_from_end == 0 else fm)
     kw: dict[str, int | float] = dict(B=b, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=fn // 32,
-                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end)
+                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end, window=0, ring=0, extent=0)
     spec = KernelSpec(f"{arch}_flash_attn", (b, fh, fm, fd),
                       (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), ("valid_kv_len", 0, v_hi), q_spec),
                       tuple(sorted(kw.items())))

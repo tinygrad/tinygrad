@@ -304,13 +304,17 @@ def _b_flash_decode(rel:bool=False) -> UOp:
 
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)
-  mb, qfe, vkl, ql, D = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1), _v(3, "valid_kv_len"), _v(4, "q_len"), db * 64
+  mb, qfe, W, ring, E = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1), _t("window", 0, 65536), _t("ring", 0, 1), _t("extent", 0, 65536)
+  vkl, ql, D = _v(3, "valid_kv_len"), _v(4, "q_len"), db * 64
   args = (_p(0, (B, H, mb * 32, D), "f32").reshape((B * H, mb * 32, D)),
           _p(1, (B, H, mb * 32, D), "f16").reshape((B * H, mb * 32, D)), _p(2, (2, B, H_KV, nb * 32, D), "f16"))
+  rel = _p(5, (B, H, mb * 32, E.maximum(1)), "f32").reshape((B * H, mb * 32, E.maximum(1)))
+  sink = _p(6, (B, H, mb * 32), "f32").reshape((B * H, mb * 32))
   vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
   k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql)
-  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql)
-  return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
+  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql,
+                                    window=W, ring=ring, extent=E, rel=rel, sink=sink)
+  return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4) & W.eq(0) & E.eq(0), k_sm, k_gen))
 
 def _b_hc() -> UOp:
   tok, feats, iters, dpp = _t("tokens"), _t("features", 32), _t("iters", 1, 64), _t("arch", 9, 12) >= 11
