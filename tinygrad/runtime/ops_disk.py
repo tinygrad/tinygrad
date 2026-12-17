@@ -162,7 +162,7 @@ def disk_copy_rewriter(s:UOp) -> UOp|None:
 
 pm_disk_encode = PatternMatcher([
   (UPat.sink().call(UPat(Ops.PARAM, name="q")).after(allow_any_len=True, name="s"),
-   lambda s, q: disk_queue_encoder(s) if q.arg.name == "DISK:0" else None),
+   lambda s, q: disk_queue_encoder(s) if q.arg.name == "DISK_READ:0" else None),
   (UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), disk_copy_rewriter),
 ])
 Compiled.pm_encode = pm_disk_encode + Compiled.pm_encode
