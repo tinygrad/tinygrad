@@ -21,7 +21,7 @@ class TestScheduleCache(unittest.TestCase):
     # every use of a contiguous view is the same input, so slices at different offsets share one schedule
     x = Tensor.arange(16).float().clone().realize()
     schedule_cache.clear()
-    for start in (1, 2, 3):
+    for start in (1, 5, 9):
       v = x[start:start+4]
       (v.contiguous() + v).realize()
       self.assertEqual(sum(isinstance(k, bytes) for k in schedule_cache), 1)
