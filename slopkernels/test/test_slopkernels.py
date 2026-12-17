@@ -650,5 +650,23 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
+  def test_exact_cdna_moe_mfma(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from slopkernels.bench import _dequant_rows_np, _iq_lut
+    rng, mn, mk, t_tok, topk, ne, qtype = np.random.default_rng(47), 256, 256, 16, 2, 36, 19
+    x_t = _rt(x_np := rng.normal(0, 0.3, (t_tok, mk)).astype(np.float32))
+    raw = rng.integers(0, 256, size=(ne * mn, 50), dtype=np.uint8)
+    raw[:, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
+    w_u8, sel_np = _rt(raw.reshape(-1)), np.array([min(ne - 1, (i * 5) % ne) for i in range(t_tok * topk)], dtype=np.int32)
+    sel_np[-2:] = -1
+    out = _qgemv(dev, w_u8, x_t, _rt(sel_np), _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
+                 out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
+    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg}, {"amd_moe_route", "cdna_moe_mfma"})
+    got = out.numpy()
+    for s_i in (0, 29):
+      w_ref = _dequant_rows_np(raw.reshape(-1), qtype, int(sel_np[s_i]) * mn * 50, mn, 50, mk)
+      _close(got[s_i], x_np[s_i // topk] @ w_ref.T, 4e-2, 5e-2)
+
 if __name__ == "__main__":
   unittest.main()

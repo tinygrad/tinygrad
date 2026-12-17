@@ -592,10 +592,12 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       col_slices = _check_col_slices(mn, CR)
       def _verify(out:Tensor) -> None:
         out_np, tol = out.numpy(), ((8e-2, 8e-2) if (target[0] == 12 and t_tok >= 16) else (4e-2, 5e-2))
-        uses_moe_fp8 = target[0] == 12 and t_tok >= 16 and qname in _OTF_FP8_QUANTS and mn >= 64 and mn % 64 == 0 and mk >= 256
+        uses_routed_moe = ((target[0] == 12 and qname in _OTF_FP8_QUANTS) or
+                           (target[0] == 9 and qname in ("Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ1_S") and mk % 256 == 0
+                            and (m_tot >= n_exp or qname in ("IQ1_S", "IQ2_XXS")))) and t_tok >= 16 and mn >= 64 and mn % 64 == 0 and mk >= 256
         if route_mode == "pad0":
-          # RDNA4 FP8 MoE only scatters routed tiles; unrouted -1 rows are masked by model.py's weighted sum.
-          if not uses_moe_fp8: np.testing.assert_allclose(out_np, 0.0, rtol=0.0, atol=1e-6)
+          # Routed MoE only scatters active tiles; unrouted -1 rows are masked by model.py's weighted sum.
+          if not uses_routed_moe: np.testing.assert_allclose(out_np, 0.0, rtol=0.0, atol=1e-6)
           return
         slots = list(range(min(m_tot, 16))) + (list(range(m_tot // 2, m_tot // 2 + 4)) if m_tot > 40 else []) + (
           list(range(m_tot - 4, m_tot)) if m_tot > 20 else [])
@@ -603,7 +605,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         for s_i in slots:
           eid, xr = int(sel_np[s_i]), s_i // x_share
           if eid < 0 or eid >= n_exp:
-            if not uses_moe_fp8:
+            if not uses_routed_moe:
               got_r.append(np.concatenate([out_np[s_i, s:s + cnt] for s, cnt in col_slices], axis=0))
               ref_r.append(np.zeros(got_r[-1].shape, dtype=np.float32))
           else:
@@ -930,6 +932,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     ("Q4_K", 256, 8, 1024, 2048, 64, False), ("IQ3_XXS", 384, 8, 1024, 2048, 64, False), ("Q4_K", 512, 8, 512, 1024, 32, False),
     ("Q8_0", 64, 8, 1024, 384, 64, False), ("MXFP4", 64, 8, 1024, 640, 64, False), ("MXFP4", 32, 4, 2880, 2880, 64, False),
     ("NVFP4", 64, 8, 1024, 1152, 64, False),
+    ("IQ1_S", 384, 6, 1536, 5120, 64, False), ("IQ2_XXS", 384, 6, 1536, 5120, 64, False),
     ("Q4_K", 8, 2, 70, 512, 16, False), ("Q4_K", 8, 2, 77, 512, 16, False),
   ): _add_moe(qn, ne, tk, mn, mk, t_tok=t_t, down_proj=dn)
   _add_moe("Q4_K", 64, 8, 1024, 2048, t_tok=128, route_mode="skewed")
