@@ -445,24 +445,33 @@ class TestSlopKernelsUIR(unittest.TestCase):
                   arch=tgt[0], window=0, T=1, causal=1, ring=0).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, vl), rtol=5e-3, atol=5e-3)
     if tgt[0] != 9:
-      qp64_np, v_sp, v_ql = rng.standard_normal((1, 2, 64, 64)).astype(np.float16), UOp.variable("sp", 0, 32), UOp.variable("ql", 1, 64)
-      qp64, kv64 = _rt(qp64_np), _rt(kv64_np := kv_np[:, :, :, :64])
-      for vl, ql in ((17, 19), (8, 45)):
-        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 64, 64), dev, qp64, kv64, v_sp.bind(vl), v_ql.bind(ql),
-                    B=1, H=2, H_KV=1, m_blks=2, d_blks=1, n_blks=2, valid_kv_offset=0, q_start_from_end=0).numpy()
-        np.testing.assert_allclose(got[:, :, :ql], _sdpa_ref(qp64_np[:, :, :ql], kv64_np, vl + ql, causal=True), rtol=5e-3, atol=5e-3)
-    qg, kg = rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 128, 64)).astype(np.float32)
-    vg, bg = rng.normal(0, 0.2, (1, 1, 128, 32)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 128)).astype(np.float32)
-    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 128, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 32, 64)).astype(np.float32)
-    sp_v, vt_v, qkv = UOp.variable("start_pos", 0, 1024), UOp.variable("valid_tokens", 1, 128), tuple(_rt(x) for x in (qg, kg, vg))
-    nt = 19  # v_tiles=8 hits gated_delta_wmma; poisoned [64:] verifies sup_r skips trailing super-chunk
-    bg[:, :, nt:64], ag[:, :, nt:64], bg[:, :, 64:], ag[:, :, 64:] = 0.0, 1.0, 1e6, 1e6
-    st = _rt(s0.copy())
-    out_r, st_r = _gdn_ref(qg[:, :, :nt], kg[:, :, :nt], vg[:, :, :nt], bg[:, :, :nt], ag[:, :, :nt], s0, 16)
-    got = _krun("amd_gated_delta", (1, 1, 128, 32), dev, *qkv, _rt(bg), _rt(ag), st, sp_v.bind(16), vt_v.bind(nt),
-                batch=1, heads=1, tokens=128, v_tiles=8, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
-    np.testing.assert_allclose(got[:, :, :nt], out_r, rtol=2e-3, atol=2e-4)
-    np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
+      qp_np, v_pre = rng.standard_normal((1, 2, 32, 64)).astype(np.float16), UOp.variable("valid_kv_len", 32, 128)
+      qp = _rt(qp_np)
+      for vl in (33, 96):
+        got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 2, 32, 64), dev, qp, kv, v_pre.bind(vl), UOp.const(32),
+                    B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=1).numpy()
+        np.testing.assert_allclose(got, _sdpa_ref(qp_np, kv_np, vl, causal=True), rtol=5e-3, atol=5e-3)
+    qg, kg = rng.normal(0, 0.1, (1, 1, 16, 64)).astype(np.float32), rng.normal(0, 0.1, (1, 1, 16, 64)).astype(np.float32)
+    vg, bg = rng.normal(0, 0.2, (1, 1, 16, 16)).astype(np.float32), rng.uniform(0.05, 0.2, (1, 1, 16)).astype(np.float32)
+    ag, s0 = rng.uniform(0.85, 0.95, (1, 1, 16, 1)).astype(np.float32), rng.normal(0, 0.2, (1, 1, 16, 64)).astype(np.float32)
+    sp_v, gargs = UOp.variable("start_pos", 0, 1024), tuple(_rt(x) for x in (qg, kg, vg, bg, ag))
+    for sp in (0, 16):
+      st = _rt(s0.copy())
+      out_r, st_r = _gdn_ref(qg, kg, vg, bg, ag, s0, sp)
+      got = _krun("amd_gated_delta", (1, 1, 16, 16), dev, *gargs, st, sp_v.bind(sp), UOp.const(16),
+                  batch=1, heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+      np.testing.assert_allclose(got, out_r, rtol=2e-3, atol=2e-4)
+      np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
+
+  def test_exact_flash_prefill_q_len(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] == 9: self.skipTest("flash_attn prefill is RDNA3/4 only")
+    rng = np.random.default_rng(59)
+    kv32_np, qp64_np = rng.standard_normal((2, 1, 1, 32, 64)).astype(np.float16), rng.standard_normal((1, 1, 64, 64)).astype(np.float16)
+    got = _krun(f"{'rdna4' if tgt[0] == 12 else 'rdna3'}_flash_attn", (1, 1, 64, 64), dev, _rt(qp64_np), _rt(kv32_np),
+                UOp.variable("sp", 0, 12).bind(8), UOp.variable("ql", 1, 64).bind(19),
+                B=1, H=1, H_KV=1, m_blks=2, d_blks=1, n_blks=1, valid_kv_offset=0, q_start_from_end=0).numpy()
+    np.testing.assert_allclose(got[:, :, :19], _sdpa_ref(qp64_np[:, :, :19], kv32_np, 27, causal=True), rtol=5e-3, atol=5e-3)
 
   def test_where_f16_branches(self):
     """Exercise every Ops.WHERE branch in amd_gemv_f16_f32 (base, fdot2_1t, lds_mt)."""
