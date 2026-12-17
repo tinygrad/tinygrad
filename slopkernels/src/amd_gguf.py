@@ -29,16 +29,37 @@ _IQ4NL_VALS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 
 MXFP4_LUT = (0x03020100, 0x0c080604, 0xfdfeff00, 0xf4f8fafc)
 MXFP4_U8_LUT = tuple(x ^ 0x80808080 for x in MXFP4_LUT)
 
+_Q45_QUANTS, _Q45K_QUANTS = (Q4_0, Q4_1, Q5_0), (Q4_K, Q5_K)
+
 def _qswitch(qtype:int|UOp, cases:list[tuple[int, UOp]]) -> UOp:
   if isinstance(qtype, int): return dict(cases)[qtype]
   res = cases[-1][1]
   for qt, val in reversed(cases[:-1]): res = UOp(Ops.WHERE, src=(qtype.eq(qt), val, res))
   return res
+def _is_q(q:int|UOp, target:int) -> UOp: return UOp.const(q == target, dtypes.bool) if isinstance(q, int) else q.eq(target)
+def _q45_info(qt:int|UOp) -> tuple[UOp, UOp, UOp, UOp]:
+  is_40, is_41, is_50 = (_is_q(qt, x) for x in _Q45_QUANTS)
+  bw = (UOp.const(SMALL_BLOCK_QUANTS[qt][1], dtypes.weakint) if isinstance(qt, int) else
+        is_40.where(UOp.const(9, dtypes.weakint), is_41.where(UOp.const(10, dtypes.weakint), UOp.const(11, dtypes.weakint))))
+  return is_40, is_41, is_50, bw
+def _qsz_w(q:int|tuple[int, ...], isz:int, qt:int|UOp) -> int|UOp:
+  return (_q45_info(qt)[3] * 8) if q == _Q45_QUANTS else (_is_q(qt, Q5_K).where(44, 36) if isinstance(q, tuple) else QUANT_SIZES[q] // isz)
+def _qswitch_grp(qt:int|UOp, qts:tuple[int, ...]|list[int], fn:Callable[[int|tuple[int, ...]], UOp]) -> UOp:
+  if isinstance(qt, int): return fn(qt)
+  active = [g for g in (_Q45_QUANTS, _Q45K_QUANTS) if all(q in qts for q in g)]
+  grouped = {q for g in active for q in g}
+  cases: list[tuple[int|tuple[int, ...], UOp]] = [(g, fn(g)) for g in active] + [(q, fn(q)) for q in qts if q not in grouped]
+  res = cases[-1][1]
+  for k, val in reversed(cases[:-1]):
+    cond = functools.reduce(lambda a, b: a | b, (qt.eq(x) for x in k)) if isinstance(k, tuple) else qt.eq(k)
+    res = UOp(Ops.WHERE, src=(cond, val, res))
+  return res
 def _qsize(qtype:int|UOp) -> int|UOp:
   return QUANT_SIZES[qtype] if isinstance(qtype, int) else _qswitch(qtype, [(q, UOp.const(s, dtypes.weakint)) for q, s in QUANT_SIZES.items()])
-def _qraw(raw:UOp, qt:int) -> UOp:
-  if raw.dtype != dtypes.uint8 or qt == MXFP4: return raw
-  return raw.bitcast(dtypes.uint16) if qt in HALFWORD_QUANTS else raw.bitcast(dtypes.uint32)
+def _qraw(raw:UOp, qt:int|tuple[int, ...]) -> UOp:
+  q0 = qt[0] if isinstance(qt, tuple) else qt
+  if raw.dtype != dtypes.uint8 or q0 == MXFP4: return raw
+  return raw.bitcast(dtypes.uint16) if q0 in HALFWORD_QUANTS else raw.bitcast(dtypes.uint32)
 def _qraw_u32(raw:UOp) -> UOp: return raw if raw.dtype == dtypes.uint32 else raw.bitcast(dtypes.uint32)
 
 def _sh(x:int|UOp) -> int|UOp: return x.cast(dtypes.uint32) if isinstance(x, UOp) else x
@@ -158,13 +179,14 @@ def _load_grid_lds(grid:UOp, qt:int|UOp, tid:UOp, threads:int|UOp, expand_iq3x:b
   st_g = UOp.group(g_lds[is_iq3x.where(g_off * 2, g_off).valid(g_off < g_len)].store(is_iq3x.where(pk0, gv)),
                    g_lds[(g_off * 2 + 1).valid(is_iq3x & (g_off < g_len))].store(pk1))
   return g_lds.after(st_g.end(g_i).barrier())
-def _gemv_base(q:int, isz:int, row_i:UOp, grp:UOp, out_features:UOp, in_features:UOp, wg_g:UOp, group_rows:UOp|None) -> UOp:
+def _gemv_base(q:int|tuple[int, ...], isz:int, row_i:UOp, grp:UOp, out_features:UOp, in_features:UOp,
+               wg_g:UOp, group_rows:UOp|None, qt:int|UOp=0) -> UOp:
   g_blk = (group_rows > 0).where(wg_g * (out_features * (in_features // 256)), 0) if group_rows is not None else 0
-  if q in SMALL_BLOCK_QUANTS:
-    g, bw = SMALL_BLOCK_QUANTS[q]
+  if q == _Q45_QUANTS or (isinstance(q, int) and q in SMALL_BLOCK_QUANTS):
+    g, bw = (1, _q45_info(qt)[3]) if isinstance(q, tuple) else SMALL_BLOCK_QUANTS[q]
     g_sblk = (group_rows > 0).where(wg_g * (out_features * (in_features // (Q8_GROUP_SIZE * g))), 0) if group_rows is not None else 0
     return (row_i * (in_features // (Q8_GROUP_SIZE * g)) + grp // g + g_sblk) * bw
-  return (row_i * (in_features // 256) + grp // 8 + g_blk) * (QUANT_SIZES[q] // isz)
+  return (row_i * (in_features // 256) + grp // 8 + g_blk) * _qsz_w(q, isz, qt)
 def _small_block(sb_base:UOp, sub:UOp, qt:int) -> UOp:
   g, bw = SMALL_BLOCK_QUANTS[qt]
   return sb_base + sub // g * bw
@@ -571,8 +593,8 @@ def _quant_q8_1_kernel(xq:UOp, xds:UOp, x:UOp, tokens:UOp, in_features:UOp) -> U
     xds[t_i.valid(ok & sub.eq(0)), g_i, 2].store(sm_other),
   ).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_quant_q8_1", opts_to_apply=()))
 
-def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
-                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=()) -> UOp:
+def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int|tuple[int, ...], grid:UOp|None, wr:UOp, sc_r:UOp,
+                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), qt_u:int|UOp=0) -> UOp:
   z = UOp.const(0.0, dtypes.float32)
   def ld(p:UOp, lanes:int|None=None, st:bool|None=None) -> UOp:
     s_ = stream_w if st is None else st
@@ -588,12 +610,15 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
-  if qt in (Q4_0, Q4_1, Q5_0):
-    sc, pr = _half(ld(raw[base], st=False)), st_v(ld(raw[base + (1 if qt == Q4_0 else 2 if qt == Q4_1 else 3)], 8).bitcast(dtypes.uint32))
-    qh, mn = ld(raw[base + 1], 2).bitcast(dtypes.uint32)[0] if qt == Q5_0 else None, _half(ld(raw[base + 1], st=False)) if qt == Q4_1 else z
+  if qt == _Q45_QUANTS or qt in _Q45_QUANTS:
+    is_40, is_41, is_50, bw = _q45_info(qt_u if isinstance(qt, tuple) else qt)
+    sc, pr = _half(ld(raw[base], st=False)), st_v(ld(raw[base + (bw - 8)], 8).bitcast(dtypes.uint32))
+    qh, mn = ld(raw[base + 1], 2).bitcast(dtypes.uint32)[0], is_41.where(_half(ld(raw[base + 1], st=False)), z)
+    c_off = is_40.where(UOp.const(0x78787878, dtypes.uint32), UOp.const(0x70707070, dtypes.uint32))
+    c80, z32 = UOp.const(0x80808080, dtypes.uint32), UOp.const(0, dtypes.uint32)
     def _q45(j:UOp) -> UOp:
-      v = ((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) | (_q5_0_qh_hi(qh, j * 4) if qh is not None else 0)
-      return v if qt == Q4_1 else (v + (0x78787878 if qt == Q4_0 else 0x70707070)) ^ UOp.const(0x80808080, dtypes.uint32)
+      v = ((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) | is_50.where(_q5_0_qh_hi(qh, j * 4), z32)
+      return is_41.where(v, (v + c_off) ^ c80)
     return put_sc(fill8(_q45), sc, sc, mn, mn)
   if qt == Q2_0:
     sc, p, c80 = _half(ld(raw[base], st=False)), ld(raw[base + 1 + (sub % 2) * 4], 4).bitcast(dtypes.uint32), UOp.const(0x80808080, dtypes.uint32)
@@ -607,13 +632,14 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     sc = _iq4_scale(raw, base, sub, stream=False) if qt == IQ4_XS else _half(ld(raw[base], st=False))
     pr = st_v(pv)
     return put_sc(fill8(lambda j: _nibble_lut(pr[j % 4].load(), _sh((j // 4) * 4), IQ4NL_LUT)), sc, sc, z, z)
-  if qt in (Q4_K, Q5_K):
-    qr = st_v(ld(raw[base + (4 if qt == Q4_K else 12) + (sub // 2) * 8], 8))
-    hr = st_v(ld(raw[base + 4], 8)) if qt == Q5_K else None
+  if isinstance(qt, tuple) or qt in _Q45K_QUANTS:
+    is_5k = _is_q(qt_u if isinstance(qt, tuple) else qt, Q5_K)
+    qr = st_v(ld(raw[base + is_5k.where(UOp.const(12, dtypes.weakint), UOp.const(4, dtypes.weakint)) + (sub // 2) * 8], 8))
+    hr = st_v(ld(raw[base + 4], 8))
     sh, (d, dmin, sc, mn) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(raw, base, sub, stream=stream_w)
     ds, dm = d * sc, dmin * mn
-    w_st = fill8(lambda j: ((qr[j].load() >> sh) & 0x0f0f0f0f) |
-                 ((((hr[j].load() >> sub.cast(dtypes.uint32)) & 0x01010101) << 4) if hr is not None else 0))
+    w_st = fill8(lambda j: (q4 := (qr[j].load() >> sh) & 0x0f0f0f0f,
+                            is_5k.where(q4 | (((hr[j].load() >> sub.cast(dtypes.uint32)) & 0x01010101) << 4), q4))[1])
     return put_sc(w_st, ds, ds, -dm, -dm)
   if qt == Q6_K:
     ql_b, qh_b = base + (sub // 4) * 32 + (sub % 2) * 16, base + 64 + (sub // 4) * 16
@@ -722,11 +748,12 @@ def _sdot4_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grids:tuple[UOp, ...],
   wr, sc_r = UOp.alloc((rpw, 8), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((rpw, 4), dtypes.float32, addrspace=AddrSpace.REG)
   wr_1, sc_1 = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
   r_w = UOp.range(rpw, 26)
-  def _fill_sdot(q:int) -> UOp:
+  def _fill_sdot(q:int|tuple[int, ...]) -> UOp:
     rq = _qraw(raw, q)
-    base = _gemv_base(q, rq.dtype.itemsize, row_base + r_w, grp, out_features, in_features, wg_g, group_rows)
-    return _sdot4_group_dot(rq, base, grp % 8, q, grid_lds if q in _LDS_GRID_QUANTS else grid, wr_1, sc_1, stream_w=True, lane=lane, deps=(s, r_w))
-  w_1d = _qswitch(qt, [(q, _fill_sdot(q)) for q in qtypes])
+    base = _gemv_base(q, rq.dtype.itemsize, row_base + r_w, grp, out_features, in_features, wg_g, group_rows, qt)
+    return _sdot4_group_dot(rq, base, grp % 8, q, grid_lds if isinstance(q, int) and q in _LDS_GRID_QUANTS else grid,
+                            wr_1, sc_1, stream_w=True, lane=lane, deps=(s, r_w), qt_u=qt)
+  w_1d = _qswitch_grp(qt, qtypes, _fill_sdot)
   j_cp, c_cp = UOp.range(8, 24), UOp.range(4, 25)
   w_done = UOp.group(wr.after(s, r_w)[r_w, j_cp].store(wr_1.after(w_1d)[j_cp].load()).end(j_cp),
                      sc_r.after(s, r_w)[r_w, c_cp].store(sc_1.after(w_1d)[c_cp].load()).end(c_cp)).end(r_w)
@@ -803,13 +830,13 @@ def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, 
   wr, sc_r = UOp.alloc((rpw, 8), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((rpw, 4), dtypes.float32, addrspace=AddrSpace.REG)
   wr_1, sc_1 = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
   r_w = UOp.range(rpw, 26)
-  def _fill_m(q:int) -> UOp:
+  def _fill_m(q:int|tuple[int, ...]) -> UOp:
     rq = _qraw(raw_g, q)
-    e_off = exp_id * (out_features * in_features * (QUANT_SIZES[q] // rq.dtype.itemsize) // 256)
-    base = e_off + _gemv_base(q, rq.dtype.itemsize, row_base + r_w, grp, out_features, in_features, UOp.const(0, dtypes.weakint), None)
-    return _sdot4_group_dot(rq, base, grp % 8, q, grid_lds if q in _LDS_GRID_QUANTS else grid, wr_1, sc_1,
-                            stream_w=stream_w, lane=lane, deps=(guard, tl_done, s, r_w))
-  w_1d = _qswitch(qt, [(q, _fill_m(q)) for q in qtypes])
+    e_off = exp_id * (out_features * in_features * _qsz_w(q, rq.dtype.itemsize, qt) // 256)
+    base = e_off + _gemv_base(q, rq.dtype.itemsize, row_base + r_w, grp, out_features, in_features, UOp.const(0, dtypes.weakint), None, qt)
+    return _sdot4_group_dot(rq, base, grp % 8, q, grid_lds if isinstance(q, int) and q in _LDS_GRID_QUANTS else grid, wr_1, sc_1,
+                            stream_w=stream_w, lane=lane, deps=(guard, tl_done, s, r_w), qt_u=qt)
+  w_1d = _qswitch_grp(qt, qtypes, _fill_m)
   j_cp, c_cp = UOp.range(8, 24), UOp.range(4, 25)
   w_done = UOp.group(wr.after(s, r_w)[r_w, j_cp].store(wr_1.after(w_1d)[j_cp].load()).end(j_cp),
                      sc_r.after(s, r_w)[r_w, c_cp].store(sc_1.after(w_1d)[c_cp].load()).end(c_cp)).end(r_w)
@@ -1396,22 +1423,32 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
   gn = (block_n * bn + tj_r * 16 + col).minimum(out_features - 1)
   sb_blk = gn * k_sb + sb
   b_buf = UOp.alloc((2, 2, 8), dtypes.half, addrspace=AddrSpace.REG)
-  def _deq_sp(q:int) -> UOp:
+  def _deq_sp(q:int|tuple[int, ...]) -> UOp:
     rq = _qraw(raw, q)
-    base, bd = sb_blk * (QUANT_SIZES[q] // rq.dtype.itemsize), b_buf.after(sb_i, sp_r, tj_r, hdr_r)
-    if q in (Q4_K, Q5_K):
+    base, bd = sb_blk * _qsz_w(q, rq.dtype.itemsize, ggml_type), b_buf.after(sb_i, sp_r, tj_r, hdr_r)
+    if q == _Q45_QUANTS or q in _Q45_QUANTS:
+      is_40, is_41, is_50, bw = _q45_info(ggml_type if isinstance(q, tuple) else q)
+      m_r, h_r, b_r = UOp.range(2, 16), UOp.range(2, 58), UOp.range(8, 59)
+      wb = base + (sp_r * 2 + m_r) * bw
+      p = _ld(rq[wb + (bw - 8) + lg * 4], 4).bitcast(dtypes.uint32)
+      qv = ((b_r < 4).where(p[0], p[1]) >> _sh((b_r % 4) * 8 + h_r * 4)) & 15
+      qv = qv | is_50.where(((_ld(rq[wb + 1], 2).bitcast(dtypes.uint32)[0] >> _sh(h_r * 16 + lg * 8 + b_r)) & 1) << 4, z_u)
+      d_f = _half(_ld(rq[wb]))
+      v = is_41.where(qv.float() * d_f + _half(_ld(rq[wb + 1])), (qv.cast(dtypes.int32) - is_40.where(8, 16)).float() * d_f)
+      return bd[m_r, h_r, b_r].store(v.cast(dtypes.half)).end(b_r, h_r, m_r)
+    if isinstance(q, tuple) or q in _Q45K_QUANTS:
+      is_5k = _is_q(ggml_type if isinstance(q, tuple) else q, Q5_K)
       ds0, dm0, ds1, dm1 = _q4k_pair_scales([hdr_r[tj_r, k].load() for k in range(4)], sp_r)
-      off = 4 if q == Q4_K else 12
+      off = is_5k.where(UOp.const(12, dtypes.weakint), UOp.const(4, dtypes.weakint))
       p0, p1 = _ld(raw_u32[base + off + sp_r * 8 + lg * 2], 2), _ld(raw_u32[base + off + sp_r * 8 + 4 + lg * 2], 2)
-      hv0 = _ld(raw_u32[base + 4 + lg * 2], 2) if q == Q5_K else None
-      hv1 = _ld(raw_u32[base + 8 + lg * 2], 2) if q == Q5_K else None
+      hv0, hv1 = _ld(raw_u32[base + 4 + lg * 2], 2), _ld(raw_u32[base + 8 + lg * 2], 2)
       sts: list[UOp] = []
       for m_i, ds_v, dm_v in ((0, ds0, -dm0), (1, ds1, -dm1)):
         sh, sub_c = UOp.const(m_i * 4, dtypes.uint32), sp_r * 2 + m_i
         for h_i, p, hv in ((0, p0, hv0), (1, p1, hv1)):
-          u0, u1 = (p[0] >> sh) & 0x0f0f0f0f, (p[1] >> sh) & 0x0f0f0f0f
-          if hv is not None:
-            u0, u1 = u0 | (((hv[0] >> _sh(sub_c)) & 0x01010101) << 4), u1 | (((hv[1] >> _sh(sub_c)) & 0x01010101) << 4)
+          q0, q1 = (p[0] >> sh) & 0x0f0f0f0f, (p[1] >> sh) & 0x0f0f0f0f
+          u0 = is_5k.where(q0 | (((hv[0] >> _sh(sub_c)) & 0x01010101) << 4), q0)
+          u1 = is_5k.where(q1 | (((hv[1] >> _sh(sub_c)) & 0x01010101) << 4), q1)
           sts.append(bd[m_i, h_i].store(_deq_f32_h8(u0, u1, ds_v, zf_0, dm_v)))
       return UOp.group(*sts)
     if q == Q8_0:
@@ -1429,15 +1466,6 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
       return UOp.group(*(bd[m_r, h_i].store(_deq_f32_h8(_nibble_lut(p[0], UOp.const(h_i * 4, dtypes.uint32), IQ4NL_U8_LUT),
                                                         _nibble_lut(p[1], UOp.const(h_i * 4, dtypes.uint32), IQ4NL_U8_LUT), sc_f, zf_128))
                          for h_i in (0, 1))).end(m_r)
-    if q in (Q4_0, Q4_1, Q5_0):
-      m_r, h_r, b_r = UOp.range(2, 16), UOp.range(2, 58), UOp.range(8, 59)
-      wb = base + (sp_r * 2 + m_r) * SMALL_BLOCK_QUANTS[q][1]
-      p = _ld(rq[wb + (1 if q == Q4_0 else 2 if q == Q4_1 else 3) + lg * 4], 4).bitcast(dtypes.uint32)
-      qv = ((b_r < 4).where(p[0], p[1]) >> _sh((b_r % 4) * 8 + h_r * 4)) & 15
-      if q == Q5_0: qv = qv | (((_ld(rq[wb + 1], 2).bitcast(dtypes.uint32)[0] >> _sh(h_r * 16 + lg * 8 + b_r)) & 1) << 4)
-      d_f = _half(_ld(rq[wb]))
-      v = qv.float() * d_f + _half(_ld(rq[wb + 1])) if q == Q4_1 else (qv.cast(dtypes.int32) - (8 if q == Q4_0 else 16)).float() * d_f
-      return bd[m_r, h_r, b_r].store(v.cast(dtypes.half)).end(b_r, h_r, m_r)
     if q == Q2_0:
       wb, m_r, h_r, b_r = base + sp_r * 9, UOp.range(2, 16), UOp.range(2, 58), UOp.range(8, 59)
       p = _ld(rq[wb + 1 + m_r * 4], 4).bitcast(dtypes.uint32)
@@ -1537,7 +1565,7 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
       bd[m_r, h_r, bi].store(((_amd_byte_perm(c4b, u0, sel_b).bitcast(dtypes.float32) + zf_v) * sc_v + add_v).cast(dtypes.half)),
       bd[m_r, h_r, bi + 4].store(
         ((_amd_byte_perm(c4b, u1, sel_b).bitcast(dtypes.float32) + zf_v) * sc_v + add_v).cast(dtypes.half))).end(bi, h_r, m_r)
-  b_r = b_buf.after(_qswitch(ggml_type, [(q, _deq_sp(q)) for q in qts]))
+  b_r = b_buf.after(_qswitch_grp(ggml_type, qts, _deq_sp))
   mw_r, hw_r, ti_w = UOp.range(2, 17), UOp.range(2, 18), UOp.range(tm, 19)
   wm_done = acc[ti_w, tj_r].store(UOp.wmma(a_r[mw_r, ti_w, hw_r], b_r[mw_r, hw_r],
                                            acc.after(sb_i, sp_r, tj_r, mw_r, hw_r)[ti_w, tj_r], *WMMA_ARG)).end(ti_w, hw_r, mw_r, tj_r, sp_r, sb_i)

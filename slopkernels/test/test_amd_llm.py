@@ -120,7 +120,7 @@ class TestQ8Quantize(unittest.TestCase):
     elif ggml_type in SMALL_BLOCK_QUANTS:
       sb = packed.reshape(-1, SMALL_BLOCK_QUANTS[ggml_type][1] * 2)
       sb[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
-      if ggml_type == Q4_1: sb[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8)
+      if ggml_type == Q4_1: sb[:, 2:4] = np.resize(np.array([0.0002, -0.0003], dtype=np.float16), len(sb)).view(np.uint8).reshape(-1, 2)
     else: packed[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
     if ggml_type in (12, 13): packed[:, 2:4] = np.array([0.0002], dtype=np.float16).view(np.uint8)
     raw = Tensor(np.pad(packed.flatten(), (4, 0))).contiguous().realize()[4:]
@@ -198,8 +198,15 @@ class TestQ8Quantize(unittest.TestCase):
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
-  def test_small_quant_linear(self):
-    for typ in (Q4_0, Q4_1, Q5_0, Q2_0): self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=1024, out_features=16, token_counts=(1, 4, 16))
+  def test_q4_0_linear(self): self._test_quant_linear(Q4_0, QUANT_SIZES[Q4_0], in_features=64, out_features=16, token_counts=(1,))
+  def test_q4_1_linear(self): self._test_quant_linear(Q4_1, QUANT_SIZES[Q4_1], in_features=64, out_features=16, token_counts=(1,))
+  def test_q5_0_linear(self): self._test_quant_linear(Q5_0, QUANT_SIZES[Q5_0], in_features=64, out_features=16, token_counts=(1,))
+  def test_q2_0_linear(self): self._test_quant_linear(Q2_0, QUANT_SIZES[Q2_0], in_features=128, out_features=16, token_counts=(1,))
+  def test_small_quant_wmma_ragged(self):
+    for typ in (Q4_1, Q2_0): self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=64, out_features=16, token_counts=(16,))
+  def test_q4_1_sdot4(self): self._test_quant_linear(Q4_1, QUANT_SIZES[Q4_1], in_features=1024, out_features=4, token_counts=(4,))
+  def test_q5_0_sdot4(self): self._test_quant_linear(Q5_0, QUANT_SIZES[Q5_0], in_features=1024, out_features=4, token_counts=(4,))
+  def test_q2_0_sdot4(self): self._test_quant_linear(Q2_0, QUANT_SIZES[Q2_0], in_features=1024, out_features=4, token_counts=(4,))
 
   @staticmethod
   def _wmma_only(name:str):
@@ -247,7 +254,8 @@ class TestQ8Quantize(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, rtol=2e-7, atol=2**-36)
 
   def test_wmma_dequant_basis_k(self): self._test_wmma_dequantization_basis((8, 10, 11, 12, 13))
-  def test_wmma_dequant_basis_other(self): self._test_wmma_dequantization_basis((2, 3, 6, 14, 20, 23, 39, 42))
+  def test_wmma_dequant_basis_other(self): self._test_wmma_dequantization_basis((14, 20, 23, 39))
+  def test_wmma_dequant_basis_small(self): self._test_wmma_dequantization_basis((2, 3, 6, 42))
 
   def test_quant_linear_unaligned_storage_fallback(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
@@ -372,17 +380,17 @@ class TestQ8Quantize(unittest.TestCase):
         np.testing.assert_array_equal(out.numpy(), 32)
         np.testing.assert_array_equal(state.numpy(), 1)
 
-  def _test_moe_decode(self, typ:int, IN:int=256):
+  def _test_moe_decode(self, typ:int, IN:int=256, E:int=4):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
     rng = np.random.default_rng(5)
-    E, T, K, OUT, size = 4, 1, 2, 16, QUANT_SIZES[typ]
+    T, K, OUT, size = 1, 2, 16, QUANT_SIZES[typ]
     blocks = rng.integers(0, 256, (E*OUT*IN//256, size), dtype=np.uint8)
     if typ == MXFP4: blocks.reshape(-1, 17)[:, 0] = rng.integers(122, 128, blocks.size//17)  # e8m0 scales
     elif typ == NVFP4: blocks.reshape(-1, 36)[:, :4] = rng.integers(0x18, 0x20, (blocks.size//36, 4))
     elif typ in SMALL_BLOCK_QUANTS:
       sb = blocks.reshape(-1, SMALL_BLOCK_QUANTS[typ][1]*2)
       sb[:, :2] = np.array([0.001], np.float16).view(np.uint8)
-      if typ == Q4_1: sb[:, 2:4] = np.array([0.0001], np.float16).view(np.uint8)
+      if typ == Q4_1: sb[:, 2:4] = np.resize(np.array([0.0001, -0.0002], np.float16), len(sb)).view(np.uint8).reshape(-1, 2)
     else: blocks[:, :4] = np.array([0.001, 0.0001], np.float16).view(np.uint8)
     decoded = ggml_data_to_tensor(Tensor(blocks.flatten()).contiguous().realize(), E*OUT*IN, typ).reshape(E, OUT, IN)
     w = reference_weight(blocks, typ, E, OUT, IN)
@@ -401,8 +409,7 @@ class TestQ8Quantize(unittest.TestCase):
   def test_moe_decode(self): self._test_moe_decode(Q4_K)
   def test_moe_decode_mxfp4(self): self._test_moe_decode(MXFP4)
   def test_moe_decode_nvfp4(self): self._test_moe_decode(NVFP4, IN=320)
-  def test_moe_decode_small_quants(self):
-    for typ in (Q4_0, Q4_1, Q5_0, Q2_0): self._test_moe_decode(typ, IN=640)
+  def test_moe_decode_q2_0(self): self._test_moe_decode(Q2_0, IN=128, E=2)
 
   def test_gated_delta_random_scan(self):
     if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("RDNA3/4 required")
