@@ -580,10 +580,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def without_after(self) -> UOp: return self.src[0].without_after if self.op is Ops.AFTER else self
   def barrier(self, *src:UOp, arg=None): return UOp(Ops.BARRIER, src=(self,)+src, arg=arg)
-  @staticmethod
-  def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
+  def ins(self, op, *src:UOp, dtype:DType|None=None, regs:tuple[UOp, ...]=()) -> UOp:
+    dtype = self.dtype if dtype is None else dtype
     native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
-    return native.call(*src)
+    return native.call(self, *src)
   def contract(self, *rngs:UOp):
     assert all(x.axis_type == AxisType.UPCAST for x in rngs), "all contract ranges must be upcast"
     return UOp.stack(*[self.substitute(dict(zip(rngs, [r.const_like(i) for r,i in zip(rngs, idx)])))
