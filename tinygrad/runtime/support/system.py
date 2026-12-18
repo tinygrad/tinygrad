@@ -310,15 +310,13 @@ class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=
 
 class PCIIfaceBase:
   @property
-  def remote(self) -> RemotePCIDevice|None: return self.pci_dev if isinstance(self.pci_dev, RemotePCIDevice) else None
-  @property
-  def host(self) -> str|None: return "CPU:%s:%d" % self.remote.sock.getpeername()[:2] if self.remote is not None else None
+  def host(self) -> str|None: return "CPU:%s:%d" % self.pci_dev.sock.getpeername()[:2] if isinstance(self.pci_dev, RemotePCIDevice) else None
   def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
 
   def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
                dev_impl_t, base_class:int|None=None):
     self.pci_dev = System.pci_probe_device(dn:=dev.__class__.__name__[:-6], dev_id, vendor, devices, base_class=base_class)
-    if self.remote is None: System.reserve_va(va_start, va_size)
+    if self.host is None: System.reserve_va(va_start, va_size)
     with contextlib.suppress(Exception): self.pci_dev.resize_bar(vram_bar)
     self.dev_impl = dev_impl_t(self.pci_dev)
     self.dev, self.vram_bar, self.count = dev, vram_bar, len(filter_visible_devices(System.list_devices(vendor, devices, base_class), dn))
@@ -366,8 +364,8 @@ class PCIIfaceBase:
       lo, size = b._buf, round_up(b.nbytes, 0x1000)
       if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):
         raise RuntimeError(f"Host address {lo:#x} is outside the GPU virtual address range")
-      if self.remote is None: System.lock_memory(lo, size)
-      paddrs = [(x, 0x1000) for x in (b.meta if self.remote is not None else System.system_paddrs(lo, size))]
+      if self.host is None: System.lock_memory(lo, size)
+      paddrs = [(x, 0x1000) for x in (b.meta if self.host is not None else System.system_paddrs(lo, size))]
       aspace, snooped, uncached = AddrSpace.SYS, True, True
       if b.options.cpu_access: lo = self.dev_impl.mm.alloc_vaddr(size) # nv semaphores only reach 40 bits
     elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and host_of(b.device) == host_of(self.dev.device):
