@@ -1,7 +1,7 @@
 from __future__ import annotations
 import platform, ctypes, struct, json
 from typing import Any
-from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited, round_up, to_name
+from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited, to_name
 from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
@@ -65,17 +65,17 @@ class CPUProgram(Program['CPUDevice']):
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
 
 @uopfunc
-def node_push(sock:UOp, req:UOp) -> UOp: return ccall(libc.write, sock, req.index(7), UOp.const(req.max_numel() - 7, dtypes.uint64)).sink()
+def node_push(sock:UOp, req:UOp) -> UOp: return ccall(libc.write, sock, req.index(0), UOp.const(req.max_numel(), dtypes.uint64)).sink()
 
 def node_submit(s:UOp, q:UOp) -> UOp:
   sock, pushed = UOp.extern((), dtypes.int32, None, to_name(q.device, "sock")), list[UOp]()
   for line in s.body.src:
     call, link_patches = line.without_after, line.src[1:] if line.op is Ops.AFTER else ()
-    args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), 40)
-    size = round_up(max([o + w.dtype.itemsize for o, w in args], default=40), 8)
+    args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), hdr:=struct.calcsize(REMOTE_REQ))
+    size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
     req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*pushed[-1:], *link_patches)
-    blob = (bytes(7) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - 40, 0)).ljust(size, b"\0")
-    pushed.append(node_push(sock, patch(req, [(16, UOp(Ops.GETADDR, src=(call.body,), arg=q.device)), *args], blob)))
+    blob = struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0).ljust(size, b"\0")
+    pushed.append(node_push(sock, patch(req, [(struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(call.body,), arg=q.device)), *args], blob)))
   return pushed[-1]
 Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), node_submit)])
 
