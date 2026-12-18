@@ -82,7 +82,7 @@ def lower_call(call:UOp) -> UOp|None:
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
-def compile_runtime(linear:UOp, profile:bool) -> UOp:
+def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
@@ -113,6 +113,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True, name="set beam width")
 
   # compile
-  ret = canonical_alloc_slots(compile_runtime(ret, profile))
+  ret = canonical_alloc_slots(lower_linear(ret, profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret
