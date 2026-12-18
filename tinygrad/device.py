@@ -68,13 +68,10 @@ class _Device:
 Device: _Device = _Device()
 atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
 def host_of(dev:str="") -> str:
-  if dev.split(":")[0] == "NULL": return dev
+  if dev.split(":")[0] == "NULL": return "NULL"
   local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
   return Device.target_for(dev).get("host", local) if dev.split(":")[0] in HCQ_DEVS else local
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
-def peer_group(dev:str) -> str:
-  if (host:=host_of(dev:=Device.canonicalize(dev))) not in (dev, host_of()): return host
-  return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
 # **************** Profile ****************
@@ -367,7 +364,7 @@ class Compiled:
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
-    if (remote:=getattr(getattr(self, "iface", None), "remote", None)) is not None: self.props["host"] = f"CPU:{remote.peer_group[7:]}"
+    if (remote:=getattr(getattr(self, "iface", None), "remote", None)) is not None: self.props["host"] = "CPU:%s:%d" % remote.sock.getpeername()[:2]
     Device._opened_devices[device] = self
 
     # profiling

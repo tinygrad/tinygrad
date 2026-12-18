@@ -284,7 +284,7 @@ class PCIDevice:
 
 class USBPCIDevice(PCIDevice):
   def __init__(self, devpref:str, dev, pcibus):
-    self.pcibus, self.peer_group = pcibus, f"USBPCIDevice_{pcibus}"
+    self.pcibus = pcibus
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
     usb = USB3(dev)
     if DEBUG >= 1: print(f"am {self.pcibus}: product string: {usb.product!r}")
@@ -309,8 +309,6 @@ class USBPCIDevice(PCIDevice):
 class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
 
 class PCIIfaceBase:
-  @property
-  def peer_group(self) -> str: return getattr(self.pci_dev, 'peer_group', type(self.pci_dev).__name__)
   @property
   def remote(self) -> RemotePCIDevice|None: return self.pci_dev if isinstance(self.pci_dev, RemotePCIDevice) else None
   def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
@@ -370,7 +368,7 @@ class PCIIfaceBase:
       paddrs = [(x, 0x1000) for x in (b.meta if self.remote is not None else System.system_paddrs(lo, size))]
       aspace, snooped, uncached = AddrSpace.SYS, True, True
       if b.options.cpu_access: lo = self.dev_impl.mm.alloc_vaddr(size) # nv semaphores only reach 40 bits
-    elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and ifa.peer_group == self.peer_group:
+    elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and host_of(b.device) == host_of(self.dev.device):
       if ifa.is_bar_small(): raise RuntimeError(f"P2P mapping not supported for small bar devices: {b.device} -> {self.dev.device}")
       lo, size, snooped, uncached = b._buf, b.meta.mapping.size, True, b.meta.mapping.uncached
       if b.meta.mapping.aspace is AddrSpace.SYS: paddrs, aspace = b.meta.mapping.paddrs, AddrSpace.SYS
@@ -453,7 +451,6 @@ class RemotePCIDevice(PCIDevice):
 
   def __init__(self, devpref:str, pcibus:str, sock:socket.socket):
     self.sock, self.pcibus, self.dev_id, self.irq_poller = sock, pcibus, int(pcibus.split(':')[-1]), None
-    self.peer_group = "remote:%s:%d" % sock.getpeername()[:2]
 
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)

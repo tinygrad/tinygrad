@@ -245,7 +245,7 @@ class AMDev:
   # *** the functions of ip.py that take the bus are uop functions: run as programs on the cpu the gpu is in, this one or the node's
 
   def prog_init(self):
-    self.cpu = f"CPU:{peer[7:]}" if (peer:=getattr(self.pci_dev, 'peer_group', '')).startswith("remote:") else "CPU"
+    self.cpu = "CPU:%s:%d" % sock.getpeername()[:2] if (sock:=getattr(self.pci_dev, "sock", None)) is not None else "CPU"
     self.tag, self.progs = to_function_name(f"am_{self.devfmt}").lower(), dict[tuple, tuple[UOp, list[Exception]]]()
 
     # the bus: what every access comes after, and the words of the programs ([5] the error, [8:] numbers for python)

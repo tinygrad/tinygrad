@@ -4,7 +4,7 @@ from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
-from tinygrad.device import is_iface_usb, peer_group, host_of
+from tinygrad.device import is_iface_usb, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -182,9 +182,10 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
-  host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
+  host, bus, usb_memcpys = host_of(device), Device.target_for(device).interface or device.split(":")[0], is_iface_usb(device)
   mappable = {"PYTHON"} | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
-  if device != host and not all(peer_group(d) == peer or d == host or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
+  peers = [d for d in devs if not usb_memcpys and host_of(d) == host and (Device.target_for(d).interface or d.split(":")[0]) == bus]
+  if device != host and not all(d in (device, host, *peers) or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
@@ -252,7 +253,7 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     if not hcq: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
-      pgs = {d: peer_group(d) for d in dedup(d for _, d in run)}
+      pgs = {d: host_of(d) for d in dedup(d for _, d in run)}
       srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == pg]) for pg in dedup(pgs.values()))))
   return l.replace(src=tuple(srcs))
 
