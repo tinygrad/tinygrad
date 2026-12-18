@@ -1,8 +1,10 @@
 from __future__ import annotations
 import platform, ctypes, struct, json
 from typing import Any
-from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited
-from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name
+from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited, round_up, to_name
+from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name, host_of
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
+from tinygrad.dtype import dtypes
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.support.c import DLL
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer
@@ -10,8 +12,10 @@ from tinygrad.renderer.llvmir import CPULLVMRenderer
 from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
-from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
+from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd, REMOTE_REQ
 from tinygrad.runtime.autogen import libc
+from tinygrad.codegen.hcq2 import ccall, patch, layout_args, get_call_kernel_args
+from tinygrad.engine.realize import get_runtime
 
 class CPUProgram(Program['CPUDevice']):
   rt_lib, libm = DLL('rt', 'System' if OSX else 'gcc_s'), DLL('m', 'm')
@@ -55,13 +59,25 @@ class CPUProgram(Program['CPUDevice']):
     kernargs = ctypes.create_string_buffer(hdr + len(args) * 8)
     if self.lvp: struct.pack_into('<3I', kernargs, 0, *data64_le(ctypes.addressof(kernargs) + hdr), len(args) * 2)
     self.packer.pack_into(kernargs, hdr, *args)
-    if (remote:=self.dev.remote) is not None:
-      ret = (remote._rpc if wait else remote._post)(remote.sock, RemoteCmd.EXEC_PROG, self.fxn, len(kernargs), int(wait), payload=bytes(kernargs))
-      return ret[0] / 1e9 if ret is not None else None
     with cpu_profile(self.name, self.dev.device, profile_key=self.profile_key) as prof:
       if self.emulator is not None: self.emulator.run_abi(ctypes.addressof(kernargs))
       else: self.fxn(kernargs)
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
+
+@uopfunc
+def node_push(sock:UOp, req:UOp) -> UOp: return ccall(libc.write, sock, req.index(7), UOp.const(req.max_numel() - 7, dtypes.uint64)).sink()
+
+def node_submit(s:UOp, q:UOp) -> UOp:
+  sock, pushed = UOp.extern((), dtypes.int32, None, to_name(q.device, "sock")), list[UOp]()
+  for line in s.body.src:
+    call, link_patches = line.without_after, line.src[1:] if line.op is Ops.AFTER else ()
+    args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), 40)
+    size = round_up(max([o + w.dtype.itemsize for o, w in args], default=40), 8)
+    req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*pushed[-1:], *link_patches)
+    blob = (bytes(7) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - 40, 0)).ljust(size, b"\0")
+    pushed.append(node_push(sock, patch(req, [(16, UOp(Ops.GETADDR, src=(call.body,), arg=q.device)), *args], blob)))
+  return pushed[-1]
+Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), node_submit)])
 
 class CPUDevice(Compiled):
   renderers = [ClangRenderer, CPULLVMRenderer, LVPRenderer, X86Renderer, TCCRenderer]
@@ -70,6 +86,9 @@ class CPUDevice(Compiled):
     self.remote = None
     if len(parts:=device.split(':')) == 3:
       self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
+      Compiled.link_bufs |= {to_name(device, "sock"): self.remote.sock.fileno()}
+      Compiled.pm_link += PatternMatcher([(UPat(Ops.GETADDR, src=(UPat(Ops.PROGRAM, name="prg"),), name="g"),
+                                           lambda g, prg, d=device: UOp.const(get_runtime(d, prg).fxn, dtypes.uint64) if g.arg == d else None)])
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
     super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": renderer_name(type(host), "CPU")})
