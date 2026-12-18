@@ -11,6 +11,7 @@ from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
 from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
+from tinygrad.runtime.support import remote # noqa: F401
 from tinygrad.runtime.autogen import libc
 
 class CPUProgram(Program['CPUDevice']):
