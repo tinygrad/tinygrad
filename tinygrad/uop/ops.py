@@ -1891,7 +1891,7 @@ pm_resolve_params = PatternMatcher([(UPat(Ops.PARAM, name="p"), lambda ctx,p: ct
 # flatten LINEAR-in-LINEAR: any nested LINEAR child gets inlined into its parent's src
 pm_flatten_linear = PatternMatcher([
   (UPat(Ops.LINEAR, custom_early_reject={Ops.LINEAR}, name="lin"),
-   lambda lin: lin.replace(src=tuple(flatten(c.src if c.op is Ops.LINEAR and c.arg is None else (c,) for c in lin.src)))),
+   lambda lin: lin.replace(src=tuple(flatten(c.src if c.op is Ops.LINEAR else (c,) for c in lin.src)))),
 ])
 
 def resolve_returned_after(r:UOp, t:UOp) -> UOp|None:

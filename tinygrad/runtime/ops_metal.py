@@ -143,7 +143,7 @@ def metal_submit(s:UOp) -> UOp:
         nbytes = at + 48
       # a command is [lib, name, dims, off, barrier]
       consts = [UOp.const(1 if isinstance(d, UOp) else d, dtypes.uint64) for d in (*dims, off, barrier)]
-      cmds.append(UOp(Ops.LINEAR, src=(UOp(Ops.BINARY, arg=obj.lib), UOp(Ops.BINARY, arg=obj.name.encode()), *consts), arg="cmd"))
+      cmds.append(UOp.sink(UOp(Ops.BINARY, arg=obj.lib), UOp(Ops.BINARY, arg=obj.name.encode()), *consts))
       barrier = False
     elif u.op is Ops.BARRIER and u.arg is None: barrier = True
     elif u.op is Ops.CALL and u.body is UOp.native("timestamp"): stamps.append(u.src[1])
