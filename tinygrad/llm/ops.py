@@ -79,7 +79,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
-    x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
+    x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
     mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
     vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else out_shape[0]
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
@@ -87,7 +87,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
                       raw_bytes=raw_bytes)
   else:
     x_tokens = int(prod(x_shard[:-1]))
-    x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
+    x_flat = x_in.float().reshape(x_tokens, in_f).contiguous() if x_in.uop.axis is None else x_in.float().contiguous()
     out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, packed, x_flat,
                       (lut := _iq_lut(ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=ggml_type,
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
@@ -105,14 +105,14 @@ def linear_dense(weight:Tensor, x:Tensor, *, bias:Tensor|None=None) -> Tensor|No
   out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
   if in_features % 32 != 0: return None
   if (w := _unview_float(weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
-  w, xi = w.contiguous(), _unview_float(x).contiguous()
+  w, xi = w.contiguous(), _unview_float(x)
   ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
   if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
   if bias is not None and (bias.uop.axis is not None or bias.dtype not in ok): return None
   out_dt = least_upper_dtype(w.dtype, x.dtype)
   vc = 4 if in_features % 128 == 0 else 1
   out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, out_features),
-                    w.device, w, xi.float().contiguous().reshape(tokens, in_features),
+                    w.device, w, xi.float().reshape(tokens, in_features).contiguous(),
                     tokens=tokens, out_features=out_features, in_blks=in_features // (32 * vc), val_chunk=vc, arch=target[0])
   if out is None: return None
   return (out if bias is None else out + _unview_float(bias).float()).cast(out_dt).reshape(*x.shape[:-1], out_features)
@@ -127,7 +127,7 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   ndev, splits = int(weight.shape[0]) // int(weight.uop.shard_shape[0]), in_features // local_in
   if (w_axis == 2) != (splits > 1) or x_slots not in (1, slots): return None
   x_rows, raw_bytes = B * Tm * x_slots, int(prod(int(d) for d in packed.uop.max_shard_shape))
-  x_flat = x_p.float().contiguous().reshape(x_rows, local_in) if x_p.uop.axis is None else x_p.float().contiguous()
+  x_flat = x_p.float().reshape(x_rows, local_in).contiguous() if x_p.uop.axis is None else x_p.float().contiguous()
   out_axis = 0 if w_axis == 2 else w_axis
   out_shape = _shard_shape((splits * ndev * B * Tm * slots, global_out), out_axis,
                            ndev if w_axis == 0 else splits if w_axis == 2 else (global_out // local_out))
@@ -153,7 +153,7 @@ def topk_mask(x:Tensor, k:int) -> Tensor|None:
 def argmax(x:Tensor, keepdim:bool=False) -> Tensor|None:
   if not (amd_target(x.device) and x.dtype == dtypes.float32 and x.uop.axis is None and isinstance(x.numel(), int)
           and 1 <= (b := int(prod(x.shape[:-1]))) <= 64 and (v := int(x.shape[-1])) <= (1 << 20)): return None
-  o = _run_kernel("amd_argmax", (b, 1), x.device, x.contiguous().reshape(b, v), dtype=dtypes.int32, batch=b, vocab=v)
+  o = _run_kernel("amd_argmax", (b, 1), x.device, x.reshape(b, v).contiguous(), dtype=dtypes.int32, batch=b, vocab=v)
   return None if o is None else o.reshape(*x.shape[:-1], *((1,) if keepdim else ()))
 
 def attn_res_mix(xs:Tensor, weight:Tensor, *, normed:bool, norm_eps:float) -> Tensor|None:
@@ -237,7 +237,7 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
   B, heads, T_pad, head_k_dim, head_v_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]), int(v.shape[3])
   if not (head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
   alpha_k = head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == head_k_dim) else 1
-  alpha_in = alpha.contiguous().reshape(B, heads, T_pad, alpha_k)
+  alpha_in = alpha.reshape(B, heads, T_pad, alpha_k).contiguous()
   return _run_kernel("amd_gated_delta", (B, heads, T_pad, head_v_dim), q.device,
                      q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
                      batch=B, heads=heads, tokens=T_pad, v_tiles=head_v_dim // 4,
