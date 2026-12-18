@@ -72,7 +72,7 @@ def make_program(prg:UOp, size:int, device:str) -> UOp:
 
 def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
 def make_submit(*cmds:UOp, q:UOp, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
-  kind = to_name(Device.get_class(q.device).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
+  kind = to_name(q.device.split(":")[0], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
   return UOp.sink(*cmds, arg=KernelInfo(kind)).call(q).after(*deps)
 
 @uopfunc
@@ -327,8 +327,8 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
-  while host_of(host) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
+  while (q:=host_of(host)) != host:
+    call, host = UOp.sink(make_submit(call, q=queue_param(q, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(q)
   return call
 
 def merge(l:UOp, profile:bool) -> UOp: # the batches of a run with one last host are one call: no batch of an rdma copy waits alone

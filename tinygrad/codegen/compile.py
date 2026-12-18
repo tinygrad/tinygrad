@@ -3,7 +3,7 @@ from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to
 from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of, Compiled
+from tinygrad.device import Device, DEV, host_of, last_host, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
@@ -89,7 +89,7 @@ def lower_linear(linear:UOp, profile:bool) -> UOp:
 
 def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
-  return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
+  return [Device.target_for(d) for d in sorted({*devs, *map(last_host, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
 def canonical_alloc_slots(linear:UOp) -> UOp:

@@ -68,18 +68,18 @@ class _Device:
 Device: _Device = _Device()
 atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
 def node_of(dev:str) -> str:
-  if dev.startswith("CPU:") and dev.count(":") == 2: return dev[4:]
+  if dev.startswith(("CPU:", "REMOTE:")) and dev.count(":") == 2: return dev.split(":", 1)[1]
   nodes = [n if n == "local" or ":" in n else f"{n}:6667" for n in getenv("REMOTE", "").split(",") if n]
   if dev.split(":")[0] not in HCQ_DEVS or not nodes: return "local"
   assert len(nodes) == 1 or NODE_NDEVS, f"REMOTE={getenv('REMOTE', '')} has several nodes, set NODE_NDEVS to the gpus of one"
   return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
 def host_of(dev:str="") -> str:
   if dev.split(":")[0] == "NULL": return dev
-  if (node:=node_of(dev)) != "local" and dev != f"CPU:{node}": return f"CPU:{node}"
-  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+  if (node:=node_of(dev)) == "local" or dev == f"REMOTE:{node}": return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+  return f"REMOTE:{node}" if dev == f"CPU:{node}" else f"CPU:{node}"
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 def peer_group(dev:str) -> str:
-  if node_of(dev:=Device.canonicalize(dev)) != "local": return host_of(dev)
+  if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
   return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
@@ -391,7 +391,7 @@ class Compiled:
     return Buffer(self.device, 16, options=BufferSpec(host=True, uncached=True, cpu_access=True), initial_value=bytes(16))
 
   @functools.cached_property
-  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
+  def error_state(self) -> Buffer: return Buffer(last_host(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     timeout = timeout if timeout is not None and self.can_recover else None

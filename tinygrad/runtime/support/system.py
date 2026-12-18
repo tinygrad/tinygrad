@@ -480,3 +480,4 @@ class RemotePCIDevice(PCIDevice):
     return RemoteMMIOInterface(self, bar, host_va + off, size or (sz - off), fmt, off=off)
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
+from tinygrad.runtime.support import remote  # noqa: F401,E402 # pylint: disable=unused-import
