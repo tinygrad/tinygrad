@@ -181,15 +181,14 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
-  host, bus, usb_memcpys = host_of(device), Device.target_for(device).interface or device.split(":")[0], is_iface_usb(device)
-  mappable = {"PYTHON"} | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
-  peers = [d for d in devs if not usb_memcpys and host_of(d) == host and (Device.target_for(d).interface or d.split(":")[0]) == bus]
-  if device != host and not all(d in (device, host, *peers) or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
+  host, peer, iface = host_of(device), devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  reach = {"PYTHON", "NPY", "DISK"} if iface.endswith("USB") else {iface, "PYTHON"} | ({"DISK"} if is_disk_read(call) else set()) # ops_disk stages it
+  if t.device != host and peer not in (device, host) and (host_of(peer) != host or ((o:=Device.target_for(peer)).interface or o.device) not in reach):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
   for d in devs: Device.get_class(d)
-  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or Device.target_for(device).get("copy", 1): return ret
+  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or t.get("copy", 1): return ret
   # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
   push = device != devs[0]
   args = (src, dst) if push else (dst, src)
@@ -252,8 +251,8 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     if not hcq: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
-      pgs = {d: host_of(d) for d in dedup(d for _, d in run)}
-      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == pg]) for pg in dedup(pgs.values()))))
+      groups = {d: (host_of(d), d if is_iface_usb(d) else (t:=Device.target_for(d)).interface or t.device) for d in dedup(d for _, d in run)}
+      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if groups[d] == g]) for g in dedup(groups.values()))))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge
