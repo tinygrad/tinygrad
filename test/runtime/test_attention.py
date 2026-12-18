@@ -2,7 +2,7 @@ import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
-  GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
+  GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig, CompressedAttentionBlock,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
   sink_attention,
@@ -74,10 +74,10 @@ class TestAttention(unittest.TestCase):
     self.assertTrue(attention(True).allclose(x / 2, rtol=0, atol=1e-6).item())
 
   def test_sink_attention_mask(self):
-    # q is zero, so the weights are exp(mask) and exp(sink) per row, the sink has a zero value: 2/(1+1), (2 + 4*2)/(1+2+5)
-    mask, sink = Tensor([[[[0., -math.inf], [0., math.log(2)]]]]), Tensor([[[[0.], [math.log(5)]]]])
-    out = sink_attention(Tensor.zeros(1, 1, 2, 1), Tensor.zeros(1, 1, 2, 1), Tensor([[[[2.], [4.]]]]), mask, sink)
-    np.testing.assert_allclose(out.numpy().flatten(), [1., 1.25], rtol=1e-6)
+    # q is zero, so the weights are exp(mask) and exp(sink) per row, the sink has a zero value: 2/(1+1), (2 + 4*2)/(1+2+5), 0
+    mask, sink = Tensor([[[[0., -math.inf], [0., math.log(2)], [-math.inf, -math.inf]]]]), Tensor([[[[0.], [math.log(5)], [0.]]]])
+    out = sink_attention(Tensor.zeros(1, 1, 3, 1), Tensor.zeros(1, 1, 2, 1), Tensor([[[[2.], [4.]]]]), mask, sink)
+    np.testing.assert_allclose(out.numpy().flatten(), [1., 1.25, 0.], rtol=1e-6)
 
   def test_sliding_window(self):
     x = Tensor([[[1., 1.], [3., 3.], [5., 5.]]])
@@ -233,6 +233,7 @@ class TestAttention(unittest.TestCase):
     comp.kv.weight, comp.gate.weight, comp.ape["weight"] = Tensor(wkv), Tensor(wg), Tensor(ape)
     kvg = np.stack([x[0] @ wkv.T, x[0] @ wg.T], 1)  # (12, 2, 4)
     comp._init_state(xt:=Tensor(x))
+    self.assertEqual(comp.cache_pools.shape[1] % 64, 0)
     comp.cache_kg = Tensor(np.concatenate([np.zeros((6, 2, 4), np.float32), kvg[:2]])[None]).realize()
     out = comp(xt[:, 2:], (2,), Tensor([[1., 0.]] * 16)).numpy()[0, :3]  # identity rope
     np.testing.assert_allclose(comp.cache_kg.numpy()[0], kvg[4:], rtol=1e-6)  # the next state holds the last 8 tokens
@@ -342,6 +343,32 @@ class TestAttention(unittest.TestCase):
     np.testing.assert_allclose(o_r.numpy()[0, 0], ref, rtol=1e-4, atol=1e-4)
     np.testing.assert_array_equal(m_neg.numpy()[0, 0] == 0,
                                   [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
+
+  def test_compressed_attn_ring_cache(self):
+    base = dict(dim=2, hidden_dim=2, n_heads=1, n_kv_heads=1, head_dim=2, v_head_dim=2, rope_dim=2, q_lora_rank=2, o_groups=1, o_lora_rank=2,
+                compress_ratios=(2,), compress_rope_theta=10000.0, attn_sinks=True)
+    blk = CompressedAttentionBlock(self._make_config(max_context=128, sliding_window=16, **base), ratio=0)
+    for max_ctx, sw, t_in, exp in ((128, 16, Tensor.zeros(1, 8, 2), (64, 64)), (48, 16, Tensor.zeros(1, 8, 2), (48, 0)),
+                                   (512, 40, Tensor.zeros(1, 48, 2)[:, :UOp.variable("t", 1, 48).bind(8)], (128, 128))):
+      blk.config = self._make_config(max_context=max_ctx, sliding_window=sw, **base)
+      if hasattr(blk, "cache_kv"): del blk.cache_kv
+      blk._init_state(t_in)
+      self.assertEqual((blk.cache_kv.shape[1], blk.ring), exp)
+    blk.config = self._make_config(max_context=16, sliding_window=2, **base)
+    eye, ones, sink, x = Tensor.eye(2), Tensor.ones(2), Tensor([0.5]), Tensor(np.arange(1, 17, dtype=np.float32).reshape(1, 8, 2) * 0.1)
+    c0, c6 = Tensor.zeros(1, 8, 2, dtype=dtypes.half), Tensor.zeros(1, 6, 2, dtype=dtypes.half)
+    Tensor.realize(eye, ones, sink, x, c0, c6, blk.freqs_cis)
+    for m in (blk.attn_q_a, blk.attn_q_b, blk.attn_kv, blk.attn_output_a, blk.attn_output_b): m.weight = eye
+    blk.attn_q_a_norm.weight = blk.attn_kv_a_norm.weight = ones
+    blk.attn_sinks["weight"] = sink
+    blk.ring, blk.cache_kv = 0, c0
+    ref = blk._attend(x, (0,), None)[0].realize().numpy()
+    blk.ring, blk.cache_kv = 6, c6
+    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 5, 2), (0,), None)
+    spv = UOp.variable("sp", 0, 15)
+    outs = [blk._attend(x[:, sp:sp+4], (spv.bind(sp),), None)[0].realize().numpy() for sp in (0, 4)]
+    np.testing.assert_allclose(np.concatenate(outs, axis=1), ref, rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(blk._attend(x[:, :4], (spv.bind(0),), None)[0].realize().numpy(), ref[:, :4], rtol=1e-3, atol=1e-3)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)

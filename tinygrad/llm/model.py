@@ -3,6 +3,7 @@ import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
+from tinygrad.dtype import least_upper_dtype
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
@@ -165,11 +166,14 @@ def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -
   return cache
 
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
-  if sink is not None:
-    (B, H, T), S = q.shape[:3], k.shape[-2]
-    k, v = (z.cat(z[..., :1, :].const_like(0), dim=-2) for z in (k, v))
-    mask = (Tensor.zeros(1, 1, T, S, dtype=q.dtype, buffer=False) if mask is None else mask).expand(B, H, T, S).cat(sink.expand(B, H, T, 1), dim=-1)
-  return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
+  if sink is None: return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
+  if (g := int(q.shape[-3] // k.shape[-3])) > 1: k, v = k.repeat_interleave(g, dim=-3), v.repeat_interleave(g, dim=-3)
+  qk = q.matmul(k.transpose(-2, -1), dtype=least_upper_dtype(q.dtype, k.dtype, dtypes.float32)) / math.sqrt(q.shape[-1])
+  if mask is not None: qk = qk + mask
+  qk, sink = qk.cast(q.dtype), sink.cast(q.dtype)
+  m = qk.max(-1, keepdim=True).maximum(sink)
+  w = (qk - m).exp()
+  return (w / (w.sum(-1, keepdim=True) + (sink - m).exp())) @ v
 
 def _ring_k_pos(sp:int|UOp, T:int|UOp, ring:int) -> Tensor:
   return Tensor(sp + T - ring) + (Tensor.arange(ring) + Tensor(ring - (sp + T) % ring)) % ring
@@ -889,7 +893,7 @@ class Compressor:
     if not hasattr(self, "cache_pools"):
       self.cache_kg = Tensor.empty(x.shape[0], self.ratio * self.span, 2, self.dim * self.span, device=x.device)
       # zeroed: a NaN in the masked incomplete pools would still poison the attention
-      self.cache_pools = Tensor.zeros(x.shape[0], ceildiv(self.max_context + x.max_shape[1], self.stride) + 2, self.dim,
+      self.cache_pools = Tensor.zeros(x.shape[0], round_up(ceildiv(self.max_context + x.max_shape[1], self.stride) + 2, 64), self.dim,
                                       dtype=dtypes.half, device=x.device)
 
   def pool(self, x:Tensor, start_pos:StartPos) -> Tensor:
@@ -981,7 +985,7 @@ class CompressedAttentionBlock(FFNBlock):
   __slots__ = ("kv_source",)
   def __init__(self, config:TransformerConfig, ratio:int, kv_source:CompressedAttentionBlock|None=None):
     super().__init__(config)
-    self.ratio, self.attn_sinks, self.kv_source = ratio, {"weight": Tensor.zeros(config.n_heads)}, kv_source
+    self.ratio, self.attn_sinks, self.kv_source, self.ring = ratio, {"weight": Tensor.zeros(config.n_heads)}, kv_source, 0
     self.attn_q_a, self.attn_q_a_norm = Linear(config.dim, config.q_lora_rank, bias=False), nn.RMSNorm(config.q_lora_rank, config.norm_eps)
     self.attn_q_b = Linear(config.q_lora_rank, config.n_heads * config.head_dim, bias=False)
     self.attn_kv, self.attn_kv_a_norm = Linear(config.dim, config.head_dim, bias=False), nn.RMSNorm(config.head_dim, config.norm_eps)
@@ -1009,24 +1013,25 @@ class CompressedAttentionBlock(FFNBlock):
 
   def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
     assert len(start_pos) == 1, "independent positions are not supported for compressed attention"
-    (pools, index_k), mask = self._pools(x, start_pos), None if self.kv_source is None else idx_mask
+    (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
-      mask = ix(x, self.attn_q_a_norm(self.attn_q_a(x)), start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools), mask
+      mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), mask
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
+    assert not self.ring or x.max_shape[1] + S <= self.ring, "chunk too big for the SWA ring cache"
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
     q, kv = apply_rope(q, freqs, True, True), apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True)
-    window, store = rolling_window(self.cache_kv, kv.squeeze(1), Tensor(pos).eq(0))
-    k = Tensor(window.uop.after(store))[:, :S+T].unsqueeze(1)
+    kw = _update_cache(self.cache_kv, kv.squeeze(1), start_pos, 1, self.ring)
+    k = (kw if self.ring else _cache_prefix(kw, start_pos, T, 1)).unsqueeze(1)
+    mask = unwrap(_causal_mask(x, start_pos, S, k_pos=_ring_k_pos(pos, T, self.ring) if self.ring else None)).expand(B, 1, T, -1)
     if self.ratio:
-      k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, S+T+P, Hd): window tokens then all pools
+      k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, K+P, Hd): window tokens then all pools
       if idx_mask is None: idx_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
-    mask = (unwrap(_causal_mask(x, (S,), S)) + Tensor.full((1, 1, 1, S+T), -math.inf, buffer=False).tril(S-pos-1)).expand(B, 1, T, -1)
-    if self.ratio: mask = mask.cat(unwrap(idx_mask).where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
+      mask = mask.cat(idx_mask.where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
     cos, sin = freqs.chunk(2, dim=-1)
     o = apply_rope(sink_attention(q, k, k, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1)), cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
     return self.attn_output_b(self.attn_output_a(o.reshape(B, T, cfg.o_groups, -1)).reshape(B, T, -1))
@@ -1034,7 +1039,9 @@ class CompressedAttentionBlock(FFNBlock):
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_kv"):
       R, (theta, yarn) = max((cfg:=self.config).compress_ratios), (cfg.compress_rope_theta, cfg.yarn) if self.ratio else (cfg.rope_theta, None)
-      self.cache_kv = Tensor.empty(x.shape[0], cfg.sliding_window, cfg.head_dim, dtype=dtypes.half, device=x.device)
+      n = min(round_up(max(2 * cfg.sliding_window, cfg.sliding_window + x.max_shape[1]), 64), cfg.max_context)
+      self.ring = n if n < cfg.max_context else 0
+      self.cache_kv = Tensor.zeros(x.shape[0], n, cfg.head_dim, dtype=dtypes.half, device=x.device)
       self.freqs_cis = precompute_freqs_cis(cfg.rope_dim, round_up(cfg.max_context + x.max_shape[1], R) + 2*R, theta, device=x.device, yarn=yarn)
     if hasattr(self, "attn_compressor"): self.attn_compressor._init_state(x)
     if self.indexer: self.indexer._init_state(x)
