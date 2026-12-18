@@ -1,6 +1,6 @@
 import struct
-from tinygrad.helpers import to_name, unwrap
-from tinygrad.device import Device, Compiled, host_of
+from tinygrad.helpers import unwrap
+from tinygrad.device import Device, Compiled, Buffer, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.runtime.autogen import libc
@@ -18,8 +18,10 @@ def remote_submit(s:UOp, q:UOp) -> UOp:
   blob = (bytes(pad) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0)).ljust(size, b"\0")
   req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*link_patches)
   req = patch(req, [(pad + struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(prg,), arg=q.device)), *args], blob)
-  return ccall(libc.write, UOp.extern((), dtypes.int32, None, to_name(q.device, "sock")), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
+  sock = UOp.extern((1,), dtypes.int32, q.device, "node_sock")
+  return ccall(libc.write, sock.index(0).load(), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
 
 Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), remote_submit)])
+Compiled.link_bufs |= {"node_sock": lambda b: Buffer(host_of(), 4, initial_value=struct.pack("i", getattr(Device[b.device], "remote").sock.fileno()))}
 Compiled.pm_link += PatternMatcher([(UPat(Ops.GETADDR, src=(UPat(Ops.PROGRAM, name="prg"),), name="g"),
                                      lambda g, prg: UOp.const(get_runtime(g.arg, prg).fxn, dtypes.uint64))])
