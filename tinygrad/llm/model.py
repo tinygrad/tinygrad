@@ -316,15 +316,19 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
-def topk_mask(x:Tensor, k:int) -> Tensor:
+def topk_idx(x:Tensor, k:int) -> Tensor:
   if (tgt := _amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
     ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
     if (idx := _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
         M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
         rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
-      idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
-      return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
-  return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
+      return idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
+  vals, idx = x.topk(k)
+  return (vals > -math.inf).where(idx.cast(dtypes.int32), -1)
+
+def topk_mask(x:Tensor, k:int) -> Tensor:
+  M, idx = x.shape[-1], topk_idx(x, k)
+  return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
@@ -1013,6 +1017,7 @@ class PLELayer:
 class Indexer:
   def __init__(self, config:TransformerConfig, compressor:Compressor|None=None):
     self.idx, self.max_context = (idx:=unwrap(config.indexer)), config.max_context
+    self.cand_block_size = cand.block_size if (cand:=config.indexer_candidates or idx.candidates) is not None else 1
     self.attn_q_b = Linear(config.q_lora_rank or config.dim, idx.n_heads * idx.head_dim, bias=False)
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
@@ -1033,7 +1038,7 @@ class Indexer:
   def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None) -> Tensor:
     (B, T, _), idx, S = x.shape, self.idx, ssimplify(smax(start_pos) + x.shape[1])
     if index_k is None and hasattr(self, "compressor"): index_k = self.compressor(x, start_pos, unwrap(freqs))  # pooled, roped and cached
-    k = index_k.float() if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
+    k = index_k if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
     iq = self.attn_q_b(q).reshape(B, T, idx.n_heads, idx.head_dim)
     if idx.msa or idx.qsa: iq = self.q_norm(iq)
     if idx.rope_dim:
@@ -1051,24 +1056,35 @@ class Indexer:
     if idx.qsa:
       k, rot = self.k_norm(k.reshape(B, -1, idx.kpool, idx.head_dim).mean(2)), unwrap(freqs)[:self.max_context:idx.kpool]
       k = apply_rope(k[..., :idx.rope_dim].unsqueeze(1), rot, idx.rope_interleave).squeeze(1).cat(k[..., idx.rope_dim:], dim=-1)
-    scores = iq @ k.transpose(-1, -2).unsqueeze(1)
+    Tq = x.max_shape[1] if index_k is not None else T
+    if index_k is not None:
+      scores = iq.pad_to((B, Tq, idx.n_heads, idx.head_dim)).cast(k.dtype).reshape(B, Tq * idx.n_heads, idx.head_dim).matmul(
+        k.transpose(-1, -2), dtype=dtypes.float32).contiguous().reshape(B, Tq, idx.n_heads, -1)
+    else: scores = iq @ k.transpose(-1, -2).unsqueeze(1)
     if idx.msa:   scores = scores.reshape(B, T, idx.n_heads, scores.shape[-1] // idx.kpool, idx.kpool).max(-1).transpose(1, 2)
     elif idx.qsa: scores = (scores.relu() * idx.head_dim**-0.5).sum(2).unsqueeze(1)
-    else:         scores = (scores.relu() * (self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5).unsqueeze(-1)).sum(2).unsqueeze(1)
+    else:
+      w = self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5
+      scores = (scores.relu() * (w.pad_to((B, Tq, idx.n_heads)) if index_k is not None else w).unsqueeze(-1)).sum(2).unsqueeze(1)
     # the query sees the top_k/kpool best complete pools and the tokens of its own pool while incomplete (the tail)
-    q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(T).reshape(1, 1, T, 1)
+    q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(Tq).reshape(1, 1, Tq, 1)
     k_pos = Tensor.arange(S)
     scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
     if index_k is not None:
-      cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
-      if cand is not None: scores = cand.where(scores, -math.inf)
-      picked = topk_mask(scores, idx.top_k // idx.kpool) & (scores > -math.inf)
-      if cand is not None: return picked.cat(cand, dim=1)
-      if idx.candidates is None: return picked
-      top_k_blocks, block_size, n = idx.candidates.top_k_blocks, idx.candidates.block_size, scores.shape[-1]
-      blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
-      blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
-      return picked.cat(topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1]))).repeat_interleave(block_size, dim=-1)[..., :n], dim=1)
+      k_sel, P, bs = idx.top_k // idx.kpool, int(scores.shape[-1]), self.cand_block_size
+      cand = idx_mask[..., k_sel:] if idx_mask is not None and int(idx_mask.shape[-1]) > k_sel else None
+      if cand is not None:
+        cp = cand.pad_to((B, 1, Tq, int(cand.shape[-1])), value=-1)
+        cm = (cp.unsqueeze(-1) == Tensor.arange(ceildiv(P, bs))).any(-2)
+        scores = cm.repeat_interleave(bs, dim=-1)[..., :P].where(scores, -math.inf)
+      picked = topk_idx(scores := scores.contiguous(), k_sel)[:, :, :T]
+      if cand is not None: return picked.cat(cand, dim=-1)
+      if idx.candidates is None or ceildiv(self.max_context, idx.kpool * bs) <= idx.candidates.top_k_blocks:
+        # wrap as a value op so @function outputs don't alias amd_indexer_topk's internal ALLOC when reused in _attention
+        return picked.clamp(min_=-1)
+      blocks = scores.pad((0, -P % bs), value=-math.inf).reshape(*scores.shape[:-1], -1, bs).max(-1)
+      blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // bs).where(math.inf, blocks)
+      return picked.cat(topk_idx(blocks, min(idx.candidates.top_k_blocks, int(blocks.shape[-1])))[:, :, :T], dim=-1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)
     # selected incomplete pools add only tail/future tokens, handled by the final tail and causal mask
     picked = topk_mask(scores, idx.top_k // idx.kpool).repeat_interleave(idx.kpool, dim=-1)[..., :S]
@@ -1206,31 +1222,49 @@ class CompressedAttentionBlock(FFNBlock):
   def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
     assert len(start_pos) == 1, "independent positions are not supported for compressed attention"
     (pools, index_k), mask = self._pools(x, start_pos), None if self.kv_source is None else idx_mask
+    q_a = self.attn_q_a_norm(self.attn_q_a(x))
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
-      mask = ix(x, self.attn_q_a_norm(self.attn_q_a(x)), start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools), mask
+      mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
+    ix_src = ix or (self.kv_source.indexer if self.kv_source is not None else None)
+    top_idx = None if not self.ratio or mask is None else mask[..., :unwrap(ix_src).idx.top_k // unwrap(ix_src).idx.kpool]
+    return self._attention(x, start_pos, top_idx, pools, q_a), mask
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None) -> Tensor:
-    (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
+    (B, T, _), T_pad, cfg, pos, S = x.shape, x.max_shape[1], self.config, start_pos[0], self.config.sliding_window
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
     q, kv = apply_rope(q, freqs, True, True), apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True)
     window, store = rolling_window(self.cache_kv, kv.squeeze(1), Tensor(pos).eq(0))
-    k = Tensor(window.uop.after(store))[:, :S+T].unsqueeze(1)
-    if self.ratio:
-      k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, S+T+P, Hd): window tokens then all pools
-      if idx_mask is None: idx_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
-    mask = (unwrap(_causal_mask(x, (S,), S)) + Tensor.full((1, 1, 1, S+T), -math.inf, buffer=False).tril(S-pos-1)).expand(B, 1, T, -1)
-    if self.ratio: mask = mask.cat(unwrap(idx_mask).where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
+    sink, k_win = self.attn_sinks["weight"].reshape(1, -1, 1, 1), Tensor(window.uop.after(store))
+    if self.ratio and idx_mask is not None:
+      K, scale, q_p = int(idx_mask.shape[-1]), cfg.head_dim ** -0.5, q.pad_to((B, cfg.n_heads, T_pad, cfg.head_dim))
+      top_idx = idx_mask.squeeze(1).pad_to((B, T_pad, K), value=-1)
+      k_sel = (top_idx >= 0).unsqueeze(-1).where(unwrap(pools).unsqueeze(1).expand(B, T_pad, -1, cfg.head_dim).gather(
+        2, top_idx.clamp(min_=0).unsqueeze(-1).expand(B, T_pad, K, cfg.head_dim)), 0).contiguous()
+      q_w, k_w = Tensor.arange(T_pad).reshape(1, 1, T_pad, 1), Tensor.arange(S + T_pad).reshape(1, 1, 1, S + T_pad)
+      mask_win = ((k_w <= S + q_w) & (k_w > q_w) & (k_w >= Tensor(S - pos))).where(0.0, -math.inf)
+      sw = q_p.cast(k_win.dtype).matmul(k_win.unsqueeze(1).transpose(-1, -2), dtype=dtypes.float32) * scale + mask_win
+      sp = (q_p.transpose(1, 2).cast(k_sel.dtype).matmul(k_sel.transpose(-1, -2), dtype=dtypes.float32) * scale).transpose(1, 2)
+      probs = sw.cat(sp + (top_idx >= 0).unsqueeze(1).where(0.0, -math.inf), sink.float().expand(B, cfg.n_heads, T_pad, 1), dim=-1).softmax(-1)
+      o = (probs[..., :S+T_pad].cast(k_win.dtype).matmul(k_win.unsqueeze(1), dtype=dtypes.float32) +
+           probs[..., S+T_pad:S+T_pad+K].transpose(1, 2).cast(k_sel.dtype).matmul(k_sel, dtype=dtypes.float32).transpose(1, 2))[:, :, :T]
+    else:
+      k = k_win[:, :S+T].unsqueeze(1)
+      mask = (unwrap(_causal_mask(x, (S,), S)) + Tensor.full((1, 1, 1, S+T), -math.inf, buffer=False).tril(S-pos-1)).expand(B, 1, T, -1)
+      if self.ratio:
+        k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, S+T+P, Hd): window tokens then all pools
+        pool_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
+        mask = mask.cat(pool_mask.where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
+      o = sink_attention(q, k, k, mask, sink)
     cos, sin = freqs.chunk(2, dim=-1)
-    o = apply_rope(sink_attention(q, k, k, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1)), cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
+    o = apply_rope(o, cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
     return self.attn_output_b(self.attn_output_a(o.reshape(B, T, cfg.o_groups, -1)).reshape(B, T, -1))
 
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_kv"):
       R, (theta, yarn) = max((cfg:=self.config).compress_ratios), (cfg.compress_rope_theta, cfg.yarn) if self.ratio else (cfg.rope_theta, None)
-      self.cache_kv = Tensor.empty(x.shape[0], cfg.sliding_window, cfg.head_dim, dtype=dtypes.half, device=x.device)
+      self.cache_kv = Tensor.zeros(x.shape[0], cfg.sliding_window, cfg.head_dim, dtype=dtypes.half, device=x.device)
       self.freqs_cis = precompute_freqs_cis(cfg.rope_dim, round_up(cfg.max_context + x.max_shape[1], R) + 2*R, theta, device=x.device, yarn=yarn)
     if hasattr(self, "attn_compressor"): self.attn_compressor._init_state(x)
     if self.indexer: self.indexer._init_state(x)

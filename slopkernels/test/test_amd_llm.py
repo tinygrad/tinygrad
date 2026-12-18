@@ -7,7 +7,7 @@ import numpy as np
 from tinygrad import Context, Device, Tensor, TinyJit, UOp, dtypes, function, nn
 from tinygrad.helpers import DEV, ceildiv, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
-from tinygrad.llm.model import ExpertWeights, HCConfig, HyperConnection, Linear, TransformerConfig
+from tinygrad.llm.model import ExpertWeights, HCConfig, HyperConnection, Indexer, IndexerCandsConfig, IndexerConfig, Linear, TransformerConfig
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve
 
@@ -607,5 +607,26 @@ class TestQ8Quantize(unittest.TestCase):
     values = np.concatenate([old_kv[1, 0, 0], new_kv[1, 0, 0]]).astype(np.float16).astype(np.float32)
     expected = np.stack([values[:start_pos+i+1].mean(0) for i in range(32)])[None, None].repeat(8, axis=1)
     np.testing.assert_allclose(out.numpy(), expected, rtol=2e-3, atol=2e-3)
+
+  def test_sparse_indexer_amd_function(self):
+    if not amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("AMD required")
+    cfg = TransformerConfig(1, 1, 1, 1, 1, 1e-5, 32, 1, 1e4, 0, 1, max_context=40, q_lora_rank=1, compress_ratios=(2,),
+                            indexer=IndexerConfig(1, 1, 2, 2, 1e-5, 0))
+    ix_src, ix_cand = Indexer(cfg), Indexer(replace(cfg, indexer_candidates=IndexerCandsConfig(0, 2, 4)))
+    for ix in (ix_src, ix_cand): ix.attn_q_b.weight = ix.proj.weight = Tensor([[1.]])
+    keys = Tensor([11.] + [10.] * 7 + [1., 4., 2., 3.] + [9.] * 6 + [12., 15.], dtype=dtypes.half).reshape(1, 20, 1).realize()
+    x_b, p_b = Tensor.ones(1, 4, 1).contiguous().realize(), Tensor([[[[0, 2, -1]] * 4]], dtype=dtypes.int32).contiguous().realize()
+    t_v, sp_v = UOp.variable("T", 1, 4).bind(2), UOp.variable("start_pos", 0, 36).bind(36)
+    @function(precompile=True, allow_implicit=True)
+    def run_fn(h:Tensor, kk:Tensor, prev:Tensor, sp:UOp):
+      i1 = ix_src(h, h, (sp,), None, kk)
+      sel = kk.unsqueeze(1).expand(1, 4, 20, 1).gather(2, i1.squeeze(1).pad_to((1, 4, 1), value=0).clamp(min_=0).unsqueeze(-1))[:, :h.shape[1]]
+      return sel, i1, ix_cand(h, h, (sp,), None, kk, prev)
+    with patch.object(Tensor, "topk", side_effect=AssertionError("expected amd_indexer_topk")):
+      sel, i1, i2 = run_fn(x_b[:, :t_v], keys, p_b[:, :, :t_v], sp_v)
+      Tensor.realize(sel := sel[:, :2], i1 := i1[:, :, :2], i2 := i2[:, :, :2])
+    np.testing.assert_array_equal(i1.numpy(), [[[[0], [18]]]])
+    np.testing.assert_allclose(sel.numpy().flatten(), [11., 12.])
+    np.testing.assert_array_equal(i2.numpy(), [[[[9, 2, -1], [9, 2, -1]]]])
 
 if __name__ == "__main__": unittest.main()
