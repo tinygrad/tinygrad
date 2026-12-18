@@ -168,7 +168,7 @@ pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
 
 def split_rdma(dst:UOp, src:UOp) -> UOp|None:
   devs = [to_tuple(b.device)[0] for b in (dst, src)]
-  if node_of(devs[0]) == node_of(devs[1]): return None # not 2 nodes
+  if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
 
   if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
   from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
@@ -262,14 +262,12 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
   calls, queue_of = [s.body.src[0].without_after for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
   deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
-  tags = {q: [tag for tag, x in enumerate(queue_of) if x == q] for q in dedup(queue_of)}
   if all(dev.split(":")[0] in HOST_DEVS for dev, _ in queue_of):
-    posted = [make_submit(*[line for t in ts for line in subs[t].body.src], q=queue_param(*q), deps=()) for q, ts in tags.items()]
     infos = [c.arg.hcq for c in calls]
     info = HCQInfo(tuple(dedup([dev for dev, _ in queue_of] + [d for i in infos for d in i.device])), tuple(k for i in infos for k in i.kernels),
                    sum([i.estimates for i in infos], Estimates()).simplify())
     stamped = [s for c, i in zip(calls, infos) for s in c.src[1:1 + len(dedup(k[0] for k in i.kernels))]] if profile else []
-    return UOp.sink(*posted, arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True)).call(*stamped, hcq=info)
+    return UOp.sink(*batch.src, arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True)).call(*stamped, hcq=info)
 
   # the other devices whose memory a call touches: a usb gpu can't reach host memory
   reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
@@ -277,6 +275,7 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
   touched = [{x for x in xs if x.split(":")[0] in reach[dev]} - {dev} for xs, (dev, _) in zip(arg_devs, queue_of)]
 
   # queues and devices in first-use order, a call's own device then the peers it touches: a peer may have no queue of its own
+  tags = {q: [tag for tag, x in enumerate(queue_of) if x == q] for q in dedup(queue_of)}
   peers = {q: {dev for tag in ts for dev in touched[tag]} for q, ts in tags.items()}
   queues = {dev: [queue for d, queue in tags if d == dev] for dev in dedup([x for (d, _), t in zip(queue_of, touched) for x in [d, *sorted(t)]])}
 
