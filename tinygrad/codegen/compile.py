@@ -1,20 +1,23 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of
+from tinygrad.device import Device, DEV, host_of, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call, has_links
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
 
 def _compile_kernel(x:tuple[int, tuple[UOp, Renderer], dict]) -> tuple[int, UOp]:
   with Context(**x[2]): return x[0], to_program(*x[1])
+
+def has_links(body:UOp) -> bool:
+  return any(u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL for u in body.toposort(enter_calls=True))
 
 def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   ast = c.body
@@ -65,6 +68,18 @@ pm_beam = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="sink"),), name="call", allow_any_len=True),
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
+
+def lower_call(call:UOp) -> UOp|None:
+  # encode bodies
+  body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
+  body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
+  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
+
+  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
+
+  # batch args, link patches wait after the call
+  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
+pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def hcq_compile(linear:UOp, profile:bool) -> UOp:

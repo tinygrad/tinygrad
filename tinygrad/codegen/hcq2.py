@@ -450,19 +450,3 @@ pm_lift = PatternMatcher([
   (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
-
-def has_links(body:UOp) -> bool:
-  return any(u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL for u in body.toposort(enter_calls=True))
-
-def lower_call(call:UOp) -> UOp|None:
-
-  # encode bodies
-  body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
-  body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
-  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
-
-  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
-
-  # batch args, link patches wait after the call
-  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
-pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
