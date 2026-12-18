@@ -310,7 +310,7 @@ class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=
 
 class PCIIfaceBase:
   @property
-  def host(self) -> str|None: return "CPU:%s:%d" % self.pci_dev.sock.getpeername()[:2] if isinstance(self.pci_dev, RemotePCIDevice) else None
+  def host(self) -> str|None: return getattr(self.pci_dev, "host", None)
   def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
 
   def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
@@ -451,6 +451,7 @@ class RemotePCIDevice(PCIDevice):
 
   def __init__(self, devpref:str, pcibus:str, sock:socket.socket):
     self.sock, self.pcibus, self.dev_id, self.irq_poller = sock, pcibus, int(pcibus.split(':')[-1]), None
+    self.host = "CPU:%s:%d" % sock.getpeername()[:2]
 
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
