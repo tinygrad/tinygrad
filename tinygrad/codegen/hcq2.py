@@ -237,7 +237,7 @@ def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, que
   return UOp(Ops.LINEAR, src=tuple(subs))
 
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
-  copies = [c for c in l.src if c.body.op is Ops.STORE]
+  copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
