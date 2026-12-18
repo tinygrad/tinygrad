@@ -49,9 +49,9 @@ def estimate_uop(call:UOp) -> Estimates:
   return Estimates()
 
 def get_enqueue_dev(call:UOp) -> str|None:
-  if (call:=call.without_after).op is not Ops.CALL: return None
+  if (low:=call.without_after).op is Ops.CALL and low.arg.hcq is not None: return None if host_of(dev:=host_of(low.arg.hcq.device[0])) == dev else dev
+  if call.op is not Ops.CALL: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
-  if call.arg.hcq is not None: return None if host_of(dev:=host_of(call.arg.hcq.device[0])) == dev else dev
   if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
   return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev

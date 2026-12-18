@@ -64,17 +64,19 @@ class CPUProgram(Program['CPUDevice']):
       else: self.fxn(kernargs)
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
 
+REQ_PAD = -struct.calcsize(REMOTE_REQ) % 8
 @uopfunc
-def node_push(sock:UOp, req:UOp) -> UOp: return ccall(libc.write, sock, req.index(0), UOp.const(req.max_numel(), dtypes.uint64)).sink()
+def node_push(sock:UOp, req:UOp) -> UOp:
+  return ccall(libc.write, sock, req.index(REQ_PAD), UOp.const(req.max_numel() - REQ_PAD, dtypes.uint64)).sink()
 
 def node_submit(s:UOp, q:UOp) -> UOp:
   call, link_patches = (line:=s.body.src[0]).without_after, line.src[1:] if line.op is Ops.AFTER else ()
-  args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), hdr:=struct.calcsize(REMOTE_REQ))
+  args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), hdr:=REQ_PAD + struct.calcsize(REMOTE_REQ))
   size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
   req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*link_patches)
-  blob = struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0).ljust(size, b"\0")
+  blob = (bytes(REQ_PAD) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0)).ljust(size, b"\0")
   sock = UOp.extern((), dtypes.int32, None, to_name(q.device, "sock"))
-  return node_push(sock, patch(req, [(struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(call.body,), arg=q.device)), *args], blob))
+  return node_push(sock, patch(req, [(REQ_PAD + struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(call.body,), arg=q.device)), *args], blob))
 Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), node_submit)])
 
 class CPUDevice(Compiled):
