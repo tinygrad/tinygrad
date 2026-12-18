@@ -133,10 +133,12 @@ def exec_validate(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
 
 def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   info = call.arg.hcq
-  slots = {d: cast(Buffer, s.buffer) for d, s in zip(dedup(k[0] for k in info.kernels), call.src[1:])} if info.kernels and info.kernels[0][3] else {}
+  slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, call.src[1:])} if info.kernels and info.kernels[0][3] else {}
   if PROFILE:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
-  ets = exec_kernel(ctx, call, ast, device=host_of(info.device[0]))
+  host = info.device[0]
+  while host_of(host) != host: host = host_of(host)
+  ets = exec_kernel(ctx, call, ast, device=host)
   if not (ctx.wait or PROFILE): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:

@@ -85,8 +85,7 @@ pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="cal
 def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
-  with Context(EMULATED_DTYPES=""): lin = lower_and_compile(lin, verbose=DEBUG>=3)
-  return lin if lin is linear else lower_linear(lin, profile)
+  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
 def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}

@@ -49,8 +49,7 @@ def estimate_uop(call:UOp) -> Estimates:
   return Estimates()
 
 def get_enqueue_dev(call:UOp) -> str|None:
-  if (low:=call.without_after).op is Ops.CALL and low.arg.hcq is not None: return None if host_of(dev:=host_of(low.arg.hcq.device[0])) == dev else dev
-  if call.op is not Ops.CALL: return None
+  if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
   if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
@@ -230,8 +229,8 @@ def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, que
   tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
   qs = {q: queue_param(*q) for q in dedup(tracker.queue_of)}
   for tag, (c, dev, queue) in enumerate(batch):
-    outs, ins = get_call_outs_ins(call:=c.without_after)
-    deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(call.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
+    outs, ins = get_call_outs_ins(c)
+    deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
     subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
   return UOp(Ops.LINEAR, src=tuple(subs))
 
@@ -243,7 +242,7 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
   copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
 
   def queue_for(c:UOp) -> str:
-    if c.without_after.body.op is Ops.PROGRAM: return "COMPUTE:0"
+    if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
@@ -260,14 +259,8 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
 
 def merge_batch(batch:UOp, profile:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
-  calls, queue_of = [s.body.src[0].without_after for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
+  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
   deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
-  if all(dev.split(":")[0] in HOST_DEVS for dev, _ in queue_of):
-    infos = [c.arg.hcq for c in calls]
-    info = HCQInfo(tuple(dedup([dev for dev, _ in queue_of] + [d for i in infos for d in i.device])), tuple(k for i in infos for k in i.kernels),
-                   sum([i.estimates for i in infos], Estimates()).simplify())
-    stamped = [s for c, i in zip(calls, infos) for s in c.src[1:1 + len(dedup(k[0] for k in i.kernels))]] if profile else []
-    return UOp.sink(*batch.src, arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True)).call(*stamped, hcq=info)
 
   # the other devices whose memory a call touches: a usb gpu can't reach host memory
   reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
@@ -333,7 +326,10 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  return sink.call(*([slots[dev] for dev in dedup(dev for dev, _ in queue_of)] if profile else ()), hcq=info)
+  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
+  while host_of(host) != host:
+    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
+  return call
 
 def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_batch(b, profile) if b.op is Ops.LINEAR else b for b in l.src))
 

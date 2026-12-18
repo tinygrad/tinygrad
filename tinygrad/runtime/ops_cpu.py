@@ -16,6 +16,7 @@ from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd, REMOTE_R
 from tinygrad.runtime.autogen import libc
 from tinygrad.codegen.hcq2 import ccall, patch, layout_args, get_call_kernel_args
 from tinygrad.engine.realize import get_runtime
+from tinygrad.codegen.compile import lower_and_compile, lower_call
 
 class CPUProgram(Program['CPUDevice']):
   rt_lib, libm = DLL('rt', 'System' if OSX else 'gcc_s'), DLL('m', 'm')
@@ -65,7 +66,8 @@ class CPUProgram(Program['CPUDevice']):
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
 
 def node_submit(s:UOp, q:UOp) -> UOp:
-  call, link_patches = (line:=s.body.src[0]).without_after, line.src[1:] if line.op is Ops.AFTER else ()
+  lowered = lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(s.body.src[0])),))).src[0]
+  call, link_patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
   pad = -struct.calcsize(REMOTE_REQ) % 8
   args = layout_args(get_call_kernel_args(call, call.body, (q.device,)), hdr:=pad + struct.calcsize(REMOTE_REQ))
   size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
