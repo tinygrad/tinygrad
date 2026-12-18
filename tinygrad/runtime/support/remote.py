@@ -31,6 +31,6 @@ def remote_submit(s:UOp, q:UOp) -> UOp:
   Compiled.link_bufs[sock:=to_name(q.device, "sock")] = connect(q.device).fileno()
   return ccall(libc.write, UOp.extern((), dtypes.int32, None, sock), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
 
-Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("remote_compute_submit")).call(UPat(name="q"), name="s"), remote_submit)])
+Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("remote_exec_submit")).call(UPat(name="q"), name="s"), remote_submit)])
 Compiled.pm_link += PatternMatcher([(UPat(Ops.GETADDR, src=(UPat(Ops.PROGRAM, name="prg"),), name="g"),
                                      lambda g, prg: UOp.const(load(g.arg, prg), dtypes.uint64))])

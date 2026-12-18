@@ -4,7 +4,7 @@ from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
-from tinygrad.device import is_iface_usb, peer_group, host_of, node_of, last_host
+from tinygrad.device import is_iface_usb, peer_group, host_of, node_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -19,6 +19,7 @@ class HCQInfo:
 
   kernels:tuple[tuple, ...] = () # (device, name, estimates, timestamp slots, profile key, input slots of the buffers, (outs, ins))
   estimates:Estimates = Estimates()
+  def __add__(self, o:"HCQInfo"): return HCQInfo(self.device + o.device, self.kernels + o.kernels, (self.estimates + o.estimates).simplify())
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
@@ -252,7 +253,7 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     else:
       run = [(c, unwrap(d)) for c, d in grp]
       pgs = {d: peer_group(d) for d in dedup(d for _, d in run)}
-      srcs += [enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == peers]) for peers in dedup(pgs.values())]
+      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == pg]) for pg in dedup(pgs.values()))))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge
@@ -326,22 +327,17 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
-  while (q:=host_of(host)) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(q, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(q)
+  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(host_of(queue_of[0][0]))
+  while host_of(host) != host:
+    call, host = UOp.sink(make_submit(call, q=queue_param(host, "EXEC:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
   return call
 
-def merge(l:UOp, profile:bool) -> UOp: # the batches of a run with one last host are one call: no batch of an rdma copy waits alone
-  srcs:list[UOp] = []
-  for host, grp in itertools.groupby(l.src, key=lambda b: last_host(b.src[0].without_after.src[1].device) if b.op is Ops.LINEAR else ""):
-    if not host:
-      srcs += grp
-      continue
-    calls = [merge_batch(b, profile) for b in grp]
-    infos = [c.arg.hcq for c in calls]
-    info = HCQInfo(sum([i.device for i in infos], ()), sum([i.kernels for i in infos], ()), sum([i.estimates for i in infos], Estimates()).simplify())
-    srcs.append(UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg).call(*[a for c in calls for a in c.src[1:]], hcq=info))
-  return l.replace(src=tuple(srcs))
+def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
+  calls = [merge_batch(b, profile) for b in run.src]
+  sink = UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg)
+  return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
+
+def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
   l = enqueue(l)
