@@ -3,7 +3,6 @@ import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
-from tinygrad.dtype import least_upper_dtype
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
@@ -168,7 +167,7 @@ def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
   if sink is None: return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)
   if (g := int(q.shape[-3] // k.shape[-3])) > 1: k, v = k.repeat_interleave(g, dim=-3), v.repeat_interleave(g, dim=-3)
-  qk = q.matmul(k.transpose(-2, -1), dtype=least_upper_dtype(q.dtype, k.dtype, dtypes.float32)) / math.sqrt(q.shape[-1])
+  qk = q.matmul(k.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(q.shape[-1])
   if mask is not None: qk = qk + mask
   qk, sink = qk.cast(q.dtype), sink.cast(q.dtype)
   m = qk.max(-1, keepdim=True).maximum(sink)
