@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
 from tinygrad.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
-from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
+from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of, last_host
 from tinygrad.dtype import AddrSpace, dtypes, truncate
 from tinygrad.renderer import TinyELF
 from tinygrad.codegen import to_program
@@ -16,7 +16,7 @@ from tinygrad.codegen.hcq2 import unwrap_lane, get_call_arg_uops, get_call_outs_
 
 def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
   if call.arg.hcq is not None: # the submitter itself, then every kernel it enqueues
-    kernels:list[tuple[str, tuple|None]] = [(host_of(call.arg.hcq.device[0]), None)]
+    kernels:list[tuple[str, tuple|None]] = [(last_host(call.arg.hcq.device[0]), None)]
     return kernels + [(d, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
   if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
@@ -136,9 +136,7 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, call.src[1:])} if info.kernels and info.kernels[0][3] else {}
   if PROFILE:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
-  host = info.device[0]
-  while host_of(host) != host: host = host_of(host)
-  ets = exec_kernel(ctx, call, ast, device=host)
+  ets = exec_kernel(ctx, call, ast, device=last_host(info.device[0]))
   if not (ctx.wait or PROFILE): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:

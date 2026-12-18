@@ -4,7 +4,7 @@ from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
-from tinygrad.device import is_iface_usb, peer_group, host_of, node_of
+from tinygrad.device import is_iface_usb, peer_group, host_of, node_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -331,7 +331,17 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
     call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
   return call
 
-def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_batch(b, profile) if b.op is Ops.LINEAR else b for b in l.src))
+def merge(l:UOp, profile:bool) -> UOp: # the batches of a run with one last host are one call: no batch of an rdma copy waits alone
+  srcs:list[UOp] = []
+  for host, grp in itertools.groupby(l.src, key=lambda b: last_host(b.src[0].without_after.src[1].device) if b.op is Ops.LINEAR else ""):
+    if not host:
+      srcs += grp
+      continue
+    calls = [merge_batch(b, profile) for b in grp]
+    infos = [c.arg.hcq for c in calls]
+    info = HCQInfo(sum([i.device for i in infos], ()), sum([i.kernels for i in infos], ()), sum([i.estimates for i in infos], Estimates()).simplify())
+    srcs.append(UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg).call(*[a for c in calls for a in c.src[1:]], hcq=info))
+  return l.replace(src=tuple(srcs))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
   l = enqueue(l)

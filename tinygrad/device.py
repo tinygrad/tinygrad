@@ -77,6 +77,7 @@ def host_of(dev:str="") -> str:
   if dev.split(":")[0] == "NULL": return dev
   if (node:=node_of(dev)) != "local" and dev != f"CPU:{node}": return f"CPU:{node}"
   return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 def peer_group(dev:str) -> str:
   if node_of(dev:=Device.canonicalize(dev)) != "local": return host_of(dev)
   return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
