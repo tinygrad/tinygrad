@@ -6,7 +6,7 @@ import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit
 from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
-from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, NODE_NDEVS
+from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
@@ -67,18 +67,11 @@ class _Device:
     except StopIteration as exc: raise RuntimeError("no usable devices") from exc
 Device: _Device = _Device()
 atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
-def node_of(dev:str) -> str:
-  if dev.startswith("CPU:") and dev.count(":") == 2: return dev[4:]
-  nodes = [n if n == "local" or ":" in n else f"{n}:6667" for n in getenv("REMOTE", "").split(",") if n]
-  if dev.split(":")[0] not in HCQ_DEVS or not nodes: return "local"
-  assert len(nodes) == 1 or NODE_NDEVS, f"REMOTE={getenv('REMOTE', '')} has several nodes, set NODE_NDEVS to the gpus of one"
-  return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
 def host_of(dev:str="") -> str:
-  if dev.split(":")[0] == "NULL": return dev
-  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU") if (node:=node_of(dev)) == "local" else f"CPU:{node}"
-def peer_group(dev:str) -> str:
-  if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
-  return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
+  local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+  if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
+  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
+def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
 # **************** Profile ****************
@@ -331,7 +324,8 @@ class HostAllocator(Allocator):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
-    if host_of(buf.device) != host_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+    theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
+    if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
@@ -371,6 +365,7 @@ class Compiled:
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
+    if (host:=getattr(getattr(self, "iface", None), "host", None)) is not None: self.props["host"] = host
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
