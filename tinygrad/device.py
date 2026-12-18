@@ -75,9 +75,10 @@ def node_of(dev:str) -> str:
   return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
 def host_of(dev:str="") -> str:
   if dev.split(":")[0] == "NULL": return dev
-  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU") if (node:=node_of(dev)) == "local" else f"CPU:{node}"
+  if (node:=node_of(dev)) != "local" and dev != f"CPU:{node}": return f"CPU:{node}"
+  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
 def peer_group(dev:str) -> str:
-  if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
+  if node_of(dev:=Device.canonicalize(dev)) != "local": return host_of(dev)
   return dev if (iface:=Device.target_for(dev).interface).endswith("USB") else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
@@ -331,7 +332,7 @@ class HostAllocator(Allocator):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
-    if host_of(buf.device) != host_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+    if node_of(buf.device) != node_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 

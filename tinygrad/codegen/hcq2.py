@@ -4,7 +4,7 @@ from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
-from tinygrad.device import is_iface_usb, peer_group, host_of
+from tinygrad.device import is_iface_usb, peer_group, host_of, node_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -169,7 +169,7 @@ pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
 
 def split_rdma(dst:UOp, src:UOp) -> UOp|None:
   devs = [to_tuple(b.device)[0] for b in (dst, src)]
-  if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
+  if node_of(devs[0]) == node_of(devs[1]): return None # not 2 nodes
 
   if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
   from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
@@ -185,7 +185,7 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   from tinygrad.runtime.ops_disk import is_disk_read
   host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
   mappable = HOST_DEVS | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
-  if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
+  if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and node_of(d) == node_of(device)) for d in devs):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
