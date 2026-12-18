@@ -364,7 +364,7 @@ class Compiled:
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
-    if (remote:=getattr(getattr(self, "iface", None), "remote", None)) is not None: self.props["host"] = "CPU:%s:%d" % remote.sock.getpeername()[:2]
+    if (host:=getattr(getattr(self, "iface", None), "host", None)) is not None: self.props["host"] = host
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
