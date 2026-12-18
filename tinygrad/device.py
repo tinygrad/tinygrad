@@ -36,7 +36,7 @@ class _Device:
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def __get_canonicalized_item(self, ix:str) -> Compiled:
-    ret = self.get_class(ix)(ix)
+    self._opened_devices[ix] = ret = self.get_class(ix)(ix)
     if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
     return ret
   def target_for(self, device:str) -> Target:
@@ -365,7 +365,6 @@ class Compiled:
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
     if (remote:=getattr(getattr(self, "iface", None), "remote", None)) is not None: self.props["host"] = "CPU:%s:%d" % remote.sock.getpeername()[:2]
-    Device._opened_devices[device] = self
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
