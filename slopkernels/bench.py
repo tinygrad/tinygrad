@@ -13,7 +13,7 @@ if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: 
 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
-from tinygrad.codegen.compile import compile_linear, hcq_compile
+from tinygrad.codegen.compile import compile_linear, compile_to_host
 from tinygrad.device import DEV, host_of, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
@@ -366,7 +366,7 @@ def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int,
   idx, lin_compiled, dev_str, ctx = task
   with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
     import tinygrad.runtime.ops_amd, tinygrad.runtime.support.usb  # noqa: F401, E401
-    return idx, hcq_compile(lin_compiled, True)
+    return idx, compile_to_host(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
   return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), NO_MEMORY_PLANNER.value,
