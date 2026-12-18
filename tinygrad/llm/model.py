@@ -2,65 +2,16 @@ from __future__ import annotations
 import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
-from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
-from tinygrad.dtype import least_upper_dtype
+from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
+from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
-from tinygrad.renderer.cstyle import HIPRenderer
-from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.llm.ops import amd_custom_kernels_supported
+from tinygrad.uop.ops import resolve, smax, ssimplify
+from tinygrad.helpers import unwrap, round_up, ceildiv, get_child
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
-
-# ***** optional custom AMD UIR kernel speedups (falls back to pure tinygrad when disabled/unsupported) *****
-
-_QUANT_TYPES = frozenset((8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 39, 40))
-
-@functools.cache
-def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
-  dev = device[0] if isinstance(device, tuple) else device
-  if dev is None or dev.split(":")[0] != "AMD": return None
-  with Context(ALLOW_DEVICE_USAGE=1):
-    t = getattr(Device[dev], "target", None)
-    return tuple(int(x) for x in t) if t is not None and t[0] in (9, 11, 12) and isinstance(Device[dev].renderer, HIPRenderer) else None
-
-def _amd_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _amd_target_cached(device) if SLOP else None
-def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: return _amd_target(device) is not None
-
-def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:
-  return tuple(s // ndev if i == axis else s for i, s in enumerate(shape))
-
-@functools.cache
-def _load_kernel(name:str) -> UOp|None:
-  try:
-    from slopkernels import get
-    return get(name)
-  except ImportError:
-    if not (p := pathlib.Path(__file__).resolve().parent / "kernels" / f"{name}.uir").is_file(): return None
-    from tinygrad.uop.uir import parse_uir
-    with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
-
-@functools.cache
-def _get_kernel(name:str, **params:int|float) -> UOp|None:
-  return None if (u := _load_kernel(name)) is None else u.specialize(**params)
-
-def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
-  if (kern := _get_kernel(name, **params)) is None: return None
-  if kern.op is Ops.SINK and kern.arg is None:
-    kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
-                            for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
-
-@functools.cache
-def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:
-  if t not in (16, 17, 18, 19, 21, 22): return UOp(Ops.STACK, (UOp.const(0, dtypes.uint32),)).cast(dtypes.uint32).copy_to_device(dev)
-  from tinygrad.runtime.autogen import ggml_common as g
-  grid, nw = {16:(g.iq2xxs_grid,2), 17:(g.iq2xs_grid,2), 19:(g.iq1s_grid,2), 22:(g.iq2s_grid,2), 18:(g.iq3xxs_grid,1), 21:(g.iq3s_grid,1)}[t]
-  words = tuple((v >> (32*i)) & 0xffffffff for v in grid for i in range(nw))
-  return UOp(Ops.STACK, tuple(UOp.const(w, dtypes.uint32) for w in words)).cast(dtypes.uint32).copy_to_device(dev)
 
 # ***** linear & MoE layers (pure tinygrad math + optional custom kernel speedup) *****
 
@@ -74,14 +25,8 @@ def fp8_matmul(x:Tensor, weight:Tensor, scale:Tensor, block_size:tuple[int, int]
   partials = ((x_blocks / x_scale).clamp(-limit, limit).cast(weight.dtype).contiguous().float() @ w_blocks.float()).contiguous()
   return (partials * x_scale * scale.transpose(-1, -2).repeat_interleave(block_n, -1)[..., None, :n]).sum(-3).cast(x.dtype)
 
-def _unview_float(t:Tensor) -> Tensor:
-  # Widening half/bfloat16 to float32 is exact; preserve casts that round or change values.
-  uop = t.uop
-  while uop.op is Ops.CAST and uop.dtype == dtypes.float32 and uop.src[0].dtype in (dtypes.half, dtypes.bfloat16): uop = uop.src[0]
-  return Tensor(uop).reshape(t.shape)
-
 def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> int:
-  if (t := _amd_target(dev)) is None or t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
+  if (t := ops.amd_target(dev)) is None or t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
@@ -102,57 +47,6 @@ class Linear(nn.Linear):
     self.weight = decoded
     if (found:=find_packed(decoded, self.in_features)) is None: return
     self.ggml_type, self.packed, self.shard_axis = found[0], found[1], decoded.uop.axis
-  def _custom_quant(self, x:Tensor, target:tuple[int, ...]) -> Tensor|None:
-    assert self.ggml_type is not None and self.packed is not None
-    xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
-    dev, x_shape, x_shard = self.packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
-    x_axis, w_axis, ndev = xp.uop.axis, self.shard_axis, len(dev) if isinstance(dev, tuple) else 1
-    rows, tokens = int(prod(x_shape[:-2])), int(prod(x_shape)) // self.in_features
-    out_f, in_f = self.out_features // self.groups, x_shard[-1]
-    splits = self.in_features // in_f
-    local_out = out_f // (ndev if ndev > 1 and w_axis == 0 and self.groups == 1 else 1)
-    if (w_axis == 1) != (splits > 1) or (self.groups > 1 and (w_axis, x_axis) not in ((None, None), (0, len(x_shape) - 2))): return None
-    x_in = xp.reshape(rows, self.groups, -1).permute(1, 0, 2).reshape(self.groups * rows, self.in_features) if self.groups > 1 else xp
-    out_axis = 0 if self.groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
-    raw_bytes = int(prod(int(d) for d in self.packed.uop.max_shard_shape))
-    if self.groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
-      arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
-      out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
-      x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
-      mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
-      vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else UOp.const(out_shape[0])
-      out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, self.packed, x_f16, _iq_lut(self.ggml_type, dev), vt,
-                        axis=out_axis, qtype=self.ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
-                        raw_bytes=raw_bytes)
-    else:
-      x_tokens = int(prod(x_shard[:-1]))
-      x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
-      out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, self.packed, x_flat,
-                        (lut := _iq_lut(self.ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=self.ggml_type,
-                        tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
-                        group_rows=rows if self.groups > 1 else 0, use_sel=0, x_share=1, ndev=1,
-                        arch=target[0] if isinstance(x.numel(), int) else 0, num_experts=0)
-    if out is None: return None
-    if splits > 1: out = out.reshape(splits, tokens, out_f).sum(0)
-    if self.groups > 1: out = out.reshape(self.groups, rows, out_f).permute(1, 0, 2)
-    out = out.reshape(*x_shape[:-1], out_f)
-    if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) for s in (*x.shape[:-1], out_f)))
-    return out if self.bias is None else out + (self.bias.reshape(self.groups, -1) if self.groups > 1 else self.bias)
-
-  def _custom_dense(self, x:Tensor, target:tuple[int, ...]) -> Tensor|None:
-    if self.groups != 1 or not isinstance(x.numel(), int) or self.in_features % 32 != 0: return None
-    if (w := _unview_float(self.weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
-    w, xi = w.contiguous(), _unview_float(x).contiguous()
-    ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
-    if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
-    if self.bias is not None and (self.bias.uop.axis is not None or self.bias.dtype not in ok): return None
-    out_dt = least_upper_dtype(w.dtype, x.dtype)
-    vc = 4 if self.in_features % 128 == 0 else 1
-    out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, self.out_features),
-                      w.device, w, xi.float().contiguous().reshape(tokens, self.in_features),
-                      tokens=tokens, out_features=self.out_features, in_blks=self.in_features // (32 * vc), val_chunk=vc, arch=target[0])
-    if out is None: return None
-    return (out if self.bias is None else out + _unview_float(self.bias).float()).cast(out_dt).reshape(*x.shape[:-1], self.out_features)
 
   def __call__(self, x:Tensor) -> Tensor:
     out = self._forward(x)
@@ -162,9 +56,12 @@ class Linear(nn.Linear):
     if self.weight_scale_inv is not None:
       out = fp8_matmul(x, self.weight, self.weight_scale_inv, self.weight_block_size)
       return out + self.bias if self.bias is not None else out
-    if self.use_custom_quant and (target := _amd_target((self.packed if self.packed is not None else self.weight).device)) is not None:
+    if self.use_custom_quant and amd_custom_kernels_supported((self.packed if self.packed is not None else self.weight).device):
       if self.ggml_type is None: self.set_quantized(self.weight)
-      custom = self._custom_quant(x, target) if self.ggml_type in _QUANT_TYPES and self.packed is not None else self._custom_dense(x, target)
+      custom = (ops.linear_quant(self.packed, x, self.ggml_type, in_features=self.in_features, out_features=self.out_features,
+                                 groups=self.groups, shard_axis=self.shard_axis, bias=self.bias)
+                if self.ggml_type is not None and self.packed is not None
+                else (ops.linear_dense(self.weight, x, bias=self.bias) if self.groups == 1 else None))
       if custom is not None: return custom
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
@@ -174,6 +71,7 @@ class Linear(nn.Linear):
 class ExpertWeights:
   """Like Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
   ggml_type:int|None = None
+  packed:Tensor|None = None
   use_custom_quant = True
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
@@ -183,39 +81,17 @@ class ExpertWeights:
     if bias: self.bias = Tensor.zeros(num_experts, out_features)
   def set_quantized(self):
     if (found:=find_packed(self.weight, self.in_features)) is not None: self.ggml_type, self.packed = found
-  def _custom_moe(self, sel:Tensor, x:Tensor, target:tuple[int, ...]) -> Tensor|None:
-    assert self.ggml_type is not None
-    T = sel.shape[1]
-    sel_p, x_p = (sel, x) if isinstance(T, int) else (sel.pad_to(sel.max_shape, value=-1), x.pad_to(x.max_shape))
-    (B, Tm, slots), dev, w_axis = (int(s) for s in sel_p.shape[-3:]), self.packed.device, self.weight.uop.axis
-    local_in, x_slots = int(x_p.uop.max_shard_shape[-1]), int(x_p.shape[-2])
-    local_out, global_out = int(self.weight.uop.max_shard_shape[1]), int(self.weight.shape[1])
-    ndev, splits = int(self.weight.shape[0]) // int(self.weight.uop.shard_shape[0]), self.in_features // local_in
-    if (w_axis == 2) != (splits > 1) or x_slots not in (1, slots): return None
-    x_rows, raw_bytes = B * Tm * x_slots, int(prod(int(d) for d in self.packed.uop.max_shard_shape))
-    x_flat = x_p.float().contiguous().reshape(x_rows, local_in) if x_p.uop.axis is None else x_p.float().contiguous()
-    out_axis = 0 if w_axis == 2 else w_axis
-    out_shape = _shard_shape((splits * ndev * B * Tm * slots, global_out), out_axis,
-                             ndev if w_axis == 0 else splits if w_axis == 2 else (global_out // local_out))
-    out = _run_kernel("amd_gemv_quant_f32", out_shape, dev, self.packed, x_flat, sel_p.cast(dtypes.int32).flatten(),
-                      _iq_lut(self.ggml_type, dev), axis=out_axis, qtype=self.ggml_type, tokens=B * Tm * slots, x_rows=x_rows,
-                      out_features=local_out, in_features=local_in, raw_bytes=raw_bytes, group_rows=0, use_sel=1, x_share=slots // x_slots,
-                      ndev=ndev, arch=target[0], num_experts=int(self.weight.shape[0]))
-    if out is None: return None
-    out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
-           out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
-    return out if isinstance(T, int) else out[..., :T, :, :]
   def __call__(self, sel:Tensor, x:Tensor) -> Tensor:
     if self.weight_scale_inv is not None:
       ret = fp8_matmul(x.unsqueeze(-2), self.weight[sel], self.weight_scale_inv[sel], self.weight_block_size).squeeze(-2)
     else:
-      target = _amd_target(self.weight.device) if self.use_custom_quant else None
-      if self.ggml_type is None and target is not None:
+      if self.use_custom_quant and self.ggml_type is None and amd_custom_kernels_supported(self.weight.device):
         self.set_quantized()
         if self.ggml_type is None: self.use_custom_quant = False
-      out = (self._custom_moe(sel, x, target) if target is not None and self.ggml_type in _QUANT_TYPES
-             and not (self.weight.uop.axis == 0 and hasattr(self, 'bias')) else None)
-      ret = out if out is not None else (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
+      if (self.use_custom_quant and self.ggml_type is not None and self.packed is not None
+          and not (self.weight.uop.axis == 0 and hasattr(self, 'bias'))
+          and (out := ops.expert_moe(self.packed, self.weight, sel, x, self.ggml_type)) is not None): ret = out
+      else: ret = (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
     if self.scale is not None: ret = ret * self.scale[sel].unsqueeze(-1)
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
@@ -317,13 +193,7 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
 def topk_mask(x:Tensor, k:int) -> Tensor:
-  if (tgt := _amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
-    ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
-    if (idx := _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
-        M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
-        rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
-      idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
-      return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
+  if (ret := ops.topk_mask(x, k)) is not None: return ret
   return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
@@ -335,18 +205,14 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
 def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
-def _amd_argmax(x:Tensor, keepdim:bool=False) -> Tensor:
-  if (_amd_target(x.device) and x.dtype == dtypes.float32 and x.uop.axis is None and isinstance(x.numel(), int)
-      and 1 <= (b := int(prod(x.shape[:-1]))) <= 64 and (v := int(x.shape[-1])) <= (1 << 20)
-      and (o := _run_kernel("amd_argmax", (b, 1), x.device, x.contiguous().reshape(b, v), dtype=dtypes.int32, batch=b, vocab=v)) is not None):
-    return o.reshape(*x.shape[:-1], *((1,) if keepdim else ()))
-  return x.argmax(-1, keepdim=keepdim)
+def _argmax(x:Tensor, keepdim:bool=False) -> Tensor:
+  return ret if (ret := ops.argmax(x, keepdim=keepdim)) is not None else x.argmax(-1, keepdim=keepdim)
 
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
   target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
   target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
   residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
-  sampled = _amd_argmax(greedy.where(logits, _gumbel(residual)))
+  sampled = _argmax(greedy.where(logits, _gumbel(residual)))
   accepted = greedy.where(sampled[:, :-1] == draft_tokens, Tensor.rand_like(target_p) * draft_p < target_p)
   return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
 
@@ -532,15 +398,7 @@ class AttentionResidual:
     self.norm_eps, self.new_block, self.normed = config.norm_eps, new_block, config.attn_res_normed
 
   def mix(self, xs:Tensor) -> Tensor:  # xs: (B, T, N, D) streams -> (B, T, D), or (B, T, Q, D) with Q queries
-    if ((target := _amd_target(xs.device)) is not None and xs.dtype == dtypes.float32 and xs.uop.axis is None
-        and (w := self.weight.uop).axis is None and int(xs.shape[-1]) % 4 == 0 and int(xs.shape[2]) <= 16
-        and (Q := int(self.weight.shape[0]) if self.weight.ndim > 1 else 1) <= 16):
-      B, Tm, N, D = map(int, (xp := xs.pad_to(xs.max_shape)).shape)
-      rw = int(w.op is Ops.CAST and w.dtype == dtypes.half and w.src[0].dtype == dtypes.float and w.src[0].contiguous_view() is not None)
-      if (out := _run_kernel("amd_attn_res_mix", (B*Tm, Q, D), xs.device, xp.reshape(B*Tm, N, D).contiguous(),
-                             (Tensor(w.src[0]) if rw else self.weight.float()).reshape(Q, D).contiguous(), tokens=B*Tm, n_streams=N, n_queries=Q,
-                             features=D, normed=int(self.normed), round_w=rw, norm_eps=float(self.norm_eps), arch=target[0])) is not None:
-        return out.reshape(B, Tm, *self.weight.shape).shrink_to(*xs.shape[:2], *self.weight.shape)
+    if (out := ops.attn_res_mix(xs, self.weight, normed=self.normed, norm_eps=self.norm_eps)) is not None: return out
     xn = xs.rmsnorm(eps=self.norm_eps)
     scores = (xn.unsqueeze(-2) * self.weight.reshape(-1, xs.shape[-1])).sum(-1) * (int(xs.shape[-1])**-0.5 if self.normed else 1.0)
     out = (scores.softmax(2).unsqueeze(-1) * (xn if self.normed else xs).unsqueeze(3)).sum(2)
@@ -571,26 +429,14 @@ class HyperConnection:
   def __call__(self, xs:Tensor, sublayer:Sublayer, pre:Tensor|None=None) -> tuple[Tensor, Tensor|None, Tensor|None]:
     """mHC: the sublayer sees a pre-weighted sum of the (B, T, hc, D) streams, its output is added back by post onto the streams mixed by comb"""
     if self.pre_delayed and pre is None: pre = Tensor([1.0] + [0.0] * (self.count - 1), device=xs.device)
-    flat = xs.flatten(2)
-    if (target := _amd_target(xs.device)) is not None and xs.dtype == dtypes.float32 and xs.uop.axis is None and self.count == 4:
-      flat_pad = flat.pad_to(flat.max_shape).reshape(-1, flat.shape[-1])
-      tokens, features = int(flat_pad.shape[0]), int(flat_pad.shape[-1])
-      mix, base, scale = self.fn(flat_pad), self.base["weight"], self.scale["weight"]
-      coeffs = (_run_kernel("amd_hc_coeffs", (tokens, 24), xs.device,
-                            mix.float().contiguous(), flat_pad.float().contiguous(), base.float().contiguous(), scale.float().contiguous(),
-                            tokens=tokens, features=features, iters=self.iters, eps=float(self.eps), norm_eps=float(self.norm_eps), arch=target[0])
-                if features % 32 == 0 else None)
-      if coeffs is not None:
-        coeffs = coeffs.reshape(*flat.max_shape[:-1], -1).shrink_to(*flat.shape[:-1], None)
-        c = self.count
-        own, post, comb = coeffs[..., :c], coeffs[..., c:2*c], coeffs[..., 2*c:].reshape(*flat.shape[:-1], c, c)
-        out, aux = sublayer(weighted_sum(xs, own if pre is None else pre))
-        return out.unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ xs), aux, None if pre is None else own
-    (own, mix), base, scale = self.pre(xs), self.base["weight"], self.scale["weight"]
-    post = (mix[..., self.count:2*self.count] * scale[1] + base[self.count:2*self.count]).sigmoid() * 2
-    comb = (mix[..., 2*self.count:] * scale[2] + base[2*self.count:]).reshape(*mix.shape[:-1], self.count, self.count).softmax(-1) + self.eps
-    # sinkhorn: normalize the columns then the rows, alternating, to make comb doubly stochastic
-    for i in range(2 * self.iters - 1): comb = comb / (comb.sum(-1 if i % 2 else -2, keepdim=True) + self.eps)
+    if (hc_c := ops.hc_coeffs(xs, self.fn, self.base["weight"], self.scale["weight"], count=self.count, iters=self.iters,
+                              eps=self.eps, norm_eps=self.norm_eps)) is not None: own, post, comb = hc_c
+    else:
+      (own, mix), base, scale = self.pre(xs), self.base["weight"], self.scale["weight"]
+      post = (mix[..., self.count:2*self.count] * scale[1] + base[self.count:2*self.count]).sigmoid() * 2
+      comb = (mix[..., 2*self.count:] * scale[2] + base[2*self.count:]).reshape(*mix.shape[:-1], self.count, self.count).softmax(-1) + self.eps
+      # sinkhorn: normalize the columns then the rows, alternating, to make comb doubly stochastic
+      for i in range(2 * self.iters - 1): comb = comb / (comb.sum(-1 if i % 2 else -2, keepdim=True) + self.eps)
     out, aux = sublayer(weighted_sum(xs, own if pre is None else pre))
     return out.unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ xs), aux, None if pre is None else own
 
@@ -625,15 +471,7 @@ class LoopCtrl:
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
   def __call__(self, msgs:Tensor, h:Tensor, n:str) -> Tensor:
     i = ("q", "k", "v", "ffn").index(n)
-    if ((target := _amd_target(h.device)) is not None and h.dtype == msgs.dtype == dtypes.float32 and h.uop.axis is None
-        and (D := msgs.max_shape[-1]) % 4 == 0 and (R := self.down[n].out_features) % 4 == 0):
-      (B, Tm, ms, _), (hs, ho), w0 = msgs.max_shape, ((h.max_shape[2], i) if h.ndim == 4 else (1, 0)), self.down[n].weight.uop
-      rw = int(w0.op is Ops.CAST and w0.dtype == dtypes.half and w0.src[0].dtype == dtypes.float and w0.src[0].contiguous_view() is not None)
-      ws = [(Tensor(d[n].weight.uop.src[0]) if rw else d[n].weight.float()).contiguous() for d in (self.down, self.forget, self.gain)]
-      if (out := _run_kernel("amd_loop_ctrl", (B*Tm, D), h.device, h.pad_to(h.max_shape).reshape(B*Tm, hs, D).contiguous(),
-                             msgs.pad_to(msgs.max_shape).reshape(B*Tm, ms, D).contiguous(), *ws, tokens=B*Tm, features=D,
-                             rank=R, h_stride=hs, h_off=ho, m_stride=ms, m_off=i, round_w=rw, arch=target[0])) is not None:
-        return out.reshape(B, Tm, D).shrink_to(*h.shape[:2], D)
+    if (out := ops.loop_ctrl(msgs, h, self.down[n].weight, self.forget[n].weight, self.gain[n].weight, i)) is not None: return out
     m, h = msgs[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
@@ -789,30 +627,10 @@ class TransformerBlock(FFNBlock):
     assert not ring or (len(start_pos) == 1 and x.max_shape[1] + sw <= ring), "chunk too big for the SWA ring cache"
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
     # optional custom flash attention speedup on the KV cache
-    if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
-        and (target := _amd_target(x.device)) is not None:
-      kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
-      q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
-      q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
-      sh_b, sh_h, sh_m, D = q_shard
-      _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
-      q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
-      valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
-      if ((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256)) \
-          and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
-        sw_eff = sw + sh_m - 1 if sw and not causal else sw
-        c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
-        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
-                           n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
-                           causal=int(causal), ring=int(ring > 0))
-      elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
-        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
-                           T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                           d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1,
-                           window=0, ring=0, extent=0)
-      if attn is not None:
-        attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
-        return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+    if idx_mask is None and not hasattr(self, 'attn_sinks') and (attn := ops.flash_attn(q, assigned_kv, start_pos,
+                                                                                        sw=sw, causal=causal, ring=ring)) is not None:
+      attn = attn.transpose(1, 2).reshape(B, T, -1)
+      return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
     assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
@@ -890,7 +708,7 @@ class DFlash:
       state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
       bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
       probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_amd_argmax(_gumbel(col)))
+      drafts.append(_argmax(_gumbel(col)))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
@@ -944,22 +762,8 @@ class RelAttentionBlock(TransformerBlock):
     bias = rel.pad((0, 1)).contiguous().gather(-1, dist.expand(B, H, T, -1).cast(dtypes.int32))
     if (mask:=_causal_mask(x, start_pos, window, k_pos=k_pos if ring else None)) is not None: bias = bias + mask
     sink = self.attn_sink_proj(xq).transpose(1, 2).unsqueeze(-1).float().contiguous()
-    N, Hkv, D, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, rel.max_shape[2], None
-    if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 \
-       and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv, sink)):
-      q_in, rel_in = q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), rel.pad_to((B, H, T_pad, rel.shape[-1]))
-      sink_in, sp_u = sink.reshape(B, H, T).pad_to((B, H, T_pad)), sp if isinstance(sp, UOp) else UOp.const(sp)
-      ql_u = T if isinstance(T, UOp) else UOp.const(int(T))
-      if target[0] != 9 and T_pad % 32 == 0 and D <= 256:
-        attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", (B, H, T_pad, D), x.device, q_in, ckv.transpose(0, 1),
-                           sp_u, ql_u, rel_in, sink_in, B=B, H=H, H_KV=Hkv, m_blks=T_pad // 32, d_blks=D // 64, n_blks=N // 32,
-                           valid_kv_offset=0, q_start_from_end=0, window=window, ring=int(ring > 0), extent=int(rel.shape[-1]))
-      else:
-        attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q_in, ckv.transpose(0, 1), rel_in, sink_in, sp_u, ql_u,
-                           B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
-                           C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
-                           valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad, ring=int(ring > 0))
-    attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn[:, :, :T]).transpose(1, 2).reshape(B, T, -1)
+    attn = ops.rel_flash_attn(q, ckv, rel, sink, sp, T, window=window, ring=ring)
+    attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn).transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
@@ -1308,17 +1112,7 @@ class GatedDeltaNetBlock(FFNBlock):
 
     # recurrent: scan over the (padded) tokens, updating the recurrent state. collect the per-step outputs
     state_dep = Tensor(self.recurrent_state.uop.after(*conv_state_stores))
-    core_out: Tensor|None = None
-    if q.uop.axis is None and state_dep.uop.axis is None and (target := _amd_target(q.device)) is not None \
-        and self.head_k_dim % 32 == 0 and 32 <= self.head_k_dim <= 256 and self.head_v_dim % 4 == 0:
-      alpha_k = self.head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == self.head_k_dim) else 1
-      alpha_in = alpha.contiguous().reshape(int(B), self.num_v_heads, T_pad, alpha_k)
-      core_out = _run_kernel("amd_gated_delta", (int(B), self.num_v_heads, T_pad, self.head_v_dim), q.device,
-                             q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep,
-                             pos if isinstance(pos, UOp) else UOp.const(int(pos)), T if isinstance(T, UOp) else UOp.const(int(T)),
-                             batch=int(B), heads=self.num_v_heads, tokens=T_pad, v_tiles=self.head_v_dim // 4,
-                             k_blks=self.head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
-    if core_out is not None:
+    if (core_out := ops.gated_delta(q, k, v, beta, alpha, state_dep, pos, T)) is not None:
       core = core_out.transpose(1, 2)
     else:
       q, k, v, beta, alpha = q.unsqueeze(-2), k.unsqueeze(-2), v.unsqueeze(-1), beta.unsqueeze(-1).unsqueeze(-1), alpha.unsqueeze(-2)
@@ -1401,7 +1195,7 @@ class Transformer:
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _amd_argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 
@@ -1462,7 +1256,7 @@ class Transformer:
       shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
-    ep_axis = 0 if _amd_target(devices) is not None else None
+    ep_axis = 0 if amd_custom_kernels_supported(devices) else None
     state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
                                                if v is not None}, repeats)
 
