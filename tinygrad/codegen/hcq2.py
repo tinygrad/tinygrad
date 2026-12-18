@@ -451,8 +451,10 @@ pm_lift = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
 
+def has_links(body:UOp) -> bool:
+  return any(u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL for u in body.toposort(enter_calls=True))
+
 def lower_call(call:UOp) -> UOp|None:
-  if call.arg.hcq is None: return None
 
   # encode bodies
   body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
