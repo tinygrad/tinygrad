@@ -69,7 +69,8 @@ Device: _Device = _Device()
 atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
 def host_of(dev:str="") -> str:
   local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
-  return "NULL" if (base:=dev.split(":")[0]) == "NULL" else Device.target_for(dev).get("host", local) if base in HCQ_DEVS else local
+  if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
+  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
