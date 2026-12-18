@@ -240,7 +240,7 @@ commutative = PatternMatcher([
 def fold_where_closure(cond:UOp, t:UOp, f:UOp) -> UOp|None:
   """in cond.where(t, f), cond is True within t and False within f"""
   # INDEX gates are owned by the valid/store-coalescing machinery, leave them alone
-  if any(u.op_in_backward_slice_with_self(Ops.INDEX) for u in (cond, t, f)): return None
+  if any(u.op_in_backward_slice_with_self(Ops.INDEX, Ops.LOAD) for u in (cond, t, f)): return None
   nt, nf = t.substitute({cond: cond.const_like(True)}), f.substitute({cond: cond.const_like(False)})
   return None if nt is t and nf is f else cond.where(nt, nf)
 
@@ -360,7 +360,8 @@ def parse_valid(v:UOp) -> tuple[UOp, bool, int]|None:
 
 def _keep_range(ctx:dict[UOp, UOp], r:UOp) -> None:
   if r not in ctx: raise BottomUpGate
-pm_keep_range = PatternMatcher([(UPat(Ops.RANGE, name="r"), _keep_range)])
+# a load runs on every lane, so the substitution must not reach its address or gate
+pm_keep_range = PatternMatcher([(UPat((Ops.RANGE, Ops.LOAD), name="r"), _keep_range)])
 
 def uop_given_valid(valid:UOp, uop:UOp, try_simplex=True) -> UOp:
   # return simplified uop (might be the same as input)
