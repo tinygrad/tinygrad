@@ -16,13 +16,13 @@ from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 def _compile_kernel(x:tuple[int, tuple[UOp, Renderer], dict]) -> tuple[int, UOp]:
   with Context(**x[2]): return x[0], to_program(*x[1])
 
-def has_links(body:UOp) -> bool:
+def _has_links(body:UOp) -> bool:
   return any(u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL for u in body.toposort(enter_calls=True))
 
 def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   ast = c.body
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
-  if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo) and not has_links(ast)) or \
+  if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo) and not _has_links(ast)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
     return ast, Device.renderer_for(host_of() if c.arg.hcq is not None else Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
   return None
