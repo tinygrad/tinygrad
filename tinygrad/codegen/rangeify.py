@@ -25,23 +25,11 @@ pm_add_ranges = PatternMatcher([
   lambda st, x: x.index(*(r:=new_ranges(x.shape))).stage(*st.src[1:], *r, arg=st.arg).view_as(st.shape)),
 ])
 
-pm_push_ranges = PatternMatcher([
-  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
-  (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
-  lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
-  (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, r, x: x.index(*(rr:=r.src[1:])[:r.arg[1]], *ind.src[1:]).reduce(*rr, arg=(r.arg[0], 0))),
-  (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
-])
-
 def _stack_select(rcmp:UOp, srcs:list[UOp]) -> UOp:
   # MSB-first bit tree.
   if len(srcs) == 1: return srcs[0]
   half = 1 << ((len(srcs)-1).bit_length()-1)
   return (rcmp % (2*half) < half).where(_stack_select(rcmp, srcs[:half]), _stack_select(rcmp, srcs[half:]))
-
-def convert_stack_to_where(ind:UOp, x:UOp) -> UOp: return _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])
 
 def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
   # an invalid index reads 0
@@ -58,11 +46,19 @@ def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
 
 pm_convert_index_to_where = PatternMatcher([(UPat.var("x").index(name="ind", allow_any_len=True), convert_index_to_where)])
 
-pm_convert_ranges = PatternMatcher([
-  (UPat(Ops.STACK, name="x").index(name="ind", allow_any_len=True), convert_stack_to_where),
+pm_push_ranges = PatternMatcher([
+  (UPat(Ops.STACK, name="x").index(name="ind", allow_any_len=True),
+  lambda ind, x: _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])),
   (UPat(Ops.PAD, name="x").index(name="ind", allow_any_len=True), convert_index_to_where),
   (UPat.var("x").after(UPat.var("x").index(name="ind", allow_any_len=True).store(invalid_pat).end(allow_any_len=True, name="e"))
-  .index(allow_any_len=True), fold_invalid_after)
+  .index(allow_any_len=True), fold_invalid_after),
+  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
+  (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
+  lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
+  (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
+  lambda ind, r, x: x.index(*(rr:=r.src[1:])[:r.arg[1]], *ind.src[1:]).reduce(*rr, arg=(r.arg[0], 0))),
+  (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
+  lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])
 
 def kernel_boundary(x:UOp) -> bool:
@@ -197,7 +193,7 @@ pm_simplify_graph = PatternMatcher([
 def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_insert_stages, ctx=count_uses(tsink), bottom_up=True, name="insert stages")
   tsink = graph_rewrite(tsink, pm_add_ranges+pm_convert_index_to_where, walk=True, name="add ranges")
-  tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
+  tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
