@@ -1,37 +1,25 @@
-import functools, json, struct
+import struct
 from tinygrad.helpers import to_name, unwrap
-from tinygrad.device import Device, Compiled, host_of, node_of
+from tinygrad.device import Device, Compiled, host_of
 from tinygrad.dtype import dtypes
-from tinygrad.renderer import TinyELF
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.runtime.autogen import libc
-from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd, REMOTE_REQ
-from tinygrad.codegen.hcq2 import ccall, patch, layout_args, get_call_kernel_args
+from tinygrad.runtime.support.system import RemoteCmd, REMOTE_REQ
 from tinygrad.codegen import to_program
+from tinygrad.codegen.hcq2 import ccall, patch, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
-
-def connect(dev:str):
-  host, port = node_of(dev).split(":")
-  return RemotePCIDevice.connect(host, int(port))
-
-@functools.cache
-def load(dev:str, prg:UOp) -> int:
-  links = {c.body.src[0].arg.function_name: load(dev, c.body) for c in prg.src[1].src if c.op is Ops.CALL and c.body.op is Ops.PROGRAM}
-  lib, ids = TinyELF.from_program(prg).lib, json.dumps(links).encode()
-  return RemotePCIDevice._rpc(connect(dev), RemoteCmd.LOAD_PROG, len(lib), len(ids), payload=lib + ids)[0]
+from tinygrad.engine.realize import get_runtime
 
 def remote_submit(s:UOp, q:UOp) -> UOp:
   call, link_patches = (line:=unwrap(lower_call(s.body.src[0]))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
-  prg = to_program(call.body, Device.renderer_for(q.device, True))
-  pad = -struct.calcsize(REMOTE_REQ) % 8
+  prg, pad = to_program(call.body, Device.renderer_for(q.device, True)), -struct.calcsize(REMOTE_REQ) % 8
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)), hdr:=pad + struct.calcsize(REMOTE_REQ))
   size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
-  req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*link_patches)
   blob = (bytes(pad) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0)).ljust(size, b"\0")
+  req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*link_patches)
   req = patch(req, [(pad + struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(prg,), arg=q.device)), *args], blob)
-  Compiled.link_bufs[sock:=to_name(q.device, "sock")] = connect(q.device).fileno()
-  return ccall(libc.write, UOp.extern((), dtypes.int32, None, sock), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
+  return ccall(libc.write, UOp.extern((), dtypes.int32, None, to_name(q.device, "sock")), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
 
 Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), remote_submit)])
 Compiled.pm_link += PatternMatcher([(UPat(Ops.GETADDR, src=(UPat(Ops.PROGRAM, name="prg"),), name="g"),
-                                     lambda g, prg: UOp.const(load(g.arg, prg), dtypes.uint64))])
+                                     lambda g, prg: UOp.const(get_runtime(g.arg, prg).fxn, dtypes.uint64))])
