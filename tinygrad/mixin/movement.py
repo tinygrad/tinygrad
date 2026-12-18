@@ -412,9 +412,9 @@ class MovementMixin(DTypeMixin):
     # resolve ellipsis
     if "..." in lhs:
       ell_len = len(self.shape) - len(lhs) + 1 + sum(e - s - 1 for s, e in unflatten_dims)
-      lhs, rhs = map(lambda l: l[:(i := l.index("..."))] + [f"...{j}" for j in range(ell_len)] + l[i + 1:], (lhs, rhs))
-      def newdims(side, s, e): return (s + (ell_len - 1 if "...0" in side[:s] else 0), e + (ell_len - 1 if "...0" in side[:e] else 0))
+      def newdims(side, s, e): return (s + (ell_len - 1 if "..." in side[:s] else 0), e + (ell_len - 1 if "..." in side[:e] else 0))
       unflatten_dims, flatten_dims = [newdims(lhs, s, e) for s, e in unflatten_dims], [newdims(rhs, s, e) for s, e in flatten_dims]
+      lhs, rhs = map(lambda l: l[:(i := l.index("..."))] + [f"...{j}" for j in range(ell_len)] + l[i + 1:], (lhs, rhs))
 
     # unflatten -> permute -> flatten
     t = self
