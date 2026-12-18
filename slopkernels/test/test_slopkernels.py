@@ -65,7 +65,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     return dev, tgt
 
   def test_narrow_api_and_purity_boundary(self):
-    """slopkernels exposes only {get, generate_all}, uses pure UOp builders only, and tinygrad only calls get(name) in llm/model.py."""
+    """slopkernels exposes only {get, generate_all}, uses pure UOp builders only, and tinygrad only calls get(name) in llm/ops.py."""
     self.assertEqual(set(slopkernels.__all__), {"generate_all", "get"})
     pkg_dir = pathlib.Path(slopkernels.__file__).resolve().parent
     forbidden_names, forbidden_attrs = {"Tensor", "Buffer", "Device", "getenv", "nn"}, {"realize", "numpy", "item"}
@@ -77,14 +77,14 @@ class TestSlopKernelsUIR(unittest.TestCase):
         elif isinstance(node, ast.Attribute): self.assertNotIn(node.attr, forbidden_attrs, f"{p.name} must not call .{node.attr}()")
     import tinygrad
     root = pathlib.Path(tinygrad.__file__).resolve().parent
-    model_py = (root / "llm" / "model.py").resolve()
+    ops_py = (root / "llm" / "ops.py").resolve()
     for p in root.rglob("*.py"):
       if "slopkernels" not in (txt := p.read_text()): continue
       tree = ast.parse(txt)
       imps = [n for n in ast.walk(tree)
               if (isinstance(n, ast.ImportFrom) and n.module and n.module.startswith("slopkernels"))
               or (isinstance(n, ast.Import) and any(a.name.startswith("slopkernels") for a in n.names))]
-      if p.resolve() == model_py:
+      if p.resolve() == ops_py:
         self.assertEqual(len(imps), 1)
         assert isinstance(imps[0], ast.ImportFrom)
         self.assertEqual((imps[0].module, [a.name for a in imps[0].names]), ("slopkernels", ["get"]))
@@ -98,7 +98,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_generate_all_and_get_disk_roundtrip(self):
     """slopkernels.get(name) writes fresh color-free .uir to tinygrad/llm/kernels/ and round-trips through disk; release fallback reads disk .uir."""
     import tinygrad
-    from tinygrad.llm import model as llm_model
+    from tinygrad.llm import ops as llm_ops
     uir_dir = slopkernels.UIR_DIR
     self.assertEqual(uir_dir, (pathlib.Path(tinygrad.__file__).resolve().parent / "llm" / "kernels").resolve())
     all_uirs = slopkernels.generate_all()
@@ -110,23 +110,23 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     # Release mode: slopkernels absent -> loaded & executed directly from disk .uir
     has_amd, got_hc = _amd_target() is not None, None
-    llm_model._load_kernel.cache_clear()
-    llm_model._get_kernel.cache_clear()
+    llm_ops._load_kernel.cache_clear()
+    llm_ops._get_kernel.cache_clear()
     with patch.dict(sys.modules, {"slopkernels": None}):
-      u_rel = llm_model._load_kernel("cdna_gemm_f16")
+      u_rel = llm_ops._load_kernel("cdna_gemm_f16")
       assert u_rel is not None and u_rel.op is Ops.SINK and any(x.is_template for x in u_rel.toposort())
-      self.assertIsNone(llm_model._load_kernel("nonexistent_llm_kernel"))
+      self.assertIsNone(llm_ops._load_kernel("nonexistent_llm_kernel"))
       if has_amd:
         rng = np.random.default_rng(7)
         args = (_rt(rng.normal(0, 0.2, (2, 24)).astype(np.float32)), _rt(rng.normal(0, 0.5, (2, 128)).astype(np.float32)),
                 _rt(rng.normal(0, 0.2, (24,)).astype(np.float32)), _rt(rng.uniform(0.5, 1.5, (3,)).astype(np.float32)))
-        got_hc = llm_model._run_kernel("amd_hc_coeffs", (2, 24), Tensor.empty(1).device, *args,
-                                       tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=unwrap(_amd_target())[0])
+        got_hc = llm_ops._run_kernel("amd_hc_coeffs", (2, 24), Tensor.empty(1).device, *args,
+                                     tokens=2, features=128, iters=2, eps=1e-6, norm_eps=1e-6, arch=unwrap(_amd_target())[0])
     if has_amd:
       assert got_hc is not None
       np.testing.assert_allclose(got_hc.numpy()[:, 8:].reshape(2, 4, 4).sum(-1), 1.0, rtol=2e-2, atol=2e-2)
-    llm_model._load_kernel.cache_clear()
-    llm_model._get_kernel.cache_clear()
+    llm_ops._load_kernel.cache_clear()
+    llm_ops._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
     self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
     for name, uir in all_uirs.items():
@@ -263,17 +263,17 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_argmax(self):
     self._require_amd()
-    from tinygrad.llm.model import _amd_argmax
+    from tinygrad.llm.ops import argmax
     rng = np.random.default_rng(37)
     for shp in ((2, 1), (2, 17), (1, 4, 65537)):
       x = rng.normal(0, 5.0, shp).astype(np.float32)
       if shp[-1] > 100: x[0, 1, [42, -7]], x[0, 2] = 100.0, -np.inf
       tx = _rt(x)
       with Context(SLOP=1):
-        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = _amd_argmax(tx, keepdim=True).linear_with_externs()
+        with Context(ALLOW_DEVICE_USAGE=0): linear, _ = unwrap(argmax(tx, keepdim=True)).linear_with_externs()
         self.assertEqual([c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg], ["argmax_part", "argmax"])
-        np.testing.assert_array_equal(_amd_argmax(tx, keepdim=True).numpy(), x.argmax(-1, keepdims=True))
-        np.testing.assert_array_equal(_amd_argmax(tx).numpy(), x.argmax(-1))
+        np.testing.assert_array_equal(unwrap(argmax(tx, keepdim=True)).numpy(), x.argmax(-1, keepdims=True))
+        np.testing.assert_array_equal(unwrap(argmax(tx)).numpy(), x.argmax(-1))
 
   def test_exact_loop_ctrl(self):
     self._require_amd()
@@ -645,7 +645,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_flash_decode_rel_e2e(self):
     self._require_amd()
     from tinygrad import nn
-    from tinygrad.llm import model as llm_model
+    from tinygrad.llm import ops as llm_ops
     from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
     ra = RelAttnConfig(length=4, extent=16, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
     cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=6, n_kv_heads=2, norm_eps=1e-5, vocab_size=32, head_dim=64,
@@ -656,7 +656,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     x = _rt(rng.standard_normal((1, 16, 64)).astype(np.float32))[:, :UOp.variable("toks", 1, 16).bind(7)]
     blk._init_state(x)
     outs = []
-    with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
+    with patch.object(llm_ops, "_run_kernel", wraps=llm_ops._run_kernel) as run_kernel:
       for slop in (1, 0):
         blk.cache_kv = Tensor(cache)
         blk.conv_states = {w: Tensor.zeros(s.shape, dtype=s.dtype).contiguous() for w, s in blk.conv_states.items()}
