@@ -11,7 +11,7 @@ from test.helpers import replace_opts, buffer_uops, run_schedule
 from tinygrad.codegen import to_program
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
-from tinygrad.renderer.tc import amd_cdna_1616128
+from tinygrad.renderer.tc import TensorCore, amd_cdna_1616128
 from tinygrad.renderer.llvmir import LLVMRenderer, AMDLLVMRenderer
 
 # TODO: write a clean version of this
@@ -82,30 +82,43 @@ def helper_tc_allclose(N:int, M:int, K:int, dtype_in:DType, dtype_out:DType, axi
   ref = (np_a.astype(np.int32) @ np_b.astype(np.int32)) if not dtypes.is_float(dtype_in) else (np_a @ np_b)
   np.testing.assert_allclose(c, ref, atol=tc_atol, rtol=tc_rtol)
 
-class TestTensorCores(unittest.TestCase):
+class _TestPerTensorCore:
+  tc_idx: int
+  tc: TensorCore
+
   def test_tensor_cores_fp8_signed(self):
-    for i, tc in enumerate(Device[Device.DEFAULT].renderer.tensor_cores):
-      if tc.dtype_in not in dtypes.fp8s: continue
-      with self.subTest(tc=tc):
-        helper_tc_allclose(tc.dims[0]*3, tc.dims[1]*2, tc.dims[2]*4, tc.dtype_in, tc.dtype_out, tc_select=i, signed=True)
+    if self.tc.dtype_in not in dtypes.fp8s: raise unittest.SkipTest("not fp8")
+    tc = self.tc
+    helper_tc_allclose(tc.dims[0]*3, tc.dims[1]*2, tc.dims[2]*4, tc.dtype_in, tc.dtype_out, tc_select=self.tc_idx, signed=True)
 
   @Context(ALLOW_TF32=1)
-  @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
   def test_tensor_cores(self):
-    for tc in Device[Device.DEFAULT].renderer.tensor_cores:
-      with self.subTest(tc=tc):
-        helper_tc_allclose(tc.dims[0], tc.dims[1], tc.dims[2], tc.dtype_in, tc.dtype_out, axis=0, tc_opt=0)
+    tc = self.tc
+    helper_tc_allclose(tc.dims[0], tc.dims[1], tc.dims[2], tc.dtype_in, tc.dtype_out, axis=0, tc_opt=0)
 
-  @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
   def test_tensor_cores_nan(self):
-    for tc in [tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if dtypes.is_float(tc.dtype_in)]:
-      with self.subTest(tc=tc):
-        _skip_unsupported_tc_dtypes(tc.dtype_in, tc.dtype_out)
-        a, b = Tensor.full((tc.dims[1], tc.dims[2]), float("nan"), dtype=tc.dtype_in), Tensor.ones(tc.dims[2], tc.dims[0], dtype=tc.dtype_in)
-        realized_ast, bufs = helper_realized_ast(a.matmul(b, dtype=tc.dtype_out))
-        run_program(replace_opts(realized_ast, [Opt(OptOps.TC, 0, (-1, 0, 1))]), bufs)
-        self.assertTrue(np.isnan(np.frombuffer(bufs[0].as_memoryview(), _to_np_dtype(tc.dtype_out))).all())
+    if not dtypes.is_float(self.tc.dtype_in): raise unittest.SkipTest("not float")
+    tc = self.tc
+    _skip_unsupported_tc_dtypes(tc.dtype_in, tc.dtype_out)
+    a, b = Tensor.full((tc.dims[1], tc.dims[2]), float("nan"), dtype=tc.dtype_in), Tensor.ones(tc.dims[2], tc.dims[0], dtype=tc.dtype_in)
+    realized_ast, bufs = helper_realized_ast(a.matmul(b, dtype=tc.dtype_out))
+    run_program(replace_opts(realized_ast, [Opt(OptOps.TC, 0, (-1, 0, 1))]), bufs)
+    assert np.isnan(np.frombuffer(bufs[0].as_memoryview(), _to_np_dtype(tc.dtype_out))).all()
 
+  @Context(ALLOW_TF32=1)
+  @unittest.skipIf(Device.DEFAULT == "AMD" and Device[Device.DEFAULT].renderer.target.arch.startswith("gfx9"),
+                   "TODO: crashes the worker on MOCKKFD gfx950 in CI, passes locally")
+  def test_tensor_cores_extra_locals(self):
+    # LOCAL splits after the TC opt: the WARP must keep a whole hardware local dim, its lanes are consecutive threads
+    tc = self.tc
+    helper_tc_allclose(tc.dims[0]*8, tc.dims[1]*8, tc.dims[2], tc.dtype_in, tc.dtype_out,
+                       extra_opts=[Opt(OptOps.SPLIT, 0, (2, AxisType.LOCAL))]*3)
+
+for _i, _tc in enumerate(Device[Device.DEFAULT].renderer.tensor_cores):
+  _name = f"TestTC_{_i}_{'x'.join(map(str, _tc.dims))}_{_tc.dtype_in.name}_{_tc.dtype_out.name}"
+  globals()[_name] = type(_name, (_TestPerTensorCore, unittest.TestCase), {"tc_idx": _i, "tc": _tc})
+
+class TestTensorCores(unittest.TestCase):
   @unittest.skipUnless(Device.DEFAULT == "PYTHON" and Device[Device.DEFAULT].renderer.tensor_cores, "test requires emulated tensor cores")
   def test_tensor_cores_emulated_half(self):
     # the fragment layout is the instruction's, a dtype decomp only changes what carries the operands
@@ -126,17 +139,6 @@ class TestTensorCores(unittest.TestCase):
           wmmas = [u for u in to_program(ast, Device[Device.DEFAULT].renderer).src[1].src if u.op is Ops.WMMA]
         self.assertGreater(len(wmmas), 0)
         for u in wmmas: self.assertTrue(any(x.op is Ops.LOAD for x in u.src[2].toposort()), f"accumulator is {u.src[2]}")
-
-  @Context(ALLOW_TF32=1)
-  @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
-  @unittest.skipIf(Device.DEFAULT == "AMD" and Device[Device.DEFAULT].renderer.target.arch.startswith("gfx9"),
-                   "TODO: crashes the worker on MOCKKFD gfx950 in CI, passes locally")
-  def test_tensor_cores_extra_locals(self):
-    # LOCAL splits after the TC opt: the WARP must keep a whole hardware local dim, its lanes are consecutive threads
-    for tc in Device[Device.DEFAULT].renderer.tensor_cores:
-      with self.subTest(tc=tc):
-        helper_tc_allclose(tc.dims[0]*8, tc.dims[1]*8, tc.dims[2], tc.dtype_in, tc.dtype_out,
-                           extra_opts=[Opt(OptOps.SPLIT, 0, (2, AxisType.LOCAL))]*3)
 
   @Context(ALLOW_TF32=1)
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
