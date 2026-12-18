@@ -263,8 +263,6 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
   calls, queue_of = [s.body.src[0].without_after for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
   deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
   tags = {q: [tag for tag, x in enumerate(queue_of) if x == q] for q in dedup(queue_of)}
-
-  # a host queue runs its calls in order, each a batch that fences its own devices
   if all(dev.split(":")[0] in HOST_DEVS for dev, _ in queue_of):
     posted = [make_submit(*[line for t in ts for line in subs[t].body.src], q=queue_param(*q), deps=()) for q, ts in tags.items()]
     infos = [c.arg.hcq for c in calls]
