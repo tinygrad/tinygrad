@@ -56,7 +56,6 @@ class CPUProgram(Program['CPUDevice']):
     kernargs = ctypes.create_string_buffer(hdr + len(args) * 8)
     if self.lvp: struct.pack_into('<3I', kernargs, 0, *data64_le(ctypes.addressof(kernargs) + hdr), len(args) * 2)
     self.packer.pack_into(kernargs, hdr, *args)
-    if self.dev.remote is not None: raise RuntimeError(f"{self.dev.device} runs only the programs its submit posts")
     with cpu_profile(self.name, self.dev.device, profile_key=self.profile_key) as prof:
       if self.emulator is not None: self.emulator.run_abi(ctypes.addressof(kernargs))
       else: self.fxn(kernargs)
