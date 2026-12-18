@@ -1,7 +1,7 @@
 from __future__ import annotations
 import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
 import fcntl
-from tinygrad.device import BufferStorage, Buffer, Device, host_of
+from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
 from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
@@ -359,7 +359,7 @@ class PCIIfaceBase:
 
   def map(self, b:Buffer) -> BufferStorage:
     if (host:=b.device.split(":")[0] in {"CPU", "PYTHON", "NPY"}):
-      if host_of(self.dev.device) not in (b.device, host_of(b.device)): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+      if getattr(getattr(b.host, "dev", None), "host", None) != self.host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
       if b._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
       lo, size = b._buf, round_up(b.nbytes, 0x1000)
       if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):
@@ -368,7 +368,7 @@ class PCIIfaceBase:
       paddrs = [(x, 0x1000) for x in (b.meta if self.host is not None else System.system_paddrs(lo, size))]
       aspace, snooped, uncached = AddrSpace.SYS, True, True
       if b.options.cpu_access: lo = self.dev_impl.mm.alloc_vaddr(size) # nv semaphores only reach 40 bits
-    elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and host_of(b.device) == host_of(self.dev.device):
+    elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and ifa.host == self.host:
       if ifa.is_bar_small(): raise RuntimeError(f"P2P mapping not supported for small bar devices: {b.device} -> {self.dev.device}")
       lo, size, snooped, uncached = b._buf, b.meta.mapping.size, True, b.meta.mapping.uncached
       if b.meta.mapping.aspace is AddrSpace.SYS: paddrs, aspace = b.meta.mapping.paddrs, AddrSpace.SYS

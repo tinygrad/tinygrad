@@ -323,7 +323,8 @@ class HostAllocator(Allocator):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
-    if self.dev.device not in (buf.device, host_of(buf.device)): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+    theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
+    if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
