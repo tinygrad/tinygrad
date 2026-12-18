@@ -38,13 +38,15 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
+                *args:Tensor|UOp|int, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
   out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
+  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
+               for i, a in enumerate(args, 1))
+  return Tensor(out.after(kern.call(out, *call_args)))
 
 @functools.cache
 def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:
@@ -79,7 +81,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
     mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
-    vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else UOp.const(out_shape[0])
+    vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else out_shape[0]
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
                       axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                       raw_bytes=raw_bytes)
@@ -142,7 +144,7 @@ def topk_mask(x:Tensor, k:int) -> Tensor|None:
   if not ((tgt := amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096): return None
   ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
   idx = _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
-                    M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
+                    M if isinstance(M, UOp) and M.is_bound_var else ms[-1], dtype=dtypes.int32,
                     rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])
   if idx is None: return None
   idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
@@ -197,18 +199,17 @@ def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, s
   q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
   sh_b, sh_h, sh_m, D = q_shard
   _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
-  q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
-  valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
+  q_axis, valid_kv_offset, attn = q_in.uop.axis, T_real if isinstance(T_real, int) else 0, None
   if (((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256))
       and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0):
     sw_eff = sw + sh_m - 1 if sw and not causal else sw
     c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
-    attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
+    attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, sp, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
                        n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
                        causal=int(causal), ring=int(ring > 0))
   elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
-    attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
-                       T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
+    attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, sp,
+                       T_real if isinstance(T_real, UOp) else q_t, axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
                        d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1,
                        window=0, ring=0, extent=0)
   return None if attn is None else (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real])
@@ -219,14 +220,13 @@ def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:
   if not (B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 and H // Hkv <= 8 and N % 64 == 0
           and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv, sink))): return None
   q_in, rel_in = q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), rel.pad_to((B, H, T_pad, rel.shape[-1]))
-  sink_in, sp_u = sink.reshape(B, H, T).pad_to((B, H, T_pad)), sp if isinstance(sp, UOp) else UOp.const(sp)
-  ql_u = T if isinstance(T, UOp) else UOp.const(int(T))
+  sink_in = sink.reshape(B, H, T).pad_to((B, H, T_pad))
   if target[0] != 9 and T_pad % 32 == 0 and D <= 256:
     attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", (B, H, T_pad, D), q.device, q_in, ckv.transpose(0, 1),
-                       sp_u, ql_u, rel_in, sink_in, B=B, H=H, H_KV=Hkv, m_blks=T_pad // 32, d_blks=D // 64, n_blks=N // 32,
+                       sp, T, rel_in, sink_in, B=B, H=H, H_KV=Hkv, m_blks=T_pad // 32, d_blks=D // 64, n_blks=N // 32,
                        valid_kv_offset=0, q_start_from_end=0, window=window, ring=int(ring > 0), extent=int(rel.shape[-1]))
   else:
-    attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), q.device, q_in, ckv.transpose(0, 1), rel_in, sink_in, sp_u, ql_u,
+    attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), q.device, q_in, ckv.transpose(0, 1), rel_in, sink_in, sp, T,
                        B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
                        C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
                        valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad, ring=int(ring > 0))
@@ -239,7 +239,6 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
   alpha_k = head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == head_k_dim) else 1
   alpha_in = alpha.contiguous().reshape(B, heads, T_pad, alpha_k)
   return _run_kernel("amd_gated_delta", (B, heads, T_pad, head_v_dim), q.device,
-                     q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep,
-                     pos if isinstance(pos, UOp) else UOp.const(int(pos)), T if isinstance(T, UOp) else UOp.const(int(T)),
+                     q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
                      batch=B, heads=heads, tokens=T_pad, v_tiles=head_v_dim // 4,
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
