@@ -2,13 +2,13 @@ from __future__ import annotations
 import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
 from typing import Any
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, lower_call, QueueRenderer, assemble
+from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen.compile import lower_and_compile, lower_call
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace

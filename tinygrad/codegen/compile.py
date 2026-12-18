@@ -1,14 +1,14 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of
+from tinygrad.device import Device, DEV, host_of, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -16,10 +16,13 @@ from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 def _compile_kernel(x:tuple[int, tuple[UOp, Renderer], dict]) -> tuple[int, UOp]:
   with Context(**x[2]): return x[0], to_program(*x[1])
 
+def _has_links(body:UOp) -> bool:
+  return any(u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL for u in body.toposort(enter_calls=True))
+
 def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   ast = c.body
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
-  if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
+  if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo) and not _has_links(ast)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
     return ast, Device.renderer_for(host_of() if c.arg.hcq is not None else Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
   return None
@@ -66,10 +69,20 @@ pm_beam = PatternMatcher([
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
 
-@rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
-def hcq_compile(linear:UOp, profile:bool) -> UOp:
-  if any(c.without_after.arg.hcq is not None for c in linear.src): return linear # compiled already
+def lower_call(call:UOp) -> UOp|None:
+  # encode bodies
+  body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
+  body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
+  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
 
+  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
+
+  # batch args, link patches wait after the call
+  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
+pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
+
+@rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
+def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
@@ -100,6 +113,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True, name="set beam width")
 
   # compile
-  ret = canonical_alloc_slots(hcq_compile(ret, profile))
+  ret = canonical_alloc_slots(lower_linear(ret, profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret

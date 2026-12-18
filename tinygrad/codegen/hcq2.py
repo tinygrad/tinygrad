@@ -237,7 +237,7 @@ def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, que
   return UOp(Ops.LINEAR, src=tuple(subs))
 
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
-  copies = [c for c in l.src if c.body.op is Ops.STORE]
+  copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
@@ -450,17 +450,3 @@ pm_lift = PatternMatcher([
   (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
-
-def lower_call(call:UOp) -> UOp|None:
-  if call.arg.hcq is None: return None
-
-  # encode bodies
-  body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
-  body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
-  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
-
-  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
-
-  # batch args, link patches wait after the call
-  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
-pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
