@@ -36,7 +36,7 @@ class _Device:
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def __get_canonicalized_item(self, ix:str) -> Compiled:
-    self._opened_devices[ix] = ret = self.get_class(ix)(ix)
+    ret = self.get_class(ix)(ix)
     if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
     return ret
   def target_for(self, device:str) -> Target:
@@ -75,8 +75,8 @@ def node_of(dev:str) -> str:
   return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
 def host_of(dev:str="") -> str:
   if dev.split(":")[0] == "NULL": return dev
-  if (node:=node_of(dev)) != "local" and dev != f"CPU:{node}": return f"CPU:{node}"
-  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+  local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
+  return Device.target_for(dev).get("host", local) if dev.split(":")[0] in HCQ_DEVS else local
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 def peer_group(dev:str) -> str:
   if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
@@ -373,6 +373,8 @@ class Compiled:
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
+    if (remote:=getattr(getattr(self, "iface", None), "remote", None)) is not None: self.props["host"] = f"CPU:{remote.peer_group[7:]}"
+    Device._opened_devices[device] = self
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
