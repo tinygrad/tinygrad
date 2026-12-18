@@ -37,7 +37,8 @@ def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
   return UOp.uprod(*gates).where(ret, ret.dtype.const(0)) if gates else ret
 
 def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
-  if x.op is not Ops.PAD: return gate_index(ind.src[1:], ind)
+  # the gates inside the index math are lifted out first
+  if x.op is not Ops.PAD: return gate_index(tuple(s.simplify() for s in ind.src[1:]), ind)
   return gate_index(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]), x.src[0].index(*axes))
 
 def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:

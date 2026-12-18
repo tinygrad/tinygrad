@@ -47,6 +47,20 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_reshape_keeps_nested_index_gate(self):
+    # a reshape drops clauses only from its own index's gate, a read inside the index keeps its gate
+    x = Tensor([7, 8, 9, 10, 11, 12]).realize().reshape(3, 2)
+    a = Tensor([0, 1]).realize() + 1
+    v = Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(x.uop.index(a.uop.index(v.valid(v<2)), 1)).item(), 8)
+
+  def test_reshape_index_gate_in_index_math(self):
+    # a gate inside the index math gates the value through a reshape, also when the index needs it to stay in bounds
+    b = Tensor([1, 2, 3, 4]).realize()
+    w, v = Variable("w", 0, 1).bind(1), Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(b.reshape(2, 2).uop.index(UOp.const(1).valid(w<1)+0, 1)).item(), 0)
+    self.assertEqual(Tensor((b*3+1).reshape(2, 2).uop.index(v.valid(v<2)+0, 1)).item(), 0)
+
   def test_pad_inlined_stage(self):
     # a padded lane reads 0 from an inlined stage that uses its range as data and loads at it
     with Context(NOOPT=1):
