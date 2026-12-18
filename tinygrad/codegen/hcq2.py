@@ -329,7 +329,7 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
   while host_of(host) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(host, "EXEC:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
+    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
   return call
 
 def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
