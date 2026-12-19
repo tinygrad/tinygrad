@@ -179,7 +179,7 @@ class AMDev:
     self.init_hw(reset_mode)
 
   def init_sw(self, smi_dev=False):
-    self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[str, Exception]()
+    self.smi_dev, self.is_err_state, self.errors, self.progs = smi_dev, False, dict[str, Exception](), dict[tuple, object]()
     self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
     self.bus = Compiled.link_bufs[to_name(self.device, "am_bus")] = Buffer(self.host, 8 * 2, options=BufferSpec(nolru=True), preallocate=True)
     for name, io in (("am_vram", self.vram), ("am_mmio", self.mmio)):
@@ -215,13 +215,14 @@ class AMDev:
     # Init hw for IP blocks where it is needed
     if not self.partial_boot:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
-      if am_reset(self) and self.is_hive():
-        if reset_mode: return # in reset mode, do not raise
-        raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
-      # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
-      # completion timeout, so check config space before touching mmio.
-      wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
-        msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
+      if am_reset(self):
+        if self.is_hive():
+          if reset_mode: return # in reset mode, do not raise
+          raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
+        # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
+        # completion timeout, so check config space before touching mmio.
+        wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
+          msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
       self._disable_aspm()
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
