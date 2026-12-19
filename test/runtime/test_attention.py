@@ -90,6 +90,25 @@ class TestAttention(unittest.TestCase):
                         [4., 4.]]]) # ([3,3] + [5,5]) / 2
     self.assertTrue(block._attention(x, (0,)).allclose(expected, rtol=0, atol=1e-6).item())
 
+  def test_muse_glimmer_block(self):
+    # NoPE (rope_dim=0) skips freqs_cis, attn_gate gates attention output, and post_*_norm are distinct norms on sublayer outputs
+    cfg = self._make_config(dim=1, hidden_dim=1, n_heads=1, head_dim=1, v_head_dim=1, rope_dim=0, max_context=1,
+                            attn_gate=True, post_norm_eps=1e-8)
+    blk = TransformerBlock(cfg)
+    self.assertIsNot(blk.post_attention_norm, blk.post_ffw_norm)
+    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(1, 1)
+    blk.attn_gate.weight = Tensor([[-10.0]])
+    blk.attn_v.weight = blk.attn_output.weight = blk.ffn_gate.weight = blk.ffn_up.weight = blk.ffn_down.weight = Tensor.ones(1, 1)
+    blk.attn_norm.weight = blk.ffn_norm.weight = Tensor.ones(1)
+    blk.post_attention_norm.weight, blk.post_ffw_norm.weight = Tensor([2.0]), Tensor([3.0])
+    x = Tensor([[[1.0]]])
+    blk._init_state(x)
+    self.assertFalse(hasattr(blk, 'freqs_cis'))
+    # gate=sigmoid(-10) keeps rmsnorm's 1e-8 eps active; tests attn_gate, post_norm_eps, and both distinct post_*_norm weights at once
+    s = 1.0 / (1.0 + math.exp(10.0))
+    expected = 1.0 + 2.0 * s / math.sqrt(s * s + 1e-8) + 3.0
+    np.testing.assert_allclose(blk(x, (0,))[0].numpy(), [[[expected]]], rtol=1e-3, atol=1e-3)
+
   def test_partial_rope_in_attention(self):
     dim, rope_dim, seqlen = 8, 4, 3
     config = TransformerConfig(num_blocks=1, dim=dim, hidden_dim=16, n_heads=1, n_kv_heads=1,

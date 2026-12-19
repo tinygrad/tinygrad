@@ -200,6 +200,7 @@ def topk_mask(x:Tensor, k:int) -> Tensor:
   return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
+  logits = logits * config.logit_scale
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
   # mask instead of slicing so argmax keeps a splittable width
   if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
@@ -350,6 +351,7 @@ class TransformerConfig:
   shared_expert_dim: int = 0
   ssm_layers: tuple[bool, ...] = ()
   attn_output_gate: bool = False
+  attn_gate: bool = False
   attn_output_bias: bool = False
   attn_sinks: bool = False
   ssm: SSMConfig|None = None
@@ -365,6 +367,7 @@ class TransformerConfig:
   swiglu_up_bias: float = 0.0
   sliding_window: int = 0
   sliding_window_layers: tuple[bool, ...] = ()
+  rope_layers: tuple[bool, ...] = ()
   hc: HCConfig|None = None
   indexer: IndexerConfig|None = None
   ple: PLEConfig|None = None
@@ -387,7 +390,9 @@ class TransformerConfig:
   expert_hash: bool = False
   expert_gate_up: bool = False
   token_embd_norm: bool = False
+  post_norm_eps: float = 0.0
   padded_vocab_size: int = 0
+  logit_scale: float = 1.0
   logit_softcap: float = 0.0
   rel_attn: RelAttnConfig|None = None
   loop: LoopConfig|None = None
@@ -486,6 +491,7 @@ class FFNBlock:
     # --- RMSNorms --------------------------------------------------------
     self.attn_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
     self.ffn_norm:  Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+    if config.post_norm_eps: self.post_attention_norm, self.post_ffw_norm = (nn.RMSNorm(config.dim, config.post_norm_eps) for _ in range(2))
     if config.hc is not None:
       hc = GatedResidual if config.hc.low_rank else HyperConnection
       self.hc_attn, self.hc_ffn = hc(config), hc(config)
@@ -584,6 +590,9 @@ class FFNBlock:
       res_attn = res_ffn = lambda xs, sublayer, pre: (xs + (ret:=sublayer(xs))[0], ret[1], pre)
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size: res_attn, res_ffn = self.attn_res_score, self.ffn_res_score
+      elif self.config.post_norm_eps:
+        def res_attn(xs, sublayer, pre): return (xs + self.post_attention_norm((ret:=sublayer(xs))[0]), ret[1], pre)
+        def res_ffn(xs, sublayer, pre): return (xs + self.post_ffw_norm((ret:=sublayer(xs))[0]), ret[1], pre)
       x, idx_mask, pre = res_attn(x, lambda h: self._attend(self.attn_norm(attn_in(h)), start_pos, idx_mask), pre)
       out, _, pre = res_ffn(x, lambda h: (self._feed_forward(self.ffn_norm(ffn_in(h)), tokens), None), pre)
       return (out.contiguous(), *(t for t in (idx_mask, pre) if t is not None))
@@ -603,6 +612,7 @@ class TransformerBlock(FFNBlock):
     self.attn_k      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
     self.attn_v      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
     self.attn_output = Linear(config.head_dim * config.n_heads, config.dim, bias=config.attn_output_bias)
+    if config.attn_gate: self.attn_gate = Linear(config.dim, config.head_dim * config.n_heads, bias=False)
     if config.qk_norm: self.attn_q_norm, self.attn_k_norm = nn.RMSNorm(config.qk_norm, config.norm_eps), nn.RMSNorm(config.qk_norm, config.norm_eps)
     if config.attn_sinks: self.attn_sinks = {"weight": Tensor.zeros(config.n_heads)}
     self.indexer = Indexer(config) if config.indexer else None
@@ -613,6 +623,7 @@ class TransformerBlock(FFNBlock):
     if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
 
     B, T, _ = x.shape
+    gate = self.attn_gate(x) if self.config.attn_gate else None
     if self.config.attn_output_gate:
       qg = q.reshape(B, T, self.config.n_heads, 2, self.config.head_dim)
       q, gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :].reshape(B, T, self.config.n_heads * self.config.head_dim)
@@ -621,9 +632,10 @@ class TransformerBlock(FFNBlock):
     v = v.reshape(B, T, self.config.n_kv_heads, self.config.head_dim).transpose(1, 2)  # (B,KvH,T,Hd)
     if self.config.qk_norm == self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
 
-    freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
-    k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
+    if self.config.rope_dim:
+      freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
+      q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
+      k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring
@@ -633,14 +645,14 @@ class TransformerBlock(FFNBlock):
     if idx_mask is None and not hasattr(self, 'attn_sinks') and (attn := ops.flash_attn(q, assigned_kv, start_pos,
                                                                                         sw=sw, causal=causal, ring=ring)) is not None:
       attn = attn.transpose(1, 2).reshape(B, T, -1)
-      return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+      return self.attn_output(attn if gate is None else (attn * gate.sigmoid()))
     assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
             _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else None))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
-    return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+    return self.attn_output(attn if gate is None else (attn * gate.sigmoid()))
 
   def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> Tensor|None:
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
@@ -656,8 +668,9 @@ class TransformerBlock(FFNBlock):
                                    dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
       if isinstance(x.device, tuple): self.cache_kv = self.cache_kv.shard(x.device, 2).realize()
       # start_pos and T have independent symbolic bounds, the slice can overrun the context by all but one of T
-      self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
-                                            device=x.device, yarn=self.config.yarn)
+      if self.config.rope_dim:
+        self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
+                                              device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
 
 class DFlashBlock(TransformerBlock):
@@ -1160,6 +1173,7 @@ class Transformer:
       c = dense_config if i < config.leading_dense_blocks else config
       if config.loop and not config.loop.start <= i < config.loop.end: c = replace(c, loop=None)
       if config.sliding_window_layers and not config.sliding_window_layers[i]: c = replace(c, sliding_window=0)
+      if config.rope_layers and not config.rope_layers[i]: c = replace(c, rope_dim=0)
       if config.indexer_shared and config.indexer_shared[i]: c = replace(c, indexer=None)
       if config.attn_res_block_size and i % config.attn_res_block_size == 0: c = replace(c, attn_res_new_block=True)
       if config.ple: c = replace(c, ple=config.ple.layer(i))
@@ -1242,6 +1256,11 @@ class Transformer:
     kda, mla_nope = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3'), arch in ('kimi-linear', 'glm5-next', 'kimi-k3')
     ple_entry = entries.pop('per_layer_token_embd.weight', None)
     if arch == 'bailingmoe3': entries = {k.replace('ssm_f_a', 'ssm_f').replace('ssm_g_a', 'ssm_g'):v for k,v in entries.items()}
+    if arch == 'muse-glimmer':
+      # muse-glimmer GGUF stores tensors as 4D with trailing GGML 1s (leading 1s after reversal)
+      for k, (d, sh, t) in entries.items():
+        while len(sh) > 1 and sh[0] == 1: sh = sh[1:]
+        entries[k] = (d, sh, t)
     n_heads, n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
     assert shard >= 1, f"shard must be at least 1, got {shard}"
     if shard > 1 and f'{arch}.attention.relative_length' in kv: raise NotImplementedError("tensor parallel is not supported for relative attention")
@@ -1259,6 +1278,7 @@ class Transformer:
         **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
       if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
         'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
+      elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
       shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
@@ -1329,6 +1349,7 @@ class Transformer:
       # unused: blk.0's attention mixes one stream, the model has no weight for it
       state_dict['blk.0.attn_res_score.weight'] = Tensor.zeros(kv[f'{arch}.embedding_length'])
 
+    if arch == 'muse-glimmer': state_dict['token_embd_norm.weight'] = Tensor.ones(kv[f'{arch}.embedding_length'])
     swa = kv.get(f'{arch}.attention.sliding_window_pattern', 2 if arch == 'gpt-oss' else 0)
     swa_layers = tuple(swa) if isinstance(swa, list) else tuple((i+1) % swa != 0 for i in range(num_blocks)) if swa else ()
     kv_lora_rank = kv.get(f'{arch}.attention.kv_lora_rank', 0)
@@ -1341,8 +1362,8 @@ class Transformer:
                       beta_slow=kv.get(f'{arch}.rope.scaling.yarn_beta_slow', 1.0)) if kv.get(f'{arch}.rope.scaling.type') == 'yarn' else None
 
     # Keep packed GGUF Q/K weights intact with interleaved RoPE when no norm/bias precedes RoPE; otherwise permute weights.
-    rope_interleave = arch == 'bailingmoe3' or (not kda and 'blk.0.attn_q.bias' not in state_dict and 'blk.0.attn_q_norm.weight' not in state_dict
-                                                and ((arch == 'llama' and rope_dim == head_dim) or kv_lora_rank > 0))
+    rope_interleave = arch in ('bailingmoe3', 'muse-glimmer') or (not kda and 'blk.0.attn_q.bias' not in state_dict
+      and 'blk.0.attn_q_norm.weight' not in state_dict and ((arch == 'llama' and rope_dim == head_dim) or kv_lora_rank > 0))
     for name in (() if rope_interleave else state_dict):
       if kda or '.indexer.' in name or name.startswith('dflash.'): continue
       if ('attn_q.weight' in name or 'attn_q_b.weight' in name) and (arch == 'llama' or kv_lora_rank):
@@ -1375,6 +1396,7 @@ class Transformer:
       shared_expert_gate=f"blk.{kv.get(f'{arch}.leading_dense_block_count', 0)}.ffn_gate_inp_shexp.weight" in state_dict,
       dense_hidden_dim=kv.get(f'{arch}.feed_forward_length', 0) if kv.get(f'{arch}.leading_dense_block_count', 0) else 0,
       routed_scaling_factor=kv.get(f'{arch}.expert_weights_scale', 1.0), attn_output_gate=arch in ('qwen35', 'qwen35moe', 'kimi-k3', 'qwen4exp'),
+      attn_gate=arch == 'muse-glimmer',
       ssm=ssm, ssm_layers=ssm_layers, attn_head_gate=arch == 'bailingmoe3', rope_interleave=rope_interleave, mla_nope=mla_nope,
       qkv_bias='blk.0.attn_q.bias' in state_dict,
       expert_bias=f"blk.{kv.get(f'{arch}.leading_dense_block_count', 0) + kv.get(f'{arch}.hash_layer_count', 0)}.exp_probs_b.bias" in state_dict,
@@ -1382,6 +1404,7 @@ class Transformer:
       swiglu_alpha=1.702 if swiglu_oai else 1.0, swiglu_limit=7.0 if swiglu_oai else kv.get(f'{arch}.swiglu_clamp_exp', [None])[0],
       swiglu_up_bias=1.0 if swiglu_oai else 0.0, attn_sinks='blk.0.attn_sinks.weight' in state_dict,
       sliding_window=kv.get(f'{arch}.attention.sliding_window', 0), sliding_window_layers=swa_layers, hc=hc, indexer=indexer,
+      rope_layers=swa_layers if arch == 'muse-glimmer' else (),
       # without indexer.types, GLM-5.2+ (1M context) runs the indexer on blocks 0-2 and every 4th after (6, 10, ..), GLM-5/5.1 on all
       indexer_shared=tuple(not full for full in kv[f'{arch}.attention.indexer.types']) if f'{arch}.attention.indexer.types' in kv else
         tuple(i > 2 and i % 4 != 2 for i in range(num_blocks)) if arch == 'glm-dsa' and kv[f'{arch}.context_length'] >= 1048576 else
@@ -1398,6 +1421,7 @@ class Transformer:
       o_lora_rank=kv.get(f'{arch}.attention.output_lora_rank', 0), hash_layers=kv.get(f'{arch}.hash_layer_count', 0),
       expert_gate_up=f"blk.{kv.get(f'{arch}.leading_dense_block_count', 0)}.ffn_gate_up_exps.weight" in state_dict,
       token_embd_norm='token_embd_norm.weight' in state_dict, padded_vocab_size=int(state_dict['token_embd.weight'].shape[0]),
+      post_norm_eps=1e-8 if arch == 'muse-glimmer' else 0.0, logit_scale=kv.get(f'{arch}.logit_scale', 1.0),
       logit_softcap=kv.get(f'{arch}.final_logit_softcapping', 0.0),
       rel_attn=RelAttnConfig(*(kv[f'{arch}.{k}'] for k in ('attention.relative_length', 'attention.relative_extent', 'attention.qk_clip',
         'attention.relative_clip', 'attention.log_scale_floor', 'attention.log_scale_alpha', 'shortconv.l_cache')))
