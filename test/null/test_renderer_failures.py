@@ -11,17 +11,21 @@ from tinygrad.tensor import Tensor
 
 @unittest.skipIf(not isinstance(Device[Device.DEFAULT].renderer, CStyleLanguage), "uops are for cstyle")
 class TestCStyleFailures(unittest.TestCase):
-  def _test_src_strip_paren(self, op: Ops, should_strip_paren:bool=True):
-    dtype = "bool" if op in (Ops.OR, Ops.XOR, Ops.AND) else None
+  def _test_src_strip_paren(self, op: Ops, should_strip_paren:bool=True, dtype=None, right:bool=False):
+    if dtype is None: dtype = "bool" if op in (Ops.OR, Ops.XOR, Ops.AND) else None
     ret = Tensor.empty(1, dtype=dtype)
-    for _ in range(5): ret = python_alu[op](ret, Tensor.empty(1, dtype=dtype))
+    for _ in range(5): ret = python_alu[op](Tensor.empty(1, dtype=dtype), ret) if right else python_alu[op](ret, Tensor.empty(1, dtype=dtype))
     linear, _ = check_schedule(ret, 1)
     src = to_program(linear.src[0].src[0], Device[Device.DEFAULT].renderer).src[2].arg
-    self.assertEqual("("*5 not in src, should_strip_paren)
+    self.assertEqual((")" if right else "(")*5 not in src, should_strip_paren)
 
   def test_repeat_add(self): self._test_src_strip_paren(Ops.ADD)
+  def test_repeat_add_right(self): self._test_src_strip_paren(Ops.ADD, should_strip_paren=False, right=True)
+  def test_repeat_add_right_uint(self): self._test_src_strip_paren(Ops.ADD, should_strip_paren=True, dtype=dtypes.uint32, right=True)
 
   def test_repeat_mul(self): self._test_src_strip_paren(Ops.MUL)
+  def test_repeat_mul_right(self): self._test_src_strip_paren(Ops.MUL, should_strip_paren=False, right=True)
+  def test_repeat_mul_right_uint(self): self._test_src_strip_paren(Ops.MUL, should_strip_paren=True, dtype=dtypes.uint32, right=True)
 
   def test_repeat_xor(self): self._test_src_strip_paren(Ops.XOR)
 
