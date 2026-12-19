@@ -195,8 +195,11 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
+def _idx_to_mask(idx:Tensor, n:int|UOp) -> Tensor:
+  return (idx.unsqueeze(-1) == Tensor.arange(n, dtype=dtypes.int32)).any(-2)
+
 def topk_mask(x:Tensor, k:int) -> Tensor:
-  if (ret := ops.topk_mask(x, k)) is not None: return ret
+  if (idx := ops.topk_indices(x, k)) is not None: return _idx_to_mask(idx, x.shape[-1])
   return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
@@ -882,6 +885,9 @@ class Indexer:
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
       if cand is not None: scores = cand.where(scores, -math.inf)
+      if (cand is None and (idx.candidates is None or ceildiv(int(scores.shape[-1]), idx.candidates.block_size) <= idx.candidates.top_k_blocks)
+          and (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
+          and (p_idx := ops.topk_indices(scores, idx.top_k // idx.kpool)) is not None): return p_idx
       picked = topk_mask(scores, idx.top_k // idx.kpool) & (scores > -math.inf)
       if cand is not None: return picked.cat(cand, dim=1)
       if idx.candidates is None: return picked
@@ -1028,21 +1034,27 @@ class CompressedAttentionBlock(FFNBlock):
     (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), mask
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), (
+      mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
     assert not self.ring or x.max_shape[1] + S <= self.ring, "chunk too big for the SWA ring cache"
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1)
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
-    q, kv = apply_rope(q, freqs, True, True), apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True)
-    kw = _update_cache(self.cache_kv, kv.squeeze(1), start_pos, 1, self.ring)
+    kw = _update_cache(self.cache_kv, apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True).squeeze(1),
+                       start_pos, 1, self.ring)
+    if (o := ops.compressed_attn(q, kw, pools if self.ratio else None, idx_mask, self.attn_sinks["weight"], self.freqs_cis, pos,
+                                 sw=S, ratio=self.ratio, rope_dim=cfg.rope_dim)) is not None:
+      return self.attn_output_b(self.attn_output_a(o.reshape(B, T, cfg.o_groups, -1)).reshape(B, T, -1))
+    q = apply_rope(q.transpose(1, 2), freqs, True, True)
     k = (kw if self.ring else _cache_prefix(kw, start_pos, T, 1)).unsqueeze(1)
     mask = unwrap(_causal_mask(x, start_pos, S, k_pos=_ring_k_pos(pos, T, self.ring) if self.ring else None)).expand(B, 1, T, -1)
     if self.ratio:
       k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, K+P, Hd): window tokens then all pools
       if idx_mask is None: idx_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
+      elif idx_mask.dtype == dtypes.int32: idx_mask = _idx_to_mask(idx_mask, int(pools.shape[-2]))
       mask = mask.cat(idx_mask.where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
     cos, sin = freqs.chunk(2, dim=-1)
     o = apply_rope(sink_attention(q, k, k, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1)), cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
