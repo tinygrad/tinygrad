@@ -608,6 +608,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @staticmethod
   def loop(axis_id:int, *deps:UOp): return UOp.range(UOp(Ops.NOOP).after(*deps), axis_id, dtype=dtypes.void)
   @staticmethod
+  def cond(pred:UOp, fn:Callable[[UOp], UOp], state:UOp) -> UOp:
+    r = UOp.range(pred.cast(dtypes.bool).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+    return state.after(UOp(Ops.NOOP).after(fn(state.after(r))).end(r))
+  @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod
   def wmma(a:UOp, b:UOp, acc:UOp, dims:tuple[int, int, int], threads:int, tc_upcast_axes=None):
