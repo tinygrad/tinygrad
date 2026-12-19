@@ -1,10 +1,10 @@
 from __future__ import annotations
 import ctypes, dataclasses, functools, operator
-from typing import Literal, Iterable
+from typing import Literal, Iterable, cast
 from tinygrad.uop.ops import UOp, Ops, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, to_name
-from tinygrad.device import Compiled
+from tinygrad.device import Buffer, Compiled
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import import_soc
@@ -94,7 +94,7 @@ def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, ti
   return am_fail(bus, adev, miss.after(bus).index(0).load(), TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
 
 def am_result(adev): # the numbers the last program left for python. raises the first error of it
-  words, errors = Compiled.link_bufs[to_name(adev.device, "am_bus")].host.view(fmt='q'), list(adev.errors.values())
+  words, errors = cast(Buffer, Compiled.link_bufs[to_name(adev.device, "am_bus")]).host.view(fmt='q'), list(adev.errors.values())
   code, words[5] = words[5], 0
   if code: raise errors[code - 1] if 0 < code <= len(errors) else RuntimeError(f"am {adev.devfmt}: program failed with {code}")
   return words[8:]
