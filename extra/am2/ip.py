@@ -8,7 +8,7 @@ from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbit
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import import_soc
-from tinygrad.runtime.support.usb import usb_link
+from tinygrad.runtime.support.usb import usb_link, usb_poke_word, usb_stream
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, make_submit, queue_param
@@ -19,11 +19,11 @@ from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, make_submit, queue_
 ERR, RET, TMR, ARG0, ARG1, INFO = 0, 1, 2, 3, 4, 5
 
 def am_bus(adev) -> UOp: return UOp.extern((8,), dtypes.uint64, adev.host, to_name(adev.tag, "am_bus"))
-def am_vram(adev) -> UOp: return UOp.extern((adev.vram.nbytes,), dtypes.uint8, adev.mem_dev, to_name(adev.tag, "am_vram"))
-def am_mmio(adev) -> UOp: return UOp.extern((adev.mmio.nbytes,), dtypes.uint8, adev.mem_dev, to_name(adev.tag, "am_mmio"))
+def am_vram(adev) -> UOp: return UOp.extern((adev.vram.nbytes,), dtypes.uint8, adev.host, to_name(adev.tag, "am_vram"))
+def am_mmio(adev) -> UOp: return UOp.extern((adev.mmio.nbytes,), dtypes.uint8, adev.host, to_name(adev.tag, "am_mmio"))
 def am_ok(bus:UOp, adev) -> UOp:
   ok = bus.index(ERR).load().eq(0)
-  return ok & usb_link(adev.mem_dev).after(bus).index(5).load().eq(0) if adev.mem_dev.startswith("USB:") else ok
+  return ok & usb_link(adev.tag).after(bus).index(5).load().eq(0) if adev.is_usb else ok
 
 @uopfunc
 def am_poke(mem:UOp, i:UOp, val:UOp, bus:UOp) -> UOp: # a volatile write. nothing is written once the program failed
@@ -36,17 +36,30 @@ def am_peek(mem:UOp, i:UOp, out:UOp, bus:UOp) -> UOp: # a volatile read. nothing
   out = out.after(out.index(0).store(UOp.const(0, out.dtype)))
   return UOp.cond(bus.index(ERR).load().eq(0), lambda o: o.index(0).store(mem.after(o).index(i).load()), out).sink()
 
-def am_store(bus:UOp, mem:UOp, off:UOp|int, val:UOp) -> UOp: # the bus after a write to device memory at a byte offset
+def am_store(bus:UOp, adev, mem:UOp, off:UOp|int, val:UOp) -> UOp: # the bus after a write to device memory at a byte offset
+  if adev.is_usb:
+    return UOp.cond(bus.index(ERR).load().eq(0),
+                    lambda b: usb_poke_word(usb_link(adev.tag).after(b), mem.getaddr("CPU") + UOp.const(off, dtypes.uint64), val), bus)
   return bus.without_after.after(am_poke(mem.after(bus).bitcast(val.dtype), UOp.const(off, dtypes.int64) // val.dtype.itemsize, val, bus))
 
-def am_load(bus:UOp, mem:UOp, off:UOp|int) -> tuple[UOp, UOp]: # the bus after a read of a word, and what was read
+def am_load(bus:UOp, adev, mem:UOp, off:UOp|int) -> tuple[UOp, UOp]: # the bus after a read of a word, and what was read
   slot = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  if adev.is_usb:
+    bus = bus.without_after.after(slot.after(bus).index(0).store(UOp.const(0, dtypes.uint32)))
+    bus = UOp.cond(bus.index(ERR).load().eq(0),
+                   lambda b: usb_stream(usb_link(adev.tag).after(b), mem.getaddr("CPU") + UOp.const(off, dtypes.uint64),
+                                        slot.after(b).index(0), UOp.const(4, dtypes.int), False), bus)
+    return bus, slot.after(bus).index(0).load()
   bus = bus.without_after.after(am_peek(mem.after(bus).bitcast(dtypes.uint32), UOp.const(off, dtypes.int64) // 4, slot.index(0), bus))
   return bus, slot.after(bus).index(0).load()
 
 def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words the program fills in
   n = len(data:=data.ljust(round_up(len(data), 4), b'\0'))
   src = patch(UOp.alloc((n,), dtypes.uint8, device=adev.host, name="am_data"), rows, data).index(0)
+  if adev.is_usb:
+    return UOp.cond(bus.index(ERR).load().eq(0),
+                    lambda b: usb_stream(usb_link(adev.tag).after(b), mem.getaddr("CPU") + UOp.const(off, dtypes.uint64),
+                                         src, UOp.const(n, dtypes.int), True), bus)
   return UOp.cond(bus.index(ERR).load().eq(0),
                   lambda b: ccall(libc.memcpy, mem.after(b).index(UOp.const(off, dtypes.int64)), src, UOp.const(n, dtypes.uint64)), bus)
 
@@ -54,14 +67,14 @@ def am_out(bus:UOp, slot:int, val:UOp|int) -> UOp: return bus.without_after.afte
 
 def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: # reg.read
   adev, addr = reg.adev, reg.addr[inst]
-  if addr < len(adev.mmio): return am_load(bus, am_mmio(adev), addr * 4)
+  if addr < len(adev.mmio): return am_load(bus, adev, am_mmio(adev), addr * 4)
   bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), addr * 4)
   return RREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"))
 
 def WREG32(bus:UOp, reg, _am_val:UOp|int=0, inst=0, **kwargs) -> UOp: # reg.write. a field can be a value of the program
   adev, addr = reg.adev, reg.addr[inst]
   val = _am_val | reg.encode(**kwargs)
-  if addr < len(adev.mmio): return am_store(bus, am_mmio(adev), addr * 4, UOp.const(val, dtypes.uint32))
+  if addr < len(adev.mmio): return am_store(bus, adev, am_mmio(adev), addr * 4, UOp.const(val, dtypes.uint32))
   bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), addr * 4)
   return WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"), val)
 
@@ -232,7 +245,7 @@ def gmc_init_hw(bus:UOp, adev) -> UOp: return gmc_init_hub(bus, adev, "MM", inst
 
 def gmc_flush_hdp(bus:UOp, adev) -> UOp:
   bus, reg = RREG32(bus, adev.reg("regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL"))
-  return am_store(bus, am_mmio(adev), reg, UOp.const(0, dtypes.uint32))
+  return am_store(bus, adev, am_mmio(adev), reg, UOp.const(0, dtypes.uint32))
 
 @uopfunc
 def gmc_flush_tlb(adev, ip:Literal["MM", "GC"], vmid, flush_type=0) -> UOp:
@@ -529,7 +542,7 @@ def gfx_setup_ring(adev, ring_addr:int, ring_size:int, rptr_addr:int, wptr_addr:
 
     mqd_st_mv = to_mv(ctypes.addressof(mqd_struct), ctypes.sizeof(mqd_struct)).cast('I')
     for i, reg in enumerate(range(adev.regCP_MQD_BASE_ADDR.addr[xcc], adev.regCP_HQD_PQ_WPTR_HI.addr[xcc] + 1)):
-      bus = am_store(bus, am_mmio(adev), reg * 4, UOp.const(mqd_st_mv[0x80 + i], dtypes.uint32))
+      bus = am_store(bus, adev, am_mmio(adev), reg * 4, UOp.const(mqd_st_mv[0x80 + i], dtypes.uint32))
     bus = WREG32(bus, adev.regCP_HQD_ACTIVE, 0x1, inst=xcc)
 
     bus = gmc_flush_hdp(bus, adev)
@@ -914,11 +927,11 @@ def psp_ring_submit(bus:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> U
   # Move the wptr
   bus = WREG32(bus, adev.reg(f"{adev.psp.reg_pref}_67"), prev_wptr + ctypes.sizeof(am.struct_psp_gfx_rb_frame) // 4)
 
-  bus = wait_cond(bus, adev, lambda bus: am_load(bus, am_vram(adev), adev.psp.fence_paddr), value=prev_wptr + 1,
+  bus = wait_cond(bus, adev, lambda bus: am_load(bus, adev, am_vram(adev), adev.psp.fence_paddr), value=prev_wptr + 1,
                   msg="sOS ring not responding")
 
   resp = adev.psp.cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
-  bus, status = am_load(bus, am_vram(adev), resp + getattr(am.struct_psp_gfx_resp, 'status').offset)
+  bus, status = am_load(bus, adev, am_vram(adev), resp + getattr(am.struct_psp_gfx_resp, 'status').offset)
   return am_fail(bus, adev, status.ne(0), RuntimeError(f"PSP command failed {cmd.cmd_id}"), info=status)
 
 def psp_load_ip_fw_cmd(bus:UOp, adev, fw_types:list[int], fw_bytes:memoryview) -> UOp:
@@ -949,7 +962,7 @@ def psp_load_toc_cmd(bus:UOp, adev, toc_size:int) -> tuple[UOp, UOp]:
   cmd.cmd.cmd_load_toc.toc_size = toc_size
   bus = psp_ring_submit(bus, adev, cmd)
   resp = adev.psp.cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
-  return am_load(bus, am_vram(adev), resp + getattr(am.struct_psp_gfx_resp, 'tmr_size').offset)
+  return am_load(bus, adev, am_vram(adev), resp + getattr(am.struct_psp_gfx_resp, 'tmr_size').offset)
 
 def psp_spatial_partition_cmd(bus:UOp, adev, mode) -> UOp:
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SRIOV_SPATIAL_PART)

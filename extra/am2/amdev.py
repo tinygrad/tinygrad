@@ -184,14 +184,12 @@ class AMDev:
   def init_sw(self, smi_dev=False):
     self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[int, tuple[type[Exception], str, bool]]()
     self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
-    self.usb_err = None
+    self.is_usb, self.usb_err = isinstance(self.mmio, USBMMIOInterface), None
     if isinstance(self.mmio, USBMMIOInterface):
-      self.mem_dev = f"USB:{self.tag}"
       words = [ctypes.addressof(x.contents) for x in (self.mmio.usb.usb.handle, USB3.ctx())]
       link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
-      Compiled.link_bufs[to_name(self.mem_dev, "usb_host")] = link
+      Compiled.link_bufs[to_name(self.tag, "usb_host")] = link
       self.usb_err = link.host.view(40, 8, fmt='q')
-    else: self.mem_dev = self.host
     Compiled.link_bufs[to_name(self.tag, "am_bus")] = bus = Buffer(self.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
     self.bus_words = bus.host.view(fmt='q')
     self.bus_words[0] = 0

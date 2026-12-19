@@ -88,7 +88,7 @@ def lower_linear(linear:UOp, profile:bool) -> UOp:
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3, hcq=True)
 
 def get_targets(u:UOp) -> list[Target]:
-  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not d.startswith("USB:")}
+  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
