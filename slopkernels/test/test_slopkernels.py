@@ -685,5 +685,45 @@ class TestSlopKernelsUIR(unittest.TestCase):
       w_ref = _dequant_rows_np(tile[ti].reshape(-1), qtype, 0, mn, 50, mk)
       _close(got[lo:hi], x_np[np.arange(lo, hi) // topk] @ w_ref.T, 4e-2, 5e-2)
 
+  def test_exact_cdna_compressed_attn(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA required")
+    from tinygrad.llm.model import CompressedAttentionBlock, IndexerConfig, TransformerConfig
+    rng, B, H, D, S, S_win, P, K_sel, ratio, rope_dim, pos = np.random.default_rng(149), 1, 16, 192, 16, 32, 32, 8, 2, 32, 45
+    q_np, kw_np = rng.normal(0, 0.3, (B, H, D)).astype(np.float32), rng.normal(0, 0.3, (B, S_win, D)).astype(np.float16)
+    kp_np, sink_np = rng.normal(0, 0.3, (B, P, D)).astype(np.float16), rng.normal(0, 0.5, (H,)).astype(np.float32)
+    idx_np = np.array([[0, 5, 11, 18, 21, -1, 3, -1]], dtype=np.int32)
+    th = np.arange(80, dtype=np.float32)[:, None] / (10000.0 ** (np.arange(0, rope_dim, 2, dtype=np.float32) / rope_dim))[None, :]
+    freqs_np = np.concatenate([np.cos(th), np.sin(th)], axis=-1)
+    q_t, kw_t, kp_t, idx_t, sink_t, freqs_t = (Tensor(a) for a in (q_np, kw_np, kp_np, idx_np, sink_np, freqs_np))
+    Tensor.realize(q_t, kw_t, kp_t, idx_t, sink_t, freqs_t)
+    got = _krun("cdna_compressed_attn", (B, H, D), dev, q_t, kw_t, kp_t, idx_t, sink_t, freqs_t, UOp.const(pos),
+                B=B, H=H, D=D, S=S, S_win=S_win, P=P, K_sel=K_sel, ratio=ratio, use_idx=1, C=4, F_len=80, rope_dim=rope_dim).numpy()
+    def _rot(x:np.ndarray, sign:float) -> np.ndarray:
+      out_r, c, s = x.copy(), freqs_np[pos, :rope_dim // 2], freqs_np[pos, rope_dim // 2:] * sign
+      e, o = x[..., -rope_dim::2], x[..., -rope_dim + 1::2]
+      out_r[..., -rope_dim::2], out_r[..., -rope_dim + 1::2] = e * c - o * s, o * c + e * s
+      return out_r
+    k_all = np.concatenate([kw_np[0, [p % S_win for p in range(pos + 1 - S, pos + 1)]],
+                            kp_np[0, [int(i) for i in idx_np[0] if i >= 0]]], axis=0).astype(np.float32)
+    sc = np.concatenate([(_rot(q_np[0], 1.0) @ k_all.T) * (D ** -0.5), sink_np[:, None]], axis=-1)
+    p_w = np.exp(sc - sc.max(-1, keepdims=True))
+    _close(got, _rot((p_w / p_w.sum(-1, keepdims=True))[:, :-1] @ k_all, -1.0)[None], 1e-2, 1e-2)
+    from tinygrad.llm import ops as llm_ops
+    cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=16, n_kv_heads=16, head_dim=64, q_lora_rank=64, o_groups=1,
+                            o_lora_rank=64, norm_eps=1e-5, rope_theta=10000.0, rope_dim=32, v_head_dim=64, max_context=128, vocab_size=32,
+                            sliding_window=16, compress_ratios=(0, 2), compress_rope_theta=10000.0, kv_source_layers=(0,),
+                            indexer=IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=2, rope_dim=32))
+    blk = CompressedAttentionBlock(cfg, 2)
+    blk._init_state(x1 := Tensor.zeros(1, 1, 64, device=dev))
+    with patch.object(llm_ops, "_run_kernel", side_effect=lambda name, shape, d, *a, dtype=dtypes.float32, **kw:
+                      Tensor.zeros(*shape, dtype=dtype, device=d)) as rk:
+      blk._attend(x1, (8,), None)
+      self.assertEqual([c.args[0] for c in rk.call_args_list if c.args[0] in ("amd_indexer_topk", "cdna_compressed_attn")],
+                       ["amd_indexer_topk", "cdna_compressed_attn"])
+    self.assertIsNone(llm_ops.compressed_attn_topk(Tensor.zeros(1, 1, 8, 32, device=dev), 8))
+    self.assertIsNone(llm_ops.compressed_attn(Tensor.zeros(1, 8, H, D, device=dev), kw_t, kp_t, None, sink_t, freqs_t, 0,
+                                              sw=S, ratio=ratio, rope_dim=rope_dim))
+
 if __name__ == "__main__":
   unittest.main()

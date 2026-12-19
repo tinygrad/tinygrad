@@ -367,6 +367,23 @@ def _b_indexer_topk() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
 
+def _b_cdna_comp_attn() -> UOp:
+  B, H, D = _t("B", 1, 64), _t("H", 16, 256), _t("D", 64, 1024)
+  S, S_win, P, K_sel = _t("S", 1, 4096), _t("S_win", 1, 1 << 20), _t("P", 1, 1 << 20), _t("K_sel", 1, 4096)
+  ratio, use_idx, C, F_len, rope_dim = _t("ratio", 0, 128), _t("use_idx", 0, 1), _t("C", 1, 32), _t("F_len", 1, 1 << 20), _t("rope_dim", 0, 256)
+  pos, frq_s = _v(7, "start_pos"), (F_len, rope_dim.maximum(2))
+  p_out, p_q, p_frq = _p(0, (B, H, D), "f32"), _p(1, (B, H, D), "f32"), _p(6, frq_s, "f32")
+  p_kw, p_kp, p_idx, p_sink = _p(2, (B, S_win, D), "f16"), _p(3, (B, P, D), "f16"), _p(4, (B, K_sel), "i32"), _p(5, (H,), "f32")
+  partial, stats = UOp.alloc((B, H, C, D), dtypes.half, slot=0), UOp.alloc((B, H, C, 2), dtypes.float32, slot=1)
+  k_part = _amd._cdna_compressed_attn_partial(_p(0, (B, H, C, D), "f16"), _p(1, (B, H, C, 2), "f32"), _p(2, (B, H, D), "f32"),
+                                              _p(3, (B, S_win, D), "f16"), _p(4, (B, P, D), "f16"), _p(5, (B, K_sel), "i32"),
+                                              _p(6, (H,), "f32"), _p(7, frq_s, "f32"), start_pos=_v(8, "start_pos"), S=S, ratio=ratio,
+                                              use_idx=use_idx, C=C, rope_dim=rope_dim)
+  k_comb = _amd._cdna_compressed_attn_combine(p_out, _p(1, (B, H, C, D), "f16"), _p(2, (B, H, C, 2), "f32"), _p(3, frq_s, "f32"),
+                                              start_pos=_v(4, "start_pos"), C=C, rope_dim=rope_dim)
+  cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
+  return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -379,6 +396,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
+  "cdna_compressed_attn": _b_cdna_comp_attn,
 }
 
 def _emit(name:str) -> str:
