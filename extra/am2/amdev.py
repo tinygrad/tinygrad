@@ -1,20 +1,16 @@
 from __future__ import annotations
-import ctypes, collections, contextlib, dataclasses, functools, hashlib, array, time, struct
-from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, unwrap, to_function_name, wait_cond, to_name
-from tinygrad.uop.ops import UOp, Ops, KernelInfo
-from tinygrad.dtype import dtypes
-from tinygrad.device import Buffer, BufferSpec, Compiled
+import ctypes, collections, dataclasses, functools, hashlib, array
+from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, wait_cond, to_name
+from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
+from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_and_compile, lower_call
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
-from tinygrad.runtime.support.memory import MemoryManager, AddrSpace, MMIOInterface
+from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.codegen.hcq2 import HCQInfo
-from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE, usb_host
-from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, smu_set_clocks, gfx_fini_hw
-from extra.am2.ip import am_reset, am_boot, am_fini, am_recover
+from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, am_result, gmc_flush_tlb
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -145,8 +141,8 @@ class AMPageTableEntry:
 class AMMemoryManager(MemoryManager):
   def on_range_mapped(self):
     # Invalidate TLB after mappings.
-    self.dev.gmc.flush_tlb(ip='GC', vmid=0)
-    self.dev.gmc.flush_tlb(ip='MM', vmid=0)
+    for flush in self.dev.tlb_flushes: run_linear(flush, update_stats=False)
+    am_result(self.dev)
 
 class AMDev:
   Version = 0xA000000D
@@ -160,12 +156,12 @@ class AMDev:
       cap = self.pci_dev.read_config(cap + 1, 1) & 0xfc
     if cap and cap not in seen: self.pci_dev.write_config_flush(cap + 0x10, self.pci_dev.read_config(cap + 0x10, 2) & ~3, 2) # PCIe cap lnkctl
 
-  def __init__(self, pci_dev:PCIDevice, reset_mode=False):
-    self.pci_dev, self.devfmt = pci_dev, pci_dev.pcibus
+  def __init__(self, pci_dev:PCIDevice, device:str="AMD:0", reset_mode=False):
+    self.pci_dev, self.device, self.devfmt = pci_dev, device, pci_dev.pcibus
+    self.host = getattr(pci_dev, "host", None) or host_of()
     pci_dev.reset_lock()
     self._disable_aspm()
     self.vram, self.doorbell64, self.mmio = self.pci_dev.map_bar(0), self.pci_dev.map_bar(2, fmt='Q'), self.pci_dev.map_bar(5, fmt='I')
-    self.prog_init()
 
     self.is_vf = bool(self.mmio[am.mmRCC_IOV_FUNC_IDENTIFIER] & 1)
     assert not self.is_vf, "a VF is not supported"
@@ -183,46 +179,15 @@ class AMDev:
     # all blocks that are initialized only during the initial AM boot.
     # To determine if the GPU is in the third state, AM uses regSCRATCH_REG7 as a flag.
     # To determine if the previous AM session finalized correctly, AM uses regSCRATCH_REG6 as a flag.
-    self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
     self.init_sw(smi_dev=False)
-
-    self.partial_boot = (self.reg("regSCRATCH_REG7").read() == AMDev.Version) and (getenv("AM_RESET", 0) != 1)
-    if self.partial_boot and (self.reg("regSCRATCH_REG6").read() != 0 or self.reg(self.gmc.pf_status_reg("GC")).read() != 0):
-      if DEBUG >= 2: print(f"am {self.devfmt}: Malformed state. Issuing a full reset.")
-      self.partial_boot = False
-
-    # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
-    if self.ip_ver[am.GC_HWIP] == (9,5,0) and self.reg("regSCRATCH_REG7").read() == AMDev.Version: self.partial_boot = True
-
-    # Init hw for IP blocks where it is needed
-    if not self.partial_boot:
-      if self.psp.is_sos_alive() and self.run(smu_is_smu_alive)[1]:
-        self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
-        if self.is_hive():
-          if reset_mode: return # in reset mode, do not raise
-          raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
-        self.run(gfx_fini_hw)
-        if self.reg("regSCRATCH_REG7").read() == AMDev.Version:
-          with contextlib.suppress(TimeoutError): self.run(smu_set_clocks, level=0)
-        self.run(am_reset)
-        time.sleep(0.5) # 500ms
-        # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
-        # completion timeout, so check config space before touching mmio.
-        wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
-          msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
-      self._disable_aspm()
-      self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
-
-    self.psp.tmr_init(self.run(am_boot)[2])
-
-    # Booting done
-    self.is_booting = False
-
-    pci_dev.reset_lock(False)
-    if DEBUG >= 2: print(f"am {self.devfmt}: boot done")
+    self.init_hw(reset_mode)
 
   def init_sw(self, smi_dev=False):
-    self.smi_dev, self.is_err_state = smi_dev, False
+    self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[str, Exception]()
+    self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
+    Compiled.link_bufs[to_name(self.device, "am_bus")] = Buffer(self.host, 8 * 16, options=BufferSpec(nolru=True), preallocate=True)
+    for name, io in (("am_vram", self.vram), ("am_mmio", self.mmio)):
+      Compiled.link_bufs[to_name(self.device, name)] = Buffer(self.host, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
 
     # Memory manager & firmware
     self.mm = AMMemoryManager(self, self.vram_size - self.reserved_vram_size, boot_size=(3 << 20), pt_t=AMPageTableEntry, va_shifts=[12, 21, 30, 39],
@@ -242,52 +207,51 @@ class AMDev:
     # Init sw for all IP blocks
     for ip in [self.soc, self.gmc, self.ih, self.psp, self.smu, self.gfx, self.sdma]: ip.init_sw()
 
-  # *** the functions of ip.py that take the bus are uop functions: run as programs on the cpu the gpu is in, this one or the node's
+    self.partial_boot = (self.reg("regSCRATCH_REG7").read() == AMDev.Version) and (getenv("AM_RESET", 0) != 1)
+    if self.partial_boot and (self.reg("regSCRATCH_REG6").read() != 0 or self.reg(self.gmc.pf_status_reg("GC")).read() != 0):
+      if DEBUG >= 2: print(f"am {self.devfmt}: Malformed state. Issuing a full reset.")
+      self.partial_boot = False
 
-  def prog_init(self):
-    self.cpu = getattr(self.pci_dev, "host", "CPU")
-    self.tag, self.progs = to_function_name(f"am_{self.devfmt}").lower(), dict[tuple, tuple[UOp, list[Exception]]]()
+    # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
+    if self.ip_ver[am.GC_HWIP] == (9,5,0) and self.reg("regSCRATCH_REG7").read() == AMDev.Version: self.partial_boot = True
 
-    # the bus: what every access comes after, and the words of the programs ([5] the error, [8:] numbers for python)
-    Compiled.link_bufs[name:=f"{self.tag}_bus"] = bus = Buffer(self.cpu, 8 * 16, options=BufferSpec(nolru=True), preallocate=True)
-    self.bus, self.words = UOp.extern((16,), dtypes.uint64, self.cpu, name), bus.host.view(fmt='Q')
+  def init_hw(self, reset_mode=False):
+    # Init hw for IP blocks where it is needed
+    if not self.partial_boot:
+      self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
+      run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_reset(self),)), beam=0, cache=True)), update_stats=False)
+      if self.is_hive() and am_result(self)[1]:
+        if reset_mode: return # in reset mode, do not raise
+        raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
+      # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
+      # completion timeout, so check config space before touching mmio.
+      wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
+        msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
+      self._disable_aspm()
+      self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
-    # behind usb the bus is the link of the gpu's memory ([0] the handle, [1] the context): usb.py lowers the accesses of what is on its device
-    if isinstance(self.mmio, USBMMIOInterface):
-      words = [ctypes.addressof(x.contents) for x in (self.mmio.usb.usb.handle, USB3.ctx())]
-      link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
-      Compiled.link_bufs[to_name(dev:=f"USB:{self.tag}", "usb_host")] = link
-      self.bus, self.words = usb_host(dev)[:8 * 16].bitcast(dtypes.uint64), link.host.view(0, 8 * 16, fmt='Q')
-    self.rvram, self.rmmio = self.mem(self.vram, "vram"), self.mem(self.mmio, "mmio")
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_boot(self),)), beam=0, cache=True)), update_stats=False)
+    self.psp.tmr_init(am_result(self)[2])
+    self.tlb_flushes = [link_linear(compile_linear(UOp(Ops.LINEAR, src=(gmc_flush_tlb(self, ip, 0),)), beam=0, cache=True)) for ip in ("GC", "MM")]
 
-  def mem(self, io:MMIOInterface, name:str) -> UOp: # memory python mapped, as a program reaches it
-    dev = f"USB:{self.tag}" if isinstance(io, USBMMIOInterface) else self.cpu
-    Compiled.link_bufs[name:=f"{self.tag}_{name}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
-    return UOp.extern((io.nbytes,), dtypes.uint8, dev, name)
+    # Booting done
+    self.is_booting = False
 
-  def run(self, fn, *args, cache=False, **kwargs): # a uop function of ip.py as a program, now. gives the numbers it left for python
-    if not cache or (prog:=self.progs.get(key:=(fn, args, *kwargs.items()))) is None:
-      self.errors = list[Exception]() # what am_fail of this program can raise
-      call = UOp.sink(fn(self.bus, self, *args, **kwargs), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call(hcq=HCQInfo((self.cpu,)))
-      prog = (link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))), self.errors)
-      if cache: self.progs[key] = prog
-    self.words[5] = 0
-    run_linear(prog[0], jit=True)
-    if (code:=self.words[5]) >> 63: raise RuntimeError(f"am {self.devfmt}: usb transfer failed with {code - (1 << 64)}") # a libusb error
-    if code: raise prog[1][code - 1]
-    return self.words.view(8 * 8)
+    self.pci_dev.reset_lock(False)
+    if DEBUG >= 2: print(f"am {self.devfmt}: boot done")
 
   def fini(self):
     if DEBUG >= 2: print(f"am {self.devfmt}: Finalizing")
-    self.run(am_fini)
     self.ih.interrupt_handler()
-    self.reg("regSCRATCH_REG6").write(self.is_err_state) # set finalized state.
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_fini(self),)), beam=0, cache=True)), update_stats=False)
+    am_result(self)
 
   def recover(self, force=False) -> bool:
     if not force and not self.is_err_state: return False
     if DEBUG >= 3: print(f"am {self.devfmt}: Start recovery")
     self.ih.interrupt_handler()
-    self.run(am_recover)
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_recover(self),)), beam=0, cache=True)), update_stats=False)
+    am_result(self)
     self.is_err_state = False
     if DEBUG >= 3: print(f"am {self.devfmt}: Recovery complete")
     return True
