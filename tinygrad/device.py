@@ -72,10 +72,8 @@ def host_of(dev:str="") -> str:
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
   return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
-def is_remote_host(dev:str) -> bool: return dev.startswith("CPU:") and dev.count(":") == 2
-def is_usb_bus(dev:str) -> bool: return dev.startswith("USB:")
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool:
-  return is_usb_bus(d:=to_tuple(dev)[0]) or Device.target_for(Device.canonicalize(d)).interface.endswith("USB")
+  return (d:=to_tuple(dev)[0]).startswith("USB:") or Device.target_for(Device.canonicalize(d)).interface.endswith("USB")
 
 # **************** Profile ****************
 

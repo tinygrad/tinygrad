@@ -3,12 +3,12 @@ from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to
 from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of, Compiled, is_remote_host, is_usb_bus
+from tinygrad.device import Device, DEV, host_of, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift, wrap_host
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -81,20 +81,14 @@ def lower_call(call:UOp) -> UOp|None:
   return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
-def _wrap_host(c:UOp) -> UOp:
-  if c.op is Ops.CALL and c.arg.hcq is None and c.body.op is Ops.SINK and c.device is not None and is_remote_host(d:=to_tuple(c.device)[0]):
-    return wrap_host(c, d)
-  return c
-
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
-  lin = sched_batches(linear, profile)
-  lin = graph_rewrite(lin.replace(src=tuple(_wrap_host(c) for c in lin.src)), pm_lower_call, walk=True, name="lower call")
+  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3, hcq=True)
 
 def get_targets(u:UOp) -> list[Target]:
-  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not is_usb_bus(d)}
+  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not d.startswith("USB:")}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage

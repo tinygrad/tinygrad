@@ -3,7 +3,7 @@ import ctypes, dataclasses, functools, zlib
 from typing import Literal, Iterable
 from tinygrad.uop.ops import UOp, Ops, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.device import is_usb_bus
+from tinygrad.device import host_of
 from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, to_name
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
@@ -11,7 +11,7 @@ from tinygrad.runtime.support.amd import import_soc
 from tinygrad.runtime.support.usb import usb_link
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
+from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, make_submit, queue_param
 
 # **** access
 
@@ -23,7 +23,7 @@ def am_vram(adev) -> UOp: return UOp.extern((adev.vram.nbytes,), dtypes.uint8, a
 def am_mmio(adev) -> UOp: return UOp.extern((adev.mmio.nbytes,), dtypes.uint8, adev.mem_dev, to_name(adev.tag, "am_mmio"))
 def am_ok(bus:UOp, adev) -> UOp:
   ok = bus.index(ERR).load().eq(0)
-  return ok & usb_link(adev.mem_dev).after(bus).index(5).load().eq(0) if is_usb_bus(adev.mem_dev) else ok
+  return ok & usb_link(adev.mem_dev).after(bus).index(5).load().eq(0) if adev.mem_dev.startswith("USB:") else ok
 
 @uopfunc
 def am_poke(mem:UOp, i:UOp, val:UOp, bus:UOp) -> UOp: # a volatile write. nothing is written once the program failed
@@ -106,12 +106,11 @@ def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, ti
   if msg is None: return bus
   return am_fail(bus, adev, miss.after(bus).index(0).load(), TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"), info=info)
 
-def am_compile(prog:UOp) -> UOp: return link_linear(compile_linear(UOp(Ops.LINEAR, src=(prog,)), beam=0, cache=True))
+def am_compile(adev, prog:UOp) -> UOp:
+  if host_of(adev.host) != adev.host: prog = UOp.sink(make_submit(prog, q=queue_param(adev.host, "COMPUTE:0"), deps=()), arg=prog.body.arg).call()
+  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(prog,)), beam=0, cache=True))
 
 def am_result(adev): # the numbers the last program left for python. raises the first error of it
-  if adev.remote_err is not None and (rcode:=adev.remote_err[0]):
-    adev.remote_err[0] = 0
-    raise RuntimeError(f"am {adev.devfmt}: remote submit failed with {rcode}")
   if adev.usb_err is not None and (ucode:=adev.usb_err[0]):
     adev.usb_err[0] = adev.bus_words[ERR] = 0
     raise RuntimeError(f"am {adev.devfmt}: usb transfer failed with {ucode}")
@@ -122,7 +121,7 @@ def am_result(adev): # the numbers the last program left for python. raises the 
   return adev.bus_words
 
 def am_run(adev, prog:UOp):
-  run_linear(prog if prog.op is Ops.LINEAR else am_compile(prog), update_stats=False, sync_host=False)
+  run_linear(prog if prog.op is Ops.LINEAR else am_compile(adev, prog), update_stats=False)
   return am_result(adev)
 
 # **** ip blocks
@@ -317,7 +316,7 @@ class AM_SMU(AM_IP):
     self._query_prog: UOp|None = None
 
   def _query(self, msg:int, param:int=0) -> int:
-    if self._query_prog is None: self._query_prog = am_compile(smu_query(self.adev))
+    if self._query_prog is None: self._query_prog = am_compile(self.adev, smu_query(self.adev))
     self.adev.bus_words[ARG0], self.adev.bus_words[ARG1] = msg, param
     return am_run(self.adev, self._query_prog)[RET]
 

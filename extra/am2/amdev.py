@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, collections, dataclasses, functools, hashlib, array, struct
 from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, wait_cond, to_name, to_function_name
-from tinygrad.device import Buffer, BufferSpec, Compiled, Device, host_of, is_remote_host
+from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
@@ -195,7 +195,6 @@ class AMDev:
     Compiled.link_bufs[to_name(self.tag, "am_bus")] = bus = Buffer(self.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
     self.bus_words = bus.host.view(fmt='q')
     self.bus_words[0] = 0
-    self.remote_err = Device[self.host].error_state.host.view(fmt='q') if is_remote_host(self.host) else None
     for name, io in (("am_vram", self.vram), ("am_mmio", self.mmio)):
       Compiled.link_bufs[to_name(self.tag, name)] = Buffer(self.host, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
 
@@ -242,7 +241,7 @@ class AMDev:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
     self.psp.tmr_init(am_run(self, am_boot(self))[TMR])
-    self.tlb_flushes = [am_compile(gmc_flush_tlb(self, ip, 0)) for ip in ("GC", "MM")]
+    self.tlb_flushes = [am_compile(self, gmc_flush_tlb(self, ip, 0)) for ip in ("GC", "MM")]
 
     # Booting done
     self.is_booting = False
