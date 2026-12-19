@@ -203,6 +203,24 @@ class TestGGUF(unittest.TestCase):
     for loader in (gguf_parse, gguf_load):
       self.assertEqual(loader(Tensor(blob, device="CPU")), ({"general.name": "empty"}, {}))
 
+  def test_parse_kv_types(self):
+    from gguf import GGUFWriter
+    values = {GGUFValueType.UINT8: 200, GGUFValueType.INT8: -100, GGUFValueType.UINT16: 60000, GGUFValueType.INT16: -30000,
+              GGUFValueType.UINT32: 4000000000, GGUFValueType.INT32: -2000000000, GGUFValueType.UINT64: 2**64-1, GGUFValueType.INT64: -2**63,
+              GGUFValueType.FLOAT32: 1.5, GGUFValueType.FLOAT64: -2.25, GGUFValueType.BOOL: True, GGUFValueType.STRING: "test"}
+    with tempfile.TemporaryDirectory() as folder:
+      writer = GGUFWriter(path:=pathlib.Path(folder)/'kv.gguf', 'llama')
+      for vtype, value in values.items():
+        writer.add_key_value(f"test.{vtype.name.lower()}", value, vtype)
+        writer.add_key_value(f"test.{vtype.name.lower()}_array", [value, value], GGUFValueType.ARRAY, sub_type=vtype)
+      writer.write_header_to_file()
+      writer.write_kv_data_to_file()
+      writer.close()
+      expected = {k:f.contents() for k,f in GGUFReader(path).fields.items() if not k.startswith("GGUF.")}
+      kv, _ = gguf_parse(Tensor(path.read_bytes(), device="CPU"))
+    self.assertEqual(kv, expected)
+    self.assertIs(type(kv["test.uint8"]), int)
+
   def test_parse_unsupported_type(self):
     blob = self._build_gguf([("a", (256,), 1337, bytes(256))], [])
     for loader in (gguf_parse, gguf_load):
