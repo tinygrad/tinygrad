@@ -545,13 +545,19 @@ class TestTransformerGenerate(unittest.TestCase):
     self.assertIsNone(parse_tool_call(
       '<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a</atem:invoke></atem:function_calls>'))
     router = StreamRouter({"<|eom|>": 0})
-    deltas = [d for ch in ' to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>answer' for d in router.route(ch)]
+    deltas = [d for ch in ' to=self<|message|>think<|eom|>\n<|start|>assistant to=user<|message|>answer' for d in router.route(ch)]
     deltas += list(router.route("", final=True))
     self.assertEqual((''.join(t for f, t in deltas if f == 'reasoning_content'), ''.join(t for f, t in deltas if f == 'content')),
                      ('think', 'answer'))
+    for text in ('plain text', 'hello <atem:function_calls> here', 'use <|message|> as delimiter'):
+      router = StreamRouter({"<|eom|>": 0})
+      deltas = [d for ch in text for d in router.route(ch)] + list(router.route("", final=True))
+      self.assertEqual(''.join(t for f, t in deltas if f == 'content'), text)
     # truncated ATEM call still matches router.call so run_model preserves it as raw content instead of dropping it
     truncated = '<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a'
-    self.assertEqual([m.group(1) for m in re.finditer(router.call, f' to=read<|message|>{truncated}', re.DOTALL)], [truncated])
+    router = StreamRouter({"<|eom|>": 0})
+    deltas = [d for ch in f' to=read<|message|>{truncated}' for d in router.route(ch)] + list(router.route("", final=True))
+    self.assertEqual((deltas, [m.group(1) for m in re.finditer(router.call, router.buf, re.DOTALL)]), ([], [truncated]))
     self.assertIsNone(parse_tool_call(truncated))
 
 if __name__ == '__main__':

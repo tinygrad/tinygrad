@@ -1,11 +1,12 @@
 import unittest, math
+from unittest.mock import patch
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig, CompressedAttentionBlock,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  sink_attention, Transformer, tempered_logits,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -89,6 +90,57 @@ class TestAttention(unittest.TestCase):
                         [2., 2.],  # ([1,1] + [3,3]) / 2
                         [4., 4.]]]) # ([3,3] + [5,5]) / 2
     self.assertTrue(block._attention(x, (0,)).allclose(expected, rtol=0, atol=1e-6).item())
+
+  def test_muse_glimmer_logits(self):
+    # tempered_logits applies logit_scale before logit_softcap and masks padded vocab entries to -inf
+    cfg = self._make_config(dim=2, hidden_dim=2, n_heads=1, vocab_size=2, logit_scale=0.5, logit_softcap=2.0)
+    out = tempered_logits(Tensor([[[4.0, -2.0, 99.0, 99.0]]]), Tensor(0.5), cfg).numpy()
+    np.testing.assert_allclose(out, [[[4.0 * np.tanh(1.0), 4.0 * np.tanh(-0.5), -np.inf, -np.inf]]], rtol=1e-5, atol=1e-5)
+
+  def test_muse_glimmer_block(self):
+    # NoPE (rope_dim=0) skips freqs_cis, attn_gate gates attention output, and post_*_norm are distinct norms on sublayer outputs
+    cfg = self._make_config(dim=1, hidden_dim=1, n_heads=1, head_dim=1, v_head_dim=1, rope_dim=0, max_context=1,
+                            attn_gate=True, post_norm_eps=1e-8)
+    blk = TransformerBlock(cfg)
+    self.assertIsNot(blk.post_attention_norm, blk.post_ffw_norm)
+    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(1, 1)
+    blk.attn_gate.weight = Tensor([[-10.0]])
+    blk.attn_v.weight = blk.attn_output.weight = blk.ffn_gate.weight = blk.ffn_up.weight = blk.ffn_down.weight = Tensor.ones(1, 1)
+    blk.attn_norm.weight = blk.ffn_norm.weight = Tensor.ones(1)
+    blk.post_attention_norm.weight, blk.post_ffw_norm.weight = Tensor([2.0]), Tensor([3.0])
+    x = Tensor([[[1.0]]])
+    blk._init_state(x)
+    self.assertFalse(hasattr(blk, 'freqs_cis'))
+    # gate=sigmoid(-10) keeps rmsnorm's 1e-8 eps active; tests attn_gate, post_norm_eps, and both distinct post_*_norm weights at once
+    s = 1.0 / (1.0 + math.exp(10.0))
+    expected = 1.0 + 2.0 * s / math.sqrt(s * s + 1e-8) + 3.0
+    np.testing.assert_allclose(blk(x, (0,))[0].numpy(), [[[expected]]], rtol=1e-3, atol=1e-3)
+
+  def test_muse_glimmer_gguf(self):
+    # from_gguf strips leading 1 dims, synthesizes token_embd_norm.weight, sets rope_layers, and shards attn_gate.weight on axis 0
+    kv = {'general.architecture':'muse-glimmer', 'muse-glimmer.block_count':2, 'muse-glimmer.context_length':8,
+          'muse-glimmer.embedding_length':2, 'muse-glimmer.feed_forward_length':2, 'muse-glimmer.attention.head_count':2,
+          'muse-glimmer.attention.head_count_kv':2, 'muse-glimmer.attention.key_length':2, 'muse-glimmer.attention.value_length':2,
+          'muse-glimmer.attention.layer_norm_rms_epsilon':1e-5, 'muse-glimmer.attention.sliding_window':4,
+          'muse-glimmer.attention.sliding_window_pattern':[True, False], 'muse-glimmer.rope.freq_base':10000.0,
+          'muse-glimmer.logit_scale':0.5, 'muse-glimmer.final_logit_softcapping':2.0,
+          'tokenizer.ggml.tokens':['a', 'b']}
+    entries = {'token_embd.weight':(None, (1, 1, 4, 2), 0), 'blk.0.attn_gate.weight':(None, (1, 1, 4, 2), 0),
+               'blk.0.attn_norm.weight':(None, (1, 1, 1, 2), 0)}
+    seen: dict = {}
+    def fake_shard(ent, devices, shard_map, repeats):
+      seen.update(shard_map=shard_map, shapes={k: v[1] for k, v in ent.items()})
+      return {k: Tensor.empty(sh) for k, (_, sh, _) in ent.items()}
+    with patch('tinygrad.llm.model.gguf_parse', return_value=(kv, entries)), \
+         patch('tinygrad.llm.model.gguf_shard', side_effect=fake_shard), \
+         patch('tinygrad.llm.model.nn.state.load_state_dict', side_effect=lambda _, sd, **__: seen.update(keys=set(sd))):
+      m, _ = Transformer.from_gguf('fake.gguf', 8, realize=False, shard=2)
+    self.assertEqual((seen['shapes']['blk.0.attn_norm.weight'], seen['shapes']['blk.0.attn_gate.weight'], seen['shapes']['token_embd.weight']),
+                     ((2,), (4, 2), (4, 2)))
+    self.assertEqual((seen['shard_map']['blk.0.attn_gate.weight'], 'token_embd_norm.weight' in seen['keys']), (0, True))
+    self.assertEqual((m.config.post_norm_eps, m.config.logit_scale, m.config.rope_interleave, m.config.attn_gate, m.config.token_embd_norm),
+                     (1e-8, 0.5, True, True, True))
+    self.assertEqual((m.blk[0].config.rope_dim, m.blk[1].config.rope_dim), (2, 0))
 
   def test_partial_rope_in_attention(self):
     dim, rope_dim, seqlen = 8, 4, 3

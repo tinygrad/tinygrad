@@ -101,11 +101,14 @@ class StreamRouter:
     self.buf += piece
     if self.mode == "undecided" and self.end_think == "<|eom|>":
       if "<|message|>" not in self.buf:
-        if final: self.mode = "tool"
-        return
-      header, self.buf = self.buf.split("<|message|>", 1)
-      recipient = header.removeprefix(self.start_content).strip().removeprefix("to=")
-      self.mode = "reasoning" if recipient == "self" else "content" if recipient in ("user", "commentary") else "tool"
+        if not final: return
+        self.mode = "tool" if self.buf.lstrip().startswith("<atem:function_calls>") else "content"
+      else:
+        header, rest = self.buf.split("<|message|>", 1)
+        if (h := header.strip().removeprefix(self.start_content).strip()).startswith("to="):
+          recipient, self.buf = h[3:], rest
+          self.mode = "reasoning" if recipient == "self" else "content" if recipient in ("user", "commentary") else "tool"
+        else: self.mode = "content"
     elif self.mode == "undecided":  # decide whether the next block is a think block, the content or tool calls
       if not final and any(len(self.buf) < len(t) and t.startswith(self.buf) for t in (self.think, self.start_content)): return
       if self.buf.startswith(self.think): self.mode, self.buf = "reasoning", self.buf[len(self.think):]
