@@ -608,6 +608,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @staticmethod
   def loop(axis_id:int, *deps:UOp): return UOp.range(UOp(Ops.NOOP).after(*deps), axis_id, dtype=dtypes.void)
   @staticmethod
+  def cond(pred:UOp, fn:Callable[[UOp], UOp], state:UOp) -> UOp:
+    r = UOp.range(pred.cast(dtypes.bool).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+    return state.after(UOp(Ops.NOOP).after(fn(state.after(r))).end(r))
+  @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod
   def wmma(a:UOp, b:UOp, acc:UOp, dims:tuple[int, int, int], threads:int, tc_upcast_axes=None):
@@ -1321,11 +1325,14 @@ def uopfunc(fn:Callable[..., UOp]) -> Callable[..., UOp]: # sugar for body.call(
   def outlined(*args, name:str|None=None, **kwargs) -> UOp:
     bound = inspect.signature(fn).bind(*args, **kwargs).arguments
     ins = {n: a for n, a in bound.items() if isinstance(a, UOp)}
-    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots,
+    ps = {n: param(i, n, a) for i, (n, a) in enumerate(ins.items())}
+    ret = fn(**(bound|ps))
+    state = next((ins[n] for n, p in ps.items() if ret.without_after is p), None)
+    f = graph_rewrite(ret if ret.op is Ops.SINK else ret.sink(), pm_renumber_slots,
                       init_ctx=itertools.count, walk=True, name=f"{name or fn.__name__} slots")
-    assert f.op is Ops.SINK, f"expected a sink, got {f.op}"
     if f.arg is None: f = f.replace(arg=KernelInfo(name or fn.__name__))
-    with Context(TRACK_MATCH_STATS=0): return f.call(*ins.values())
+    with Context(TRACK_MATCH_STATS=0): call = f.call(*ins.values())
+    return state.without_after.after(call) if state is not None else call
   return functools.wraps(fn)(outlined)
 
 @dataclass(frozen=True)
