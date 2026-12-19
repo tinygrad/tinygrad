@@ -1813,7 +1813,8 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   regions = cfg_regions(cfg["paths"], 0)
   routed = any(body or len(cfg["paths"][pc]) > 1 for pc, body in regions)
   axes = itertools.count(sum(inst.size() for inst in insts.values()))
-  gx, gy, gz, lx, ly, lz, rsrc2, scratch_size = dispatch
+  gx, gy, gz, lx, ly, lz, rsrc2, scratch_size, *rest = dispatch
+  dispatch_ptr, kernarg_sgpr = rest or (0, 0)
   # init ranges
   wave_size, total_threads = _wave_size(arch), lx*ly*lz
   n_waves = (total_threads+wave_size-1)//wave_size
@@ -1856,7 +1857,11 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   consts = emu_consts(wave_sgpr, wave_size)
   gidx, gidy, gidz = wg%gx, (wg//gx)%gy, wg//(gx*gy)
   n_lanes = (total_threads-wave*wave_size).minimum(wave_size)
-  runtime_sgprs = [(0, args_ptr.cast(dtypes.u32)), (1, (args_ptr>>32).cast(dtypes.u32))]
+  # user SGPRs end with the kernarg ptr; the pair before it holds the dispatch ptr when the kernel enables it
+  runtime_sgprs = [(kernarg_sgpr, args_ptr.cast(dtypes.u32)), (kernarg_sgpr + 1, (args_ptr>>32).cast(dtypes.u32))]
+  if dispatch_ptr:
+    dispatch_ptr_var = UOp.variable("dispatch_ptr", 0, dtypes.u64.max, dtypes.u64)
+    runtime_sgprs += [(kernarg_sgpr - 2, dispatch_ptr_var.cast(dtypes.u32)), (kernarg_sgpr - 1, (dispatch_ptr_var>>32).cast(dtypes.u32))]
   if arch == "rdna4": runtime_sgprs += [(ttmp[7].offset, (gidy&0xFFFF)|((gidz&0xFFFF)<<16)), (ttmp[9].offset, gidx)]
   else:
     sgpr_id = (rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_USER_SGPR_COUNT) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_USER_SGPR_COUNT_SHIFT
@@ -1898,12 +1903,12 @@ RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
 REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
 
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
+            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", dispatch_ptr: int = 0, kernarg_sgpr: int = 0) -> int:
   """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
   with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
-    dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
+    dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size, bool(dispatch_ptr), kernarg_sgpr)
     renderer = Device['CPU'].renderer
     if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
       dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
@@ -1919,7 +1924,7 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
   vmem_buf = UOp.from_buffer(Buffer('CPU', 1 << 48, options=BufferSpec(external_ptr=0), opaque=0), dtypes.u32)
   args = [vmem_buf.as_extern(0)] * (max(p.arg.slot for p in prg.kernel_params) + 1)
   for p in prg.kernel_params:
-    if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(args_ptr)
+    if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(dispatch_ptr if p.arg.name == "dispatch_ptr" else args_ptr)
   with _MXCSRContext():
     linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
     run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
