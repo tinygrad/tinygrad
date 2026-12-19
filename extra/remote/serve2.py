@@ -19,9 +19,6 @@ Compiled.link_bufs["serve_link"] = Buffer("CPU", WORDS * 8, options=BufferSpec(n
 serve_link = UOp.extern((WORDS,), dtypes.uint64, None, "serve_link")
 
 def blob(data:bytes) -> UOp: return UOp(Ops.BINARY, arg=data).index(0)
-def when(link:UOp, cond:UOp, effect:Callable[..., UOp], *args) -> UOp:
-  live = UOp.range(cond.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  return link.after(UOp(Ops.NOOP).after(effect(link.after(live), *args)).end(live))
 
 # *** linux: libc sockets, an executable mapping, dlsym
 
@@ -61,7 +58,7 @@ def next_user(link:UOp, node:Node, listener:UOp) -> UOp:
 def call(link:UOp, code:UOp) -> UOp: return UOp.native(None, dtype=dtypes.void).call(code, link[0])
 def run(link:UOp, node:Node, code:UOp) -> UOp:
   loaded = node.recv(link[CONN].load(), code, link[SIZE].load())
-  return when(link, loaded.cast(dtypes.uint64).eq(link[SIZE]), call, code)
+  return UOp.cond(loaded.cast(dtypes.uint64).eq(link[SIZE]), lambda l: call(l, code), link)
 
 @uopfunc
 def serve(link:UOp, node:Node, port:int) -> UOp:
@@ -71,8 +68,8 @@ def serve(link:UOp, node:Node, port:int) -> UOp:
   asked = node.recv(link.after(turns)[CONN].load(), link[SIZE], 8)
   link = link.after(asked)
   sized = asked.eq(8) & link[SIZE].ne(0) & (link[SIZE] <= CODE_SIZE)
-  link = when(link, sized, run, node, code)
-  link = when(link, sized.logical_not(), next_user, node, listener)
+  link = UOp.cond(sized, lambda l: run(l, node, code), link)
+  link = UOp.cond(sized.logical_not(), lambda l: next_user(l, node, listener), link)
   told = node.send(link[CONN].load(), link[0], WORDS * 8)
   return link.backedge(turns, link.after(told)[CONN].ne(ONES)).sink()
 

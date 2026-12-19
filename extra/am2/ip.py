@@ -362,11 +362,11 @@ def smu_set_clocks(bus:UOp, adev, level:int|None) -> UOp:
     clocks.append((clck, cnt, val))
 
   for clck, cnt, val in clocks:
-    live = UOp.range(cnt.ne(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-    then = bus.after(live)
-    then = then.after(smu_send_msg(then, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | val, timeout=20, suppress=True))
-    if adev.ip_ver[am.GC_HWIP] >= (10,0,0): then = then.after(smu_send_msg(then, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | val))
-    bus = bus.after(UOp(Ops.NOOP).after(then).end(live))
+    def _set_clock(b:UOp, clck=clck, val=val) -> UOp:
+      b = b.after(smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | val, timeout=20, suppress=True))
+      if adev.ip_ver[am.GC_HWIP] >= (10,0,0): b = b.after(smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | val))
+      return b
+    bus = UOp.cond(cnt.ne(0), _set_clock, bus)
   return bus.sink()
 
 @uopfunc
@@ -586,13 +586,14 @@ def gfx_dequeue_hqds(bus:UOp, adev) -> UOp:
     for xcc in range(adev.gfx.xccs):
       bus = gfx_grbm_select(bus, adev, me=me, pipe=pipe, queue=q, inst=xcc)
       bus, active = RREG32(bus, adev.regCP_HQD_ACTIVE, inst=xcc)
-      live = UOp.range((active & 1).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-      then = WREG32(bus.after(live), adev.regCP_HQD_DEQUEUE_REQUEST, 0x2, inst=xcc) # 1 - DRAIN_PIPE; 2 - RESET_WAVES
-      then = WREG32(then, adev.regSPI_COMPUTE_QUEUE_RESET, 0x1, inst=xcc)
-      if not adev.is_err_state:
-        # kernel tolerates this too; a wedged wave can survive RESET_WAVES
-        then = wait_cond(then, adev, lambda bus: RREG32(bus, adev.regCP_HQD_ACTIVE, inst=xcc), mask=0x1, value=0, msg=None)
-      bus = bus.after(UOp(Ops.NOOP).after(then).end(live))
+      def _dequeue(b:UOp, xcc=xcc) -> UOp:
+        b = WREG32(b, adev.regCP_HQD_DEQUEUE_REQUEST, 0x2, inst=xcc) # 1 - DRAIN_PIPE; 2 - RESET_WAVES
+        b = WREG32(b, adev.regSPI_COMPUTE_QUEUE_RESET, 0x1, inst=xcc)
+        if not adev.is_err_state:
+          # kernel tolerates this too; a wedged wave can survive RESET_WAVES
+          b = wait_cond(b, adev, lambda bus: RREG32(bus, adev.regCP_HQD_ACTIVE, inst=xcc), mask=0x1, value=0, msg=None)
+        return b
+      bus = UOp.cond(active & 1, _dequeue, bus)
   return gfx_grbm_select(bus, adev)
 
 # **** ih
@@ -870,12 +871,8 @@ def psp_tmr_init(bus:UOp, adev) -> UOp:
 def psp_ring_create(bus:UOp, adev) -> UOp:
   # If the ring is already created, destroy it
   bus, ring = RREG32(bus, adev.reg(f"{adev.psp.reg_pref}_71"))
-  live = UOp.range(ring.ne(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  then = WREG32(bus.after(live), adev.reg(f"{adev.psp.reg_pref}_64"), am.GFX_CTRL_CMD_ID_DESTROY_RINGS)
-
   # There might be handshake issue with hardware which needs delay
-  then = sleep(then, 0.02)
-  bus = bus.after(UOp(Ops.NOOP).after(then).end(live))
+  bus = UOp.cond(ring.ne(0), lambda b: sleep(WREG32(b, adev.reg(f"{adev.psp.reg_pref}_64"), am.GFX_CTRL_CMD_ID_DESTROY_RINGS), 0.02), bus)
 
   # Wait until the sOS is ready
   bus = wait_cond(bus, adev, lambda bus: RREG32(bus, adev.reg(f"{adev.psp.reg_pref}_64")), mask=0x80000000, value=0x80000000, msg="sOS not ready")
@@ -959,21 +956,17 @@ def am_reset(adev) -> UOp:
   if adev.is_hive():
     bus = am_out(bus, 1, sos & resp.ne(0))
     return bus.sink()
-  live = UOp.range((sos & resp.ne(0)).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  then = bus.after(live)
-  then = gfx_dequeue_hqds(then, adev)
-  then, version = RREG32(then, adev.reg("regSCRATCH_REG7"))
-  booted = UOp.range(version.eq(adev.Version).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  clocked = then.after(booted)
-  clocked = smu_set_clocks(clocked, adev, level=0)
-  then = then.after(UOp(Ops.NOOP).after(clocked).end(booted))
-  then = then.without_after.after(then.index(5).store(u64(0)))
-  # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
-  for quiesce in [gfx_halt_engines, sdma_halt_engines]: then = then.after(quiesce(then, adev))
-  then = sleep(then, 0.1)
-  then = then.after(smu_mode1_reset(then, adev))
-  then = sleep(then, 0.5)
-  bus = bus.after(UOp(Ops.NOOP).after(then).end(live))
+  def _reset(b:UOp) -> UOp:
+    b = gfx_dequeue_hqds(b, adev)
+    b, version = RREG32(b, adev.reg("regSCRATCH_REG7"))
+    b = UOp.cond(version.eq(adev.Version), lambda c: c.after(smu_set_clocks(c, adev, level=0)), b)
+    b = b.without_after.after(b.index(5).store(u64(0)))
+    # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
+    for quiesce in [gfx_halt_engines, sdma_halt_engines]: b = b.after(quiesce(b, adev))
+    b = sleep(b, 0.1)
+    b = b.after(smu_mode1_reset(b, adev))
+    return sleep(b, 0.5)
+  bus = UOp.cond(sos & resp.ne(0), _reset, bus)
   return bus.sink()
 
 @uopfunc
