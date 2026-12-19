@@ -105,6 +105,20 @@ runs:
       run: |
         uv venv --allow-existing --python ${{ inputs.python-version }} "$VIRTUAL_ENV"
         DEPS="${{ inputs.deps }}"
+        if [[ " $DEPS " == *" mesa "* ]]; then
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) id=16828479749; sha=33f7bfd33df13d2b61b24a6a9d94d7042368961e652131dd1a5bee3b8d14c7aa ;;
+            Linux-ARM64) id=16829766898; sha=a5de2b6b967338748c9e02e49445268f218a24f6edf628d5d7fe8c0b30d7ff27 ;;
+            macOS-ARM64) id=16829562604; sha=183e4e69a25966f28029af29462ebf9dcbf8c9d4b84bf9d50bd1b66e3486749d ;;
+            *) echo "No Tinymesa wheel for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          UV_FIND_LINKS="$(mktemp -d)"
+          export UV_FIND_LINKS
+          archive="$UV_FIND_LINKS/tinymesa.zip"
+          curl -fsSL --retry 3 "https://nightly.link/tinygrad/tinymesa/actions/artifacts/$id.zip" -o "$archive"
+          echo "$sha  $archive" | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -)
+          unzip -q "$archive" '*.whl' -d "$UV_FIND_LINKS"
+        fi
         uv pip install --python "$VIRTUAL_ENV" -e ".[${DEPS// /,}]" ${{ inputs.pydeps }} --torch-backend cpu
     - name: Install dependencies in venv (without extra)
       if: inputs.deps == ''
