@@ -128,7 +128,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_ops._load_kernel.cache_clear()
     llm_ops._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 3 << 19)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -665,6 +665,25 @@ class TestSlopKernelsUIR(unittest.TestCase):
           outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 511).bind(504),)).pad_to((1, 16, 64)).clone().numpy()[:, :7])
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
+
+  def test_exact_cdna_moe_mfma(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from slopkernels.bench import _dequant_rows_np, _iq_lut
+    rng, mn, mk, t_tok, topk, ne, qtype = np.random.default_rng(47), 256, 256, 16, 2, 36, 19
+    tile = rng.integers(0, 256, size=(2, mn, 50), dtype=np.uint8)
+    tile[:, :, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
+    x_np, sel_np = rng.normal(0, 0.3, (t_tok, mk)).astype(np.float32), np.array([0] * 15 + [35] * 15 + [-1, -1], dtype=np.int32)
+    x_t, w_u8, sel_t = Tensor(x_np), Tensor(np.tile(tile, (ne // 2, 1, 1)).reshape(-1)), Tensor(sel_np)
+    Tensor.realize(x_t, w_u8, sel_t)
+    out = _qgemv(dev, w_u8, x_t, sel_t, _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
+                 out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
+    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg},
+                     {"amd_moe_route", "linear_quant_moe_mfma"})
+    got = out.numpy()
+    for lo, hi, ti in ((0, 15, 0), (15, 30, 1)):
+      w_ref = _dequant_rows_np(tile[ti].reshape(-1), qtype, 0, mn, 50, mk)
+      _close(got[lo:hi], x_np[np.arange(lo, hi) // topk] @ w_ref.T, 4e-2, 5e-2)
 
 if __name__ == "__main__":
   unittest.main()
