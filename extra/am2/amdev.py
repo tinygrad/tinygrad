@@ -1,8 +1,7 @@
 from __future__ import annotations
 import ctypes, collections, dataclasses, functools, hashlib, array, struct
 from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, wait_cond, to_name, to_function_name
-from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
-from tinygrad.engine.realize import run_linear
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, host_of, is_remote_host
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
@@ -10,7 +9,7 @@ from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
 from tinygrad.runtime.support.system import PCIDevice
 from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE
 from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, gmc_flush_tlb
-from extra.am2.ip import am_compile, am_run, am_result, RET, TMR
+from extra.am2.ip import am_compile, am_run, RET, TMR
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -141,9 +140,7 @@ class AMPageTableEntry:
 class AMMemoryManager(MemoryManager):
   def on_range_mapped(self):
     # Invalidate TLB after mappings.
-    for flush in self.dev.tlb_flushes:
-      run_linear(flush, update_stats=False, sync=False)
-      am_result(self.dev)
+    for flush in self.dev.tlb_flushes: am_run(self.dev, flush)
 
 class AMDev:
   Version = 0xA000000D
@@ -185,17 +182,20 @@ class AMDev:
     self.init_hw(reset_mode)
 
   def init_sw(self, smi_dev=False):
-    self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[int, tuple[type[Exception], str]]()
+    self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[int, tuple[type[Exception], str, bool]]()
     self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
-    self.mem_dev = f"USB:{self.tag}" if isinstance(self.mmio, USBMMIOInterface) else self.host
+    self.usb_err = None
     if isinstance(self.mmio, USBMMIOInterface):
+      self.mem_dev = f"USB:{self.tag}"
       words = [ctypes.addressof(x.contents) for x in (self.mmio.usb.usb.handle, USB3.ctx())]
       link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
       Compiled.link_bufs[to_name(self.mem_dev, "usb_host")] = link
-      self.bus_words = link.host.view(0, 8 * 16, fmt='q')
-    else:
-      Compiled.link_bufs[to_name(self.tag, "am_bus")] = bus = Buffer(self.host, 8 * 16, options=BufferSpec(nolru=True), preallocate=True)
-      self.bus_words = bus.host.view(fmt='q')
+      self.usb_err = link.host.view(40, 8, fmt='q')
+    else: self.mem_dev = self.host
+    Compiled.link_bufs[to_name(self.tag, "am_bus")] = bus = Buffer(self.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
+    self.bus_words = bus.host.view(fmt='q')
+    self.bus_words[0] = 0
+    self.remote_err = Device[self.host].error_state.host.view(fmt='q') if is_remote_host(self.host) else None
     for name, io in (("am_vram", self.vram), ("am_mmio", self.mmio)):
       Compiled.link_bufs[to_name(self.tag, name)] = Buffer(self.host, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
 
