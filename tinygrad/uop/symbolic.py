@@ -65,7 +65,13 @@ def fold_add_divmod_recombine(x:UOp) -> UOp|None:
 # Invalid poisons the value: ops move inside the gate so the Invalid reaches the LOAD/STORE and folds there.
 # this needs to be before symbolic so that 0*something_that_might_be_invalid doesnt become 0
 invalid_pat = UPat(Ops.CONST, arg=Invalid, name="i")
+invalid_val = invalid_pat.or_casted()
 invalid_gate = UPat.var("cond").where(UPat.var("x"), invalid_pat)
+def typed_invalid(dt, i:UOp) -> UOp: return i if dt in dtypes.weaks or dt is dtypes.bool else i.cast(dt)
+def where_typed_invalid(c:UOp, i:UOp, w:UOp, z:UOp, flip:bool=False) -> UOp:
+  dt = promo_dtype((w, z))
+  if z.base.is_invalid: return typed_invalid(dt, i)
+  return c.where(z.ccast(dt), i) if flip else c.where(i, z.ccast(dt))
 
 # the two const spellings: Invalid carries no width, so it rides bare inside either
 bare_const = UPat.any(UPat(Ops.CONST), UPat(Ops.STACK, src=UPat(Ops.CONST)))
@@ -87,17 +93,21 @@ def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
 pm_data_invalid = PatternMatcher([
   # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)
   (invalid_pat.broadcast(name="s"), lambda i,s: i.expand(s.shape)),
-  (UPat(GroupOp.Unary|{Ops.CAST, Ops.BITCAST}, src=(invalid_pat,)), lambda i: i),
+  (UPat(Ops.CAST, src=(invalid_pat,)).broadcast(name="s"), lambda i,s: typed_invalid(s.dtype, i).expand(s.shape)),
+  (UPat(GroupOp.Unary|{Ops.CAST, Ops.BITCAST}, src=(invalid_val,), name="op"), lambda i,op: typed_invalid(op.dtype, i)),
   (UPat(GroupOp.Unary|{Ops.CAST, Ops.BITCAST}, src=(invalid_gate,), name="op"),
    lambda cond,x,op,i: cond.where(op.replace(src=(x,)), i)),
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
+  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_val, UPat()], name="alu"), lambda i,alu: typed_invalid(alu.dtype, i)),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
-  (invalid_pat.where(UPat(), UPat()), lambda i: i),
+  (invalid_pat.where(UPat(), UPat()).named("w"), lambda i,w: typed_invalid(w.dtype, i)),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),
+  # a typed Invalid casts its sibling in an enclosing where before dropping back to bare Invalid
+  (UPat.var("c").where(UPat(Ops.CAST, src=(invalid_pat,)).named("w"), UPat.var("z")), lambda c,i,w,z: where_typed_invalid(c, i, w, z)),
+  (UPat.var("c").where(UPat.var("z"), UPat(Ops.CAST, src=(invalid_pat,)).named("w")), lambda c,i,w,z: where_typed_invalid(c, i, w, z, True)),
   # normalize where(cond, Invalid, val) -> where(~cond, val, Invalid)
   (UPat.var("cond").where(invalid_pat, UPat.var("val")), lambda cond, i, val: cond.logical_not().where(val, i) if not val.is_invalid else i),
   # lift Invalid out: a.where(cond.where(x, Invalid), c) -> (~a|cond).where(a.where(x, c), Invalid)
@@ -105,16 +115,18 @@ pm_data_invalid = PatternMatcher([
    (a.logical_not()|cond).where(a.where(x,c), i) if not c.is_invalid else None),
   (UPat.var("a").where(UPat.var("b"), invalid_gate), lambda cond,i,x,a,b: (a|cond).where(a.where(b, x), i) if not b.is_invalid else None),
   # fold gated LOAD/STORE
-  (UPat(Ops.STORE, src=(UPat(), invalid_pat), name="x"), lambda i,x: UOp(Ops.NOOP).after(*x.src)),
-  (UPat(Ops.STORE, src=(UPat(Ops.INDEX, src=(UPat(), invalid_pat), allow_any_len=True).or_casted(), UPat()), name="x"),
+  (UPat(Ops.STORE, src=(UPat(), invalid_val), name="x"), lambda i,x: UOp(Ops.NOOP).after(*x.src)),
+  (UPat(Ops.STORE, src=(UPat(Ops.INDEX, src=(UPat(), invalid_val), allow_any_len=True).or_casted(), UPat()), name="x"),
     lambda i,x: UOp(Ops.NOOP).after(*x.src)),
-  (UPat(Ops.LOAD, src=(UPat(Ops.INDEX, src=(UPat(), invalid_pat), allow_any_len=True).or_casted(),), allow_any_len=True, name="x"),
+  (UPat(Ops.LOAD, src=(UPat(Ops.INDEX, src=(UPat(), invalid_val), allow_any_len=True).or_casted(),), allow_any_len=True, name="x"),
     lambda x,i: x.src[1] if len(x.src) > 1 else x.const_like(0)),
 ])
 
-def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp:
+def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp|None:
   # folding a strong dtype WHERE to a weak const branch keeps the strong dtype
+  if gate.arg is Invalid: return None
   ret = c0 if gate.val else c1
+  if ret.is_invalid: return typed_invalid(w.dtype, ret)
   return ret.ccast(w.dtype) if ret.op is Ops.CONST and ret.dtype in dtypes.weaks and w.dtype not in dtypes.weaks else ret
 
 sym_simple = pm_data_invalid + PatternMatcher([
@@ -152,10 +164,10 @@ sym_simple = pm_data_invalid + PatternMatcher([
    lambda x: x.const_like(True, dtypes.bool)), # x == x -> True (only ints)
   # ** constant folding **
   # canonicalize casted CONST
-  (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat.cvar("c"),)), lambda root, c: root.const_like(c.val)),
+  (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat.cvar("c"),)), lambda root, c: None if c.is_invalid else root.const_like(c.val)),
   # collapse committed const conversions
   (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat(Ops.CAST, dtypes.all, src=(UPat(Ops.CONST, name="c"),)),)),
-   lambda root,c: root.const_like(c.val)),
+   lambda root,c: None if c.is_invalid else root.const_like(c.val)),
   # one rule per spelling: bare has no width, a pair evaluates at its stated width, mixed commits to the promotion
   # NOTE: THREEFRY(const,const) folds via its decomposition
   (UPat(GroupOp.ALU-{Ops.THREEFRY}, src=bare_const, name="a"), fold_const_alu),
