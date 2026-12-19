@@ -97,27 +97,23 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_chunked_prefill(self):
     """When prompt > chunk_size, all chunks should be prefill"""
-    from tinygrad.uop.ops import resolve
     from dataclasses import replace
     model = Transformer(replace(TEST_CONFIG, max_context=64))
 
-    def get_prefill_flags(tokens, chunk_size):
-      is_prefill = []
+    def chunk_shapes(tokens, chunk_size):
+      shapes = []
       def mock_call(self, tokens, start_pos, temperature, **kwargs):
-        is_prefill.append(resolve(tokens.shape[1] != 1))
+        shapes.append(tokens.shape[1])
         return Tensor([[42]])
       with patch.object(Transformer, '__call__', mock_call):
         gen = model.generate(tokens, chunk_size=chunk_size)
         for _ in range(3): next(gen)
       model._cached_tokens = []
-      return is_prefill
+      return shapes
 
-    # 8 tokens, chunk_size=4 -> 2 prefill chunks
-    self.assertEqual(get_prefill_flags(list(range(8)), 4), [True, True, False, False])
-    # 9 tokens, chunk_size=4 -> 3 prefill chunks (4+4+1)
-    self.assertEqual(get_prefill_flags(list(range(9)), 4), [True, True, True, False, False])
-    # 4 tokens, chunk_size=4 -> 1 prefill chunk
-    self.assertEqual(get_prefill_flags(list(range(4)), 4), [True, False, False])
+    self.assertEqual(chunk_shapes(list(range(8)), 4), [4, 4, 1, 1])
+    self.assertEqual(chunk_shapes(list(range(9)), 4), [4, 4, UOp.variable("toks", 1, 4).bind(1), 1, 1])
+    self.assertEqual(chunk_shapes(list(range(4)), 4), [4, 1, 1])
 
   def test_chunked_prefill_kv_cache_matches_single_chunk(self):
     config = TransformerConfig(num_blocks=1, dim=8, hidden_dim=16, n_heads=1, n_kv_heads=1, norm_eps=1e-5,
@@ -128,12 +124,12 @@ class TestTransformerGenerate(unittest.TestCase):
       for t in get_state_dict(m).values():
         t.assign(Tensor(rng.uniform(-1, 1, t.shape).astype(np.float32))).realize()
       return m
-    def prefill(m, chunk_size):
-      gen = m.generate(list(range(1, 9)), chunk_size=chunk_size, temperature=0.0)
-      next(gen)
-      return [b.cache_kv.numpy() for b in m.blk]
-    for g, r in zip(prefill(model(), 4), prefill(model(), 8)):
-      np.testing.assert_allclose(g[:, :, :, :8, :], r[:, :, :, :8, :], atol=1e-5)
+    chunked, single = model(), model()
+    for i in range(3):
+      tokens = list(range(i, i+9))
+      self.assertEqual(next(chunked.generate(tokens.copy(), chunk_size=4)), next(single.generate(tokens.copy(), chunk_size=9)))
+      for g, r in zip(chunked.blk, single.blk):
+        np.testing.assert_allclose(g.cache_kv.numpy()[:, :, :, :9, :], r.cache_kv.numpy()[:, :, :, :9, :], atol=1e-5)
 
   @unittest.skipIf(Device.DEFAULT == "WEBGPU", "slow on WEBGPU")
   def test_kv_cache_resume_matches_fresh(self):

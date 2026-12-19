@@ -1180,8 +1180,8 @@ class Transformer:
     self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     self._cached_tokens: list[int] = []
     self._position_count: int|None = None
-    # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
+    self.tail_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
     if config.dflash is not None:
       assert not self.has_recurrent_block
@@ -1223,7 +1223,9 @@ class Transformer:
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
-    return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
+    n = tokens.shape[1]
+    jit = self.tail_jit if isinstance(n, UOp) else self.rollout_jit if n == 1 else self.prefill_jit
+    return jit(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
@@ -1506,6 +1508,11 @@ class Transformer:
     return model, cfg
 
   def warmup(self, prefill:int=1):
+    dev = self.token_embd.weight.device
+    if prefill == 1 and (not self.has_recurrent_block or amd_custom_kernels_supported(dev)):
+      chunk = _default_chunk_size(self.config, dev)
+      # Leave two tokens for the symbolic tail because DFlash can handle a single token as decode.
+      if chunk + 3 < self.max_context: prefill = chunk + 2
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
 
   def get_start_pos(self, tokens:list[int]) -> int:
@@ -1540,7 +1547,7 @@ class Transformer:
       else:
         n_toks = min(chunk_size, len(tokens) - start_pos)
         for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
-        sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
+        sp, nt = v_start_pos.bind(start_pos), chunk_size if n_toks == chunk_size else v_toks.bind(n_toks)
         if start_pos < prompt_len: inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (chunk_size - n_toks)], dtype="int32")[:, :nt]
         else: inp = Tensor([[tokens[-1]]], dtype="int32") if out is None else out
         out = self(inp, (sp,), temp).realize()
