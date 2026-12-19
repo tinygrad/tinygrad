@@ -423,11 +423,6 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
   if len(outside) == 0: return None
   return r.replace(src=(prod(inside) if len(inside) else r.src[0].const_like(1),)+r.src[1:])*prod(outside)
 
-def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  keep, drop = partition(cond.split_uop(Ops.AND), lambda c: any(r in x.ranges for r in c.ranges))
-  return UOp.const(True).uprod(*keep).where(x, i) if drop else None
-pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
-
 # move conditions from where through CAST and MAX(0, x) to load's valid, drop clauses already in load
 def where_on_load(cond:UOp, x:UOp, zero:UOp) -> UOp|None:
   ld = x
