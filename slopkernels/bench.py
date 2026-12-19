@@ -13,7 +13,7 @@ if str(root := pathlib.Path(__file__).resolve().parent.parent) not in sys.path: 
 
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.codegen import to_program, to_program_cache, to_program_config, to_program_context, to_program_key, schedule_cache
-from tinygrad.codegen.compile import compile_linear, hcq_compile
+from tinygrad.codegen.compile import compile_linear, lower_linear
 from tinygrad.device import DEV, host_of, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
@@ -366,7 +366,7 @@ def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int,
   idx, lin_compiled, dev_str, ctx = task
   with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
     import tinygrad.runtime.ops_amd, tinygrad.runtime.support.usb  # noqa: F401, E401
-    return idx, hcq_compile(lin_compiled, True)
+    return idx, lower_linear(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
   return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), NO_MEMORY_PLANNER.value,
@@ -661,7 +661,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = fn if valid_len is None else valid_len
     v_hi, q_spec = max(fn, vlen_arg, 1), (("q_len", 1, fm) if q_start_from_end == 0 else fm)
     kw: dict[str, int | float] = dict(B=b, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=fn // 32,
-                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end)
+                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end, window=0, ring=0, extent=0)
     spec = KernelSpec(f"{arch}_flash_attn", (b, fh, fm, fd),
                       (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), ("valid_kv_len", 0, v_hi), q_spec),
                       tuple(sorted(kw.items())))

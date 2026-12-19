@@ -3,8 +3,7 @@ import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
-from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
-from tinygrad.device import is_iface_usb, peer_group, host_of
+from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -19,8 +18,7 @@ class HCQInfo:
 
   kernels:tuple[tuple, ...] = () # (device, name, estimates, timestamp slots, profile key, input slots of the buffers, (outs, ins))
   estimates:Estimates = Estimates()
-
-  skip_wait:bool = False # TODO: remove. an rdma copy between nodes is two batches, so waiting on the first alone deadlocks
+  def __add__(self, o:"HCQInfo"): return HCQInfo(self.device + o.device, self.kernels + o.kernels, (self.estimates + o.estimates).simplify())
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
@@ -183,14 +181,14 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
-  host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
-  mappable = HOST_DEVS | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
-  if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
+  host, peer, iface = host_of(device), devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  reach = {"PYTHON", "NPY", "DISK"} if iface.endswith("USB") else {iface, "PYTHON"} | ({"DISK"} if is_disk_read(call) else set()) # ops_disk stages it
+  if t.device != host and peer not in (device, host) and (host_of(peer) != host or ((o:=Device.target_for(peer)).interface or o.device) not in reach):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
     return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
 
   for d in devs: Device.get_class(d)
-  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or Device.target_for(device).get("copy", 1): return ret
+  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or t.get("copy", 1): return ret
   # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
   push = device != devs[0]
   args = (src, dst) if push else (dst, src)
@@ -237,7 +235,7 @@ def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, que
   return UOp(Ops.LINEAR, src=tuple(subs))
 
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
-  copies = [c for c in l.src if c.body.op is Ops.STORE]
+  copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
@@ -249,17 +247,17 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   srcs:list[UOp] = []
-  for hcq, grp in itertools.groupby(((c, get_enqueue_dev(c)) for c in l.src), key=lambda e: e[1] is not None):
-    if not hcq: srcs += [c for c, _ in grp]
+  for host, grp in itertools.groupby(((c, get_enqueue_dev(c)) for c in l.src), key=lambda e: e[1] and last_host(e[1])):
+    if host is None: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
-      pgs = {d: peer_group(d) for d in dedup(d for _, d in run)}
-      srcs += [enqueue_batch([(c, d, queue_for(c)) for c, d in run if pgs[d] == peers]) for peers in dedup(pgs.values())]
+      groups = {d: (host_of(d), d if is_iface_usb(d) else (t:=Device.target_for(d)).interface or t.device) for d in dedup(d for _, d in run)}
+      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if groups[d] == g]) for g in dedup(groups.values()))))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge
 
-def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
+def merge_batch(batch:UOp, profile:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
   calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
   deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
@@ -326,13 +324,19 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   kerns = tuple(zip([dev for dev, _ in queue_of], map(get_call_name, calls), estimates,
                     [tuple(2 * s + 1 for s in stamps(dev, tag)) for tag, (dev, _) in enumerate(queue_of)],
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
-  info = HCQInfo(tuple(queues), skip_wait=skip_wait, kernels=kerns,
+  info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  return sink.call(*(slots.values() if profile else ()), hcq=info)
+  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
+  while host_of(host) != host:
+    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
+  return call
 
-def merge(l:UOp, profile:bool) -> UOp: # a batch that another follows is not waited for: an rdma copy between nodes is two batches
-  return l.replace(src=tuple(merge_batch(b, profile, nxt.op is Ops.LINEAR) if b.op is Ops.LINEAR else b
-                             for b, nxt in zip(l.src, (*l.src[1:], UOp(Ops.NOOP)))))
+def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
+  calls = [merge_batch(b, profile) for b in run.src]
+  sink = UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg)
+  return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
+
+def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
   l = enqueue(l)
@@ -450,17 +454,3 @@ pm_lift = PatternMatcher([
   (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
 ])
-
-def lower_call(call:UOp) -> UOp|None:
-  if call.arg.hcq is None: return None
-
-  # encode bodies
-  body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
-  body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
-  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
-
-  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
-
-  # batch args, link patches wait after the call
-  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
-pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])

@@ -240,7 +240,7 @@ commutative = PatternMatcher([
 def fold_where_closure(cond:UOp, t:UOp, f:UOp) -> UOp|None:
   """in cond.where(t, f), cond is True within t and False within f"""
   # INDEX gates are owned by the valid/store-coalescing machinery, leave them alone
-  if any(u.op_in_backward_slice_with_self(Ops.INDEX) for u in (cond, t, f)): return None
+  if any(u.op_in_backward_slice_with_self(Ops.INDEX, Ops.LOAD) for u in (cond, t, f)): return None
   nt, nf = t.substitute({cond: cond.const_like(True)}), f.substitute({cond: cond.const_like(False)})
   return None if nt is t and nf is f else cond.where(nt, nf)
 
@@ -360,7 +360,8 @@ def parse_valid(v:UOp) -> tuple[UOp, bool, int]|None:
 
 def _keep_range(ctx:dict[UOp, UOp], r:UOp) -> None:
   if r not in ctx: raise BottomUpGate
-pm_keep_range = PatternMatcher([(UPat(Ops.RANGE, name="r"), _keep_range)])
+# a load runs on every lane, so the substitution must not reach its address or gate
+pm_keep_range = PatternMatcher([(UPat((Ops.RANGE, Ops.LOAD), name="r"), _keep_range)])
 
 def uop_given_valid(valid:UOp, uop:UOp, try_simplex=True) -> UOp:
   # return simplified uop (might be the same as input)
@@ -421,11 +422,6 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
     else: inside.append(m)
   if len(outside) == 0: return None
   return r.replace(src=(prod(inside) if len(inside) else r.src[0].const_like(1),)+r.src[1:])*prod(outside)
-
-def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  keep, drop = partition(cond.split_uop(Ops.AND), lambda c: any(r in x.ranges for r in c.ranges))
-  return UOp.const(True).uprod(*keep).where(x, i) if drop else None
-pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where through CAST and MAX(0, x) to load's valid, drop clauses already in load
 def where_on_load(cond:UOp, x:UOp, zero:UOp) -> UOp|None:

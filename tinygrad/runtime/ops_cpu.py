@@ -11,6 +11,7 @@ from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
 from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
+from tinygrad.runtime.support import remote # noqa: F401
 from tinygrad.runtime.autogen import libc
 
 class CPUProgram(Program['CPUDevice']):
@@ -55,9 +56,6 @@ class CPUProgram(Program['CPUDevice']):
     kernargs = ctypes.create_string_buffer(hdr + len(args) * 8)
     if self.lvp: struct.pack_into('<3I', kernargs, 0, *data64_le(ctypes.addressof(kernargs) + hdr), len(args) * 2)
     self.packer.pack_into(kernargs, hdr, *args)
-    if (remote:=self.dev.remote) is not None:
-      ret = (remote._rpc if wait else remote._post)(remote.sock, RemoteCmd.EXEC_PROG, self.fxn, len(kernargs), int(wait), payload=bytes(kernargs))
-      return ret[0] / 1e9 if ret is not None else None
     with cpu_profile(self.name, self.dev.device, profile_key=self.profile_key) as prof:
       if self.emulator is not None: self.emulator.run_abi(ctypes.addressof(kernargs))
       else: self.fxn(kernargs)

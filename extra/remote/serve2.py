@@ -7,8 +7,8 @@ from tinygrad.helpers import unwrap
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_and_compile
-from tinygrad.codegen.hcq2 import HCQInfo, lower_call, ccall
+from tinygrad.codegen.compile import lower_and_compile, lower_call
+from tinygrad.codegen.hcq2 import HCQInfo, ccall
 
 # *** the link: the argument of every program, sent to the user on connect and after each program
 

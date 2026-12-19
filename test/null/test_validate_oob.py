@@ -217,6 +217,14 @@ class TestValidateOOB(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         to_uops_list([buf1.index((ld0 * 2).valid((ld0 >= 0) & (ld0 < 64))).load()])  # oob
 
+  def test_load_as_index_keeps_its_gate(self):
+    v, buf = Variable("v", 0, 3), UOp.param(1, dtypes.uchar, 3)
+    for gate in (v<3, v.eq(1)):
+      for ld in (buf.index(v.valid(gate)), buf.index(v.valid(gate)).load(), UOp(Ops.SHRINK, src=(buf, v.valid(gate), UOp.const(1))).load()):
+        with Context(CHECK_OOB=1, SPEC=2):
+          uops = to_uops_list([UOp.param(0, dtypes.int, 256).index(ld.cast(dtypes.weakint).valid(gate)).load()])
+        self.assertTrue(all(len(u.src) == 3 for u in uops if u.op is Ops.LOAD))
+
   def test_load_from_shrink_as_index(self):
     with Context(CHECK_OOB=1, SPEC=2):
       buf0 = UOp.param(0, dtypes.int, 16)
