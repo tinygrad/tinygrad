@@ -223,19 +223,23 @@ def usb_sram(dev:str) -> UOp: return usb_asm24(dev)[0x5000:0x5000 + 2 * HALF]
 # *****************
 # 2. transfers
 
-def usb_stack(dt:DType, *vals:UOp|int) -> UOp:
-  return (r:=UOp.placeholder((len(vals) or 1,), dt, addrspace=AddrSpace.REG)).after(*[r.index(i).store(UOp.const(v, dt)) for i, v in enumerate(vals)])
+def usb_stack(dt:DType, *vals:UOp|int, dep:UOp|None=None) -> UOp:
+  r = UOp.placeholder((len(vals) or 1,), dt, addrspace=AddrSpace.REG)
+  return r.after(*[(r.after(dep) if dep is not None else r).index(i).store(UOp.const(v, dt)) for i, v in enumerate(vals)])
 
 def usb_fail(link:UOp, code:UOp) -> UOp: return link.index(UOp.const(5).valid(link.after(code).index(5).load().eq(0))).store(code.cast(dtypes.uint64))
 def usb_ctrl(link:UOp, rtype:int, req:int, val:UOp|int, idx:UOp|int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp:
-  return usb_fail(link, ccall(libusb.libusb_control_transfer, link.index(0).load(), rtype, req, val, idx, data, n, timeout).minimum(0))
+  rc = ccall(libusb.libusb_control_transfer, link.index(0).load(), rtype, req, val, idx, data, n, timeout)
+  return usb_fail(link, rc.minimum(0).minimum(-rc.ne(n).cast(dtypes.int)))
 def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp: # shorter transfer fails
-  rc = ccall(libusb.libusb_bulk_transfer, link.index(0).load(), ep, data, n, (got:=usb_stack(dtypes.int32, 0)).index(0), timeout)
+  rc = ccall(libusb.libusb_bulk_transfer, link.index(0).load(), ep, data, n, (got:=usb_stack(dtypes.int32, 0, dep=link)).index(0), timeout)
   return usb_fail(link, rc.minimum(0).minimum(-got.after(rc).index(0).load().ne(n).cast(dtypes.int)))
 
 @uopfunc
 def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # 0xF0 mode 0: a dword
-  return usb_ctrl(link, 0x40, 0xF0, 0x60 | 0x0F00, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64)).index(0), 12, 5000).sink()
+  return UOp.cond(link.index(5).load().eq(0),
+                  lambda l: usb_ctrl(l, 0x40, 0xF0, 0x60 | 0x0F00, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64), dep=l).index(0),
+                                     12, 5000), link).sink()
 
 @uopfunc
 def usb_stream(link:UOp, addr:UOp, data:UOp, n:UOp, write:bool, fill:bool=False) -> UOp: # 0xF0 mode 1/2: header, then bulk per STREAM
@@ -244,8 +248,9 @@ def usb_stream(link:UOp, addr:UOp, data:UOp, n:UOp, write:bool, fill:bool=False)
   off = at.after(loop).index(0).load()
   cnt = (n - off).minimum(STREAM)
   header = usb_ctrl(link.after(loop), 0x40, 0xF0, (0x60 if write else 0x20) | 0x0F00, 1 if write else 2,
-                    usb_stack(dtypes.uint64, addr + off.cast(dtypes.uint64), cnt // 4).index(0), 12, 5000)
-  sent = usb_bulk(link.after(header), 0x02 if write else 0x81, data.index(0 if fill else off // data.dtype.itemsize), cnt)
+                    usb_stack(dtypes.uint64, addr + off.cast(dtypes.uint64), cnt // 4, dep=link.after(loop)).index(0), 12, 5000)
+  sent = UOp.cond(link.after(header).index(5).load().eq(0),
+                  lambda l: usb_bulk(l, 0x02 if write else 0x81, data.index(0 if fill else off // data.dtype.itemsize), cnt), link.after(header))
   return at.after(sent).index(0).store(off + STREAM).backedge(loop, (off + STREAM < n) & link.after(sent).index(5).load().eq(0)).end(live).sink()
 
 def usb_poke_word(link:UOp, addr:UOp, val:UOp) -> UOp:

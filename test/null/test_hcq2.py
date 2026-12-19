@@ -2,7 +2,7 @@ import unittest
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
-from tinygrad.device import Compiled, ProfileGraphEvent, host_of
+from tinygrad.device import Buffer, Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
@@ -250,6 +250,76 @@ class TestHCQ2Link(unittest.TestCase):
     for step in range(3):
       run_linear(linked, jit=True)
       self.assertEqual([cmdbuf.host.view(o, 4, fmt="I")[0] for o in offs], [step] * 10)
+
+  def test_uop_cond(self):
+    from tinygrad.uop.ops import uopfunc
+    with Context(DEV="CPU"):
+      buf = UOp.extern((4,), dtypes.int32, "CPU", "test_cond_buf")
+      Compiled.link_bufs["test_cond_buf"] = b = Buffer("CPU", 16, initial_value=bytes(16))
+      try:
+        with self.assertRaises(AssertionError): UOp.cond(buf.index(0).load(), lambda _: buf.index(1).store(42), buf)
+        with self.assertRaises(AssertionError): UOp.cond(buf.index(0).load(), lambda s: s.after(buf.index(1).store(42)), buf)
+        @uopfunc
+        def f() -> UOp:
+          return UOp.cond(buf.index(0).load().ne(0), lambda s: s.index(1).store(42), buf).sink()
+        lin = link_linear(compile_linear(UOp(Ops.LINEAR, src=(f(),)), beam=0))
+        mv = b.host.view(fmt="i")
+        mv[0], mv[1] = 0, 7
+        run_linear(lin, update_stats=False, sync_host=False)
+        self.assertEqual(mv[1], 7)
+        mv[0] = 1
+        run_linear(lin, update_stats=False, sync_host=False)
+        self.assertEqual(mv[1], 42)
+      finally: Compiled.link_bufs.pop("test_cond_buf", None)
+
+  def test_wrap_host_placement(self):
+    from tinygrad.codegen.compile import _wrap_host
+    from tinygrad.uop.ops import uopfunc
+    for dev in ("CPU:1", "AMD"):
+      @uopfunc
+      def f(d=dev) -> UOp:
+        b = UOp.extern((2,), dtypes.u64, d, "timeline")
+        return b.index(0).store(b.index(0).load() + 1).sink()
+      c = f()
+      self.assertIs(_wrap_host(c), c)
+    @uopfunc
+    def remote_f() -> UOp:
+      b = UOp.extern((2,), dtypes.u64, "CPU:127.0.0.1:6667", "am_bus")
+      return b.index(0).store(UOp.const(1, dtypes.u64)).sink()
+    wrapped = _wrap_host(remote_f())
+    self.assertEqual(wrapped.body.src[0].body.arg.name, "cpu_compute_submit")
+
+  def test_nested_alloc_canonical_slots(self):
+    from tinygrad.codegen.compile import canonical_alloc_slots
+    from tinygrad.uop.ops import uopfunc
+    def make():
+      @uopfunc
+      def inner(dst:UOp) -> UOp:
+        src = hcq2.patch(UOp.alloc((4,), dtypes.u8, device="CPU", name="data"), [], b"\x01\x02\x03\x04")
+        return dst.index(0).store(src.index(0).load()).sink()
+      @uopfunc
+      def outer() -> UOp:
+        dst = UOp.extern((4,), dtypes.u8, "CPU", "dst")
+        return inner(dst).sink()
+      return UOp(Ops.LINEAR, src=(outer(),))
+    self.assertEqual(canonical_alloc_slots(make()).key, canonical_alloc_slots(make()).key)
+
+  def test_python_nested_bitcast_ptr(self):
+    from tinygrad.uop.ops import uopfunc
+    with Context(DEV="PYTHON"):
+      @uopfunc
+      def poke(mem:UOp, i:UOp, val:UOp) -> UOp: return mem.index(i).store(val).sink()
+      @uopfunc
+      def run() -> UOp:
+        mem = UOp.extern((512,), dtypes.u8, "PYTHON", "test_py_mmio")
+        return poke(mem.bitcast(dtypes.uint32), UOp.const(82, dtypes.int64), UOp.const(0x12345678, dtypes.uint32)).sink()
+      Compiled.link_bufs["test_py_mmio"] = b = Buffer("PYTHON", 512, initial_value=bytes(512))
+      try:
+        lin = link_linear(compile_linear(UOp(Ops.LINEAR, src=(run(),)), beam=0))
+        run_linear(lin, update_stats=False, sync_host=False)
+        self.assertEqual(b.host.view(328, 4, fmt="I")[0], 0x12345678)
+        self.assertEqual(b.host.view(82, 4, fmt="I")[0], 0)
+      finally: Compiled.link_bufs.pop("test_py_mmio", None)
 
 if __name__ == "__main__":
   unittest.main()

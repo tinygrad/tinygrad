@@ -3,12 +3,12 @@ from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to
 from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of, Compiled
+from tinygrad.device import Device, DEV, host_of, Compiled, is_remote_host, is_usb_bus
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift, make_submit, queue_param
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift, wrap_host
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -82,13 +82,8 @@ def lower_call(call:UOp) -> UOp|None:
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
 def _wrap_host(c:UOp) -> UOp:
-  if c.op is not Ops.CALL or c.arg.hcq is not None or c.body.op is not Ops.SINK: return c
-  devs = {d for u in c.body.toposort(enter_calls=True) if u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL
-          for d in to_tuple(u.device) if d is not None and not d.startswith("USB:")}
-  if len(devs) == 1:
-    host = next(iter(devs))
-    while host_of(host) != host:
-      c, host = UOp.sink(make_submit(c, q=queue_param(host, "COMPUTE:0"), deps=()), arg=c.body.arg).call(*c.src[1:]), host_of(host)
+  if c.op is Ops.CALL and c.arg.hcq is None and c.body.op is Ops.SINK and c.device is not None and is_remote_host(d:=to_tuple(c.device)[0]):
+    return wrap_host(c, d)
   return c
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
@@ -99,14 +94,15 @@ def lower_linear(linear:UOp, profile:bool) -> UOp:
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3, hcq=True)
 
 def get_targets(u:UOp) -> list[Target]:
-  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not d.startswith("USB:")}
+  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not is_usb_bus(d)}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
-def canonical_alloc_slots(linear:UOp) -> UOp:
-  allocs = [u for u in linear.toposort(enter_calls=True) if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+def canonical_alloc_slots(linear:UOp, enter_calls:bool=True) -> UOp:
+  allocs = [u for u in linear.toposort(gate=lambda x: x.op is not Ops.PROGRAM, enter_calls=enter_calls)
+            if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
   return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)},
-                           walk=True, enter_calls=True, name="canonical alloc slots")
+                           walk=True, enter_calls=enter_calls, name="canonical alloc slots")
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
@@ -125,6 +121,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True, name="set beam width")
 
   # compile
-  ret = canonical_alloc_slots(lower_linear(ret, profile))
+  ret = canonical_alloc_slots(lower_linear(ret, profile), enter_calls=False)
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret

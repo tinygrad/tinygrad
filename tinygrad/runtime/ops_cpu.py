@@ -2,7 +2,7 @@ from __future__ import annotations
 import platform, ctypes, struct, json
 from typing import Any
 from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited
-from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name
+from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name, is_remote_host
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.support.c import DLL
 from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer
@@ -66,12 +66,17 @@ class CPUDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.remote = None
-    if len(parts:=device.split(':')) == 3:
+    if is_remote_host(device):
+      parts = device.split(':')
       self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
     super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": renderer_name(type(host), "CPU")})
 
   def synchronize(self, timeout:int|None=None):
-    if self.remote is not None: self.remote.rpc(RemoteCmd.PING)
+    if self.remote is not None:
+      if (err:=self.error_state.host.view(fmt='q'))[0]:
+        code, err[0] = err[0], 0
+        raise RuntimeError(f"{self.device} failed with {code}")
+      self.remote.rpc(RemoteCmd.PING)
     super().synchronize(timeout)

@@ -610,7 +610,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @staticmethod
   def cond(pred:UOp, fn:Callable[[UOp], UOp], state:UOp) -> UOp:
     r = UOp.range(pred.cast(dtypes.bool).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-    return state.after(UOp(Ops.NOOP).after(fn(state.after(r))).end(r))
+    cur = body = fn(gated:=state.after(r))
+    assert r in body.ranges, "cond body must depend on state"
+    while cur is not gated and cur is not state and cur.op is Ops.AFTER:
+      assert all(r in s.ranges for s in cur.src[1:]), "cond effect must depend on state"
+      cur = cur.src[0]
+    return state.after(UOp(Ops.NOOP).after(body).end(r))
   @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod
