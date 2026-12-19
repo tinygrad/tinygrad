@@ -871,19 +871,19 @@ class Indexer:
       k_sel, n = idx.top_k // idx.kpool, int(scores.shape[-1])
       cand_blk = (idx_mask[..., k_sel:] if idx.candidates is None and idx_mask is not None
                   and idx_mask.dtype == dtypes.int32 and idx_mask.shape[-1] > k_sel else None)
-      cand = (ops.idx_to_mask(cand_blk, ceildiv(n, self.cand_bs)).repeat_interleave(self.cand_bs, dim=-1)[..., :n]
-              if cand_blk is not None else idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None)
+      cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
+      if cand_blk is not None: cand = ops.idx_to_mask(cand_blk, ceildiv(n, self.cand_bs)).repeat_interleave(self.cand_bs, dim=-1)[..., :n]
       if cand is not None: scores = cand.where(scores, -math.inf)
-      p_idx = ops.compressed_attn_topk(scores, k_sel)
-      if p_idx is not None and cand_blk is not None: return p_idx.cat(cand_blk, dim=-1)
-      if p_idx is not None and (idx.candidates is None or ceildiv(n, idx.candidates.block_size) <= idx.candidates.top_k_blocks): return p_idx
-      if idx.candidates is not None and cand is None:
+      if (p_idx := ops.compressed_attn_topk(scores, k_sel)) is not None:
+        if cand_blk is not None: return p_idx.cat(cand_blk, dim=-1)
+        if idx.candidates is None or ceildiv(n, idx.candidates.block_size) <= idx.candidates.top_k_blocks: return p_idx
+      if cand is None and idx.candidates is not None:
         top_k_blocks, block_size = idx.candidates.top_k_blocks, idx.candidates.block_size
         blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
         blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
-        if p_idx is not None and (cb := ops.compressed_attn_topk(blocks, min(top_k_blocks, int(blocks.shape[-1])))) is not None:
-          return p_idx.cat(cb, dim=-1)
-        cand = topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1]))).repeat_interleave(block_size, dim=-1)[..., :n]
+        k_blk = min(top_k_blocks, int(blocks.shape[-1]))
+        if p_idx is not None and (cb := ops.compressed_attn_topk(blocks, k_blk)) is not None: return p_idx.cat(cb, dim=-1)
+        cand = topk_mask(blocks, k_blk).repeat_interleave(block_size, dim=-1)[..., :n]
       picked = topk_mask(scores, k_sel) & (scores > -math.inf)
       return picked if cand is None else picked.cat(cand, dim=1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)

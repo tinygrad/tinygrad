@@ -140,7 +140,7 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
   return out if isinstance(T, int) else out[..., :T, :, :]
 
-def topk_indices(x:Tensor, k:int) -> Tensor|None:
+def _topk_indices(x:Tensor, k:int) -> Tensor|None:
   if not ((tgt := amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096): return None
   ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
   idx = _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
@@ -149,7 +149,7 @@ def topk_indices(x:Tensor, k:int) -> Tensor|None:
   return None if idx is None else idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
 
 def topk_mask(x:Tensor, k:int) -> Tensor|None:
-  if (idx := topk_indices(x, k)) is None: return None
+  if (idx := _topk_indices(x, k)) is None: return None
   M = x.shape[-1]
   return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
 
@@ -252,7 +252,7 @@ def idx_to_mask(idx:Tensor, n:int) -> Tensor:
 
 def compressed_attn_topk(scores:Tensor, k:int) -> Tensor|None:
   if (tgt := amd_target(scores.device)) is None or tgt[0] != 9 or scores.max_shape[-2] != 1: return None
-  return topk_indices(scores, k)
+  return _topk_indices(scores, k)
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
                     pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:
@@ -265,7 +265,7 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
   if ratio > 0 and mask is not None and mask.dtype != dtypes.int32: return None
   use_idx = ratio > 0 and mask is not None
   kp_in = kw if kp is None else (kp if kp.dtype == dtypes.half and kp.uop.has_buffer_identity(after_ok=True) else kp.half().contiguous())
-  p_in = (mask[:, 0, 0].contiguous() if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device))
+  p_in = mask[:, 0, 0].contiguous() if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device)
   if not (1 <= int(kp_in.shape[1]) <= (1 << 20) and 1 <= int(p_in.shape[-1]) <= 4096): return None
   C = min(4 if ratio == 0 else 16, max(1, (128 if ratio == 0 else 256) // (B * (H // 16))))
   o = _run_kernel("cdna_compressed_attn", (B, H, D), q_b.device, q_b.reshape(B, H, D).float().contiguous(), kw, kp_in, p_in,

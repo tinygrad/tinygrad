@@ -1517,10 +1517,8 @@ def _cdna_compressed_attn_partial(out:UOp, stats:UOp, q:UOp, k_win:UOp, k_pools:
   pos, (B, H, D), S_win, P, K_sel = _unbind(start_pos), q.shape, k_win.shape[1], k_pools.shape[1], pool_idx.shape[1]
   assert isinstance(D, UOp) and isinstance(P, UOp) and isinstance(K_sel, UOp)
   d_tiles, d4_len, h_blks = D // 64, D // 4, H // 16
-  gid = UOp.range(B * h_blks * C, 0, AxisType.GLOBAL)
-  wave, lane = UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
-  tid, col, lg = wave * 64 + lane, lane % 16, lane // 16
-  c, rem = gid % C, gid // C
+  gid, wave, lane = UOp.range(B * h_blks * C, 0, AxisType.GLOBAL), UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  tid, col, lg, c, rem = wave * 64 + lane, lane % 16, lane // 16, gid % C, gid // C
   hb, b = rem % h_blks, rem // h_blks
   h0, d_off, f_row = hb * 16, wave * (d_tiles * 16), pos.minimum(freqs.shape[0] - 1)
   q_reg, dq = UOp.alloc((d_tiles, 4), dtypes.half, addrspace=AddrSpace.REG), UOp.range(d_tiles, 2)
@@ -1528,27 +1526,21 @@ def _cdna_compressed_attn_partial(out:UOp, stats:UOp, q:UOp, k_win:UOp, k_pools:
   qv = _amd_load(q[b, h0 + col, d_q0], 4)
   qr = _interleaved_rope4([qv[j].float() for j in range(4)], freqs, f_row, d_q0, D, rope_dim)
   q_reg = q_reg.after(UOp.group(*(q_reg[dq, j].store(qr[j].cast(dtypes.half)) for j in range(4))).end(dq))
-  m_r, l_r = UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
-  o_acc = _reg((d_tiles, 4), 0.0)
-  m_r = m_r.after(UOp.group(*(m_r[r].store(c.eq(0).where(sink[h0 + lg * 4 + r].load().float() * LOG2E,
-                                                         UOp.const(-1e30, dtypes.float32))) for r in range(4))))
-  l_r = l_r.after(UOp.group(*(l_r[r].store(c.eq(0).where(UOp.const(1.0, dtypes.float32), UOp.const(0.0, dtypes.float32))) for r in range(4))))
+  f0, fneg = UOp.const(0.0, dtypes.float32), UOp.const(-1e30, dtypes.float32)
+  m_r, l_r, o_acc = *(UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG) for _ in range(2)), _reg((d_tiles, 4), 0.0)
+  m_r = m_r.after(UOp.group(*(m_r[r].store(c.eq(0).where(sink[h0 + lg * 4 + r].load().float() * LOG2E, fneg)) for r in range(4))))
+  l_r = l_r.after(UOp.group(*(l_r[r].store(c.eq(0).where(UOp.const(1.0, dtypes.float32), f0)) for r in range(4))))
   w_lo = (pos + 1 - S).maximum(0)
   w_len, live_p = pos - w_lo + 1, (ratio > 0).where((pos + 1) // ratio.maximum(1), 0)
-  p_len = use_idx.eq(1).where(K_sel, P).minimum(live_p)
-  n_kv = w_len + p_len
+  n_kv = w_len + use_idx.eq(1).where(K_sel, P).minimum(live_p)
   n_tiles = (n_kv + 15) // 16
   t_per_c = (n_tiles + C - 1) // C
   tile_start = c * t_per_c
   tile_cnt = ((tile_start + t_per_c).minimum(n_tiles) - tile_start).maximum(0)
-  kv_lds = UOp.alloc((16, d4_len + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL)
-  val_lds = UOp.alloc((16,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  kv_lds, val_lds = UOp.alloc((16, d4_len + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), UOp.alloc((16,), dtypes.int32, addrspace=AddrSpace.LOCAL)
   s_lds, p_lds = UOp.alloc((4, 16, 16), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((16, 16), dtypes.half, addrspace=AddrSpace.LOCAL)
-  scale_l2 = UOp.const(LOG2E, dtypes.float32) * D.cast(dtypes.float32).rsqrt()
-  ti = UOp.range(tile_cnt, 10)
-  tile_base = (tile_start + ti) * 16
-  ld_r = UOp.range(d_tiles, 11)
-  lidx = tid + ld_r * 256
+  scale_l2, ti, ld_r = UOp.const(LOG2E, dtypes.float32) * D.cast(dtypes.float32).rsqrt(), UOp.range(tile_cnt, 10), UOp.range(d_tiles, 11)
+  tile_base, lidx = (tile_start + ti) * 16, tid + ld_r * 256
   kr, d4 = lidx // d4_len, lidx % d4_len
   kv_i = tile_base + kr
   def _slot(idx:UOp, en:UOp|bool=True) -> tuple[UOp, UOp, UOp]:
@@ -1571,10 +1563,10 @@ def _cdna_compressed_attn_partial(out:UOp, stats:UOp, q:UOp, k_win:UOp, k_pools:
   sr, kv_v, sm_ops, o_in = s_lds.after(s_ready), val_r[col].load().ne(0), [], o_acc.after(ti, s_ready)
   for r in range(4):
     s_tot = sr[0, lg * 4 + r, col].load() + sr[1, lg * 4 + r, col].load() + sr[2, lg * 4 + r, col].load() + sr[3, lg * 4 + r, col].load()
-    s_m = kv_v.where(s_tot * scale_l2, UOp.const(-1e30, dtypes.float32))
+    s_m = kv_v.where(s_tot * scale_l2, fneg)
     m_old, l_old = m_r.after(ti, s_ready)[r].load(), l_r.after(ti, s_ready)[r].load()
     m_new = _fast_fmax(m_old, warp_reduce(s_m, Ops.MAX, masks=(8, 4, 2, 1), dpp=False))
-    alpha, p_v = _fast_exp2(m_old - m_new), kv_v.where(_fast_exp2(s_m - m_new), UOp.const(0.0, dtypes.float32))
+    alpha, p_v = _fast_exp2(m_old - m_new), kv_v.where(_fast_exp2(s_m - m_new), f0)
     sm_ops += [m_r[r].store(m_new), l_r[r].store(l_old * alpha + warp_reduce(p_v, Ops.ADD, masks=(8, 4, 2, 1), dpp=False)),
                p_lds.after(s_ready)[(lg * 4 + r).valid(wave.eq(0)), col].store(p_v.cast(dtypes.half)),
                o_acc[dr := UOp.range(d_tiles, 20 + r), r].store(o_in[dr, r].load() * alpha).end(dr)]
@@ -1588,7 +1580,7 @@ def _cdna_compressed_attn_partial(out:UOp, stats:UOp, q:UOp, k_win:UOp, k_pools:
   d_o, ok_st, out_st, stat_st = d_off + do * 16 + col, wave.eq(0) & col.eq(0), [], []
   for r in range(4):
     lv = l_fin[r].load()
-    inv_l = (lv > 0.0).where(lv.reciprocal(), UOp.const(0.0, dtypes.float32))
+    inv_l = (lv > 0.0).where(lv.reciprocal(), f0)
     out_st.append(out[b, h0 + lg * 4 + r, c, d_o].store((o_fin[do, r].load() * inv_l).cast(out.dtype)))
     stat_st += [stats[b, (h0 + lg * 4 + r).valid(ok_st), c, 0].store(m_fin[r].load()),
                 stats[b, (h0 + lg * 4 + r).valid(ok_st), c, 1].store(lv)]
@@ -1599,13 +1591,12 @@ def _cdna_compressed_attn_combine(out:UOp, partial:UOp, stats:UOp, freqs:UOp, *,
   pos, (B, H, D) = _unbind(start_pos), out.shape
   assert isinstance(D, UOp)
   gid, lane = UOp.range(B * H, 0, AxisType.GLOBAL), UOp.range(64, -1, AxisType.WARP)
-  h, b = gid % H, gid // H
+  h, b, f0, fneg = gid % H, gid // H, UOp.const(0.0, dtypes.float32), UOp.const(-1e30, dtypes.float32)
   # C <= 32: lanes 0..C-1 load stats once, reduce in-warp, and broadcast normalized weights via ds_bpermute
-  ok_c, c_s = lane < C, lane.minimum(C - 1)
-  mc = ok_c.where(stats[b, h, c_s, 0].load(), UOp.const(-1e30, dtypes.float32))
-  lc = ok_c.where(stats[b, h, c_s, 1].load(), UOp.const(0.0, dtypes.float32))
-  gm = warp_reduce((lc > 0.0).where(mc, UOp.const(-1e30, dtypes.float32)), Ops.MAX, masks=(16, 8, 4, 2, 1), dpp=False)
-  w_c = (lc > 0.0).where(lc * _fast_exp2(mc - gm), UOp.const(0.0, dtypes.float32))
+  c_s = lane.minimum(C - 1)
+  mc, lc = stats[b, h, c_s, 0].load(), (lane < C).where(stats[b, h, c_s, 1].load(), f0)
+  gm = warp_reduce((lc > 0.0).where(mc, fneg), Ops.MAX, masks=(16, 8, 4, 2, 1), dpp=False)
+  w_c = (lc > 0.0).where(lc * _fast_exp2(mc - gm), f0)
   w_norm = w_c * warp_reduce(w_c, Ops.ADD, masks=(16, 8, 4, 2, 1), dpp=False).reciprocal()
   di = UOp.range((D + 255) // 256, 4)
   d0_raw, acc, cc = di * 256 + lane * 4, _reg((4,), 0.0, di), UOp.range(C, 5)
