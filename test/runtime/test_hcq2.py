@@ -146,6 +146,13 @@ class TestHCQ2FFI(unittest.TestCase):
       bufs = self._run(out.index(0).store(hcq2.ccall(libc.dll.ffs, 0x10)))
     self.assertEqual(next(b for b in bufs if b.dtype is dtypes.int).buffer.host.view(fmt='i')[0], 5)
 
+  def test_signed_comparison_result(self):
+    a, b = [UOp(Ops.BINARY, arg=s).index(0) for s in (b"a", b"b")]
+    r = hcq2.ccall(libc.memcmp, a, b, UOp.const(1, dtypes.uint64))
+    out = cpu_buf(dtype=dtypes.int32, slot=1, name="less")
+    bufs = self._run(out.index(0).store((r < 0).cast(dtypes.int32)))
+    self.assertEqual(next(b for b in bufs if b.dtype is dtypes.int).buffer.host.view(fmt='i')[0], 1)
+
   def test_nested_ffi_call(self, host="CPU"): # a function calls a C function: no pointer to pass, the symbol links
     @uopfunc
     def copy(dst:UOp, src:UOp): return hcq2.ccall(libc.memcpy, dst.index(0), src.index(0), 4).sink()

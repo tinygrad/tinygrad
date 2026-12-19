@@ -1,4 +1,4 @@
-import unittest
+import ctypes, unittest
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
@@ -87,6 +87,16 @@ def run(batch:UOp, done:dict[str, int]|None=None, prio:list|None=None) -> tuple[
 
 def rotations(batch:UOp) -> list[list]: return [(qs:=list(queues(batch)))[i:] + qs[:i] for i in range(len(queues(batch)))]
 def orders(batch:UOp) -> set[tuple[int, ...]]: return {tuple(x for x in run(batch, prio=p)[0] if isinstance(x, int)) for p in rotations(batch)}
+
+class TestCCall(unittest.TestCase):
+  def test_return_types(self):
+    def fn(): pass
+    for ctype, dtype in ((ctypes.c_int8, dtypes.i8), (ctypes.c_uint8, dtypes.u8), (ctypes.c_int16, dtypes.i16), (ctypes.c_uint16, dtypes.u16),
+                         (ctypes.c_int32, dtypes.i32), (ctypes.c_uint32, dtypes.u32), (ctypes.c_int64, dtypes.i64), (ctypes.c_uint64, dtypes.u64),
+                         (ctypes.c_float, dtypes.f32), (ctypes.c_double, dtypes.f64), (ctypes.c_void_p, dtypes.u64), (None, dtypes.void)):
+      with self.subTest(ctype=ctype):
+        fn.restype = ctype
+        self.assertEqual(hcq2.ccall(fn).dtype, dtype)
 
 class TestHCQ2Deps(unittest.TestCase):
   def test_dependencies_through_selected_slices(self):
