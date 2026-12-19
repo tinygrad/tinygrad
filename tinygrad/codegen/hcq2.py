@@ -109,7 +109,7 @@ def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n
 def _is_link_patch(w:UOp) -> bool:
   if w.op is Ops.GETADDR: return unwrap_lane(w.src[0])[0].op is not Ops.PARAM # an input's is runtime
   if w.op is Ops.BUFFER: return w.addrspace is AddrSpace.GLOBAL # a register is written at runtime
-  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM}: return False
+  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM, Ops.RANGE}: return False
   if w.op is Ops.PROGRAM: return True
   return all(_is_link_patch(s) for s in w.src)
 

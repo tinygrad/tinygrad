@@ -8,7 +8,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift, make_submit, queue_param
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -81,20 +81,32 @@ def lower_call(call:UOp) -> UOp|None:
   return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
+def _wrap_host(c:UOp) -> UOp:
+  if c.op is not Ops.CALL or c.arg.hcq is not None or c.body.op is not Ops.SINK: return c
+  devs = {d for u in c.body.toposort(enter_calls=True) if u.op in {Ops.EXTERN, Ops.ALLOC} and u.addrspace is AddrSpace.GLOBAL
+          for d in to_tuple(u.device) if d is not None and not d.startswith("USB:")}
+  if len(devs) == 1:
+    host = next(iter(devs))
+    while host_of(host) != host:
+      c, host = UOp.sink(make_submit(c, q=queue_param(host, "COMPUTE:0"), deps=()), arg=c.body.arg).call(*c.src[1:]), host_of(host)
+  return c
+
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
-  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
+  lin = sched_batches(linear, profile)
+  lin = graph_rewrite(lin.replace(src=tuple(_wrap_host(c) for c in lin.src)), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3, hcq=True)
 
 def get_targets(u:UOp) -> list[Target]:
-  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
+  devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None and not d.startswith("USB:")}
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
 def canonical_alloc_slots(linear:UOp) -> UOp:
-  allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
-  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
+  allocs = [u for u in linear.toposort(enter_calls=True) if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)},
+                           walk=True, enter_calls=True, name="canonical alloc slots")
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
