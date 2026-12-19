@@ -92,11 +92,9 @@ def get_targets(u:UOp) -> list[Target]:
   return [Device.target_for(d) for d in sorted({*devs, *map(host_of, devs), host_of()})]
 
 # the storage a linear allocates gets canonical slots, so the linear only depends on what made it. link binds each to fresh storage
-def canonical_alloc_slots(linear:UOp, enter_calls:bool=True) -> UOp:
-  allocs = [u for u in linear.toposort(gate=lambda x: x.op is not Ops.PROGRAM, enter_calls=enter_calls)
-            if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
-  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)},
-                           walk=True, enter_calls=enter_calls, name="canonical alloc slots")
+def canonical_alloc_slots(linear:UOp) -> UOp:
+  allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+  return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
@@ -115,6 +113,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True, name="set beam width")
 
   # compile
-  ret = canonical_alloc_slots(lower_linear(ret, profile), enter_calls=False)
+  ret = canonical_alloc_slots(lower_linear(ret, profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret
