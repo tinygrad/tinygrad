@@ -2839,19 +2839,17 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
   tok_in_tile = tok_idx[(t_off + tid).minimum(max_t)].load()
   idx_r = idx_lds.after(idx_lds[tid.valid(tid < bm)].store((tid < t_cnt).where(tok_in_tile, UOp.const(0, dtypes.int32))).barrier())
-  en1, en2 = ggml_type.eq(IQ1_S), ggml_type.eq(IQ2_XXS)
-  g_lds1, gi1 = UOp.alloc((en1.where(4096, 1),), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(en1.where(16, 0), 4)
+  g_lds1, gi1 = UOp.alloc((4096,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(16, 4)
   g1_i = tid + gi1 * 256
-  grid_lds1 = g_lds1.after(g_lds1[g1_i.minimum(en1.where(4095, 0)).valid(en1)].store(
-    _amd_byte_perm(z32, UOp.const(0xbc003c00, dtypes.uint32), grid[g1_i.minimum(4095).valid(en1)].load() & 0x03030303)).end(gi1).barrier())
-  g_lds2, gi2 = UOp.alloc((en2.where(1024, 2),), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(en2.where(2, 0), 5)
+  grid_lds1 = g_lds1.after(g_lds1[g1_i].store(
+    _amd_byte_perm(z32, UOp.const(0xbc003c00, dtypes.uint32), grid[g1_i].load() & 0x03030303)).end(gi1).barrier())
+  g_lds2, gi2 = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(2, 5)
   g2_i = tid + gi2 * 256
-  g2_sel = (grid[g2_i.minimum(511).valid(en2)].load() >> 4) & 0x03030303
+  g2_sel = (grid[g2_i].load() >> 4) & 0x03030303
   g2_hi, g2_lo = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), g2_sel), _amd_byte_perm(z32, UOp.const(0x00604000, dtypes.uint32), g2_sel)
-  g2_s = g2_i.minimum(en2.where(511, 0))
   grid_lds2 = g_lds2.after(UOp.group(
-    g_lds2[(g2_s * 2).valid(en2)].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x05010400, dtypes.uint32))),
-    g_lds2[(g2_s * 2 + 1).valid(en2)].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x07030602, dtypes.uint32)))).end(gi2).barrier())
+    g_lds2[g2_i * 2].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x05010400, dtypes.uint32))),
+    g_lds2[g2_i * 2 + 1].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x07030602, dtypes.uint32)))).end(gi2).barrier())
   a_lds, acc = UOp.alloc((bm, bk4 + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), _reg((tm, tn, 4), 0.0, idx_r)
   kb, la, z_h = UOp.range(n_kb, 10), UOp.range((bm * bk4) // 256, 11), UOp.const(0.0, dtypes.half)
   ar, ad4 = (tid + la * 256) // bk4, (tid + la * 256) % bk4
@@ -2874,4 +2872,4 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   st = UOp.group(*(out[idx_r[ti_o * 16 + lg * 4 + r].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((ti_o * 16 + lg * 4 + r) < t_cnt),
                        gn_o.minimum(out_features - 1).valid(gn_o < out_features)].store(
     af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
-  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_mfma", opts_to_apply=()))
+  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=()))

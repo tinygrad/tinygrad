@@ -595,7 +595,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         uses_routed_moe = ((target[0] == 12 and qname in _OTF_FP8_QUANTS) or
                            (target[0] == 9 and qname in ("Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ1_S") and mk % 256 == 0
                             and (m_tot >= n_exp or qname in ("IQ1_S", "IQ2_XXS")))) and (
-                           t_tok >= 16 and mn >= 64 and mn % 64 == 0 and mk >= 256 and mn * mk >= 65536)
+                           (m_tot // x_share) >= 16 and mn >= 64 and mn % 64 == 0 and mk >= 256 and mn * mk >= 65536)
         if route_mode == "pad0":
           # Routed MoE only scatters active tiles; unrouted -1 rows are masked by model.py's weighted sum.
           if not uses_routed_moe: np.testing.assert_allclose(out_np, 0.0, rtol=0.0, atol=1e-6)
@@ -1103,7 +1103,7 @@ def _build_e2e_entries(dev:str, ws:_BenchWorkspace) -> list[E2EEntry]:
     if sym_t:
       t_v, sp = UOp.variable("T", 1, 128).bind(16), UOp.variable("start_pos", 0, blk.config.max_context - 128).bind(64)
       x = ws.nonuniform((1, 128, 2048), dtypes.float32, scale=0.5)[:, :t_v, :]
-      req = {"linear_quant": 7, **({"amd_moe_route": 3} if arch == "rdna4" else {}), **({f"{arch}_flash_attn": 1} if not cdna else {})}
+      req = {"linear_quant": 7, **({"amd_moe_route": 3} if arch in ("rdna4", "cdna") else {}), **({f"{arch}_flash_attn": 1} if not cdna else {})}
       return blk(x, (sp,))[0], req, 45
     x, sp = ws.nonuniform((1, 1, 2048), dtypes.float32, scale=0.5), UOp.variable("start_pos", 1, blk.config.max_context - 1).bind(1024)
     return blk(x, (sp,))[0], {"linear_quant": 7, "linear_f16_gemv": 1, "flash_decode_partial": 1}, 32

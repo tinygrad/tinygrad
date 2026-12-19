@@ -678,11 +678,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     Tensor.realize(x_t, w_u8, sel_t)
     out = _qgemv(dev, w_u8, x_t, sel_t, _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
                  out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
-    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg}, {"amd_moe_route", "cdna_moe_mfma"})
+    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg},
+                     {"amd_moe_route", "linear_quant_moe_mfma"})
     got = out.numpy()
-    for s_i in (0, 15):
-      w_ref = _dequant_rows_np(tile[int(sel_np[s_i]) & 1].reshape(-1), qtype, 0, mn, 50, mk)
-      _close(got[s_i], x_np[s_i // topk] @ w_ref.T, 4e-2, 5e-2)
+    for lo, hi, ti in ((0, 15, 0), (15, 30, 1)):
+      w_ref = _dequant_rows_np(tile[ti].reshape(-1), qtype, 0, mn, 50, mk)
+      _close(got[lo:hi], x_np[np.arange(lo, hi) // topk] @ w_ref.T, 4e-2, 5e-2)
 
 if __name__ == "__main__":
   unittest.main()
