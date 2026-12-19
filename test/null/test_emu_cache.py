@@ -9,6 +9,8 @@ from tinygrad.runtime.support.elf import elf_loader
 from test.mockgpu.amd.emu import lift, instruction_cache as amd_instruction_cache
 from test.device.cpu.emu import decode as x86_decode, lift as x86_lift, instruction_call as x86_instruction_call
 from test.device.cpu.emu import instruction_cache as cpu_instruction_cache
+from test.mockgpu.qcom import emu as qcom_emu
+from tinygrad.runtime.autogen import mesa
 from tinygrad.runtime.autogen.amd.rdna3.ins import *
 from tinygrad.renderer.amd.dsl import s, v, NULL
 
@@ -364,6 +366,86 @@ class TestCPUCache(unittest.TestCase):
     p1 = get_cpu_prg(["mov rbx, rax", "add rax, rbx", "ret"])
     p2 = get_cpu_prg(["mov rdx, rcx", "add rcx, rdx", "ret"])
     assert_reuse([p1, p2], "emu_waves")
+
+# ** QCOM a630 emulator reuse spec
+
+# registers are numbered reg * 4 + component: r1.x is 4
+def qcom_mov(dst:int, src:int, imm:bool=False) -> int:
+  return 1 << 61 | (0b10 if imm else 0) << 53 | mesa.TYPE_U32 << 50 | mesa.TYPE_U32 << 46 | dst << 32 | src
+def qcom_add_f(dst:int, src1:int, src2:int, full:bool=True, rpt:int=0) -> int:
+  return 2 << 61 | full << 52 | (rpt > 0) << 51 | (rpt > 0) << 43 | rpt << 40 | dst << 32 | src2 << 16 | src1
+def qcom_ldg(dst:int, addr:int, off:int) -> int:
+  return 6 << 61 | (mesa.OPC_LDG & 0x1F) << 54 | mesa.TYPE_U32 << 49 | dst << 32 | 1 << 24 | addr << 14 | (off & 0x1FFF) << 1 | 1
+def qcom_stg(val:int, addr:int, off:int) -> int:
+  return 6 << 61 | (mesa.OPC_STG & 0x1F) << 54 | mesa.TYPE_U32 << 49 | addr << 41 | 1 << 40 | off << 32 | 1 << 24 | 1 << 23 | val << 1
+def qcom_ldl(dst:int, addr:int, off:int) -> int:
+  return 6 << 61 | (mesa.OPC_LDL & 0x1F) << 54 | mesa.TYPE_U32 << 49 | dst << 32 | 1 << 24 | addr << 14 | off << 1
+def qcom_stl(val:int, addr:int, off:int) -> int:
+  return 6 << 61 | (mesa.OPC_STL & 0x1F) << 54 | mesa.TYPE_U32 << 49 | addr << 41 | 1 << 40 | off << 32 | 1 << 24 | val << 1
+def qcom_br(rel:int) -> int: return 1 << 55 | rel # br p0.x
+QCOM_END = mesa.OPC_END << 55
+
+@Context(CHECK_OOB=0)
+def get_qcom_prg(insts:list[int], local_size:tuple[int, int, int]=(1, 1, 1)) -> UOp:
+  code = b"".join(w.to_bytes(8, "little") for w in insts)
+  return to_program(qcom_emu.lift(qcom_emu.Dispatch(code, local_size, (1, 1, 1), lmem_size=64)), Device["NULL"].renderer)
+
+class TestQCOMCache(unittest.TestCase):
+  def setUp(self): qcom_emu.instruction_cache.clear()
+
+  def test_reuse_reg(self):
+    assert_reuse(get_qcom_prg([qcom_mov(4, 8), qcom_mov(12, 16), QCOM_END]), "qcom_mov")
+
+  def test_reuse_imm(self):
+    assert_reuse(get_qcom_prg([qcom_mov(4, 10, imm=True), qcom_mov(4, 11, imm=True), QCOM_END]), "qcom_mov")
+
+  def test_reg_and_imm_do_not_share(self):
+    assert_no_reuse(get_qcom_prg([qcom_mov(4, 8), qcom_mov(4, 10, imm=True), QCOM_END]), "qcom_mov")
+
+  def test_different_widths_do_not_share(self):
+    assert_no_reuse(get_qcom_prg([qcom_add_f(4, 8, 12), qcom_add_f(4, 8, 12, full=False), QCOM_END]), "qcom_add_f")
+
+  def test_reuse_aliasing(self):
+    prg = get_qcom_prg([qcom_add_f(0, 0, 4), qcom_add_f(20, 20, 8), qcom_add_f(8, 0, 4), QCOM_END])
+    self.assertEqual(len(get_calls(prg, "qcom_add_f")), 3)
+    assert_reuse(prg, "qcom_add_f")
+
+  def test_reuse_rpt(self):
+    prg = get_qcom_prg([qcom_add_f(4, 8, 12, rpt=3), QCOM_END])
+    self.assertEqual(len(get_calls(prg, "qcom_add_f")), 4)
+    assert_reuse(prg, "qcom_add_f")
+
+  def test_instruction_cache_hit(self):
+    p1 = get_qcom_prg([qcom_mov(4, 8), QCOM_END])
+    n = len(qcom_emu.instruction_cache)
+    _ = get_qcom_prg([qcom_mov(4, 8), QCOM_END])
+    self.assertEqual(len(qcom_emu.instruction_cache), n)
+    p2 = get_qcom_prg([qcom_mov(12, 16), QCOM_END])
+    self.assertEqual(len(qcom_emu.instruction_cache), n)
+    assert_reuse([p1, p2], "qcom_mov")
+
+  def test_reuse_order_independent(self):
+    p1 = get_qcom_prg([qcom_mov(4, 8), qcom_add_f(12, 16, 20), QCOM_END])
+    p2 = get_qcom_prg([qcom_add_f(12, 16, 20), qcom_mov(4, 8), QCOM_END])
+    for prefix in ("qcom_mov", "qcom_add_f"): assert_reuse([p1, p2], prefix)
+
+  def test_reuse_mem_ops(self):
+    prg = get_qcom_prg([qcom_ldg(4, 8, 0), qcom_ldg(12, 16, 32), qcom_stg(4, 8, 0), qcom_stg(12, 16, 16),
+                        qcom_ldl(20, 24, 0), qcom_ldl(28, 32, 16), qcom_stl(20, 24, 0), qcom_stl(28, 32, 16), QCOM_END])
+    for prefix in ("qcom_ldg", "qcom_stg", "qcom_ldl", "qcom_stl"): assert_reuse(prg, prefix)
+
+  def test_register_rename_block_reuse(self):
+    for local_size in ((1, 1, 1), (4, 1, 1)):
+      p1 = get_qcom_prg([qcom_mov(4, 8), qcom_add_f(8, 4, 8), QCOM_END], local_size)
+      p2 = get_qcom_prg([qcom_mov(12, 16), qcom_add_f(16, 12, 16), QCOM_END], local_size)
+      assert_reuse([p1, p2], "emu_block")
+
+  def test_branch_reuse(self):
+    # both conditional branches share a body, so do both fallthroughs into the next block
+    prg = get_qcom_prg([qcom_br(2), qcom_add_f(4, 8, 12), qcom_br(2), qcom_add_f(16, 20, 24), QCOM_END])
+    branches = get_calls(prg, "qcom_branch")
+    self.assertEqual(len(branches), 5)
+    self.assertEqual(len(dedup_body(branches)), 3)
 
 if __name__ == "__main__":
   unittest.main()
