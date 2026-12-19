@@ -10,7 +10,9 @@ from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
 from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, am_run, gmc_flush_tlb
+from extra.am2.ip import soc_init_sw, gmc_init_sw, gmc_get_pte_flags, gmc_is_pte_huge_page, gmc_pf_status_reg, gmc_flush_tlb
+from extra.am2.ip import ih_init_sw, ih_interrupt_handler, psp_init_sw, psp_tmr_init, smu_init_sw, gfx_init_sw, sdma_init_sw
+from extra.am2.ip import am_reset, am_boot, am_fini, am_recover, am_run
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -127,15 +129,16 @@ class AMPageTableEntry:
   def set_entry(self, entry_id:int, paddr:int, table=False, uncached=False, aspace=AddrSpace.PHYS, snooped=False, frag=0, valid=True):
     is_sys = aspace is AddrSpace.SYS
     if aspace is AddrSpace.PHYS: paddr = self.adev.paddr2xgmi(paddr)
-    assert paddr & self.adev.gmc.address_space_mask == paddr, f"Invalid physical address {paddr:#x}"
-    self.entries[entry_id] = self.adev.gmc.get_pte_flags(self.lv, table, frag, uncached, is_sys, snooped, valid) | (paddr & 0x0000FFFFFFFFF000)
+    assert paddr & self.adev.address_space_mask == paddr, f"Invalid physical address {paddr:#x}"
+    self.entries[entry_id] = gmc_get_pte_flags(self.adev.ip_ver[am.GC_HWIP], self.adev.soc_mod.MTYPE_UC, self.lv, table, frag, uncached, is_sys,
+                                               snooped, valid) | (paddr & 0x0000FFFFFFFFF000)
 
   def entry(self, entry_id:int) -> int: return self.entries[entry_id]
   def valid(self, entry_id:int) -> bool: return (self.entries[entry_id] & am.AMDGPU_PTE_VALID) != 0
   def address(self, entry_id:int) -> int:
     assert self.entries[entry_id] & am.AMDGPU_PTE_SYSTEM == 0, "should not be system address"
     return self.adev.xgmi2paddr(self.entries[entry_id] & 0x0000FFFFFFFFF000)
-  def is_page(self, entry_id:int) -> bool: return self.lv == am.AMDGPU_VM_PTB or self.adev.gmc.is_pte_huge_page(self.lv, self.entries[entry_id])
+  def is_page(self, entry_id:int) -> bool: return self.lv == am.AMDGPU_VM_PTB or gmc_is_pte_huge_page(self.adev, self.lv, self.entries[entry_id])
   def supports_huge_page(self, paddr:int): return self.lv >= am.AMDGPU_VM_PDB2
 
 class AMMemoryManager(MemoryManager):
@@ -145,6 +148,10 @@ class AMMemoryManager(MemoryManager):
 
 class AMDev:
   Version = 0xA000000D
+  xgmi_seg_sz: int
+  xgmi_max_region: int
+  mc_base: int
+  paddr_base: int
 
   def _disable_aspm(self):
     # L1 across retimers makes reads oscillate to 0xffffffff; power on defaults it enabled. Clearing the GPU endpoint
@@ -194,20 +201,17 @@ class AMDev:
       palloc_ranges=[(1 << (i + 12), (2 << 20) if i >= 9 else 0x1000) for i in range(9 * (3 - am.AMDGPU_VM_PDB2), -1, -1)])
     self.fw = AMFirmware(self)
 
-    # Initialize IP blocks
-    self.soc:AM_SOC = AM_SOC(self)
-    self.gmc:AM_GMC = AM_GMC(self)
-    self.ih:AM_IH = AM_IH(self)
-    self.psp:AM_PSP = AM_PSP(self)
-    self.smu:AM_SMU = AM_SMU(self)
-    self.gfx:AM_GFX = AM_GFX(self)
-    self.sdma:AM_SDMA = AM_SDMA(self)
-
     # Init sw for all IP blocks
-    for ip in [self.soc, self.gmc, self.ih, self.psp, self.smu, self.gfx, self.sdma]: ip.init_sw()
+    soc_init_sw(self)
+    gmc_init_sw(self)
+    ih_init_sw(self)
+    psp_init_sw(self)
+    smu_init_sw(self)
+    gfx_init_sw(self)
+    sdma_init_sw(self)
 
     self.partial_boot = (self.reg("regSCRATCH_REG7").read() == AMDev.Version) and (getenv("AM_RESET", 0) != 1)
-    if self.partial_boot and (self.reg("regSCRATCH_REG6").read() != 0 or self.reg(self.gmc.pf_status_reg("GC")).read() != 0):
+    if self.partial_boot and (self.reg("regSCRATCH_REG6").read() != 0 or self.reg(gmc_pf_status_reg(self, "GC")).read() != 0):
       if DEBUG >= 2: print(f"am {self.devfmt}: Malformed state. Issuing a full reset.")
       self.partial_boot = False
 
@@ -230,7 +234,7 @@ class AMDev:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
     am_run(self, am_boot(self))
-    self.psp.tmr_init(self.reg("regSCRATCH_REG5").read())
+    psp_tmr_init(self, self.reg("regSCRATCH_REG5").read())
     self.tlb_flushes = [link_linear(compile_linear(UOp(Ops.LINEAR, src=(gmc_flush_tlb(self, ip, 0),)), beam=0, cache=True)) for ip in ("GC", "MM")]
 
     # Booting done
@@ -241,24 +245,24 @@ class AMDev:
 
   def fini(self):
     if DEBUG >= 2: print(f"am {self.devfmt}: Finalizing")
-    self.ih.interrupt_handler()
+    ih_interrupt_handler(self)
     am_run(self, am_fini(self))
 
   def recover(self, force=False) -> bool:
     if not force and not self.is_err_state: return False
     if DEBUG >= 3: print(f"am {self.devfmt}: Start recovery")
-    self.ih.interrupt_handler()
+    ih_interrupt_handler(self)
     am_run(self, am_recover(self))
     self.is_err_state = False
     if DEBUG >= 3: print(f"am {self.devfmt}: Recovery complete")
     return True
 
   # a hive has multiple XGMI regions; single-node parts (like MI350P) may still program LFB_SIZE with region 0 only
-  def is_hive(self) -> bool: return self.gmc.xgmi_seg_sz > 0 and self.gmc.xgmi_max_region > 0
+  def is_hive(self) -> bool: return self.xgmi_seg_sz > 0 and self.xgmi_max_region > 0
 
-  def paddr2mc(self, paddr:int) -> int: return self.gmc.mc_base + paddr
-  def paddr2xgmi(self, paddr:int) -> int: return self.gmc.paddr_base + paddr
-  def xgmi2paddr(self, xgmi_paddr:int) -> int: return xgmi_paddr - self.gmc.paddr_base
+  def paddr2mc(self, paddr:int) -> int: return self.mc_base + paddr
+  def paddr2xgmi(self, paddr:int) -> int: return self.paddr_base + paddr
+  def xgmi2paddr(self, xgmi_paddr:int) -> int: return xgmi_paddr - self.paddr_base
 
   def reg(self, reg:str) -> AMRegister: return self.__dict__[reg]
 
