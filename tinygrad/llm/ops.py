@@ -140,18 +140,13 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
   return out if isinstance(T, int) else out[..., :T, :, :]
 
-def _topk_indices(x:Tensor, k:int) -> Tensor|None:
+def topk_indices(x:Tensor, k:int) -> Tensor|None:
   if not ((tgt := amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096): return None
   ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
   idx = _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
                     M if isinstance(M, UOp) and M.is_bound_var else ms[-1], dtype=dtypes.int32,
                     rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])
   return None if idx is None else idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
-
-def topk_mask(x:Tensor, k:int) -> Tensor|None:
-  if (idx := _topk_indices(x, k)) is None: return None
-  M = x.shape[-1]
-  return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
 
 def argmax(x:Tensor, keepdim:bool=False) -> Tensor|None:
   if not (amd_target(x.device) and x.dtype == dtypes.float32 and x.uop.axis is None and isinstance(x.numel(), int)
@@ -245,14 +240,6 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
                      q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
                      batch=B, heads=heads, tokens=T_pad, v_tiles=head_v_dim // 4,
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
-
-def idx_to_mask(idx:Tensor, n:int) -> Tensor:
-  return Tensor.zeros(*((1,) * (idx.ndim - 1)), n + 1, dtype=dtypes.bool, device=idx.device).expand(*idx.shape[:-1], n + 1).scatter(
-    -1, (idx >= 0).where(idx, n), True)[..., :n]
-
-def compressed_attn_topk(scores:Tensor, k:int) -> Tensor|None:
-  if (tgt := amd_target(scores.device)) is None or tgt[0] != 9 or scores.max_shape[-2] != 1: return None
-  return _topk_indices(scores, k)
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
                     pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:

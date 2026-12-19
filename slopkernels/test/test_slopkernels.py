@@ -725,7 +725,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertEqual([c.args[0] for c in rk.call_args_list if c.args[0] in ("amd_indexer_topk", "cdna_compressed_attn")],
                        ["amd_indexer_topk", "amd_indexer_topk", "cdna_compressed_attn"])
       self.assertEqual(m_cand.shape[-1], 12)
-    self.assertIsNone(llm_ops.compressed_attn_topk(Tensor.zeros(1, 1, 8, 32, device=dev), 8))
+      self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
     self.assertIsNone(llm_ops.compressed_attn(Tensor.zeros(1, 8, H, D, device=dev), kw_t, kp_t, None, sink_t, freqs_t, 0,
                                               sw=S, ratio=ratio, rope_dim=rope_dim))
 

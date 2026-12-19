@@ -195,8 +195,11 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
+def _idx_to_mask(idx:Tensor, n:int|UOp) -> Tensor:
+  return Tensor.zeros(*idx.shape[:-1], n + 1, dtype=dtypes.bool, device=idx.device).scatter(-1, (idx >= 0).where(idx, n), True)[..., :n]
+
 def topk_mask(x:Tensor, k:int) -> Tensor:
-  if (ret := ops.topk_mask(x, k)) is not None: return ret
+  if (idx := ops.topk_indices(x, k)) is not None: return _idx_to_mask(idx, x.shape[-1])
   return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
@@ -872,9 +875,10 @@ class Indexer:
       cand_blk = (idx_mask[..., k_sel:] if idx.candidates is None and idx_mask is not None
                   and idx_mask.dtype == dtypes.int32 and idx_mask.shape[-1] > k_sel else None)
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
-      if cand_blk is not None: cand = ops.idx_to_mask(cand_blk, ceildiv(n, self.cand_bs)).repeat_interleave(self.cand_bs, dim=-1)[..., :n]
+      if cand_blk is not None: cand = _idx_to_mask(cand_blk, ceildiv(n, self.cand_bs)).repeat_interleave(self.cand_bs, dim=-1)[..., :n]
       if cand is not None: scores = cand.where(scores, -math.inf)
-      if (p_idx := ops.compressed_attn_topk(scores, k_sel)) is not None:
+      want_idx = (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
+      if (p_idx := ops.topk_indices(scores, k_sel) if want_idx else None) is not None:
         if cand_blk is not None: return p_idx.cat(cand_blk, dim=-1)
         if idx.candidates is None or ceildiv(n, idx.candidates.block_size) <= idx.candidates.top_k_blocks: return p_idx
       if cand is None and idx.candidates is not None:
@@ -882,9 +886,9 @@ class Indexer:
         blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
         blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
         k_blk = min(top_k_blocks, int(blocks.shape[-1]))
-        if p_idx is not None and (cb := ops.compressed_attn_topk(blocks, k_blk)) is not None: return p_idx.cat(cb, dim=-1)
+        if p_idx is not None and (cb := ops.topk_indices(blocks, k_blk)) is not None: return p_idx.cat(cb, dim=-1)
         cand = topk_mask(blocks, k_blk).repeat_interleave(block_size, dim=-1)[..., :n]
-      picked = topk_mask(scores, k_sel) & (scores > -math.inf)
+      picked = (_idx_to_mask(p_idx, n) if p_idx is not None else topk_mask(scores, k_sel)) & (scores > -math.inf)
       return picked if cand is None else picked.cat(cand, dim=1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)
     # selected incomplete pools add only tail/future tokens, handled by the final tail and causal mask
@@ -1047,7 +1051,7 @@ class CompressedAttentionBlock(FFNBlock):
     if self.ratio:
       k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, K+P, Hd): window tokens then all pools
       if idx_mask is None: idx_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
-      elif idx_mask.dtype == dtypes.int32: idx_mask = ops.idx_to_mask(idx_mask, int(pools.shape[-2]))
+      elif idx_mask.dtype == dtypes.int32: idx_mask = _idx_to_mask(idx_mask, int(pools.shape[-2]))
       mask = mask.cat(idx_mask.where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
     cos, sin = freqs.chunk(2, dim=-1)
     o = apply_rope(sink_attention(q, k, k, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1)), cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
