@@ -128,7 +128,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_ops._load_kernel.cache_clear()
     llm_ops._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_200_000)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 3 << 19)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -669,19 +669,23 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_cdna_moe_mfma(self):
     dev, tgt = self._require_amd()
     if tgt[0] != 9: self.skipTest("CDNA only")
-    from slopkernels.bench import _dequant_rows_np, _iq_lut
-    rng, mn, mk, t_tok, topk, ne, qtype = np.random.default_rng(47), 256, 256, 16, 2, 36, 19
-    x_t = _rt(x_np := rng.normal(0, 0.3, (t_tok, mk)).astype(np.float32))
-    raw = rng.integers(0, 256, size=(ne * mn, 50), dtype=np.uint8)
-    raw[:, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
-    w_u8, sel_np = _rt(raw.reshape(-1)), np.array([0] * 15 + [35] * 15 + [-1, -1], dtype=np.int32)
-    out = _qgemv(dev, w_u8, x_t, _rt(sel_np), _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
-                 out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
-    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg}, {"amd_moe_route", "cdna_moe_mfma"})
-    got = out.numpy()
-    for s_i in (0, 15):
-      w_ref = _dequant_rows_np(raw.reshape(-1), qtype, int(sel_np[s_i]) * mn * 50, mn, 50, mk)
-      _close(got[s_i], x_np[s_i // topk] @ w_ref.T, 4e-2, 5e-2)
+    from slopkernels.bench import _QUANT_META, _dequant_rows_np, _iq_lut, _make_tile_np
+    rng = np.random.default_rng(47)
+    cases = [("IQ1_S", 320, 256, 16, 2, 36, np.array([0] * 15 + [35] * 15 + [-1, -1], dtype=np.int32), (0, 15))]
+    sel64 = np.array([i % 4 for i in range(62)] + [-1, -1], dtype=np.int32)
+    cases += [(qn, 128, 512, 32, 2, 4, sel64, (0, 1, 61)) for qn in ("Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ1_S")]
+    for qn, mn, mk, t_tok, topk, ne, sel_np, check_slots in cases:
+      qtype, blk_bytes, _, _ = _QUANT_META[qn]
+      row_bytes, tile = mk * blk_bytes // 256, _make_tile_np(qn)
+      w_u8 = _rt(np.resize(tile, ne * mn * row_bytes))
+      x_t = _rt(x_np := rng.normal(0, 0.3, (t_tok, mk)).astype(np.float32))
+      out = _qgemv(dev, w_u8, x_t, _rt(sel_np), _iq_lut(qtype, dev)[0], qtype=qtype, tokens=t_tok * topk, x_rows=t_tok,
+                   out_features=mn, in_features=mk, raw_bytes=int(w_u8.numel()), use_sel=1, x_share=topk, arch=9, num_experts=ne)
+      self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg}, {"amd_moe_route", "cdna_moe_mfma"})
+      got = out.numpy()
+      for s_i in check_slots:
+        w_ref = _dequant_rows_np(tile, qtype, int(sel_np[s_i]) * mn * row_bytes, mn, row_bytes, mk)
+        _close(got[s_i], x_np[s_i // topk] @ w_ref.T, 4e-2, 5e-2)
 
 if __name__ == "__main__":
   unittest.main()

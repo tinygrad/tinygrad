@@ -5,7 +5,7 @@ from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
-from slopkernels.src.amd import (WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
+from slopkernels.src.amd import (MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
                                  _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
 
 GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
@@ -2867,7 +2867,7 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
     e_off = exp_i * (out_features * in_features * (QUANT_SIZES[q] // _qraw(raw, q).dtype.itemsize) // 256)
     g_use = grid_lds1 if q == IQ1_S else (grid_lds2 if q == IQ2_XXS else grid)
     b0, b1 = _cdna_dequant_sub32(q, raw, e_off, gn, kb * n_sub + sub, in_features, lg, g_use)
-    return acc[ti, nj].store(UOp.wmma(a1, b1, UOp.wmma(a0, b0, acc.after(kb, sub, nj, ti)[ti, nj], (16, 16, 16), 64), (16, 16, 16), 64)).end(ti, nj)
+    return acc[ti, nj].store(UOp.wmma(a1, b1, UOp.wmma(a0, b0, acc.after(kb, sub, nj, ti)[ti, nj], *MFMA_ARG), *MFMA_ARG)).end(ti, nj)
   af = acc.after(_qswitch(ggml_type, [(q, _run_q(q)) for q in _CDNA_MOE_QUANTS]).end(sub).barrier().end(kb))
   ti_o, nj_o = UOp.range(tm, 15), UOp.range(tn, 16)
   gn_o = nb * bn + (wave * tn + nj_o) * 16 + col
