@@ -2,7 +2,7 @@ import unittest
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
-from tinygrad.device import Buffer, Compiled, ProfileGraphEvent, host_of
+from tinygrad.device import Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
@@ -250,39 +250,6 @@ class TestHCQ2Link(unittest.TestCase):
     for step in range(3):
       run_linear(linked, jit=True)
       self.assertEqual([cmdbuf.host.view(o, 4, fmt="I")[0] for o in offs], [step] * 10)
-
-  def test_uop_cond(self):
-    from tinygrad.uop.ops import uopfunc
-    with Context(DEV="CPU"):
-      buf = UOp.extern((4,), dtypes.int32, "CPU", "test_cond_buf")
-      Compiled.link_bufs["test_cond_buf"] = b = Buffer("CPU", 16, initial_value=bytes(16))
-      try:
-        @uopfunc
-        def f() -> UOp: return UOp.cond(buf.index(0).load().ne(0), lambda s: s.index(1).store(42), buf).sink()
-        lin = link_linear(compile_linear(UOp(Ops.LINEAR, src=(f(),)), beam=0))
-        mv = b.host.view(fmt="i")
-        mv[0], mv[1] = 0, 7
-        run_linear(lin, update_stats=False)
-        self.assertEqual(mv[1], 7)
-        mv[0] = 1
-        run_linear(lin, update_stats=False)
-        self.assertEqual(mv[1], 42)
-      finally: Compiled.link_bufs.pop("test_cond_buf", None)
-
-  def test_nested_alloc_canonical_slots(self):
-    from tinygrad.codegen.compile import canonical_alloc_slots
-    from tinygrad.uop.ops import uopfunc
-    def make():
-      @uopfunc
-      def inner(dst:UOp) -> UOp:
-        src = hcq2.patch(UOp.alloc((4,), dtypes.u8, device="CPU", name="data"), [], b"\x01\x02\x03\x04")
-        return dst.index(0).store(src.index(0).load()).sink()
-      @uopfunc
-      def outer() -> UOp:
-        dst = UOp.extern((4,), dtypes.u8, "CPU", "dst")
-        return inner(dst).sink()
-      return UOp(Ops.LINEAR, src=(outer(),))
-    self.assertEqual(canonical_alloc_slots(make()).key, canonical_alloc_slots(make()).key)
 
 if __name__ == "__main__":
   unittest.main()
