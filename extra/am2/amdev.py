@@ -2,12 +2,15 @@ from __future__ import annotations
 import ctypes, collections, dataclasses, functools, hashlib, array
 from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, wait_cond, to_name, to_function_name
 from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
+from tinygrad.uop.ops import UOp, Ops
+from tinygrad.engine.realize import link_linear
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
 from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, gmc_flush_tlb
+from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, am_run, gmc_flush_tlb
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -138,7 +141,7 @@ class AMPageTableEntry:
 class AMMemoryManager(MemoryManager):
   def on_range_mapped(self):
     # Invalidate TLB after mappings.
-    for ip in ("GC", "MM"): gmc_flush_tlb(self.dev, ip, 0)
+    for flush in self.dev.tlb_flushes: am_run(self.dev, flush)
 
 class AMDev:
   Version = 0xA000000D
@@ -179,7 +182,7 @@ class AMDev:
     self.init_hw(reset_mode)
 
   def init_sw(self, smi_dev=False):
-    self.smi_dev, self.is_err_state, self.errors, self.progs = smi_dev, False, dict[str, Exception](), dict[tuple, object]()
+    self.smi_dev, self.is_err_state, self.errors = smi_dev, False, dict[str, Exception]()
     self.is_booting = True # During boot only boot memory can be allocated. This flag is to validate this.
     self.bus = Compiled.link_bufs[to_name(self.device, "am_bus")] = Buffer(self.host, 8 * 2, options=BufferSpec(nolru=True), preallocate=True)
     for name, io in (("am_vram", self.vram), ("am_mmio", self.mmio)):
@@ -215,7 +218,7 @@ class AMDev:
     # Init hw for IP blocks where it is needed
     if not self.partial_boot:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
-      if am_reset(self):
+      if am_run(self, am_reset(self)):
         if self.is_hive():
           if reset_mode: return # in reset mode, do not raise
           raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
@@ -226,8 +229,9 @@ class AMDev:
       self._disable_aspm()
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
-    am_boot(self)
+    am_run(self, am_boot(self))
     self.psp.tmr_init(self.reg("regSCRATCH_REG5").read())
+    self.tlb_flushes = [link_linear(compile_linear(UOp(Ops.LINEAR, src=(gmc_flush_tlb(self, ip, 0),)), beam=0, cache=True)) for ip in ("GC", "MM")]
 
     # Booting done
     self.is_booting = False
@@ -238,13 +242,13 @@ class AMDev:
   def fini(self):
     if DEBUG >= 2: print(f"am {self.devfmt}: Finalizing")
     self.ih.interrupt_handler()
-    am_fini(self)
+    am_run(self, am_fini(self))
 
   def recover(self, force=False) -> bool:
     if not force and not self.is_err_state: return False
     if DEBUG >= 3: print(f"am {self.devfmt}: Start recovery")
     self.ih.interrupt_handler()
-    am_recover(self)
+    am_run(self, am_recover(self))
     self.is_err_state = False
     if DEBUG >= 3: print(f"am {self.devfmt}: Recovery complete")
     return True
