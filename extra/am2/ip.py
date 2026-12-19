@@ -970,7 +970,8 @@ def am_reset(adev) -> UOp:
     return b.without_after.after(smu_alive.after(b).index(0).store(resp.ne(0)))
   bus = UOp.cond(sos, _probe_smu, bus)
   alive = smu_alive.after(bus).index(0).load()
-  if adev.is_hive(): return am_out(bus, RET, alive).sink()
+  bus = am_out(bus, RET, alive)
+  if adev.is_hive(): return bus.sink()
   def _reset(b:UOp) -> UOp:
     b = gfx_dequeue_hqds(b, adev)
     b, version = RREG32(b, adev.reg("regSCRATCH_REG7"))

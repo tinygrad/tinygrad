@@ -230,13 +230,14 @@ class AMDev:
     if not self.partial_boot:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
       res = am_run(self, am_reset(self))
-      if self.is_hive() and res[RET]:
-        if reset_mode: return # in reset mode, do not raise
-        raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
-      # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
-      # completion timeout, so check config space before touching mmio.
-      wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
-        msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
+      if res[RET]:
+        if self.is_hive():
+          if reset_mode: return # in reset mode, do not raise
+          raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
+        # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
+        # completion timeout, so check config space before touching mmio.
+        wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
+          msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
       self._disable_aspm()
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
