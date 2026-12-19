@@ -196,7 +196,7 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
 def _idx_to_mask(idx:Tensor, n:int|UOp) -> Tensor:
-  return Tensor.zeros(*idx.shape[:-1], n + 1, dtype=dtypes.bool, device=idx.device).scatter(-1, (idx >= 0).where(idx, n), True)[..., :n]
+  return (idx.unsqueeze(-1) == Tensor.arange(n, dtype=dtypes.int32)).any(-2)
 
 def topk_mask(x:Tensor, k:int) -> Tensor:
   if (idx := ops.topk_indices(x, k)) is not None: return _idx_to_mask(idx, x.shape[-1])
@@ -823,7 +823,6 @@ class PLELayer:
 class Indexer:
   def __init__(self, config:TransformerConfig, compressor:Compressor|None=None):
     self.idx, self.max_context = (idx:=unwrap(config.indexer)), config.max_context
-    self.cand_bs = config.indexer_candidates.block_size if config.indexer_candidates else 0
     self.attn_q_b = Linear(config.q_lora_rank or config.dim, idx.n_heads * idx.head_dim, bias=False)
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
@@ -871,25 +870,18 @@ class Indexer:
     k_pos = Tensor.arange(S)
     scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
     if index_k is not None:
-      k_sel, n = idx.top_k // idx.kpool, int(scores.shape[-1])
-      cand_blk = (idx_mask[..., k_sel:] if idx.candidates is None and idx_mask is not None
-                  and idx_mask.dtype == dtypes.int32 and idx_mask.shape[-1] > k_sel else None)
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
-      if cand_blk is not None: cand = _idx_to_mask(cand_blk, ceildiv(n, self.cand_bs)).repeat_interleave(self.cand_bs, dim=-1)[..., :n]
       if cand is not None: scores = cand.where(scores, -math.inf)
-      want_idx = (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
-      if (p_idx := ops.topk_indices(scores, k_sel) if want_idx else None) is not None:
-        if cand_blk is not None: return p_idx.cat(cand_blk, dim=-1)
-        if idx.candidates is None or ceildiv(n, idx.candidates.block_size) <= idx.candidates.top_k_blocks: return p_idx
-      if cand is None and idx.candidates is not None:
-        top_k_blocks, block_size = idx.candidates.top_k_blocks, idx.candidates.block_size
-        blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
-        blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
-        k_blk = min(top_k_blocks, int(blocks.shape[-1]))
-        if p_idx is not None and (cb := ops.topk_indices(blocks, k_blk)) is not None: return p_idx.cat(cb, dim=-1)
-        cand = topk_mask(blocks, k_blk).repeat_interleave(block_size, dim=-1)[..., :n]
-      picked = (_idx_to_mask(p_idx, n) if p_idx is not None else topk_mask(scores, k_sel)) & (scores > -math.inf)
-      return picked if cand is None else picked.cat(cand, dim=1)
+      if (cand is None and (idx.candidates is None or ceildiv(int(scores.shape[-1]), idx.candidates.block_size) <= idx.candidates.top_k_blocks)
+          and (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
+          and (p_idx := ops.topk_indices(scores, idx.top_k // idx.kpool)) is not None): return p_idx
+      picked = topk_mask(scores, idx.top_k // idx.kpool) & (scores > -math.inf)
+      if cand is not None: return picked.cat(cand, dim=1)
+      if idx.candidates is None: return picked
+      top_k_blocks, block_size, n = idx.candidates.top_k_blocks, idx.candidates.block_size, scores.shape[-1]
+      blocks = scores.pad((0, -n % block_size), value=-math.inf).reshape(*scores.shape[:-1], -1, block_size).max(-1)
+      blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
+      return picked.cat(topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1]))).repeat_interleave(block_size, dim=-1)[..., :n], dim=1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)
     # selected incomplete pools add only tail/future tokens, handled by the final tail and causal mask
     picked = topk_mask(scores, idx.top_k // idx.kpool).repeat_interleave(idx.kpool, dim=-1)[..., :S]
@@ -1029,9 +1021,7 @@ class CompressedAttentionBlock(FFNBlock):
     (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    k_ix = self.indexer or (self.kv_source.indexer if self.kv_source else None)
-    attn_m = None if mask is None else (mask[:, :1, :, :k_ix.idx.top_k // k_ix.idx.kpool] if mask.dtype == dtypes.int32 and k_ix else mask[:, :1])
-    return self._attention(x, start_pos, attn_m, pools, q_a), (
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), (
       mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:

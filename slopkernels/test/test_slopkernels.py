@@ -709,23 +709,23 @@ class TestSlopKernelsUIR(unittest.TestCase):
     sc = np.concatenate([(_rot(q_np[0], 1.0) @ k_all.T) * (D ** -0.5), sink_np[:, None]], axis=-1)
     p_w = np.exp(sc - sc.max(-1, keepdims=True))
     _close(got, _rot((p_w / p_w.sum(-1, keepdims=True))[:, :-1] @ k_all, -1.0)[None], 1e-2, 1e-2)
+    from tinygrad import function
     from tinygrad.llm import ops as llm_ops
-    from tinygrad.llm.model import IndexerCandsConfig
-    cands = IndexerCandsConfig(source_layer=0, top_k_blocks=4, block_size=8)
     cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=16, n_kv_heads=16, head_dim=64, q_lora_rank=64, o_groups=1,
                             o_lora_rank=64, norm_eps=1e-5, rope_theta=10000.0, rope_dim=32, v_head_dim=64, max_context=256, vocab_size=32,
-                            sliding_window=16, compress_ratios=(0, 1), compress_rope_theta=10000.0, kv_source_layers=(0,),
-                            indexer=IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=1, rope_dim=32, candidates=cands),
-                            indexer_candidates=cands)
+                            sliding_window=16, compress_ratios=(1,), compress_rope_theta=10000.0, kv_source_layers=(0,),
+                            indexer=IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=1, rope_dim=32))
     blk = CompressedAttentionBlock(cfg, 1)
     blk._init_state(x1 := Tensor.zeros(1, 1, 64, device=dev))
-    with patch.object(llm_ops, "_run_kernel", side_effect=lambda name, shape, d, *a, dtype=dtypes.float32, **kw:
-                      Tensor.zeros(*shape, dtype=dtype, device=d)) as rk:
-      _, m_cand = blk._attend(x1, (8,), None)
-      self.assertEqual([c.args[0] for c in rk.call_args_list if c.args[0] in ("amd_indexer_topk", "cdna_compressed_attn")],
-                       ["amd_indexer_topk", "amd_indexer_topk", "cdna_compressed_attn"])
-      self.assertEqual(m_cand.shape[-1], 12)
-      self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
+    @function(precompile=True)
+    def _attend_fn(b:CompressedAttentionBlock, x:Tensor) -> tuple[Tensor, Tensor]:
+      y, m = b._attend(x, (40,), None)
+      assert m is not None
+      return y, m
+    y_t, m_t = _attend_fn(blk, x1)
+    self.assertEqual((m_t.dtype, m_t.shape), (dtypes.int32, (1, 1, 1, 8)))
+    y_t.schedule_linear()  # verifies @function(precompile=True) + mask.clone() (no sibling AFTERs)
+    self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
     self.assertIsNone(llm_ops.compressed_attn(Tensor.zeros(1, 8, H, D, device=dev), kw_t, kp_t, None, sink_t, freqs_t, 0,
                                               sw=S, ratio=ratio, rope_dim=rope_dim))
 
