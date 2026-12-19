@@ -11,6 +11,7 @@ from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
 from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
 from tinygrad.runtime.support.system import PCIDevice
 from extra.am2.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, am_reset, am_boot, am_fini, am_recover, am_result, gmc_flush_tlb
+from extra.am2.ip import RET, TMR
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -220,7 +221,7 @@ class AMDev:
     if not self.partial_boot:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
       run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_reset(self),)), beam=0, cache=True)), update_stats=False)
-      if self.is_hive() and am_result(self)[1]:
+      if self.is_hive() and am_result(self)[RET]:
         if reset_mode: return # in reset mode, do not raise
         raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
       # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
@@ -231,7 +232,7 @@ class AMDev:
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
 
     run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(am_boot(self),)), beam=0, cache=True)), update_stats=False)
-    self.psp.tmr_init(am_result(self)[2])
+    self.psp.tmr_init(am_result(self)[TMR])
     self.tlb_flushes = [link_linear(compile_linear(UOp(Ops.LINEAR, src=(gmc_flush_tlb(self, ip, 0),)), beam=0, cache=True)) for ip in ("GC", "MM")]
 
     # Booting done

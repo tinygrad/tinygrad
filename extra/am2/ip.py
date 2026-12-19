@@ -18,6 +18,8 @@ def u32(x:UOp|int) -> UOp: return x.cast(dtypes.uint32) if isinstance(x, UOp) el
 def u64(x:UOp|int) -> UOp: return x.cast(dtypes.uint64) if isinstance(x, UOp) else UOp.const(x, dtypes.uint64)
 def i64(x:UOp|int) -> UOp: return x.cast(dtypes.int64) if isinstance(x, UOp) else UOp.const(x, dtypes.int64) # a bar is larger than 4GB
 
+ERR, RET, TMR, ARG0, ARG1 = 5, 8, 9, 10, 11
+
 def am_bus(adev) -> UOp: return UOp.extern((16,), dtypes.uint64, adev.host, to_name(adev.device, "am_bus"))
 def am_vram(adev) -> UOp: return UOp.extern((adev.vram.nbytes,), dtypes.uint8, adev.host, to_name(adev.device, "am_vram"))
 def am_mmio(adev) -> UOp: return UOp.extern((adev.mmio.nbytes,), dtypes.uint8, adev.host, to_name(adev.device, "am_mmio"))
@@ -25,7 +27,7 @@ def am_mmio(adev) -> UOp: return UOp.extern((adev.mmio.nbytes,), dtypes.uint8, a
 @uopfunc
 def am_poke(mem:UOp, i:UOp, val:UOp, bus:UOp) -> UOp: # a volatile write. nothing is written once the program failed
   mem = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True))
-  live = UOp.range(bus.index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  live = UOp.range(bus.index(ERR).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
   return mem.after(live).index(i).store(val).end(live).sink()
 
 @uopfunc
@@ -46,7 +48,7 @@ def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: 
   src = patch(UOp.alloc((n,), dtypes.uint8, device=adev.host, name="am_data"), rows, data).index(0)
   return bus.without_after.after(ccall(libc.memcpy, mem.after(bus).index(i64(off)), src, u64(n)))
 
-def am_out(bus:UOp, i:int, val:UOp|int) -> UOp: return bus.without_after.after(bus.index(8 + i).store(u64(val))) # a number for python
+def am_out(bus:UOp, slot:int, val:UOp|int) -> UOp: return bus.without_after.after(bus.index(slot).store(u64(val))) # a number for python
 
 def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: # reg.read
   adev, addr = reg.adev, reg.addr[inst]
@@ -81,23 +83,25 @@ def sleep(bus:UOp, seconds:float) -> UOp: return bus.without_after.after(ccall(l
 def am_fail(bus:UOp, adev, cond:UOp, error:Exception) -> UOp: # if cond the program failed: python raises the first error of a program
   adev.errors.setdefault(repr(error), error)
   code = list(adev.errors).index(repr(error)) + 1
-  return bus.without_after.after(bus.index(UOp.const(5).valid(bus.index(5).load().eq(0))).store(cond.cast(dtypes.uint64) * code))
+  return bus.without_after.after(bus.index(UOp.const(ERR).valid(bus.index(ERR).load().eq(0))).store(cond.cast(dtypes.uint64) * code))
 
 def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, timeout_ms:int=10000, msg:str|None="") -> UOp: # None: may time out
   start, miss = get_time_ms(bus), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
   loop = UOp.loop(next(UOp.unique_num), bus, start)
   polled, val = cb(bus.after(loop))
   polled = miss.after(polled).index(0).store((val if mask is None else val & mask) != value)
-  alive = bus.after(polled).index(5).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
+  alive = bus.after(polled).index(ERR).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
   bus = bus.without_after.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
   if msg is None: return bus
   return am_fail(bus, adev, miss.after(bus).index(0).load(), TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
 
+def am_bus_words(adev): return cast(Buffer, Compiled.link_bufs[to_name(adev.device, "am_bus")]).host.view(fmt='q')
+
 def am_result(adev): # the numbers the last program left for python. raises the first error of it
-  words, errors = cast(Buffer, Compiled.link_bufs[to_name(adev.device, "am_bus")]).host.view(fmt='q'), list(adev.errors.values())
-  code, words[5] = words[5], 0
+  words, errors = am_bus_words(adev), list(adev.errors.values())
+  code, words[ERR] = words[ERR], 0
   if code: raise errors[code - 1] if 0 < code <= len(errors) else RuntimeError(f"am {adev.devfmt}: program failed with {code}")
-  return words[8:]
+  return words
 
 # **** ip blocks
 
@@ -296,49 +300,49 @@ class AM_SMU(AM_IP):
     self.smu_mod = self.adev._ip_module("smu", am.MP1_HWIP)
     self.driver_table_paddr = self.adev.mm.palloc(0x4000, zero=False, boot=True)
 
+  def _query(self, msg:int, param:int=0) -> int:
+    words = am_bus_words(self.adev)
+    words[ARG0], words[ARG1] = msg, param
+    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(smu_query(self.adev),)), beam=0, cache=True)), update_stats=False)
+    return am_result(self.adev)[RET]
+
   def read_table(self, table_t, arg):
     if self.adev.ip_ver[am.MP0_HWIP] in {(13,0,6),(13,0,12),(13,0,15)}: msg = self.smu_mod.PPSMC_MSG_GetMetricsTable
     else: msg = self.smu_mod.PPSMC_MSG_TransferTableSmu2Dram
-    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(smu_query(self.adev, msg, arg),)), beam=0, cache=True)), update_stats=False)
+    self._query(msg, arg)
     return table_t.from_buffer(bytearray(self.adev.vram.view(self.driver_table_paddr, ctypes.sizeof(table_t))[:]))
 
   def aca_read_reg(self, bank_idx:int, reg_idx:int, ue=True) -> int:
-    msg, val = self.smu_mod.PPSMC_MSG_McaBankDumpDW if ue else self.smu_mod.PPSMC_MSG_McaBankCeDumpDW, 0
-    for dw in (reg_idx * 8 + 4, reg_idx * 8):
-      query = smu_query(self.adev, msg, (bank_idx << 16) | dw)
-      run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(query,)), beam=0, cache=True)), update_stats=False)
-      val = (val << 32) | am_result(self.adev)[1]
-    return val
+    msg = self.smu_mod.PPSMC_MSG_McaBankDumpDW if ue else self.smu_mod.PPSMC_MSG_McaBankCeDumpDW
+    return (self._query(msg, (bank_idx << 16) | (reg_idx * 8 + 4)) << 32) | self._query(msg, (bank_idx << 16) | (reg_idx * 8))
 
   def aca_read_banks(self, ue=True) -> list[list[int]]:
     if not hasattr(self.smu_mod, 'PPSMC_MSG_QueryValidMcaCount'): return []
-    count_msg = self.smu_mod.PPSMC_MSG_QueryValidMcaCount if ue else self.smu_mod.PPSMC_MSG_QueryValidMcaCeCount
-    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(smu_query(self.adev, count_msg, 0),)), beam=0, cache=True)), update_stats=False)
-    return [[self.aca_read_reg(idx, reg_idx, ue=ue) for reg_idx in range(16)] for idx in range(am_result(self.adev)[1])]
+    count = self._query(self.smu_mod.PPSMC_MSG_QueryValidMcaCount if ue else self.smu_mod.PPSMC_MSG_QueryValidMcaCeCount)
+    return [[self.aca_read_reg(idx, reg_idx, ue=ue) for reg_idx in range(16)] for idx in range(count)]
 
 @uopfunc
 def smu_init_hw(bus:UOp, adev) -> UOp:
-  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrHigh, hi32(adev.paddr2mc(adev.smu.driver_table_paddr))))
-  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrLow, lo32(adev.paddr2mc(adev.smu.driver_table_paddr))))
-  return bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_EnableAllSmuFeatures, 0)).sink()
+  bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrHigh, hi32(adev.paddr2mc(adev.smu.driver_table_paddr)))
+  bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrLow, lo32(adev.paddr2mc(adev.smu.driver_table_paddr)))
+  return smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_EnableAllSmuFeatures, 0).sink()
 
 @uopfunc
 def smu_mode1_reset(bus:UOp, adev) -> UOp:
   if DEBUG >= 2: print(f"am {adev.devfmt}: mode1 reset")
   if adev.ip_ver[am.MP0_HWIP] >= (14,0,0) or adev.ip_ver[am.MP0_HWIP] in {(13,0,0), (13,0,7), (13,0,10)}:
-    bus = bus.after(smu_send_msg(bus, adev, __DEBUGSMC_MSG_Mode1Reset:=2, 0, debug=True))
+    bus = smu_send_msg(bus, adev, __DEBUGSMC_MSG_Mode1Reset:=2, 0, debug=True)
   elif adev.ip_ver[am.MP0_HWIP] in {(13,0,6), (13,0,12), (13,0,15)}:
-    bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GfxDriverReset, 1))
-  else: bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_Mode1Reset, 0))
+    bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GfxDriverReset, 1)
+  else: bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_Mode1Reset, 0)
   return bus.sink()
 
 def smu_read_clocks(bus:UOp, adev, clck:int, level:int) -> tuple[UOp, UOp, UOp]: # the bus, the levels a clock has and its frequency at level
   msg, freq = adev.smu.smu_mod.PPSMC_MSG_GetDpmFreqByIndex, UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  bus = bus.after(smu_send_msg(bus, adev, msg, (clck<<16)|0xff))
+  bus = smu_send_msg(bus, adev, msg, (clck<<16)|0xff)
   bus, cnt = RREG32(bus, adev.mmMP1_SMN_C2PMSG_82)
   i = UOp.range((cnt:=(cnt&0x7fffffff).cast(dtypes.int)), next(UOp.unique_num), dtype=dtypes.int)
-  loop = bus.after(i)
-  loop = loop.after(smu_send_msg(loop, adev, msg, (clck<<16)|i))
+  loop = smu_send_msg(bus.after(i), adev, msg, (clck<<16)|i)
   loop, val = RREG32(loop, adev.mmMP1_SMN_C2PMSG_82)
   stored = freq.after(loop).index(UOp.const(0).valid(i.eq(level if level >= 0 else cnt + level))).store(val&0x7fffffff)
   bus = bus.after(stored.end(i))
@@ -351,9 +355,9 @@ def smu_set_clocks(bus:UOp, adev, level:int|None) -> UOp:
 
   if level is None:
     for clck in clks:
-      bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16, timeout=20, suppress=True))
+      bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16, timeout=20, suppress=True)
       if adev.ip_ver[am.GC_HWIP] >= (10,0,0):
-        bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | 0xffff))
+        bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | 0xffff)
     return bus.sink()
 
   clocks = []
@@ -363,8 +367,8 @@ def smu_set_clocks(bus:UOp, adev, level:int|None) -> UOp:
 
   for clck, cnt, val in clocks:
     def _set_clock(b:UOp, clck=clck, val=val) -> UOp:
-      b = b.after(smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | val, timeout=20, suppress=True))
-      if adev.ip_ver[am.GC_HWIP] >= (10,0,0): b = b.after(smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | val))
+      b = smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | val, timeout=20, suppress=True)
+      if adev.ip_ver[am.GC_HWIP] >= (10,0,0): b = smu_send_msg(b, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | val)
       return b
     bus = UOp.cond(cnt.ne(0), _set_clock, bus)
   return bus.sink()
@@ -372,30 +376,29 @@ def smu_set_clocks(bus:UOp, adev, level:int|None) -> UOp:
 @uopfunc
 def smu_set_power_limit(bus:UOp, adev, watts:float) -> UOp:
   ppt_limit = max(int(round(watts)), 1)
-  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetPptLimit, ppt_limit))
+  bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetPptLimit, ppt_limit)
   if DEBUG >= 2: print(f"am {adev.devfmt}: GPU power limit set to {ppt_limit}W")
   return bus.sink()
 
-def smu_cmn_send_msg(bus:UOp, adev, msg:int, param=0, debug=False) -> UOp:
+@uopfunc
+def _smu_send_msg(bus:UOp, msg:UOp, param:UOp, adev, read_back_arg=False, timeout=10000, debug=False, suppress=False) -> UOp:
   bus = WREG32(bus, adev.mmMP1_SMN_C2PMSG_90 if not debug else adev.mmMP1_SMN_C2PMSG_54, 0) # resp reg
   bus = WREG32(bus, adev.mmMP1_SMN_C2PMSG_82 if not debug else adev.mmMP1_SMN_C2PMSG_53, param)
-  return WREG32(bus, adev.mmMP1_SMN_C2PMSG_66 if not debug else adev.mmMP1_SMN_C2PMSG_75, msg)
-
-@uopfunc
-def smu_send_msg(bus:UOp, adev, msg:int, param:UOp|int, read_back_arg=False, timeout=10000, debug=False, suppress=False) -> UOp:
-  bus = smu_cmn_send_msg(bus, adev, msg, param, debug=debug)
+  bus = WREG32(bus, adev.mmMP1_SMN_C2PMSG_66 if not debug else adev.mmMP1_SMN_C2PMSG_75, msg)
   bus = wait_cond(bus, adev, lambda bus: RREG32(bus, adev.mmMP1_SMN_C2PMSG_90 if not debug else adev.mmMP1_SMN_C2PMSG_54), value=1,
-    timeout_ms=timeout, msg=None if suppress else f"SMU msg {msg:#x} timeout") # default timeout is 10 seconds
+    timeout_ms=timeout, msg=None if suppress else "SMU msg timeout") # default timeout is 10 seconds
   if read_back_arg:
     bus, arg = RREG32(bus, adev.mmMP1_SMN_C2PMSG_82 if not debug else adev.mmMP1_SMN_C2PMSG_53)
-    bus = am_out(bus, 1, arg)
+    bus = am_out(bus, RET, arg)
   return bus.sink()
 
+def smu_send_msg(bus:UOp, adev, msg:UOp|int, param:UOp|int=0, read_back_arg=False, timeout=10000, debug=False, suppress=False) -> UOp:
+  return bus.after(_smu_send_msg(bus, u32(msg), u32(param), adev, read_back_arg=read_back_arg, timeout=timeout, debug=debug, suppress=suppress))
+
 @uopfunc
-def smu_query(adev, msg:int, param:int) -> UOp:
+def smu_query(adev) -> UOp:
   bus = am_bus(adev)
-  bus = bus.after(smu_send_msg(bus, adev, msg, param, read_back_arg=True))
-  return bus.sink()
+  return smu_send_msg(bus, adev, bus.index(ARG0).load(), bus.index(ARG1).load(), read_back_arg=True).sink()
 
 # **** gfx
 
@@ -408,7 +411,7 @@ class AM_GFX(AM_IP):
   def setup_ring(self, *args, **kwargs) -> int:
     setup = gfx_setup_ring(self.adev, *args, **kwargs)
     run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(setup,)), beam=0, cache=True)), update_stats=False)
-    return am_result(self.adev)[1]
+    return am_result(self.adev)[RET]
 
 @uopfunc
 def gfx_init_hw(bus:UOp, adev) -> UOp:
@@ -515,7 +518,7 @@ def gfx_setup_ring(adev, ring_addr:int, ring_size:int, rptr_addr:int, wptr_addr:
 
     bus = gmc_flush_hdp(bus, adev)
     bus = gfx_grbm_select(bus, adev, inst=xcc)
-  bus = am_out(bus, 1, doorbell)
+  bus = am_out(bus, RET, doorbell)
   return bus.sink()
 
 @uopfunc
@@ -700,7 +703,7 @@ class AM_SDMA(AM_IP):
   def setup_ring(self, *args, **kwargs) -> int:
     setup = sdma_setup_ring(self.adev, *args, **kwargs)
     run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(setup,)), beam=0, cache=True)), update_stats=False)
-    return am_result(self.adev)[1]
+    return am_result(self.adev)[RET]
 
 @uopfunc
 def sdma_halt_engines(bus:UOp, adev) -> UOp:
@@ -775,7 +778,7 @@ def sdma_setup_ring(adev, ring_addr:int, ring_size:int, rptr_addr:int, wptr_addr
     **({f'{adev.sdma.sdma_name.lower()}_wptr_poll_enable':1} if adev.ip_ver[am.SDMA0_HWIP][:2]!=(4,4) else {}),
     rb_vmid=0, rptr_writeback_enable=1, rptr_writeback_timer=4, rb_enable=1, rb_priv=1, rb_size=(ring_size//4).bit_length()-1, inst=inst)
   bus = WREG32_FIELD(bus, adev.reg(f"{reg}_IB_CNTL"), ib_enable=1, inst=inst)
-  bus = am_out(bus, 1, doorbell)
+  bus = am_out(bus, RET, doorbell)
   return bus.sink()
 
 # **** psp
@@ -866,7 +869,7 @@ def psp_tmr_init(bus:UOp, adev) -> UOp:
     # Load TOC and calculate TMR size
     bus = psp_prep_msg1(bus, adev, fwm:=adev.fw.sos_fw[am.PSP_FW_TYPE_PSP_TOC])
     bus, tmr_size = psp_load_toc_cmd(bus, adev, len(fwm))
-  return am_out(bus, 2, tmr_size)
+  return am_out(bus, TMR, tmr_size)
 
 def psp_ring_create(bus:UOp, adev) -> UOp:
   # If the ring is already created, destroy it
@@ -927,7 +930,7 @@ def psp_tmr_load_cmd(bus:UOp, adev) -> UOp:
   cmd.cmd.cmd_setup_tmr.system_phy_addr_hi, cmd.cmd.cmd_setup_tmr.system_phy_addr_lo = data64(tmr_paddr)
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
   buf_size = am.struct_psp_gfx_cmd_resp.cmd.offset + getattr(am.struct_psp_gfx_cmd_setup_tmr, 'buf_size').offset
-  return psp_ring_submit(bus, adev, cmd, [(buf_size, bus.index(8 + 2).load().cast(dtypes.uint32))] if adev.psp.tmr_paddr else [])
+  return psp_ring_submit(bus, adev, cmd, [(buf_size, bus.index(TMR).load().cast(dtypes.uint32))] if adev.psp.tmr_paddr else [])
 
 def psp_load_toc_cmd(bus:UOp, adev, toc_size:int) -> tuple[UOp, UOp]:
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC)
@@ -951,16 +954,16 @@ def psp_rlc_autoload_cmd(bus:UOp, adev) -> UOp:
 def am_reset(adev) -> UOp:
   bus = am_bus(adev)
   bus, sos = psp_is_sos_alive(bus, adev)
-  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True))
+  bus = smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True)
   bus, resp = RREG32(bus, adev.mmMP1_SMN_C2PMSG_90)
   if adev.is_hive():
-    bus = am_out(bus, 1, sos & resp.ne(0))
+    bus = am_out(bus, RET, sos & resp.ne(0))
     return bus.sink()
   def _reset(b:UOp) -> UOp:
     b = gfx_dequeue_hqds(b, adev)
     b, version = RREG32(b, adev.reg("regSCRATCH_REG7"))
     b = UOp.cond(version.eq(adev.Version), lambda c: c.after(smu_set_clocks(c, adev, level=0)), b)
-    b = b.without_after.after(b.index(5).store(u64(0)))
+    b = b.without_after.after(b.index(ERR).store(u64(0)))
     # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
     for quiesce in [gfx_halt_engines, sdma_halt_engines]: b = b.after(quiesce(b, adev))
     b = sleep(b, 0.1)
@@ -986,7 +989,7 @@ def am_boot(adev) -> UOp:
   bus = bus.after(smu_set_clocks(bus, adev, level=levels[perf]))
   for set_clockgating_state in [soc_set_clockgating_state, gfx_set_clockgating_state]: bus = bus.after(set_clockgating_state(bus, adev))
   # scratch registers are writable after GFX initialization
-  bus = WREG32(bus, adev.reg("regSCRATCH_REG5"), bus.index(8 + 2).load().cast(dtypes.uint32))
+  bus = WREG32(bus, adev.reg("regSCRATCH_REG5"), bus.index(TMR).load().cast(dtypes.uint32))
   bus = WREG32(bus, adev.reg("regSCRATCH_REG7"), adev.Version)
   bus = WREG32(bus, adev.reg("regSCRATCH_REG6"), 1) # set initialized state.
   return bus.sink()
