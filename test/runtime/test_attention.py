@@ -345,18 +345,14 @@ class TestAttention(unittest.TestCase):
                                   [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
 
   def test_compressed_attn_ring_cache(self):
-    base = dict(dim=2, hidden_dim=2, n_heads=1, n_kv_heads=1, head_dim=2, v_head_dim=2, rope_dim=2, q_lora_rank=2, o_groups=1, o_lora_rank=2,
-                compress_ratios=(2,), compress_rope_theta=10000.0, attn_sinks=True)
-    blk = CompressedAttentionBlock(self._make_config(max_context=128, sliding_window=16, **base), ratio=0)
-    for max_ctx, sw, t_in, exp in ((128, 16, Tensor.zeros(1, 8, 2), (64, 64)), (48, 16, Tensor.zeros(1, 8, 2), (48, 0)),
-                                   (512, 40, Tensor.zeros(1, 48, 2)[:, :UOp.variable("t", 1, 48).bind(8)], (128, 128))):
-      blk.config = self._make_config(max_context=max_ctx, sliding_window=sw, **base)
-      if hasattr(blk, "cache_kv"): del blk.cache_kv
-      blk._init_state(t_in)
+    cfg = dict(q_lora_rank=2, o_groups=1, o_lora_rank=2, compress_ratios=(2,))
+    for max_ctx, sw, T, exp in ((128, 16, 8, (64, 64)), (48, 16, 8, (48, 0)), (512, 40, UOp.variable("t", 1, 48).bind(8), (128, 128))):
+      blk = CompressedAttentionBlock(self._make_config(max_context=max_ctx, sliding_window=sw, **cfg), ratio=0)
+      blk._init_state(Tensor.zeros(1, 48, 4)[:, :T])
       self.assertEqual((blk.cache_kv.shape[1], blk.ring), exp)
-    # the ring (128) must hold the window (40) and the whole chunk, the wraparound itself is covered by test_update_cache_ring
-    blk._attend(Tensor.zeros(1, 88, 2), (0,), None)
-    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 89, 2), (0,), None)
+    # the ring must hold the window and the chunk, the wraparound is covered by test_update_cache_ring and test_rel_swa_ring_cache
+    blk._attend(Tensor.zeros(1, 88, 4), (0,), None)
+    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 89, 4), (0,), None)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
