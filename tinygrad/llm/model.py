@@ -1257,6 +1257,7 @@ class Transformer:
     ple_entry = entries.pop('per_layer_token_embd.weight', None)
     if arch == 'bailingmoe3': entries = {k.replace('ssm_f_a', 'ssm_f').replace('ssm_g_a', 'ssm_g'):v for k,v in entries.items()}
     if arch == 'muse-glimmer':
+      # muse-glimmer GGUF stores tensors as 4D with trailing GGML 1s (leading 1s after reversal)
       for k, (d, sh, t) in entries.items():
         while len(sh) > 1 and sh[0] == 1: sh = sh[1:]
         entries[k] = (d, sh, t)
