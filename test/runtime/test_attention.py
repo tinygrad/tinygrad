@@ -354,21 +354,9 @@ class TestAttention(unittest.TestCase):
       if hasattr(blk, "cache_kv"): del blk.cache_kv
       blk._init_state(t_in)
       self.assertEqual((blk.cache_kv.shape[1], blk.ring), exp)
-    blk.config = self._make_config(max_context=16, sliding_window=2, **base)
-    eye, ones, sink, x = Tensor.eye(2), Tensor.ones(2), Tensor([0.5]), Tensor(np.arange(1, 17, dtype=np.float32).reshape(1, 8, 2) * 0.1)
-    c0, c6 = Tensor.zeros(1, 8, 2, dtype=dtypes.half), Tensor.zeros(1, 6, 2, dtype=dtypes.half)
-    Tensor.realize(eye, ones, sink, x, c0, c6, blk.freqs_cis)
-    for m in (blk.attn_q_a, blk.attn_q_b, blk.attn_kv, blk.attn_output_a, blk.attn_output_b): m.weight = eye
-    blk.attn_q_a_norm.weight = blk.attn_kv_a_norm.weight = ones
-    blk.attn_sinks["weight"] = sink
-    blk.ring, blk.cache_kv = 0, c0
-    ref = blk._attend(x, (0,), None)[0].realize().numpy()
-    blk.ring, blk.cache_kv = 6, c6
-    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 5, 2), (0,), None)
-    spv = UOp.variable("sp", 0, 15)
-    outs = [blk._attend(x[:, sp:sp+4], (spv.bind(sp),), None)[0].realize().numpy() for sp in (0, 4)]
-    np.testing.assert_allclose(np.concatenate(outs, axis=1), ref, rtol=1e-3, atol=1e-3)
-    np.testing.assert_allclose(blk._attend(x[:, :4], (spv.bind(0),), None)[0].realize().numpy(), ref[:, :4], rtol=1e-3, atol=1e-3)
+    # the ring (128) must hold the window (40) and the whole chunk, the wraparound itself is covered by test_update_cache_ring
+    blk._attend(Tensor.zeros(1, 88, 2), (0,), None)
+    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 89, 2), (0,), None)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
