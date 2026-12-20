@@ -662,7 +662,7 @@ class TransformerBlock(FFNBlock):
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
   def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
-    return (prefix_len if prefix_len == cached_len else 0) if self.ring else prefix_len
+    return prefix_len if not self.ring or cached_len <= self.ring or cached_len - prefix_len <= self.ring - self.config.sliding_window + 1 else 0
 
   def _init_state(self, x:Tensor, use_ring:bool=False):
     if not hasattr(self, "cache_kv"):

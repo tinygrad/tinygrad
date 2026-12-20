@@ -94,7 +94,8 @@ class TestAttention(unittest.TestCase):
     # Checks ring gating and prefix reuse; ring wraparound numerics are covered by test_update_cache_ring / test_rel_swa_ring_cache.
     blk = TransformerBlock(self._make_config(dim=2, hidden_dim=2, n_heads=1, max_context=128, sliding_window=4))
     blk._init_state(Tensor.zeros(1, 8, 2)[:, :UOp.variable("toks", 1, 8).bind(4), :])
-    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 80), blk._reusable_prefix_len(80, 80)), (64, 0, 80))
+    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 64), blk._reusable_prefix_len(39, 100), blk._reusable_prefix_len(38, 100)),
+                     (64, 10, 39, 0))
     del blk.cache_kv
     blk._init_state(Tensor.zeros(1, 1, 2))
     self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 16)), (0, 10))
