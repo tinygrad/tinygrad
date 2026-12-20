@@ -93,7 +93,7 @@ pm_data_invalid = PatternMatcher([
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
+  (UPat(GroupOp.Binary, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()), lambda i: i),

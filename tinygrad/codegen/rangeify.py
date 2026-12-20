@@ -32,8 +32,8 @@ def _stack_select(rcmp:UOp, srcs:list[UOp]) -> UOp:
   return (rcmp % (2*half) < half).where(_stack_select(rcmp, srcs[:half]), _stack_select(rcmp, srcs[half:]))
 
 def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
-  # an invalid index reads 0
-  gates = [g for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
+  # an invalid index reads 0, a valid is false where it is Invalid
+  gates = [g.get_valid() & g.get_idx() for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
   return UOp.uprod(*gates).where(ret, ret.dtype.const(0)) if gates else ret
 
 def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
@@ -198,7 +198,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
-  tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
+  tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Kernel Graph")
