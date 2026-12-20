@@ -666,10 +666,10 @@ class TransformerBlock(FFNBlock):
   def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
     return (prefix_len if prefix_len == cached_len else 0) if self.ring else prefix_len
 
-  def _init_state(self, x:Tensor, use_ring:bool|None=None):
+  def _init_state(self, x:Tensor, use_ring:bool=False):
     if not hasattr(self, "cache_kv"):
       n = self.config.max_context
-      if (use_ring if use_ring is not None else isinstance(x.shape[1], UOp)) and (w:=self.config.sliding_window):
+      if (use_ring or isinstance(x.shape[1], UOp)) and (w:=self.config.sliding_window):
         n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
       self.ring = n if n < self.config.max_context else 0
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
@@ -689,7 +689,7 @@ class DFlashBlock(TransformerBlock):
     self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
     self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
 
-  def _init_state(self, x:Tensor, use_ring:bool|None=True): super()._init_state(x, use_ring)
+  def _init_state(self, x:Tensor, use_ring:bool=True): super()._init_state(x, use_ring)
 
   def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for dflash"
@@ -793,7 +793,7 @@ class RelAttentionBlock(TransformerBlock):
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
-  def _init_state(self, x:Tensor, use_ring:bool|None=True):
+  def _init_state(self, x:Tensor, use_ring:bool=True):
     if not hasattr(self, "conv_states"):
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device)
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
