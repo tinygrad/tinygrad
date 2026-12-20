@@ -90,6 +90,20 @@ class TestAttention(unittest.TestCase):
                         [4., 4.]]]) # ([3,3] + [5,5]) / 2
     self.assertTrue(block._attention(x, (0,)).allclose(expected, rtol=0, atol=1e-6).item())
 
+  def test_sliding_window_ring_prefix_reuse(self):
+    # Checks ring gating and prefix reuse; ring wraparound numerics are covered by test_update_cache_ring / test_rel_swa_ring_cache.
+    blk = TransformerBlock(self._make_config(dim=2, hidden_dim=2, n_heads=1, max_context=128, sliding_window=4))
+    blk._init_state(Tensor.zeros(1, 8, 2)[:, :UOp.variable("toks", 1, 8).bind(4), :])
+    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 64), blk._reusable_prefix_len(39, 100), blk._reusable_prefix_len(38, 100)),
+                     (64, 10, 39, 0))
+    del blk.cache_kv
+    blk._init_state(Tensor.zeros(1, 1, 2))
+    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 16)), (0, 10))
+    blk._attention(Tensor.zeros(1, 5, 2), (0,))
+    del blk.cache_kv
+    blk._init_state(Tensor.zeros(2, 1, 2))
+    blk._attention(Tensor.zeros(2, 1, 2), (0, 1))
+
   def test_muse_glimmer_block(self):
     # NoPE (rope_dim=0) skips freqs_cis, attn_gate gates attention output, and post_*_norm are distinct norms on sublayer outputs
     cfg = self._make_config(dim=1, hidden_dim=1, n_heads=1, head_dim=1, v_head_dim=1, rope_dim=0, max_context=1,
