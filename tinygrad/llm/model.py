@@ -30,7 +30,8 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
-  return 256 if not (c.sliding_window or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
+  return 256 if not (c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32
+                     or (c.sliding_window and c.n_heads // c.n_kv_heads > 16)) else 32
 
 class Linear(nn.Linear):
   ggml_type:int|None = None
@@ -661,7 +662,7 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
-  def _init_state(self, x:Tensor, use_ring:bool=False):
+  def _init_state(self, x:Tensor, use_ring:bool=True):
     if not hasattr(self, "cache_kv"):
       n = self.config.max_context
       if use_ring and (w:=self.config.sliding_window): n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
