@@ -83,6 +83,22 @@ class TestInvalidTensor(unittest.TestCase):
     out = (Tensor.arange(4) < 2).where(Tensor([-1.0, -2.0, -3.0, -4.0]), Invalid)
     self.assertEqual([out.sum().item(), out.prod().item(), out.max().item()], [-3.0, 2.0, -1.0])
 
+  def test_where_reduce_no_valid_lane(self):
+    # a reduce with no valid lane is its identity, however the mask is spelled
+    i, j, x = Tensor.arange(3).reshape(3,1), Tensor.arange(4).reshape(1,4), Tensor.ones(3,4).contiguous().realize()
+    for mask in ((i<1)&(j<1), (i+j<1)&(j<1)): self._invalid_test_helper(mask.where(x, Invalid).sum(1), [1.0, 0.0, 0.0])
+
+  def test_where_reduce_split(self):
+    # the split partials with no valid lane are stored as the identity for the final reduce
+    x = Tensor.full((256,128), -2.0).contiguous().realize()
+    self.assertEqual((Tensor.arange(256).reshape(256,1) < 1).where(x, Invalid).max().item(), -2.0)
+
+  def test_where_reduce_next_kernel(self):
+    # a reduce output read by the next kernel is the identity where no lane is valid
+    x, w = Tensor.full((3,4), -2.0).contiguous().realize(), Tensor.ones(3,5).contiguous().realize()
+    out = (Tensor.arange(3).reshape(3,1) < 1).where(x, Invalid).max(1, keepdim=True).expand(3,5).mul(w).max(1)
+    self.assertEqual(out.tolist(), [-2.0, -float("inf"), -float("inf")])
+
   def test_invalid_unary(self):
     mask = Tensor.arange(4) < 2
     out = mask.where(Tensor([1.0, 2.0, 3.0, 4.0]), Tensor.full((4,), Invalid, dtype=dtypes.float, buffer=False).sqrt())
