@@ -271,7 +271,7 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   ql_args, ql5 = ((_v(6, "q_len"),), _v(5, "q_len")) if rel else ((), None)
   W, E, T, causal, ring = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1), _t("ring", 0, 1)
   bhkv = B * H_KV
-  c_eff = (bhkv <= 4).where(((bhkv <= 2) & (nb >= 512) & (db <= 2)).where(48, ((nb >= 128) & (db <= 2)).where(16, C)),
+  c_eff = (bhkv <= 4).where(((bhkv <= 2) & (nb >= 512) & (db <= 2) & W.eq(0)).where(48, ((nb >= 128) & (db <= 2)).where(16, C)),
                             (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
   c_eff = T.eq(1).where(c_eff, C)
   TC = T * c_eff
@@ -288,7 +288,7 @@ def _b_flash_decode(rel:bool=False) -> UOp:
     16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
   gs_d = (use_g4_big & (waves_d >= 4)).where(4, ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1))
   gs_s = ((G % 4).eq(0) & (waves_s >= 4) & (use_g4_s | ((waves_s >= 16) & db.eq(2) & c_eff.eq(12)))).where(
-    4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
+    4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2)).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),

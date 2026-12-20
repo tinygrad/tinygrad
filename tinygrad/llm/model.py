@@ -31,7 +31,8 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
   return 256 if not (c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32
-                     or (c.sliding_window and c.n_heads // c.n_kv_heads > 16)) else 32
+                     or (c.sliding_window and (c.head_dim >= (320 if t[0] == 12 else 512)
+                                              or c.sliding_window > 65536 or c.n_heads // c.n_kv_heads > 16))) else 32
 
 class Linear(nn.Linear):
   ggml_type:int|None = None
@@ -662,10 +663,14 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
-  def _init_state(self, x:Tensor, use_ring:bool=True):
+  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
+    return (prefix_len if prefix_len == cached_len else 0) if self.ring else prefix_len
+
+  def _init_state(self, x:Tensor, use_ring:bool|None=None):
     if not hasattr(self, "cache_kv"):
       n = self.config.max_context
-      if use_ring and (w:=self.config.sliding_window): n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
+      if (use_ring if use_ring is not None else isinstance(x.shape[1], UOp)) and (w:=self.config.sliding_window):
+        n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
       self.ring = n if n < self.config.max_context else 0
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
       self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, n, self.config.head_dim,
@@ -684,7 +689,7 @@ class DFlashBlock(TransformerBlock):
     self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
     self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
 
-  def _init_state(self, x:Tensor, use_ring:bool=True): super()._init_state(x, use_ring)
+  def _init_state(self, x:Tensor, use_ring:bool|None=True): super()._init_state(x, use_ring)
 
   def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for dflash"
@@ -788,7 +793,7 @@ class RelAttentionBlock(TransformerBlock):
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
-  def _init_state(self, x:Tensor, use_ring:bool=True):
+  def _init_state(self, x:Tensor, use_ring:bool|None=True):
     if not hasattr(self, "conv_states"):
       self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1 + max(32, x.max_shape[1]), w.shape[0], device=x.device)
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}

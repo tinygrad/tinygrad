@@ -147,13 +147,14 @@ def _load_grid_lds(grid:UOp, qt:int|UOp, tid:UOp, threads:int|UOp, expand_iq3x:b
     g_lds, g_i = UOp.alloc((g_len,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range((g_len + threads - 1) // threads, 20)
     g_off = tid + g_i * threads
     return g_lds.after(g_lds[g_off.valid(g_off < g_len)].store(grid[g_off.valid(g_off < g_len)].load()).end(g_i).barrier())
-  is_iq3x = UOp.const(qt == IQ3_XXS, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_XXS)
-  if expand_iq3s: is_iq3x = is_iq3x | (UOp.const(qt == IQ3_S, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_S))
+  is_iq3s = (UOp.const(qt == IQ3_S, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_S)) if expand_iq3s else UOp.const(False, dtypes.bool)
+  is_iq3x = (UOp.const(qt == IQ3_XXS, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_XXS)) | is_iq3s
   g_lds_len = is_iq3x.where(g_len * 2, g_len)
   g_lds, g_i = UOp.alloc((g_lds_len,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range((g_len + threads - 1) // threads, 20)
   g_off = tid + g_i * threads
   gv = grid[g_off.valid(g_off < g_len)].load()
-  bf = [((gv >> (8 * i)) & 255).float() * UOp.const(1.0 / 64.0, dtypes.float32) for i in range(4)]
+  g_scale = is_iq3s.where(UOp.const(1.0, dtypes.float32), UOp.const(1.0 / 64.0, dtypes.float32))
+  bf = [((gv >> (8 * i)) & 255).float() * g_scale for i in range(4)]
   pk0 = _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {1}))", dtypes.uint32, bf[0], bf[1])
   pk1 = _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {1}))", dtypes.uint32, bf[2], bf[3])
   st_g = UOp.group(g_lds[is_iq3x.where(g_off * 2, g_off).valid(g_off < g_len)].store(is_iq3x.where(pk0, gv)),
@@ -1128,17 +1129,16 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
   if q == IQ3_S:
     sub, sg_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load(), reg[bi, 5].load()
     qh = (qh_w >> _sh((sub & 1) * 8)) & 255
-    sc_f = _half(d_u) * (1 + 2 * ((sc_w >> _sh((sub & 3) * 4)) & 15)).float() * 64.0
-    sc2, k_r, p_r, m_r = _splat_f_h2(sc_f), UOp.range(2, rid + 1), UOp.range(2, rid + 2), UOp.range(2, rid + 3)
-    qw, j4 = reg[bi, k_r].load(), p_r * 2 + m_r
-    j8 = k_r * 4 + j4
-    g_idx, s4 = ((qw >> _sh(j4 * 8)) & 255) | (((qh >> _sh(j8)) & 1) << 8), sg_w >> _sh(j8 * 4)
+    sc_f = _half(d_u) * (1 + 2 * ((sc_w >> _sh((sub & 3) * 4)) & 15)).float()
+    sc2, k_r, j_r = _splat_f_h2(sc_f), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    qw, j8 = reg[bi, k_r].load(), k_r * 4 + j_r
+    g_idx, s4 = ((qw >> _sh(j_r * 8)) & 255) | (((qh >> _sh(j8)) & 1) << 8), sg_w >> _sh(j8 * 4)
     g0, g1 = grid[g_idx * 2].load() ^ _sign_h2(s4), grid[g_idx * 2 + 1].load() ^ _sign_h2(s4 >> 2)
     h0, h1 = g0.reshape((1,)).bitcast(dtypes.half), g1.reshape((1,)).bitcast(dtypes.half)
     e0 = UOp.stack((h0[0].float() * sc_f).cast(dtypes.half), (h0[1].float() * sc_f).cast(dtypes.half))
     e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
-    return UOp.group(td[k_r, j4, 0].store(exact_q.where(e0, h0 * sc2)),
-                     td[k_r, j4, 1].store(exact_q.where(e1, h1 * sc2))).end(m_r, p_r, k_r)
+    return UOp.group(td[k_r, j_r, 0].store(exact_q.where(e0, h0 * sc2)),
+                     td[k_r, j_r, 1].store(exact_q.where(e1, h1 * sc2))).end(j_r, k_r)
   if q == IQ2_S:
     sub, q_w, s_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 0].load(), reg[bi, 1].load(), reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load()
     qh, sc_b, d_b = (qh_w >> _sh((sub & 1) * 8)) & 255, (sc_w >> _sh((sub & 1) * 8)) & 255, _half(d_u) * 0.25

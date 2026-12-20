@@ -823,21 +823,24 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
         _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, qm=2, q_len=q_len),
         _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, qm=1, q_len=q_len,
                          window=window, ring=ring, extent=extent, rel=rel, sink=sink)))))
+  BH, M, B, H_KV = q.shape[0], q.shape[1], cache.shape[1], cache.shape[2]
+  assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp)
+  gqa_group = BH // (B * H_KV)
+  waves_d = ((d_blks >= 4) & (d_blks % 2).eq(0)).where(2, 1)
+  use_wd = waves_d > 1
+  use_gqa8 = use_wd.logical_not() & (gqa_group % 8).eq(0) & ((BH // 8) * (M // 32) >= 96) & no_rel
   if bn_tiles is None:
     n64 = (pn % 64).eq(0) if isinstance(pn := cache.shape[3], UOp) else UOp.const(pn % 64 == 0, dtypes.bool)
     return UOp(Ops.WHERE, src=((d_blks >= 8) & no_rel_win,
       _amd_flash_attention(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, rdna4=False, bn_tiles=1, q_len=q_len),
-      UOp(Ops.WHERE, src=((d_blks <= 2) & n64 & no_rel_win,
+      UOp(Ops.WHERE, src=((d_blks <= 2) & n64 & no_rel_win & use_gqa8.logical_not(),
         _amd_flash_attention(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, rdna4=False, bn_tiles=4, q_len=q_len,
                              window=window, ring=ring, extent=extent, rel=rel, sink=sink),
         _amd_flash_attention(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, rdna4=False, bn_tiles=2, q_len=q_len,
                              window=window, ring=ring, extent=extent, rel=rel, sink=sink)))))
-  valid_kv_len, q_start, (BH, M, D), (_, B, H_KV, physical_n, _) = _unbind(valid_kv_len), _unbind(q_start), q.shape, cache.shape
-  assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(D, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp)
-  gqa_group = BH // (B * H_KV)
-  waves_d = ((d_blks >= 4) & (d_blks % 2).eq(0)).where(2, 1)
-  use_wd, gqa_base = waves_d > 1, (gqa_group % 4).eq(0).where(4, (gqa_group % 2).eq(0).where(2, 1))
-  use_gqa8 = use_wd.logical_not() & (gqa_group % 8).eq(0) & ((BH // 8) * (M // 32) >= 96) & no_rel
+  valid_kv_len, q_start, D, physical_n = _unbind(valid_kv_len), _unbind(q_start), q.shape[2], cache.shape[3]
+  assert isinstance(D, UOp)
+  gqa_base = (gqa_group % 4).eq(0).where(4, (gqa_group % 2).eq(0).where(2, 1))
   gqa_w = use_wd.where((gqa_group % 2).eq(0).where(2, 1), use_gqa8.where(8, gqa_base))
   wph_rel = (gqa_w.eq(1) & (extent > 0) & (M % 64).eq(0)).where(4, 2) if extent is not None else UOp.const(2, dtypes.weakint)
   w_per_head = use_wd.where((d_blks >= 6).where(1, 2), wph_rel)
