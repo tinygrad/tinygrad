@@ -64,6 +64,11 @@ class TestInvalidTensor(unittest.TestCase):
     out = (bad < 1).logical_not().where(x + 10, x + 20)
     self._invalid_test_helper(out, [20, 11, None, None])
 
+  def test_where_invalid_compare_bare(self):
+    bad = Tensor.full((2,), Invalid, dtype=dtypes.int, buffer=False) < Tensor([3, 4]).realize()
+    out = Tensor([True, False]).where(bad.where(1, 0), 0).int()
+    self._invalid_test_helper(out, [None, 0])
+
   def test_where_invalid_condition_bare(self):
     cond = Tensor.full((4,), Invalid, dtype=dtypes.bool, buffer=False)
     out = cond.where(Tensor([1.0, 2.0, 3.0, 4.0]), Tensor([10.0, 20.0, 30.0, 40.0]))
