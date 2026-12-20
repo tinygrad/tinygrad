@@ -30,9 +30,7 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
-  return 256 if not (c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32
-                     or (c.sliding_window and (c.head_dim >= (320 if t[0] == 12 else 512)
-                                              or c.sliding_window > 65536 or c.n_heads // c.n_kv_heads > 16))) else 32
+  return 256 if not (c.sliding_window > 65536 or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
 
 class Linear(nn.Linear):
   ggml_type:int|None = None
