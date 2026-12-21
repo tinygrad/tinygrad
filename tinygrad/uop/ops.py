@@ -1838,9 +1838,10 @@ class RewriteContext:
           stack.append((x, 0, x))
           on_stack.add(x)
       elif stage == 1:
-        skip = int(new_n.op is Ops.CALL and not self.enter_calls)
-        tmp = list(new_n.src[:skip])
-        for x in new_n.src[skip:]:
+        if new_n.op is Ops.CALL and not self.enter_calls: tmp, srcs = list(new_n.src[:1]), new_n.src[1:]
+        elif type(new_n.src) is tuple: tmp, srcs = [], new_n.src
+        else: tmp, srcs = list(new_n.src[:0]), new_n.src[0:]
+        for x in srcs:
           if (rx:=self.replace.get(x, SENTINEL)) is SENTINEL:
             # source not ready: register in waitlist instead of spinning
             waitlist.setdefault(x, []).append((n, 1, new_n))
