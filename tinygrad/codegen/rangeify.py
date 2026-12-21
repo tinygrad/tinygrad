@@ -158,17 +158,16 @@ def add_arg(ctx, x:UOp) -> UOp|None:
   ctx.args.append(a:=UOp.variable("_device_num", 0, x.vmax, x.dtype) if x.op is Ops.RANGE else x)
   return a.param_like(slot=len(ctx.args)-1)
 
-def add_range(ctx, r:UOp) -> UOp:
-  bound = r.src[0] if r.src[0].op is Ops.CONST else graph_rewrite(r.src[0], pm_kernel, ctx=ctx, walk=True, name="kernel range bound")
-  return r.replace(src=(bound,), arg=(r.arg[0], ctx.rids[r.arg]))
-
-pm_kernel = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg), (UPat(Ops.RANGE, name="r"), add_range)])
+pm_kernel_args = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg)])
+pm_kernel_ranges = PatternMatcher([
+  (UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg]))),
+])
 
 def split_kernel(s:UOp) -> UOp|None:
   # Codegen prefers that ranges are ordered and renumbered according to creation order.  Initial ID < 0 => a RANGE inserted by rangeify.
   rargs = [x.arg for x in s.toposort(gate=lambda x: not kernel_boundary(x)) if x.op is Ops.RANGE]
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
-  s = graph_rewrite(s, pm_kernel, ctx=(ctx:=SplitCtx(rids)), bottom_up=True, walk=True, name="kernel")
+  s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   return s.end(*sorted([r for r in s.ranges if r.axis_type is not AxisType.DEVICE], key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
 
 pm_split_kernels = PatternMatcher([
