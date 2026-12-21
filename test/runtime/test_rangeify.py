@@ -73,6 +73,19 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     t = Tensor.ones(10)[:v] * Tensor(v.cast(dtypes.float))
     self.assertEqual(t.sum().item(), 9)
 
+  def test_variable_data_and_shape_one_arg(self):
+    v = Variable("v", 1, 10).bind(5)
+    call, = (Tensor.empty(10)[:v] + v).schedule_linear().src
+    self.assertEqual(sum(s.is_variable for s in call.src[1:]), 1)
+
+  def test_variable_nested_range_bound(self):
+    # a range bound by another range is kernel-local, it is not an arg
+    i = UOp.range(Variable("v", 1, 8).bind(3), 0)
+    j = UOp.range(i+1, 1)
+    x = Tensor.zeros(64, dtype=dtypes.int).contiguous().realize().uop
+    out = Tensor(x.after(x.index(i*8+j).store((i*8+j+1).cast(dtypes.int)).end(i, j)))
+    self.assertListEqual(out.tolist(), [k+1 if k%8 <= k//8 < 3 else 0 for k in range(64)])
+
   def test_matmul_relu_cat(self):
     a = Tensor.ones(100, 512).contiguous().realize()
     c = Tensor.ones(1, 512).contiguous().realize()

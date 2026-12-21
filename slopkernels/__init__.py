@@ -189,7 +189,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
       ((tok // 64) * (outf // 32)) >= 96)
-    c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
+    c_wn2 = (c_lg & (tok >= 1024) & (outf >= 16384) & (outf % 128).eq(0) & (inf % 128).eq(0)
+             & qt.ne(_gguf.IQ3_S) & qt.ne(_gguf.IQ3_XXS) & qt.ne(_gguf.IQ2_S))
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
     use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
     use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
@@ -265,27 +266,29 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
 
 def _b_flash_decode(rel:bool=False) -> UOp:
-  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
+  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
   voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
   ql_args, ql5 = ((_v(6, "q_len"),), _v(5, "q_len")) if rel else ((), None)
   W, E, T, causal, ring = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1), _t("ring", 0, 1)
   bhkv = B * H_KV
-  c_eff = (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
+  c_eff = (bhkv <= 4).where(((bhkv <= 2) & (nb >= 512) & (db <= 2) & W.eq(0)).where(48, ((nb >= 128) & (db <= 2)).where(16, C)),
                             (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
   c_eff = T.eq(1).where(c_eff, C)
   TC = T * c_eff
   b1 = G * (D * 2 + 8)
-  b1_d = ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1)
-  b1_s = ((db.eq(2) & (G % 4).eq(0) & c_eff.eq(12)).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1)))
+  use_g4_big = (G > 8) & (G % 4).eq(0) & (db >= 2)
+  use_g4_s = use_g4_big & (c_eff < 24)
+  b1_d = use_g4_big.where(b1 // 4, ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
+  b1_s = (use_g4_s | (db.eq(2) & (G % 4).eq(0) & c_eff.eq(12))).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
   w_cap_d = (db.eq(1) | (db >= 4)).where(16, 8)
   w_cap_s = (c_eff >= 24).where(8, 16)
   waves_d = (16 * b1_d <= 65536).where(
     16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
   waves_s = (16 * b1_s <= 65536).where(
     16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
-  gs_d = ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1)
-  gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(
-    4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
+  gs_d = (use_g4_big & (waves_d >= 4)).where(4, ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1))
+  gs_s = ((G % 4).eq(0) & (waves_s >= 4) & (use_g4_s | ((waves_s >= 16) & db.eq(2) & c_eff.eq(12)))).where(
+    4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2)).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),

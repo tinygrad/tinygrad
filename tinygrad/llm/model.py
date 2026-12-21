@@ -30,7 +30,7 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
-  return 256 if not (c.sliding_window or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
+  return 256 if not (c.sliding_window > 65536 or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
 
 class Linear(nn.Linear):
   ggml_type:int|None = None
@@ -661,10 +661,14 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
+  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
+    return prefix_len if not self.ring or cached_len <= self.ring or cached_len - prefix_len <= self.ring - self.config.sliding_window + 1 else 0
+
   def _init_state(self, x:Tensor, use_ring:bool=False):
     if not hasattr(self, "cache_kv"):
       n = self.config.max_context
-      if use_ring and (w:=self.config.sliding_window): n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
+      if (use_ring or isinstance(x.shape[1], UOp)) and (w:=self.config.sliding_window):
+        n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
       self.ring = n if n < self.config.max_context else 0
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
       self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, n, self.config.head_dim,

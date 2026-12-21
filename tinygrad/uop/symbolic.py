@@ -81,14 +81,14 @@ def const_arg(u:UOp):
   return float(u.val) if isinstance(u.val, ConstFloat) else u.val
 
 def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  # a REDUCE moves inside the gate clauses without its ranges: they invalidate every lane at once, so that gate lifts out
-  # the clauses with its ranges invalidate single lanes, an Invalid lane is the reduce's identity
+  # an Invalid lane is the reduce's identity, and the clauses without its ranges select it once outside the loop
   op, horizontal = red.arg
   if horizontal != 0: return None
   keep, lift = partition(cond.split_uop(Ops.AND), lambda c: any(rr in c.ranges for r in red.src[1:] for rr in r.ranges))
-  inner = UOp.uprod(*keep).where(x, x.const_like(identity_element(op, red.dtype))) if keep else x
+  identity = x.const_like(identity_element(op, red.dtype))
+  inner = UOp.uprod(*keep).where(x, identity) if keep else x
   ret = red.replace(src=(inner,)+red.src[1:])
-  return UOp.uprod(*lift).where(ret, i) if lift else ret
+  return UOp.uprod(*lift).where(ret, identity) if lift else ret
 
 pm_data_invalid = PatternMatcher([
   # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)
@@ -100,7 +100,7 @@ pm_data_invalid = PatternMatcher([
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_val, UPat()], name="alu"), lambda i,alu: typed_invalid(alu.dtype, i)),
+  (UPat(GroupOp.Binary, src=[invalid_val, UPat()], name="alu"), lambda i,alu: typed_invalid(alu.dtype, i)),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()).named("w"), lambda i,w: typed_invalid(w.dtype, i)),

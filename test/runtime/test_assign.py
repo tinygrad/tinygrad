@@ -343,6 +343,18 @@ class TestAssign(unittest.TestCase):
     a[::-1] = a
     self.assertEqual(a.tolist(), [2, 1, 0])
 
+  def test_flipped_assignment_from_self_padded(self):
+    a = Tensor([1, 2, 3, 4]).realize()
+    x = a[1:3]
+    x.pad((1, 1)).assign(x.flip(0).pad((1, 1)))
+    self.assertEqual(a.tolist(), [1, 3, 2, 4])
+
+  def test_flipped_assignment_from_self_padded_2d(self):
+    a = Tensor(np.arange(16, dtype=np.int32).reshape(4, 4)).realize()
+    x = a[1:3, 1:3]
+    x.pad(((1, 1), (1, 1))).assign(x.flip(0).pad(((1, 1), (1, 1))))
+    self.assertEqual(a.tolist(), [[0,1,2,3], [4,9,10,7], [8,5,6,11], [12,13,14,15]])
+
   def test_add_row_from_self(self):
     a = Tensor([[0, 1], [2, 3], [4, 5]]).realize()
     a += a[0]
