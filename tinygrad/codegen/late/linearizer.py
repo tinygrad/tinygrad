@@ -5,7 +5,7 @@ from tinygrad.uop.ops import PatternMatcher, UOp, Ops, UPat, multirange_str
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import getenv, dedup
 
-def linearize(sink:UOp) -> list[UOp]:
+def linearize(sink:UOp, tuple_order:bool=False) -> list[UOp]:
   # this is a toposort with priority
   out_degree:defaultdict[UOp, int] = defaultdict(int)
   priorities:dict[UOp, tuple[int, int, Any]] = {}
@@ -28,7 +28,8 @@ def linearize(sink:UOp) -> list[UOp]:
     priorities[u] = (len(u.ranges), priority, extra)
 
   # number the uops in "ideal" order
-  nkey = {u:i for i,u in enumerate(sorted(priorities, key=lambda x: priorities[x]))}
+  key = (lambda x: priorities[x]+x.tuplize) if tuple_order else priorities.__getitem__
+  nkey = {u:i for i,u in enumerate(sorted(priorities, key=key))}
 
   # then force them to be toposorted in as close to the ideal order as possible
   heap = [(-nkey[sink], sink)]

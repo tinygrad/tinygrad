@@ -458,7 +458,7 @@ def pack_args(sink:UOp, params:tuple[UOp, ...]) -> UOp:
 
 def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   if DEBUG >= 3 and sink.arg.applied_opts: print(f"{sink.arg.function_name:<25} opts: {sink.arg.applied_opts}")
-  lst = linearize_cleanups(linearize(sink))
+  lst = linearize_cleanups(linearize(sink, tuple_order=ctx.target.device == "QCOM"))
   prg = prg.replace(src=(lst[-1],))
   # isa renderers need to allocate registers
   if isinstance(ctx, ISARenderer):
