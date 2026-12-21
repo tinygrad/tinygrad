@@ -3,6 +3,7 @@ import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinygrad.helpers import ceildiv, getenv, DEBUG, OSX
 from tinygrad.dtype import dtypes, DType
 from tinygrad.uop.ops import UOp
+from tinygrad.codegen.hcq2 import patch, pack_args, host_of
 from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
 
 def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, __payload=None, **kwargs):
@@ -59,10 +60,9 @@ class Struct(ctypes.Structure):
 
   @classmethod
   def from_uop(cls, buf:UOp) -> StructUOp: return StructUOp(cls, buf)
+  def to_words(self, size:int|None=None) -> list[UOp]: return pack_args(list(self.patches.items()), size or ctypes.sizeof(self), bytes(self))
   def to_uop(self) -> UOp: # a buffer of the host that holds the struct
-    from tinygrad.codegen.hcq2 import patch, host_of
-    buf = UOp.alloc((ctypes.sizeof(self),), dtypes.u8, device=host_of(), name=type(self).__name__)
-    return patch(buf, list(self.patches.items()), bytes(self))
+    return patch(UOp.alloc((ctypes.sizeof(self),), dtypes.u8, device=host_of(), name=type(self).__name__), list(self.patches.items()), bytes(self))
 
   @classmethod
   def register_fields(cls, fields):

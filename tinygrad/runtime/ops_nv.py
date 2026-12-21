@@ -54,7 +54,6 @@ def nvm(subc:int, mthd:int|UOp, *vals, typ=2) -> list:
 
 class QMD(c.Struct):
   ver:int
-
   def set_addr(self, name:str, addr:UOp, sfx:str=""): self.update(**{f"{name}_lower{sfx}": addr, f"{name}_upper{sfx}": addr >> 32})
   def set_constant_buf_addr(self, i:int, addr:UOp):
     self.set_addr("constant_buffer_addr", addr >> (6 if self.ver >= 4 else 0), f"_shifted6_{i}" if self.ver >= 4 else f"_{i}")
@@ -161,7 +160,7 @@ class NVComputeRenderer(QueueRenderer):
         for qmd in reversed(chain):
           if block is not None:
             qmd.update(dependent_qmd0_pointer=block.getaddr(devs) >> 8, dependent_qmd0_action=1, dependent_qmd0_prefetch=1, dependent_qmd0_enable=1)
-          block = UOp(Ops.LINEAR, src=tuple(pack_args(list(qmd.patches.items()), round_up(ctypes.sizeof(qmd), 256), bytes(qmd))), arg="qmd")
+          block = UOp(Ops.LINEAR, src=tuple(qmd.to_words(round_up(ctypes.sizeof(qmd), 256))), arg="qmd")
         words += setup
         if PMA.value > 0 and PROFILE >= 1: words += nvm(1, nv_gpu.NVC6C0_PM_TRIGGER, 0)
         words += nvm(1, nv_gpu.NVC6C0_SEND_PCAS_A, (unwrap(block).getaddr(devs) >> 8).cast(dtypes.uint32))

@@ -254,6 +254,18 @@ class TestHostCalls(unittest.TestCase):
       return o.index(0).store(s.bitcast(dtypes.uint32).index(1).load().cast(dtypes.uint64)).sink()
     self.assertEqual(self._run(read, self._buf(1)), [42])
 
+  def test_struct_from_uop(self): # python and a function share a struct: in the function each field is a view of the param
+    struct_t = init_c_struct_t(16, (("version", ctypes.c_uint16, 0), ("ret", ctypes.c_uint32, 4), ("err", ctypes.c_uint64, 8)))
+    @uopfunc
+    def bump(st:UOp):
+      s = struct_t.from_uop(st)
+      ret = s.ret.store(s.version.load().cast(dtypes.uint32) * 100 + 7)
+      return st.after(ret, s.err.store(UOp.const(5, dtypes.uint64))).sink()
+    st = self._buf(16, dtypes.uint8)
+    (s:=struct_t.from_buffer(st.buffer.host.mv)).version = 11
+    self._run(bump, st)
+    self.assertEqual((s.version, s.ret, s.err), (11, 1107, 5))
+
   def test_weak_variable_in_function(self): # a weak variable reached in a function
     @uopfunc
     def put(o:UOp): return o.index(0).store(UOp.variable("n", 1, 10).cast(dtypes.uint64)).sink()
