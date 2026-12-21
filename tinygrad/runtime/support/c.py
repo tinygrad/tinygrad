@@ -2,7 +2,6 @@ from __future__ import annotations
 import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinygrad.helpers import ceildiv, getenv, DEBUG, OSX
 from tinygrad.dtype import dtypes
-from tinygrad.uop.ops import UOp
 from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
 
 def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, __payload=None, **kwargs):
@@ -38,8 +37,14 @@ class Array(Generic[T, U], ctypes.Array):
   def __class_getitem__(cls, key): return key[0] * get_args(key[1])[0]
   def __new__(cls, ty, l): return ty * l
 
+class StructUOp: # a struct in a buffer of a program: a field is a view of the buffer, to load or store
+  def __init__(self, struct_t, buf): self.struct_t, self.buf = struct_t, buf
+  def __getattr__(self, name):
+    return self.buf[(f:=getattr(self.struct_t, name)).offset:f.offset + f.size].bitcast({d.itemsize: d for d in dtypes.uints}[f.size]).index(0)
+
 class Struct(ctypes.Structure):
   SIZE = 0
+  from_uop = classmethod(StructUOp)
   _real_fields_:list[tuple[str, type, int]|tuple[str, type, int, int, int]] # (name, type, offset[, bit width, bit offset])
 
   def __init__(self, *args, **kwargs):
@@ -47,17 +52,9 @@ class Struct(ctypes.Structure):
     for f,v in [*zip((rf[0] for rf in self._real_fields_), args), *kwargs.items()]: setattr(self, f, v)
 
   @classmethod
-  def from_uop(cls, buf:UOp) -> StructUOp: return StructUOp(cls, buf)
-
-  @classmethod
   def register_fields(cls, fields):
     setattr(cls, "_real_fields_", fields)
     for i, (name, *args) in enumerate(fields): setattr(cls, name, Field(*args, name=name, idx=i))
-
-class StructUOp: # a struct in a buffer of a program: a field is a view of the buffer, to load or store
-  def __init__(self, struct_t:type[Struct], buf:UOp): self.struct_t, self.buf = struct_t, buf
-  def __getattr__(self, name:str) -> UOp:
-    return self.buf[(f:=getattr(self.struct_t, name)).offset:f.offset + f.size].bitcast({d.itemsize: d for d in dtypes.uints}[f.size]).index(0)
 
 def record(cls) -> type[Struct]:
   setattr(cls, "_fields_", [('_mem_', ctypes.c_byte * cls.SIZE)])

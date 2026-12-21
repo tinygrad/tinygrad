@@ -53,17 +53,14 @@ def nvm(subc:int, mthd:int|UOp, *vals, typ=2) -> list:
   return [(typ << 28) | (sum(v.dtype.itemsize // 4 if isinstance(v, UOp) else 1 for v in vals) << 16) | (subc << 13) | (mthd >> 2), *vals]
 
 class QMD(c.Struct):
-  ver:int; bits:dict[str, tuple[int, int]] # noqa: E702
-  @functools.cached_property
-  def patches(self) -> dict[int, UOp]: return {}
-
+  ver:int; bits:dict[str, tuple[int, int]]; patches:dict[int, UOp] # noqa: E702
   def write(self, **kwargs:int|UOp):
     for k, v in kwargs.items():
-      if not isinstance(v, UOp): setattr(self, k, v)
-      else:
-        hi, lo = self.bits[k.upper()]
+      hi, lo = self.bits[k.upper()]
+      if isinstance(v, UOp):
         assert lo % 8 == 0, f"{k} is not byte aligned"
         self.patches[lo // 8] = v.ccast(next(t for t in (dtypes.uint64, dtypes.uint32, dtypes.uint16, dtypes.uint8) if t.itemsize * 8 <= hi - lo + 1))
+      else: setattr(self, k, v)
 
   def set_addr(self, name:str, addr:UOp, sfx:str=""): self.write(**{f"{name}_lower{sfx}": addr, f"{name}_upper{sfx}": addr >> 32})
   def set_constant_buf_addr(self, i:int, addr:UOp):
@@ -87,9 +84,8 @@ def qmd_t(ver:int) -> type[QMD]:
   pref, size = ("NVCEC0_QMDV05_00", 0x180) if ver == 5 else ("NVC6C0_QMDV03_00", 0x100)
   bits = {**{name[len(pref)+1:]: dt for name,dt in nv_gpu.__dict__.items() if name.startswith(pref) and isinstance(dt, tuple)},
     **{name[len(pref)+1:]+f"_{i}": dt(i) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith(pref) and callable(dt)}}
-  struct_t:type[QMD] = type(pref, (QMD,), {"_fields_": [("_mem_", ctypes.c_byte * size)], "ver": ver, "bits": bits})
-  struct_t.register_fields([(name.lower(), ctypes.c_uint32, lo // 8, hi - lo + 1, lo % 8) for name, (hi, lo) in bits.items()])
-  return struct_t
+  fields = {name.lower(): c.Field(ctypes.c_uint32, lo // 8, hi - lo + 1, lo % 8) for name, (hi, lo) in bits.items()}
+  return type(pref, (QMD,), {"_fields_": [("_mem_", ctypes.c_byte * size)], "ver": ver, "bits": bits, **fields})
 
 # *****************
 # queues
@@ -131,7 +127,7 @@ def nv_qmd(devs:tuple[str, ...], call:UOp, data:NVProgramData, lib:UOp) -> QMD:
      any(l > mx for l,mx in zip(local_size, [1024, 1024, 64])):
     raise RuntimeError(f"Invalid global/local dims {global_size=}, {local_size=}")
 
-  qmd = type(data.qmd).from_buffer_copy(data.qmd)
+  (qmd:=type(data.qmd).from_buffer_copy(data.qmd)).patches = {}
   qmd.write(**dict(zip(qmd.grid, global_size)), **{f"cta_thread_dimension{j}": l for j, l in enumerate(local_size)})
   qmd.set_program_addr(lib.getaddr(devs) + data.prog_off)
   args = get_call_kernel_args(call, call.body, devs)
