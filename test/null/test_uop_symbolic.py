@@ -1559,6 +1559,14 @@ class TestInvalidIndex(unittest.TestCase):
     cond = UOp.const((True, False, True))
     self.assertIs(cond.where(UOp.const((Invalid, Invalid, True)), False).simplify(), UOp.const((Invalid, False, True)))
 
+  def test_vconst_folds_like_scalar_lanes(self):
+    # each lane of a vector const folds exactly as the scalar const it holds
+    for op, *srcs in [(Ops.SQRT, (4., Invalid)), (Ops.MULACC, (4, Invalid), (2, 2), (1, 1)),
+                      (Ops.WHERE, (Invalid, True, False), (True, Invalid, Invalid), (False, False, True))]:
+      vec = UOp.const(srcs[0]).alu(op, *map(UOp.const, srcs[1:])).simplify()
+      lanes = [UOp.const(l[0]).alu(op, *map(UOp.const, l[1:])).simplify().arg for l in zip(*srcs)]
+      self.assertIs(vec, UOp.const(tuple(lanes)).simplify(), op)
+
   def test_gated_load_keeps_index_valid(self):
     # the load executes even on gated-off iterations: gated_given_valid must not erase its mask (PADTO OOB shape)
     buf = UOp.param(0, dtypes.bool, 17)
