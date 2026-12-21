@@ -2,13 +2,14 @@ from __future__ import annotations
 import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
-from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
+from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
+from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.uop.ops import resolve, smax, ssimplify
-from tinygrad.helpers import unwrap, round_up, ceildiv, get_child
+from tinygrad.helpers import ContextVar, unwrap, round_up, ceildiv, get_child
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -32,6 +33,8 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
   return 256 if not (c.sliding_window > 65536 or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
 
+INIT_WEIGHTS = ContextVar("INIT_WEIGHTS", 1)
+
 class Linear(nn.Linear):
   ggml_type:int|None = None
   packed:Tensor|None = None
@@ -41,7 +44,8 @@ class Linear(nn.Linear):
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
-    super().__init__(in_features, out_features, bias)
+    if INIT_WEIGHTS: super().__init__(in_features, out_features, bias)
+    else: self.weight, self.bias = Tensor.empty(out_features, in_features), Tensor.empty(out_features) if bias else None
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
   def set_quantized(self, decoded:Tensor):
     self.weight = decoded
@@ -96,6 +100,7 @@ class ExpertWeights:
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
 class ExpertGating(enum.IntEnum):
+  def __repr__(self): return f"ExpertGating.{self.name}"
   SOFTMAX = 1
   SIGMOID = 2
   SOFTMAX_WEIGHT = 3  # softmax over the top-k selected logits
@@ -488,6 +493,7 @@ class LoopCtrl:
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
 class FFNBlock:
+  ring:int = 0
   def __init__(self, config:TransformerConfig):
     self.config = config
 
@@ -1544,6 +1550,22 @@ class Transformer:
       Tensor.realize(*packed)
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
+
+  def save(self, fn:str|pathlib.Path, kv:dict, weights:bool=False):
+    """Saves the warmed up model to load it without the GGUF loader, tracing and compiling. The weights are read from the GGUF unless `weights`."""
+    if self.config.ple or self.config.dflash: raise NotImplementedError("can't save a model with per-layer embeddings or a draft model")
+    state = [t for k,t in nn.state.get_state_dict(self.blk).items() if re.search(r"\bcache_|_states?\b", k)]
+    jit_save({"prefill": self.prefill_jit, "rollout": self.rollout_jit}, fn, weights, zeros=state, metadata={"config": repr(self.config),
+      "rings": json.dumps([block.ring for block in self.blk]), "device": json.dumps(self.token_embd.weight.device), "kv": json.dumps(kv)})
+
+  @staticmethod
+  def load(fn:str|pathlib.Path) -> tuple[Transformer, dict]:
+    jits, metadata = jit_load(fn)
+    with Context(INIT_WEIGHTS=0): model = Transformer(eval(metadata["config"]))  # pylint: disable=eval-used
+    model.prefill_jit, model.rollout_jit = jits["prefill"], jits["rollout"]
+    model.token_embd.weight.to_(tuple(device) if isinstance(device:=json.loads(metadata["device"]), list) else device)
+    for block, ring in zip(model.blk, json.loads(metadata["rings"])): block.ring = ring
+    return model, json.loads(metadata["kv"])
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
