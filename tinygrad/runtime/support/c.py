@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinygrad.helpers import ceildiv, getenv, DEBUG, OSX
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import dtypes, DType
 from tinygrad.uop.ops import UOp
 from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
 
@@ -47,16 +47,29 @@ class Struct(ctypes.Structure):
     for name, value in [*zip((rf[0] for rf in self._real_fields_), args), *kwargs.items()]:
       if not isinstance(value, UOp): setattr(self, name, value)
       else:
-        _, typ, off, *bits = next(f for f in self._real_fields_ if f[0] == name)
-        assert not bits or bits[1] == 0, f"{name} is not byte aligned"
-        dtype = next(dt for dt in reversed(dtypes.uints) if dt.itemsize * 8 <= (bits[0] if bits else ctypes.sizeof(typ) * 8))
+        off, dtype = self.place(name)
         self.patches = {**self.patches, off: value.ccast(dtype)}
   __init__ = update
+
+  @classmethod
+  def place(cls, name:str) -> tuple[int, DType]: # where a field is and the uint a program reads it as
+    _, typ, off, *bits = next(f for f in cls._real_fields_ if f[0] == name)
+    assert not bits or bits[1] == 0, f"{name} is not byte aligned"
+    return off, next(dt for dt in reversed(dtypes.uints) if dt.itemsize * 8 <= (bits[0] if bits else ctypes.sizeof(typ) * 8))
+
+  @classmethod
+  def from_uop(cls, buf:UOp) -> StructUOp: return StructUOp(cls, buf)
 
   @classmethod
   def register_fields(cls, fields):
     setattr(cls, "_real_fields_", fields)
     for i, (name, *args) in enumerate(fields): setattr(cls, name, Field(*args, name=name, idx=i))
+
+class StructUOp: # a struct in a buffer of a program: a field is a view of the buffer, to load or store
+  def __init__(self, struct_t:type[Struct], buf:UOp): self.struct_t, self.buf = struct_t, buf
+  def __getattr__(self, name:str) -> UOp:
+    off, dtype = self.struct_t.place(name)
+    return self.buf[off:off + dtype.itemsize].bitcast(dtype).index(0)
 
 def record(cls) -> type[Struct]:
   setattr(cls, "_fields_", [('_mem_', ctypes.c_byte * cls.SIZE)])
