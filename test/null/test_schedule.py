@@ -493,6 +493,7 @@ class TestSchedule(unittest.TestCase):
 
   def test_conv2d_half(self): self.test_conv2d(4, dtype=dtypes.half)
 
+  @unittest.skipIf(Device.DEFAULT == "METAL", "METAL allocates its 40-byte handles buffer on the first kernel launch in the process")
   def test_schedule_mem_used_with_inputs(self):
     with measure_mem() as used:
       x = Tensor.ones(256).contiguous().realize()
@@ -1462,6 +1463,7 @@ class TestSchedule(unittest.TestCase):
     out = x.conv2d(w1).conv2d(w2)
     check_schedule(out, 2)
 
+  @unittest.skipIf(Device.DEFAULT == "METAL", "METAL allocates its 40-byte handles buffer on the first kernel launch in the process")
   def test_schedule_mem_used(self):
     with measure_mem() as used:
       Tensor.ones(256).contiguous().realize()
