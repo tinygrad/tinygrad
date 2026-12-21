@@ -13,7 +13,7 @@ from tinygrad.mixin import Mixin
 from tinygrad.codegen import create_linear, contiguous_mops_to_view
 from tinygrad.engine.realize import run_linear, capturing, link_linear
 from tinygrad.codegen.compile import compile_linear, get_targets
-from tinygrad.device import Buffer
+from tinygrad.device import Buffer, MultiBuffer
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
 
@@ -67,6 +67,15 @@ def _apply_map_to_tensors(applied_map:dict[UOp, UOp], name:str) -> None:
     # set the relevant uop to the realized UOps
     for t,ns in zip(scope_tensors, new_sink.src):
       t.uop = ns
+
+# the (path, byte offset) that a store copies a whole new storage from
+def _file_origin(store:UOp, storage:Buffer|MultiBuffer) -> tuple[str, int]|None:
+  if store.op is not Ops.STORE or storage.is_allocated(): return None
+  src = store.src[1].src[0] if store.src[1].op is Ops.COPY else store.src[1]
+  if src.max_numel() * src.dtype.itemsize != storage.nbytes: return None
+  if not src.on_disk(): return src.storage_base.buffer.origin if src.has_buffer_identity(after_ok=True) else None
+  if (view:=src.contiguous_view()) is None: return None
+  return cast(str, src.device).removeprefix("DISK:"), view[1] * view[0].dtype.itemsize
 
 def _tensor_holds(u:UOp) -> bool: return any((t:=tref()) is not None and t.uop is u for tref in list(all_tensors))
 
@@ -236,6 +245,9 @@ class Tensor(Mixin):
     assert not any(x in becomes_map for x in becomes_map.values())
     tensor_map = dict(zip(tensor_map, UOp.sink(*tensor_map.values()).substitute(becomes_map, walk=True).src))
     _apply_map_to_tensors(becomes_map | tensor_map, name="bufferize")
+    # storage knows the file it was copied from until something else is stored into it
+    for x in stores.src:
+      if (base:=x.src[0].storage_base).op is Ops.BUFFER: base.buffer.origin = _file_origin(x.src[1], base.buffer)
     fn = graph_rewrite(stores, pm_export, ctx=(ctx:=ExportCtx()), bottom_up=True, name="export")
     if len(names:=[v.expr for v in ctx.externs if v.is_bound_var]) != len(set(names)): raise RuntimeError(f"bind mismatch on a Variable in {names}")
     return fn, tuple(ctx.externs)

@@ -899,6 +899,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # by relevant CL runtimes at time of writing.
     if (dev:=self.device) is not None and any(d.startswith(("WEBGPU", "CL")) for d in to_tuple(dev)): return None
 
+    # a const slice of a flat buffer needs no rewrite
+    if self.op is Ops.BUFFER and self.ndim == 1: return self, 0
+    if self.op is Ops.SHRINK and self.src[1].op is Ops.CONST and (view:=self.src[0].contiguous_view()) is not None and view[0].dtype is self.dtype:
+      return view[0], view[1] + self.src[1].arg
+
     rng = UOp.range(self.numel(), 0)
     out = graph_rewrite(self.flatten().index(rng), pm_mops+symbolic, name="contiguous_view_offset")
     if out.op is not Ops.INDEX or len(out.src)-1 != len((b:=out.src[0]).shape): return None
