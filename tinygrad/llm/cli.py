@@ -74,7 +74,7 @@ def main():
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
-  parser.add_argument("--save", metavar="FILE", help="Save the compiled model to a .safetensors file and exit, load it with --model FILE")
+  parser.add_argument("--save", metavar="FILE", help="Save the compiled model to a .safetensors file and exit, --model FILE loads it")
   parser.add_argument("--save_weights", action="store_true", help="Put the weights in the --save file instead of the path of the GGUF")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
@@ -88,9 +88,10 @@ def main():
   # load the model
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
-    path = fetch(models.get(args.model, args.model))
+    path = pathlib.Path(args.model) if args.model.endswith(".safetensors") else fetch(models.get(args.model, args.model))
+    if args.save and (path.is_dir() or path.suffix == ".safetensors" or args.draft): parser.error("--save only supports GGUF models without a draft")
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
-    model, kv = (Transformer.load(path) if args.model.endswith(".safetensors") else
+    model, kv = (Transformer.load(path) if path.suffix == ".safetensors" else
                  Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
                  Transformer.from_gguf(path, args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
@@ -100,7 +101,6 @@ def main():
         f"max context {model.max_context} on {model.token_embd.weight.device}")
 
   if args.save:
-    if path.is_dir(): parser.error("--save only supports GGUF models")
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup()
     model.save(args.save, kv, weights=args.save_weights)
     return print(f"saved {args.save}, {pathlib.Path(args.save).stat().st_size:,} bytes")

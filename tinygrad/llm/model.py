@@ -1555,14 +1555,16 @@ class Transformer:
     """Saves the warmed up model to load it without the GGUF loader, tracing and compiling. The weights are read from the GGUF unless `weights`."""
     if self.config.ple or self.config.dflash: raise NotImplementedError("can't save a model with per-layer embeddings or a draft model")
     state = [t for k,t in nn.state.get_state_dict(self.blk).items() if re.search(r"\bcache_|_states?\b", k)]
-    jit_save({"prefill": self.prefill_jit, "rollout": self.rollout_jit}, fn, weights, zeros=state, metadata={"config": repr(self.config),
+    # prefill is only a jit of its own if the chunk size isn't 1
+    jits = {"rollout": self.rollout_jit} | ({"prefill": self.prefill_jit} if self.prefill_jit.captured is not None else {})
+    jit_save(jits, fn, weights, zeros=state, metadata={"config": repr(self.config),
       "rings": json.dumps([block.ring for block in self.blk]), "device": json.dumps(self.token_embd.weight.device), "kv": json.dumps(kv)})
 
   @staticmethod
   def load(fn:str|pathlib.Path) -> tuple[Transformer, dict]:
     jits, metadata = jit_load(fn)
     with Context(INIT_WEIGHTS=0): model = Transformer(eval(metadata["config"]))  # pylint: disable=eval-used
-    model.prefill_jit, model.rollout_jit = jits["prefill"], jits["rollout"]
+    model.rollout_jit, model.prefill_jit = jits["rollout"], jits.get("prefill", jits["rollout"])
     model.token_embd.weight.to_(tuple(device) if isinstance(device:=json.loads(metadata["device"]), list) else device)
     for block, ring in zip(model.blk, json.loads(metadata["rings"])): block.ring = ring
     return model, json.loads(metadata["kv"])
