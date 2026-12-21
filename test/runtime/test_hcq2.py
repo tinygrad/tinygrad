@@ -153,7 +153,7 @@ class TestHCQ2FFI(unittest.TestCase):
     def copy_pair(dst:UOp, src:UOp): return copy(dst.after(copy(dst, src)).index(1), src).sink()
 
     with Context(DEV=host):
-      src = hcq2.cstruct(init_c_struct_t(4, (("value", ctypes.c_uint32, 0),)), value=42)
+      src = hcq2.cstruct(init_c_struct_t(4, (("value", ctypes.c_uint32, 0),))(value=42))
       out = cpu_buf(2, dtypes.uint32, name="ffi_result")
       bufs = self._run(copy_pair(out, src.bitcast(dtypes.uint32)))
     self.assertEqual(list(next(b for b in bufs if b.dtype is dtypes.uint32).buffer.host.view(fmt='I')), [42, 42])
@@ -164,15 +164,15 @@ class TestHCQ2FFI(unittest.TestCase):
                                   ("u32", ctypes.c_uint32, 4), ("u64", ctypes.c_uint64, 8)))
     cpu_buf() # reserve slot zero for device-owned placeholders
     with Context(DEV="CPU"):
-      s = hcq2.cstruct(struct_t, u8=0x12, u16=UOp.const(0x3456, dtypes.uint16), u32=0x789ABCDE, u64=0xFEDCBA9876543210)
+      s = hcq2.cstruct(struct_t(u8=0x12, u16=UOp.const(0x3456, dtypes.uint16), u32=0x789ABCDE, u64=0xFEDCBA9876543210))
       bufs = self._run(s.index(0).load())
     got = struct_t.from_buffer_copy(bytes(next(b for b in bufs if b.nbytes() == ctypes.sizeof(struct_t)).buffer.host.view(fmt='B')))
     self.assertEqual((got.u8, got.u16, got.u32, got.u64), (0x12, 0x3456, 0x789ABCDE, 0xFEDCBA9876543210))
 
   def test_nested_cstruct_patches(self):
     with Context(DEV="CPU"):
-      inner = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4))), value=42)
-      outer = hcq2.cstruct(init_c_struct_t(8, (("ptr", ctypes.c_uint64, 0),)), ptr=inner[4:8].getaddr("CPU"))
+      inner = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4)))(value=42))
+      outer = hcq2.cstruct(init_c_struct_t(8, (("ptr", ctypes.c_uint64, 0),))(ptr=inner[4:8].getaddr("CPU")))
       out = cpu_buf(dtype=dtypes.uint32, name="result")
       copied = hcq2.ccall(libc.memcpy, out.index(0), outer.bitcast(dtypes.uint64).index(0).load(), 4)
       bufs = self._run(out.after(copied).index(0).load())
@@ -250,7 +250,7 @@ class TestHostCalls(unittest.TestCase):
   def test_cstruct(self): # a patched placeholder inside a function
     @uopfunc
     def read(o:UOp):
-      s = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4))), value=42)
+      s = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4)))(value=42))
       return o.index(0).store(s.bitcast(dtypes.uint32).index(1).load().cast(dtypes.uint64)).sink()
     self.assertEqual(self._run(read, self._buf(1)), [42])
 

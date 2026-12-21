@@ -1,6 +1,8 @@
 from __future__ import annotations
 import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinygrad.helpers import ceildiv, getenv, DEBUG, OSX
+from tinygrad.dtype import dtypes
+from tinygrad.uop.ops import UOp
 from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
 
 def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, __payload=None, **kwargs):
@@ -39,10 +41,17 @@ class Array(Generic[T, U], ctypes.Array):
 class Struct(ctypes.Structure):
   SIZE = 0
   _real_fields_:list[tuple[str, type, int]|tuple[str, type, int, int, int]] # (name, type, offset[, bit width, bit offset])
+  patches:dict[int, UOp] = {} # the fields given as uops, by byte offset: their values are written at link or at runtime
 
-  def __init__(self, *args, **kwargs):
-    ctypes.Structure.__init__(self)
-    for f,v in [*zip((rf[0] for rf in self._real_fields_), args), *kwargs.items()]: setattr(self, f, v)
+  def update(self, *args, **kwargs):
+    for name, value in [*zip((rf[0] for rf in self._real_fields_), args), *kwargs.items()]:
+      if not isinstance(value, UOp): setattr(self, name, value)
+      else:
+        _, typ, off, *bits = next(f for f in self._real_fields_ if f[0] == name)
+        assert not bits or bits[1] == 0, f"{name} is not byte aligned"
+        dtype = next(dt for dt in reversed(dtypes.uints) if dt.itemsize * 8 <= (bits[0] if bits else ctypes.sizeof(typ) * 8))
+        self.patches = {**self.patches, off: value.ccast(dtype)}
+  __init__ = update
 
   @classmethod
   def register_fields(cls, fields):
