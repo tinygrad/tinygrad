@@ -53,8 +53,19 @@ def nvm(subc:int, mthd:int|UOp, *vals, typ=2) -> list:
   return [(typ << 28) | (sum(v.dtype.itemsize // 4 if isinstance(v, UOp) else 1 for v in vals) << 16) | (subc << 13) | (mthd >> 2), *vals]
 
 class QMD(c.Struct):
-  ver:int
-  def set_addr(self, name:str, addr:UOp, sfx:str=""): self.update(**{f"{name}_lower{sfx}": addr, f"{name}_upper{sfx}": addr >> 32})
+  ver:int; bits:dict[str, tuple[int, int]] # noqa: E702
+  @functools.cached_property
+  def patches(self) -> dict[int, UOp]: return {}
+
+  def write(self, **kwargs:int|UOp):
+    for k, v in kwargs.items():
+      if not isinstance(v, UOp): setattr(self, k, v)
+      else:
+        hi, lo = self.bits[k.upper()]
+        assert lo % 8 == 0, f"{k} is not byte aligned"
+        self.patches[lo // 8] = v.ccast(next(t for t in (dtypes.uint64, dtypes.uint32, dtypes.uint16, dtypes.uint8) if t.itemsize * 8 <= hi - lo + 1))
+
+  def set_addr(self, name:str, addr:UOp, sfx:str=""): self.write(**{f"{name}_lower{sfx}": addr, f"{name}_upper{sfx}": addr >> 32})
   def set_constant_buf_addr(self, i:int, addr:UOp):
     self.set_addr("constant_buffer_addr", addr >> (6 if self.ver >= 4 else 0), f"_shifted6_{i}" if self.ver >= 4 else f"_{i}")
   def set_program_addr(self, addr:UOp):
@@ -64,7 +75,7 @@ class QMD(c.Struct):
     if (i:=next((i for i in range(2) if not getattr(self, f"release{i}_enable")), None)) is None: return False
     self.set_addr(f"release_semaphore{i}_addr" if self.ver >= 4 else f"release{i}_address", addr)
     self.set_addr(f"release_semaphore{i}_payload" if self.ver >= 4 else f"release{i}_payload", payload)
-    self.update(**{f"release{i}_enable": 1, f"release_structure_size_{i}" if self.ver >= 4 else f"release{i}_structure_size": 0 if timestamp else 2},
+    self.write(**{f"release{i}_enable": 1, f"release_structure_size_{i}" if self.ver >= 4 else f"release{i}_structure_size": 0 if timestamp else 2},
                **({} if self.ver >= 4 else {f"release{i}_payload64b": 1}))
     return True
   @property
@@ -76,7 +87,7 @@ def qmd_t(ver:int) -> type[QMD]:
   pref, size = ("NVCEC0_QMDV05_00", 0x180) if ver == 5 else ("NVC6C0_QMDV03_00", 0x100)
   bits = {**{name[len(pref)+1:]: dt for name,dt in nv_gpu.__dict__.items() if name.startswith(pref) and isinstance(dt, tuple)},
     **{name[len(pref)+1:]+f"_{i}": dt(i) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith(pref) and callable(dt)}}
-  struct_t:type[QMD] = type(pref, (QMD,), {"_fields_": [("_mem_", ctypes.c_byte * size)], "ver": ver})
+  struct_t:type[QMD] = type(pref, (QMD,), {"_fields_": [("_mem_", ctypes.c_byte * size)], "ver": ver, "bits": bits})
   struct_t.register_fields([(name.lower(), ctypes.c_uint32, lo // 8, hi - lo + 1, lo % 8) for name, (hi, lo) in bits.items()])
   return struct_t
 
@@ -121,7 +132,7 @@ def nv_qmd(devs:tuple[str, ...], call:UOp, data:NVProgramData, lib:UOp) -> QMD:
     raise RuntimeError(f"Invalid global/local dims {global_size=}, {local_size=}")
 
   qmd = type(data.qmd).from_buffer_copy(data.qmd)
-  qmd.update(**dict(zip(qmd.grid, global_size)), **{f"cta_thread_dimension{j}": l for j, l in enumerate(local_size)})
+  qmd.write(**dict(zip(qmd.grid, global_size)), **{f"cta_thread_dimension{j}": l for j, l in enumerate(local_size)})
   qmd.set_program_addr(lib.getaddr(devs) + data.prog_off)
   args = get_call_kernel_args(call, call.body, devs)
   # constant buffer 0: the driver params. mockgpu wants every arg 64 bit
@@ -159,8 +170,8 @@ class NVComputeRenderer(QueueRenderer):
         block = None
         for qmd in reversed(chain):
           if block is not None:
-            qmd.update(dependent_qmd0_pointer=block.getaddr(devs) >> 8, dependent_qmd0_action=1, dependent_qmd0_prefetch=1, dependent_qmd0_enable=1)
-          block = UOp(Ops.LINEAR, src=tuple(qmd.to_words(round_up(ctypes.sizeof(qmd), 256))), arg="qmd")
+            qmd.write(dependent_qmd0_pointer=block.getaddr(devs) >> 8, dependent_qmd0_action=1, dependent_qmd0_prefetch=1, dependent_qmd0_enable=1)
+          block = UOp(Ops.LINEAR, src=tuple(pack_args(list(qmd.patches.items()), round_up(ctypes.sizeof(qmd), 256), bytes(qmd))), arg="qmd")
         words += setup
         if PMA.value > 0 and PROFILE >= 1: words += nvm(1, nv_gpu.NVC6C0_PM_TRIGGER, 0)
         words += nvm(1, nv_gpu.NVC6C0_SEND_PCAS_A, (unwrap(block).getaddr(devs) >> 8).cast(dtypes.uint32))
@@ -292,7 +303,7 @@ class NVProgramData:
       cwd_membar_type=nv_gpu.NVC6C0_QMDV03_00_CWD_MEMBAR_TYPE_L1_SYSMEMBAR, constant_buffer_invalidate_0=1, min_sm_config_shared_mem_size=smem_cfg,
       target_sm_config_shared_mem_size=smem_cfg, max_sm_config_shared_mem_size=0x1a, program_prefetch_size=min(prog_sz>>8, 0x1ff),
       sass_version=((sm & 0xf00) >> 4) | (sm & 0xf))
-    for i,(_,sz) in self.constbufs.items(): self.qmd.update(**{f'constant_buffer_size_shifted4_{i}': sz, f'constant_buffer_valid_{i}': 1})
+    for i,(_,sz) in self.constbufs.items(): self.qmd.write(**{f'constant_buffer_size_shifted4_{i}': sz, f'constant_buffer_valid_{i}': 1})
 
     # Registers allocation granularity per warp is 256, warp allocation granularity is 4. Register file size is 65536.
     self.max_threads = ((65536 // round_up(max(1, regs) * 32, 256)) // 4) * 4 * 32

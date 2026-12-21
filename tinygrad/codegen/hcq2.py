@@ -1,5 +1,5 @@
 from typing import Any, Sequence
-import itertools, struct, time
+import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
@@ -8,6 +8,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_r
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF, Renderer
+from tinygrad.runtime.support.c import Struct
 
 # **** calls
 
@@ -147,6 +148,12 @@ def pack_args(args:list[tuple[int, UOp]], size:int, base:bytes=b"") -> list[UOp]
 def ccall(fn:Any, *args:UOp|int) -> UOp:
   ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
   return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
+
+def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:
+  flds = {n: (o, {d.itemsize: d for d in dtypes.uints}[ctypes.sizeof(t)]) for n, t, o, *_ in struct_t._real_fields_ if ctypes.sizeof(t)}
+  rows = [(flds[n][0], UOp.const(v, flds[n][1])) for n, v in fields.items()]
+  buf = UOp.alloc((ctypes.sizeof(struct_t),), dtypes.u8, device=host_of(), name=struct_t.__name__)
+  return patch(buf, rows, bytes(ctypes.sizeof(struct_t)))
 
 # **** prep: unwrap multi, staging copies
 

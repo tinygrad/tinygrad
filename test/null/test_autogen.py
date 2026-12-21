@@ -3,9 +3,6 @@ from tinygrad.helpers import OSX
 from tinygrad.runtime.support.c import DLL, record, Field
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.autogen import gen
-from tinygrad.uop.ops import UOp
-from tinygrad.dtype import dtypes
-from tinygrad.codegen.hcq2 import encode_words
 
 class TestC(unittest.TestCase):
   def compile(self, src):
@@ -27,25 +24,6 @@ class TestC(unittest.TestCase):
     assert f.a[0] == 1
     assert f.a[1] == 2
     assert f.a[2] == 3
-
-  def test_struct_uop_fields(self): # a field given a uop stays out of the bytes: it is a word a program writes
-    @record
-    class Foo(c.Struct):
-      SIZE = 16
-      a = Field(ctypes.c_uint16, 0)
-      b = Field(ctypes.c_uint32, 4)
-      lo = Field(ctypes.c_uint32, 8, 9, 0)
-      hi = Field(ctypes.c_uint32, 9, 3, 1)
-
-    n = UOp.variable("n", 0, 100)
-    s = Foo(a=7, b=n, hi=5)
-    s.update(lo=n, a=9)
-    blob, patches = encode_words(s.to_words())
-    self.assertEqual((blob, bytes(s)), (bytes(Foo(a=9, hi=5)),) * 2)
-    self.assertEqual([(off, w.dtype) for off, w in patches], [(4, dtypes.uint32), (8, dtypes.uint8)])
-    # a const takes the same bytes as the python value, at the width of the field
-    self.assertEqual(encode_words(Foo(a=9, b=UOp.const(0x1_0000_0003, dtypes.uint64)).to_words(32))[0], bytes(Foo(a=9, b=3)).ljust(32, b"\0"))
-    with self.assertRaises(AssertionError): Foo(hi=n)
 
   def test_field_ranges(self):
     @record
