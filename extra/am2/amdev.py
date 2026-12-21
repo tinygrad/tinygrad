@@ -8,7 +8,7 @@ from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import AMState, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import FAULT, RESET, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
 from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_init_hw, am_fini_hw, am_recover_hw
 
 # sdma before gfx: psp loads their firmware in this order
@@ -98,13 +98,13 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
   adev.soc = import_soc(adev.gc_ver)
 
   # Links of the programs: am_state, vram and mmio
-  state = Buffer(adev.host, ctypes.sizeof(AMState), options=BufferSpec(nolru=True), initial_value=bytes(ctypes.sizeof(AMState)))
-  Compiled.link_bufs[to_name(adev.device, "am_state")], adev.state = state, AMState.from_address(state.host.addr)
+  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
   for name in ("vram", "mmio"):
     Compiled.link_bufs[to_name(adev.device, f"am_{name}")] = Buffer(adev.host, getattr(adev, name).nbytes,
                                                                      options=BufferSpec(external_ptr=getattr(adev, name).addr, nolru=True))
   cfg_fd, cfg_base = pci_dev.region()
-  adev.state.reset, adev.state.cfg_fd, adev.state.cfg_base = getenv("AM_RESET", 0) == 1, cfg_fd.fd, cfg_base
+  adev.state = state.host.view(fmt='q')
+  for word in range(8): adev.state[word] = {RESET: getenv("AM_RESET", 0) == 1, CFG_FD: cfg_fd.fd, CFG_BASE: cfg_base}.get(word, 0)
 
   # Memory manager, then the sw of the ip blocks
   adev.mm = MemoryManager(adev, adev.vram_size - adev.reserved_vram_size, boot_size=(3 << 20), pt_t=gmc_pt, va_shifts=[12, 21, 30, 39], va_bits=48,
@@ -141,7 +141,7 @@ def am_fini(adev):
   am_run(adev, am_fini_hw)
 
 def am_recover(adev, force=False) -> bool:
-  if not force and not adev.state.fault: return False
+  if not force and not adev.state[FAULT]: return False
   if DEBUG >= 3: print(f"am {adev.devfmt}: Start recovery")
   ih_interrupt_handler(adev)
   am_run(adev, am_recover_hw)

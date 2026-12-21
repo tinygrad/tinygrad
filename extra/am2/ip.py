@@ -7,7 +7,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, to_name, fetch_fw, mv_address
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.autogen.am import am, fw
-from tinygrad.runtime.support import memory, c
+from tinygrad.runtime.support import memory
 from tinygrad.runtime.support.amd import import_module
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
@@ -17,20 +17,19 @@ AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
 # **** state
 
-# am_state: every access of a program is after it, python and the programs share it
-class AMState(c.Struct): _fields_ = [(name, ctypes.c_int64) for name in ("err", "ret", "tmr", "partial", "fault", "reset", "cfg_fd", "cfg_base")]
+# the words of am_state: every access of a program is after it, python and the programs share them
+ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = range(8)
 
-def am_state(adev) -> UOp: return UOp.extern((ctypes.sizeof(AMState),), dtypes.uint8, adev.host, to_name(adev.device, "am_state"))
+def am_state(adev) -> UOp: return UOp.extern((8,), dtypes.uint64, adev.host, to_name(adev.device, "am_state"))
 def am_mem(adev, name:str) -> UOp: return UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
-def am_ok(st:UOp) -> UOp: return AMState.from_uop(st).err.load().eq(0)
-def am_set(st:UOp, **fields:UOp|int) -> UOp:
-  return st.after(*[getattr(AMState.from_uop(st), name).store(UOp.const(val, dtypes.uint64)) for name, val in fields.items()])
+def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
+def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint64)))
 
 def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
   call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
-  if (code:=adev.state.err) == 0: return adev.state.ret
-  adev.state.err = 0
+  if (code:=adev.state[ERR]) == 0: return adev.state[RET]
+  adev.state[ERR] = 0
   raise list(adev.errors.values())[code - 1]
 
 # **** access
@@ -64,7 +63,7 @@ def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccal
 def RCFG(st:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   st = st.after(word.after(st).index(0).store(UOp.const(val, dtypes.uint32)))
-  fd, base = (state:=AMState.from_uop(st)).cfg_fd.load().cast(dtypes.int32), state.cfg_base.load().cast(dtypes.int64)
+  fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.index(CFG_BASE).load().cast(dtypes.int64)
   st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
   return st, word.after(st).index(0).load()
 
@@ -95,7 +94,7 @@ def WREG32_PCIE_EXT(st:UOp, adev, addr:int, val:int, aid:int=0) -> UOp:
 
 def am_fail(st:UOp, adev, cond:UOp, error:Exception) -> UOp: # the first failure of a program is what python raises
   adev.errors.setdefault(repr(error), error)
-  return UOp.cond(cond & am_ok(st), lambda st: AMState.from_uop(st).err.store(list(adev.errors).index(repr(error)) + 1), st)
+  return UOp.cond(cond & am_ok(st), lambda st: st.index(ERR).store(list(adev.errors).index(repr(error)) + 1), st)
 
 def wait_cond(st:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, timeout_ms:int=10000, msg:str|None="") -> UOp: # None: may time out
   start, miss = get_time_ms(st), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
@@ -325,7 +324,7 @@ def smu_send_msg(st:UOp, adev, msg:int, param:UOp|int=0, timeout=10000, debug=Fa
 @uopfunc
 def smu_query(st:UOp, adev, msg:int, param:int=0) -> UOp: # RET is the answer of the smu
   st, val = RREG32(st.after(smu_send_msg(st, adev, msg, param)), adev, "mmMP1_SMN_C2PMSG_82")
-  return am_set(st, ret=val).sink()
+  return am_set(st, RET, val).sink()
 
 @uopfunc
 def smu_init_hw(st:UOp, adev) -> UOp:
@@ -428,7 +427,7 @@ def gfx_init_hw(st:UOp, adev) -> UOp:
   st = st.after(gmc_init_hw(st, adev, "GC"))
 
   # A partial boot resets the mec, a full boot sets up the gc and starts it
-  partial = AMState.from_uop(st).partial.load().ne(0)
+  partial = st.index(PARTIAL).load().ne(0)
   st = UOp.cond(partial, lambda st: gfx_reset_mec(st, adev), st)
   return UOp.cond(partial.logical_not(), lambda st: gfx_init_gc(st, adev), st).sink()
 
@@ -517,7 +516,7 @@ def gfx_setup_ring(st:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, wp
     st = WREG32(st, adev, "regCP_HQD_ACTIVE", 0x1, inst=xcc)
     st = st.after(gmc_flush_hdp(st, adev))
     st = WREG32(st, adev, "regGRBM_GFX_CNTL", inst=xcc)
-  return am_set(st, ret=doorbell).sink()
+  return am_set(st, RET, doorbell).sink()
 
 @uopfunc
 def gfx_set_clockgating_state(st:UOp, adev) -> UOp:
@@ -580,7 +579,7 @@ def gfx_dequeue_hqd(st:UOp, adev, xcc:int) -> UOp:
   st = WREG32(st, adev, "regSPI_COMPUTE_QUEUE_RESET", 0x1, inst=xcc)
 
   # the kernel tolerates a timeout too; a wedged wave of a faulted gpu can survive RESET_WAVES
-  return UOp.cond(AMState.from_uop(st).fault.load().eq(0), lambda st: wait_reg(st, adev, "regCP_HQD_ACTIVE", 0x1, 0, xcc, msg=None), st).sink()
+  return UOp.cond(st.index(FAULT).load().eq(0), lambda st: wait_reg(st, adev, "regCP_HQD_ACTIVE", 0x1, 0, xcc, msg=None), st).sink()
 
 @uopfunc
 def gfx_dequeue_hqds(st:UOp, adev) -> UOp:
@@ -627,13 +626,13 @@ def ih_interrupt_handler(adev):
       err_type = getbits(ctx[0], 21, 24) if is_soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
       err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
       print(f"am {adev.devfmt}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
-      adev.state.fault |= enc_type == 2
+      adev.state[FAULT] |= enc_type == 2
     elif src_name == "UTCL2_FAULT" or (adev.gc_ver[0] == 9 and client == am.SOC15_IH_CLIENTID_UTCL2):
       va = (rreg(adev, 'regGCVM_L2_PROTECTION_FAULT_ADDR_HI32') << 32) | rreg(adev, 'regGCVM_L2_PROTECTION_FAULT_ADDR_LO32')
       print(f"am {adev.devfmt}: GCVM_L2_PROTECTION_FAULT_STATUS: {rreg_fields(adev, gmc_pf_status_reg(adev, 'GC'))} {va<<12:#x}")
       wreg_field(adev, 'regGCVM_L2_PROTECTION_FAULT_CNTL', clear_protection_fault_status_addr=1)
-      adev.state.fault = 1
-    else: adev.state.fault = 1
+      adev.state[FAULT] = 1
+    else: adev.state[FAULT] = 1
 
   # Drain the ring, clear an overflow
   wptr = rreg_fields(adev, f"regIH_RB_WPTR{suf}")
@@ -654,7 +653,7 @@ def ih_interrupt_handler(adev):
       hwname = f'{hwid_names.get((regs[5] >> 32) & 0xFFF, "")} ({(regs[5] >> 32) & 0xFFF:#03x})'
       print(f"am {adev.devfmt}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{r:#x}' for r in regs)}]")
     wreg(adev, "regBIF_BX0_BIF_DOORBELL_INT_CNTL", ras_cntlr_interrupt_clear=cntlr_err, ras_athub_err_event_interrupt_clear=athub_err)
-    adev.state.fault = 1
+    adev.state[FAULT] = 1
 
 @uopfunc
 def ih_init_hw(st:UOp, adev) -> UOp:
@@ -758,7 +757,7 @@ def sdma_setup_ring(st:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
   st = WREG32(st, adev, f"{reg}_RB_CNTL", **({f'{adev.sdma_name.lower()}_wptr_poll_enable':1} if adev.sdma_ver[:2] != (4,4) else {}),
     rb_vmid=0, rptr_writeback_enable=1, rptr_writeback_timer=4, rb_enable=1, rb_priv=1, rb_size=(ring_size//4).bit_length()-1, inst=inst)
   st = WREG32_FIELD(st, adev, f"{reg}_IB_CNTL", ib_enable=1, inst=inst)
-  return am_set(st, ret=doorbell).sink()
+  return am_set(st, RET, doorbell).sink()
 
 # **** psp
 
@@ -784,7 +783,7 @@ def psp_init_sw(adev):
 def psp_tmr_init(adev): # the tmr size is known after boot: the allocation gets it, at the same address
   if adev.psp_boot_time_tmr: return
   adev.mm.pa_allocator.free(adev.psp_tmr_paddr)
-  tmr_paddr = adev.mm.pa_allocator.alloc(adev.state.tmr, am.PSP_TMR_ALIGNMENT)
+  tmr_paddr = adev.mm.pa_allocator.alloc(adev.state[TMR], am.PSP_TMR_ALIGNMENT)
   assert tmr_paddr == adev.psp_tmr_paddr, f"TMR moved from {adev.psp_tmr_paddr:#x} to {tmr_paddr:#x}"
 
 def psp_sos_alive(st:UOp, adev) -> tuple[UOp, UOp]:
@@ -885,7 +884,7 @@ def psp_load_toc(st:UOp, adev) -> UOp: # TMR is the size the toc asks for
   st = psp_ring_submit(st, adev, cmd)
   resp = adev.psp_cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
   st, tmr_size = am_load(st, am_mem(adev, "vram"), resp + am.struct_psp_gfx_resp.tmr_size.offset)
-  return am_set(st, tmr=tmr_size).sink()
+  return am_set(st, TMR, tmr_size).sink()
 
 @uopfunc
 def psp_setup_tmr(st:UOp, adev) -> UOp:
@@ -895,7 +894,7 @@ def psp_setup_tmr(st:UOp, adev) -> UOp:
   cmd.cmd.cmd_setup_tmr.system_phy_addr_hi, cmd.cmd.cmd_setup_tmr.system_phy_addr_lo = data64(tmr_xgmi)
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
   buf_size = am.struct_psp_gfx_cmd_resp.cmd.offset + am.struct_psp_gfx_cmd_setup_tmr.buf_size.offset
-  return psp_ring_submit(st, adev, cmd, [(buf_size, AMState.from_uop(st).tmr.load().cast(dtypes.uint32))] if adev.psp_tmr_paddr else []).sink()
+  return psp_ring_submit(st, adev, cmd, [(buf_size, st.index(TMR).load().cast(dtypes.uint32))] if adev.psp_tmr_paddr else []).sink()
 
 @uopfunc
 def psp_spatial_partition(st:UOp, adev, mode:int) -> UOp:
@@ -911,7 +910,7 @@ def am_mode1_reset(st:UOp, adev) -> UOp:
   st, ver = RREG32(st, adev, "regSCRATCH_REG7")
   st = st.after(gfx_dequeue_hqds(st, adev))
   st = UOp.cond(ver.eq(VERSION), lambda st: smu_set_clocks(st, adev, 0), st)
-  st = am_set(st, err=0)
+  st = am_set(st, ERR, 0)
   for halt in [gfx_halt_engines, sdma_halt_engines]: st = st.after(halt(st, adev))
   st = am_sleep(st, 0.1)
   st = am_sleep(st.after(smu_mode1_reset(st, adev)), 0.5)
@@ -951,18 +950,18 @@ def am_init_hw(st:UOp, adev) -> UOp:
   st, fini = RREG32(st, adev, "regSCRATCH_REG6")
   st, fault = RREG32(st, adev, gmc_pf_status_reg(adev, "GC"))
   # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
-  clean = UOp.const(True) if adev.gc_ver == (9,5,0) else fini.eq(0) & fault.eq(0) & AMState.from_uop(st).reset.load().eq(0)
+  clean = UOp.const(True) if adev.gc_ver == (9,5,0) else fini.eq(0) & fault.eq(0) & st.index(RESET).load().eq(0)
   partial = ver.eq(VERSION) & clean
-  st = am_set(st, partial=partial)
+  st = am_set(st, PARTIAL, partial)
 
   # Init hw of the blocks
   for init_hw in FULL_BOOT_FUNCS: st = UOp.cond(partial.logical_not(), lambda st: init_hw(st, adev), st)
   for init_hw in INITHW_FUNCS: st = st.after(init_hw(st, adev))
 
   # Boot state for the next boot: the tmr size, the version, a session to finalize. Scratch registers are writable after gfx init
-  st = UOp.cond(partial.logical_not(), lambda st: WREG32(st, adev, "regSCRATCH_REG5", AMState.from_uop(st).tmr.load()), st)
+  st = UOp.cond(partial.logical_not(), lambda st: WREG32(st, adev, "regSCRATCH_REG5", st.index(TMR).load()), st)
   st, tmr_size = RREG32(st, adev, "regSCRATCH_REG5")
-  st = am_set(st, tmr=tmr_size)
+  st = am_set(st, TMR, tmr_size)
   st = WREG32(st, adev, "regSCRATCH_REG7", VERSION)
   st = WREG32(st, adev, "regSCRATCH_REG6", 1)
 
@@ -976,9 +975,9 @@ def am_init_hw(st:UOp, adev) -> UOp:
 def am_fini_hw(st:UOp, adev) -> UOp:
   for fini_hw in [sdma_fini_hw, gfx_dequeue_hqds]: st = st.after(fini_hw(st, adev))
   st = st.after(smu_set_clocks(st, adev, 0))
-  return WREG32(st, adev, "regSCRATCH_REG6", AMState.from_uop(st).fault.load()).sink() # finalized, cleanly unless the gpu faulted
+  return WREG32(st, adev, "regSCRATCH_REG6", st.index(FAULT).load()).sink() # finalized, cleanly unless the gpu faulted
 
 @uopfunc
 def am_recover_hw(st:UOp, adev) -> UOp:
   for recover_hw in [gfx_reset_mec, sdma_fini_hw, sdma_init_hw]: st = st.after(recover_hw(st, adev))
-  return am_set(st, fault=0).sink()
+  return am_set(st, FAULT, 0).sink()
