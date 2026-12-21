@@ -1,5 +1,5 @@
 from typing import Any, Sequence
-import itertools, ctypes, struct, time
+import itertools, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
 from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
@@ -8,7 +8,6 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_r
 from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF, Renderer
-from tinygrad.runtime.support.c import Struct
 
 # **** calls
 
@@ -148,10 +147,6 @@ def pack_args(args:list[tuple[int, UOp]], size:int, base:bytes=b"") -> list[UOp]
 def ccall(fn:Any, *args:UOp|int) -> UOp:
   ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
   return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
-
-def cstruct(s:Struct) -> UOp:
-  buf = UOp.alloc((ctypes.sizeof(s),), dtypes.u8, device=host_of(), name=type(s).__name__)
-  return patch(buf, list(s.patches.items()), bytes(s))
 
 # **** prep: unwrap multi, staging copies
 

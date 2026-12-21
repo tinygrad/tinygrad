@@ -59,6 +59,10 @@ class Struct(ctypes.Structure):
 
   @classmethod
   def from_uop(cls, buf:UOp) -> StructUOp: return StructUOp(cls, buf)
+  def to_uop(self) -> UOp: # a buffer of the host that holds the struct
+    from tinygrad.codegen.hcq2 import patch, host_of
+    buf = UOp.alloc((ctypes.sizeof(self),), dtypes.u8, device=host_of(), name=type(self).__name__)
+    return patch(buf, list(self.patches.items()), bytes(self))
 
   @classmethod
   def register_fields(cls, fields):
