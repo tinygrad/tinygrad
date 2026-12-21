@@ -250,7 +250,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def replace(self, **kwargs) -> UOp:
     new_args = (kwargs.pop("op", self.op), kwargs.pop("src", self.src), kwargs.pop("arg", self.arg))
     assert len(kwargs) == 0, f"unused kwargs in replace {list(kwargs)}"
-    if (self.op, self.src, self.arg) == new_args: return self
     return UOp(*new_args)
   @property
   def val(self):

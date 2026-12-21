@@ -523,6 +523,11 @@ class TestUOpMethod(unittest.TestCase):
     self.assertEqual(x.replace(arg=UOp.param(1, dtypes.int, 1).arg).arg.slot, 1)
     with self.assertRaises(AssertionError): x.replace(field="a")
 
+  def test_replace_const_arg(self):
+    for before, after in ((1, True), (0.0, -0.0)):
+      target = UOp.const(after)
+      self.assertIs(UOp.const(before).replace(arg=target.arg), target)
+
   def test_const_zero_neg_zero_different(self):
     # -0.0 and 0.0 must be different UOps (for IEEE754 correctness, e.g. 1/-0.0 = -inf)
     pos_zero = UOp.const(0.0)
