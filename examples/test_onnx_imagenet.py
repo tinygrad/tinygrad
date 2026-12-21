@@ -78,5 +78,5 @@ if __name__ == "__main__":
   print(f"need {GlobalCounters.global_ops/1e9*(1000/MS_TARGET):.2f} GFLOPS for {MS_TARGET:.2f} ms")
 
   if cnt >= 2:
-    import pickle
-    with open("/tmp/im.pkl", "wb") as f: pickle.dump(run_onnx_jit, f)
+    from tinygrad.engine.jit import jit_save
+    jit_save({"run": run_onnx_jit}, "/tmp/im.safetensors")

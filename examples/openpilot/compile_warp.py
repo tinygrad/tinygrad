@@ -1,10 +1,10 @@
 """Compile perspective warps for NV12 frames."""
-import argparse, pickle
+import argparse
 from typing import NamedTuple
 import numpy as np
 from tinygrad import Tensor, Device, Context, TinyJit
 from tinygrad.codegen.compile import lower_and_compile
-from examples.openpilot.helpers import allocate_inputs, benchmark, make_retargetable
+from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, benchmark, make_retargetable
 
 
 class NV12Frame(NamedTuple):
@@ -139,10 +139,9 @@ if __name__ == '__main__':
 
   if args.retargetable: make_retargetable(run)
 
-  artifact = {'metadata': {}, 'run': run, 'input_specs': specs}
-  with open(args.output, 'wb') as f: pickle.dump(artifact, f)
+  save_artifact(args.output, run, metadata={}, input_specs=specs)
 
-  # test pickled jit
-  with open(args.output, 'rb') as f: loaded = pickle.load(f)
+  # test saved jit
+  loaded = load_artifact(args.output)
   if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
   np.testing.assert_array_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

@@ -321,25 +321,25 @@ jobs:
           DEV: CPU:LLVM
         run: |
           for model in driving_supercombo dmonitoring_model; do
-            python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/$model.onnx" /tmp/openpilot.pkl --benchmark-runs 1
-            python examples/openpilot/load_pickle.py --run /tmp/openpilot.pkl --runs 3
+            python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/$model.onnx" /tmp/openpilot.safetensors --benchmark-runs 1
+            python examples/openpilot/load_jit.py --run /tmp/openpilot.safetensors --runs 3
           done
-          MODEL_PKL=/tmp/openpilot.pkl python -m pytest -n=auto test/external/external_test_compile.py
+          MODEL_JIT=/tmp/openpilot.safetensors python -m pytest -n=auto test/external/external_test_compile.py
       - name: Test warps (DEV=CPU:LLVM)
         env:
           DEV: CPU:LLVM
         run: |
-          python examples/openpilot/compile_warp.py --output /tmp/warp_driving.pkl --benchmark-runs 1 --frame 1928,1208,2048,1216,608,3735552 --warp-to 512x256 --layout yuv420 --frames 2
-          python examples/openpilot/load_pickle.py --run /tmp/warp_driving.pkl --runs 3
-          python examples/openpilot/compile_warp.py --output /tmp/warp_monitoring.pkl --benchmark-runs 1 --frame 1928,1208,2048,1216,608,4804608 --warp-to 1440x960 --layout luma --border-fill 16 --transform-device NPY
-          python examples/openpilot/load_pickle.py --run /tmp/warp_monitoring.pkl --runs 3
+          python examples/openpilot/compile_warp.py --output /tmp/warp_driving.safetensors --benchmark-runs 1 --frame 1928,1208,2048,1216,608,3735552 --warp-to 512x256 --layout yuv420 --frames 2
+          python examples/openpilot/load_jit.py --run /tmp/warp_driving.safetensors --runs 3
+          python examples/openpilot/compile_warp.py --output /tmp/warp_monitoring.safetensors --benchmark-runs 1 --frame 1928,1208,2048,1216,608,4804608 --warp-to 1440x960 --layout luma --border-fill 16 --transform-device NPY
+          python examples/openpilot/load_jit.py --run /tmp/warp_monitoring.safetensors --runs 3
       - name: Test driving_supercombo (DEV=CL::IMAGE_PITCH_ALIGNMENT=64)
         env:
           # IMAGE_PITCH_ALIGNMENT=64 matches adreno 630
           DEV: CL::IMAGE_PITCH_ALIGNMENT=64
         run: |
-          IMAGE=1 FLOAT16=1 python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/driving_supercombo.onnx" /tmp/openpilot_image.pkl --benchmark-runs 1
-          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=40 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.pkl
+          IMAGE=1 FLOAT16=1 python examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/driving_supercombo.onnx" /tmp/openpilot_image.safetensors --benchmark-runs 1
+          ALLOWED_KERNEL_COUNT=162 ALLOWED_READ_IMAGE=1530 ALLOWED_GATED_READ_IMAGE=40 python examples/openpilot/check_image_reads.py /tmp/openpilot_image.safetensors
       - name: Run process replay tests
         uses: ./.github/actions/process-replay
 

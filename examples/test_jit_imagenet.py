@@ -1,11 +1,11 @@
-import sys, pickle
+import sys
 from tinygrad import GlobalCounters
+from tinygrad.engine.jit import jit_load
 from tinygrad.helpers import fetch, getenv
 from examples.test_onnx_imagenet import imagenet_dataloader
 
 if __name__ == "__main__":
-  with open(fetch(sys.argv[1]), "rb") as f:
-    run_onnx_jit = pickle.load(f)
+  run_onnx_jit = jit_load(fetch(sys.argv[1]))[0]["run"]
   input_name = run_onnx_jit.captured.expected_names[0]
   device = run_onnx_jit.captured.expected_input_info[0][0].device
   print(f"input goes into {input_name=} on {device=}")

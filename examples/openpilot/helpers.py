@@ -1,9 +1,9 @@
 """Shared compilation and input allocation for model and warp artifacts."""
-import io, pathlib, pickle, shutil, struct, time, tempfile
+import json, time
 import numpy as np
 from typing import Callable
 from tinygrad import Tensor, Device, Context
-from tinygrad.device import Buffer
+from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, graph_rewrite
 from tinygrad.nn.state import get_parameters
 
@@ -13,36 +13,11 @@ def allocate_inputs(input_specs, initialize=None):
   if initialize is not None: initialize(arrays)
   return {name: Tensor(arrays[name], device=device).realize() for name, (_, _, device) in input_specs.items()}
 
-def dump_pickle(obj, path):
-  with tempfile.TemporaryFile(dir=".") as buffers:
-    opcodes, offset = io.BytesIO(), 0
+def save_artifact(path, run, **metadata): jit_save({'run': run}, path, metadata={k:json.dumps(v) for k,v in metadata.items()})
 
-    def persistent_id(b):
-      nonlocal offset
-      if not isinstance(b, Buffer) or b.device != Device.DEFAULT: return None
-      offset += buffers.write(bytes((-offset) % 256))
-      offset = (off:=offset) + buffers.write(b.as_memoryview())
-      return b.nbytes, off
-
-    p = pickle.Pickler(opcodes)
-    p.persistent_id = persistent_id
-    p.dump(obj)
-    with open(path, "wb") as f:
-      f.write(struct.pack('<q', len(opcodes_b:=opcodes.getvalue())))
-      f.write(opcodes_b)
-      buffers.seek(0)
-      shutil.copyfileobj(buffers, f)
-
-def load_pickle(path, *, out_of_band=False):
-  with open(path, "rb") as f:
-    if not out_of_band: return pickle.load(f)
-    opcodes, buffers = f.read(struct.unpack('<q', f.read(8))[0]), Tensor(pathlib.Path(path))[f.tell():].to(Device.DEFAULT).realize().uop.buffer
-
-  def persistent_load(pid): return buffers.view(*pid)
-
-  u = pickle.Unpickler(io.BytesIO(opcodes))
-  u.persistent_load = persistent_load
-  return u.load()
+def load_artifact(path):
+  jits, metadata = jit_load(path)
+  return jits | {k:json.loads(v) for k,v in metadata.items()}
 
 @Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}}.get(Device.DEFAULT, {}))
 def benchmark(fxn:Callable, cb=None, **kwargs):
