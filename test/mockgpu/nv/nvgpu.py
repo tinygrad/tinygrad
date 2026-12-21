@@ -4,17 +4,6 @@ from enum import Enum, auto
 from test.mockgpu.gpu import VirtGPU
 from test.mockgpu.helpers import ptx_run
 from tinygrad.helpers import to_mv
-from tinygrad.runtime.support.c import init_c_struct_t
-
-def make_qmd_struct_type():
-  fields = []
-  bits = [(name,dt) for name,dt in nv_gpu.__dict__.items() if name.startswith("NVC6C0_QMDV03_00") and isinstance(dt, tuple)]
-  bits += [(name+f"_{i}",dt(i)) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith("NVC6C0_QMDV03_00") and callable(dt)]
-  bits = sorted(bits, key=lambda x: x[1][1])
-  for i,(name, data) in enumerate(bits):
-    fields.append((name.replace("NVC6C0_QMDV03_00_", "").lower(), ctypes.c_uint32, data[1]//8, data[0]-data[1]+1, data[1]%8))
-  return init_c_struct_t(0x40 * 4, tuple(fields))
-qmd_struct_t = make_qmd_struct_type()
 
 class SchedResult(Enum): CONT = auto(); YIELD = auto() # noqa: E702
 
@@ -85,7 +74,8 @@ class GPFIFO:
     return True
 
   def execute_qmd(self, qmd_addr):
-    qmd = qmd_struct_t.from_address(qmd_addr)
+    from tinygrad.runtime.ops_nv import qmd_t
+    qmd = qmd_t(3).from_address(qmd_addr)
     prg_addr = qmd.program_address_lower + (qmd.program_address_upper << 32)
     const0 = to_mv(qmd.constant_buffer_addr_lower_0 + (qmd.constant_buffer_addr_upper_0 << 32), 0x160).cast('I')
     args_cnt, vals_cnt = const0[80], const0[81]

@@ -150,8 +150,7 @@ def ccall(fn:Any, *args:UOp|int) -> UOp:
   return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
 def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:
-  flds = {n: (o, {d.itemsize: d for d in dtypes.uints}[ctypes.sizeof(t)]) for n, t, o, *_ in struct_t._real_fields_ if ctypes.sizeof(t)}
-  rows = [(flds[n][0], UOp.const(v, flds[n][1])) for n, v in fields.items()]
+  rows = [((f:=getattr(struct_t, n)).offset, UOp.const(v, {d.itemsize: d for d in dtypes.uints}[f.size])) for n, v in fields.items()]
   buf = UOp.alloc((ctypes.sizeof(struct_t),), dtypes.u8, device=host_of(), name=struct_t.__name__)
   return patch(buf, rows, bytes(ctypes.sizeof(struct_t)))
 
