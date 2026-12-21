@@ -1,6 +1,6 @@
 import unittest, pickle, tracemalloc
 import numpy as np
-from tinygrad import Tensor, Device, TinyJit, Variable, dtypes
+from tinygrad import Tensor, Device, Variable, dtypes
 from tinygrad.helpers import DEV
 from tinygrad.uop.ops import UOp
 
@@ -105,27 +105,6 @@ class TestPickle(unittest.TestCase):
     # loading a view of the original tensor must give the pickled values ([2,3]), not the mutated values from the other load
     v2 = pickle.loads(pickle.dumps(t[1:3]))
     self.assertListEqual(v2.realize().tolist(), [2,3])
-
-  def test_pickle_jit(self):
-    @TinyJit
-    def add(a, b): return a.sum()+b+1
-    for _ in range(3): add(Tensor.rand(10, 10), Tensor.rand(10, 10))
-    st = pickle.dumps(add)
-    del add
-
-    add_fxn = pickle.loads(st)
-    x = Tensor.ones(10, 10).contiguous().realize()
-    y = Tensor.ones(10, 10).contiguous().realize()
-    print("post jit")
-    out = add_fxn(x, y)
-    np.testing.assert_equal(out.numpy(), 102)
-
-  def test_pickle_jit_no_del(self):
-    @TinyJit
-    def fn(x): return x + 1.0
-    for _ in range(3): fn(Tensor.randn(4))
-    loaded = pickle.loads(pickle.dumps(fn))
-    self.assertEqual(loaded(Tensor([1.0,2.0,3.0,4.0])).tolist(), [2.0,3.0,4.0,5.0])
 
 if __name__ == '__main__':
   unittest.main()

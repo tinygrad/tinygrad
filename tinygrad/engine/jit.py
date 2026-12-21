@@ -1,14 +1,15 @@
-from typing import TypeVar, Generic, Callable, Any, overload
-import functools
+from typing import TypeVar, Generic, Callable, Any, Iterable, overload
+import ast, functools, itertools, json, pathlib
 from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE
+from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple
 from tinygrad.uop.ops import UOp, Variable, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
-from tinygrad.nn.state import get_parameters
+from tinygrad.nn.state import get_parameters, safe_save, safe_load_metadata
 from tinygrad.uop.movement import mop_cleanup
+from tinygrad.uop.uir import render_uir, parse_uir
 from dataclasses import dataclass, field
 
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
@@ -46,8 +47,6 @@ class CapturedJit(Generic[ReturnType]):
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
   _linked: UOp|None = None
   _copies: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
-
-  def __reduce__(self): return self.__class__, (self.ret, self._linear, self._externs, self.expected_names, self.expected_input_info, self.var_vals)
 
   @functools.cached_property
   def _jit_bufs(self) -> set[UOp]: return set(self._externs)
@@ -108,10 +107,6 @@ class _TinyJit(Generic[ReturnType]):
     assert self.fxn is not None, "can't reset without function"
     self.cnt = 0
     self.captured = None
-
-  def __reduce__(self):
-    assert self.captured is not None, "can't pickle an uncaptured JIT"
-    return self.__class__, (None, self.captured)
 
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 
@@ -174,3 +169,73 @@ def TinyJit(fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[Retu
 @overload
 def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
 def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
+
+# **** save and load captured jits ****
+
+def _map_ret(ret, fxn:Callable):
+  if isinstance(ret, dict): return {k:_map_ret(v, fxn) for k,v in ret.items()}
+  if isinstance(ret, (tuple, list)): return type(ret)(_map_ret(v, fxn) for v in ret)
+  return None if ret is None else fxn(ret)
+
+def jit_save(jits:dict[str, _TinyJit], fn:str|pathlib.Path, weights:bool=True, zeros:Iterable[Tensor]=(), metadata:dict[str, str]|None=None):
+  """
+  Saves captured jits to a .safetensors file. The compiled programs are UIR in the metadata, the tensors are the storage the jits hold.
+  With `weights=False`, storage that was copied from a file is saved as a reference to that file.
+  The storage of `zeros`, like a KV cache, isn't saved. It's zeros when it's loaded.
+
+  ```python
+  jit_save({"step": step}, "step.safetensors")
+  jits, metadata = jit_load("step.safetensors")
+  ```
+  """
+  programs, args = {}, {}
+  for name,jit in jits.items():
+    if (c:=jit.captured) is None: raise JitError(f"can't save {name}, it isn't captured yet")
+    inputs = [UOp.sink(view, *variables) for view,variables in c.expected_input_info]
+    programs[name] = UOp.sink(c._linear, UOp.sink(*c._externs), UOp.sink(*[t.uop for t in get_parameters(c.ret)]), *inputs)
+    args[name] = (_map_ret(c.ret, lambda _, idx=itertools.count(): next(idx)), c.expected_names, c.var_vals)
+
+  storage = {u:i for i,u in enumerate(u for u in UOp.sink(*programs.values()).toposort() if u.op is Ops.BUFFER)}
+  refs = {i:(o[0], o[1], o[1]+u.buffer.nbytes) for u,i in storage.items() if not weights and (o:=u.buffer.origin) is not None}
+  not_saved = {t.uop.storage_base for t in zeros} | {u for u,i in storage.items() if i in refs or u.on_disk()}
+  tensors = {str(i):Tensor(u.unshard(0) if isinstance(u.device, tuple) else u) for u,i in storage.items() if u not in not_saved}
+
+  externs = {u:u.as_extern(i) for u,i in storage.items()}
+  uirs = {f"jit.{name}":render_uir(program.substitute(externs, walk=True), color=False) for name,program in programs.items()}
+  safe_save(tensors, str(fn), {**(metadata or {}), **uirs, "jit.args":repr(args), "jit.refs":json.dumps(refs)})
+
+@disable_gc()
+def jit_load(fn:str|pathlib.Path) -> tuple[dict[str, _TinyJit], dict[str, str]]:
+  """
+  Loads the jits and the metadata from a `jit_save` file, nothing is traced or compiled.
+  NOTE: a `python object` in UIR is eval'd, only load files you trust.
+  """
+  _, data_start, header = safe_load_metadata(fn)
+  metadata = header.pop("__metadata__")
+  args, refs = ast.literal_eval(metadata.pop("jit.args")), json.loads(metadata.pop("jit.refs"))
+  programs = {name:parse_uir(metadata.pop(f"jit.{name}")) for name in args}
+
+  saved = {i:(str(fn), *[data_start+x for x in t["data_offsets"]]) for i,t in header.items()}
+  files = {path:Tensor(pathlib.Path(path)) for path,_,_ in (*saved.values(), *refs.values())}
+  data = {int(i):files[path][start:end] for i,(path,start,end) in (saved|refs).items()}
+
+  tensors = {}
+  for e in UOp.sink(*[s for program in programs.values() for s in program.src[1:3]]).toposort():
+    if e.op is not Ops.EXTERN: continue
+    if e.on_disk(): tensors[e] = Tensor(UOp.new_buffer(e.device, e.max_numel(), e.dtype))
+    elif (view:=data.get(e.arg.slot)) is None: tensors[e] = Tensor.zeros(e.max_numel(), dtype=e.dtype, device=e.device).contiguous()
+    else: tensors[e] = view.bitcast(e.dtype).shard(to_tuple(e.device), 0 if str(e.arg.slot) in saved else None)
+  if tensors: Tensor.realize(*tensors.values())
+
+  # only what isn't in this file still matches its origin after the programs run
+  storage = {e:t.uop.storage_base for e,t in tensors.items()}
+  for e,u in storage.items():
+    if str(e.arg.slot) in saved: u.buffer.origin = None
+
+  jits: dict[str, _TinyJit] = {}
+  for name,program in programs.items():
+    linear, held, rets, *inputs = program.src
+    held, rets = (x.substitute(storage, walk=True) for x in (held, rets))
+    ret = _map_ret(args[name][0], lambda i, rets=rets: Tensor(rets.src[i]))
+    jits[name] = _TinyJit(None, CapturedJit(ret, linear, held.src, args[name][1], [(x.src[0], x.src[1:]) for x in inputs], args[name][2]))
+  return jits, metadata
