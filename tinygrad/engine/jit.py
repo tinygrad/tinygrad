@@ -170,9 +170,8 @@ def jit_save(jits:dict[str, _TinyJit], fn:str, refs:dict[Tensor, Tensor]|None=No
   safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(uir, color=False)})
 
 @disable_gc()
-def jit_load(fn:str) -> tuple[dict[str, _TinyJit], dict[str, str]]:
-  tensors, metadata = safe_load(fn), safe_load_metadata(fn)[2]["__metadata__"]
-  uir = parse_uir(metadata.pop("jit"))
+def jit_load(fn:str) -> dict[str, _TinyJit]:
+  tensors, uir = safe_load(fn), parse_uir(safe_load_metadata(fn)[2]["__metadata__"]["jit"])
   disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in uir.toposort() if b.op is Ops.BUFFER and b.on_disk()}
   for b in disk:
     if not os.path.exists(path:=b.device.removeprefix("DISK:")): raise FileNotFoundError(path)
@@ -180,4 +179,4 @@ def jit_load(fn:str) -> tuple[dict[str, _TinyJit], dict[str, str]]:
   loaded = {b:(tensors[str(b.arg.slot)] if src is b else Tensor(src)).shard(to_tuple(b.device), 0) for b,src in zip(bufs.src, srcs.src)}
   Tensor.realize(*loaded.values())
   uops = sink.substitute({b:t.uop.storage_base for b,t in loaded.items()}, walk=True).src
-  return {name:_TinyJit(None, u) for name,u in zip(sink.arg, uops)}, metadata
+  return {name:_TinyJit(None, u) for name,u in zip(sink.arg, uops)}
