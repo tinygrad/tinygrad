@@ -2,6 +2,7 @@ from typing import TypeVar, Generic, Callable, Any, overload
 import functools, os
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
+from tinygrad.dtype import AddrSpace
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
@@ -163,16 +164,17 @@ def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn
 
 def jit_save(jits:dict[str, _TinyJit], fn:str, refs:dict[Tensor, Tensor]|None=None, metadata:dict[str, str]|None=None):
   sink = UOp.sink(*[unwrap(j.captured) for j in jits.values()], arg=tuple(jits))
-  bufs = [b for b in sink.toposort() if b.op is Ops.BUFFER and not b.on_disk()]
+  bufs = [b for b in sink.toposort() if b.op is Ops.BUFFER and b.addrspace is AddrSpace.GLOBAL and not b.on_disk()]
   srcs = {t.uop.storage_base:src.flatten().uop for t,src in (refs or {}).items()}
-  tensors = {str(b.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b in bufs if b not in srcs}
   uir = UOp.sink(sink, UOp.sink(*bufs), UOp.sink(*[srcs.get(b, b) for b in bufs]))
-  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(uir, color=False)})
+  externs = {b:b.as_extern(-1-i) for i,b in enumerate(x for x in uir.toposort() if x.op is Ops.BUFFER and x.addrspace is AddrSpace.GLOBAL)}
+  tensors = {str(externs[b].arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b in bufs if b not in srcs}
+  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(uir.substitute(externs, walk=True), color=False)})
 
 @disable_gc()
 def jit_load(fn:str) -> dict[str, _TinyJit]:
   tensors, uir = safe_load(fn), parse_uir(safe_load_metadata(fn)[2]["__metadata__"]["jit"])
-  disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in uir.toposort() if b.op is Ops.BUFFER and b.on_disk()}
+  disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in uir.toposort() if b.op is Ops.EXTERN and b.arg.slot < 0 and b.on_disk()}
   for b in disk:
     if not os.path.exists(path:=b.device.removeprefix("DISK:")): raise FileNotFoundError(path)
   sink, bufs, srcs = uir.substitute(disk, walk=True).src
