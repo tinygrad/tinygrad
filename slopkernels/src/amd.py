@@ -1693,11 +1693,12 @@ def _amd_post_res_norm_kernel(x_out:UOp, h_out:UOp, x_in:UOp, sub_out:UOp, w_pos
   wi1 = UOp.range(waves, 3)
   inv_post = (lds.after(b1)[0, wi1].load().reduce(wi1, arg=(Ops.ADD, 0)) / dim.cast(dtypes.float32) + post_eps).rsqrt()
 
+  is_last = last_only.ne(0)
   buf1, ss2, s2 = buf.after(p1, b1), _reg((1,), 0.0, b1), UOp.range(steps, 4)
   ok2, d2 = (i2 := tid + s2 * threads) < n4, i2.minimum(n4 - 1) * 4
   xv2, wp2 = _amd_load(x_in[tok, d2], 4), _amd_load(w_post[d2], 4)
   xn = [xv2[j] + buf1[s2, j].load() * inv_post * wp2[j] for j in range(4)]
-  p2 = UOp.group(*(x_out[tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
+  p2 = UOp.group(*(x_out[tok, (d2 + j).valid(ok2 & is_last.logical_not())].store(xn[j]) for j in range(4)),
                  *(buf[s2, j].store(xn[j]) for j in range(4)),
                  ss2[0].store(ss2.after(s2)[0].load() + ok2.where(
                    xn[0]*xn[0] + xn[1]*xn[1] + xn[2]*xn[2] + xn[3]*xn[3], z))).end(s2)
@@ -1705,7 +1706,6 @@ def _amd_post_res_norm_kernel(x_out:UOp, h_out:UOp, x_in:UOp, sub_out:UOp, w_pos
   wi2 = UOp.range(waves, 5)
   inv_next = (lds.after(b2)[1, wi2].load().reduce(wi2, arg=(Ops.ADD, 0)) / dim.cast(dtypes.float32) + next_eps).rsqrt()
 
-  is_last = last_only.ne(0)
   do_h, h_row = is_last.logical_not() | tok.eq(vtok - 1), is_last.where(UOp.const(0, dtypes.weakint), tok)
   buf2, s3 = buf.after(p2, b2), UOp.range(steps, 6)
   ok3, d3 = do_h & ((i3 := tid + s3 * threads) < n4), i3.minimum(n4 - 1) * 4
@@ -1730,7 +1730,7 @@ def _amd_swiglu_kernel(out:UOp, gate:UOp, up:UOp, *, valid_tokens:UOp, hidden:UO
 def _amd_logits_head_partial(out_i:UOp, out_v:UOp, logits:UOp, temp:UOp, seed:UOp, *,
                              vocab_size:UOp, logit_scale:UOp, logit_softcap:UOp, chunks:int=128, waves:int=8) -> UOp:
   nt, inf_i, masks = waves * 32, UOp.const(0x7fffffff, dtypes.int32), (16, 8, 4, 2, 1)
-  ln2, eps_u, inv24 = UOp.const(1.0 / LOG2E, dtypes.float32), UOp.const(1e-12, dtypes.float32), UOp.const(1.0 / 16777216.0, dtypes.float32)
+  ln2, eps_u, inv23 = UOp.const(1.0 / LOG2E, dtypes.float32), UOp.const(1e-12, dtypes.float32), UOp.const(1.0 / 8388608.0, dtypes.float32)
   c = UOp.range(chunks, 0, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
   tid, it = wave * 32 + lane, UOp.range((vocab_size + chunks * nt - 1) // (chunks * nt), 2)
@@ -1747,7 +1747,7 @@ def _amd_logits_head_partial(out_i:UOp, out_v:UOp, logits:UOp, temp:UOp, seed:UO
        + UOp.const(2891336453, dtypes.uint32))
   h = ((h >> ((h >> 28) + UOp.const(4, dtypes.uint32))) ^ h) * UOp.const(277803737, dtypes.uint32)
   h = (h >> 22) ^ h
-  u_rand = (((h >> 8).cast(dtypes.float32) + UOp.const(0.5, dtypes.float32)) * inv24).maximum(eps_u)
+  u_rand = ((h >> 9).cast(dtypes.float32) + UOp.const(0.5, dtypes.float32)) * inv23
   gumbel = -((-u_rand.log2() * ln2).maximum(eps_u).log2() * ln2)
   xv = use_temp.where(s1 * tv.maximum(eps_u).reciprocal() + gumbel, s1)
   xi = idx.cast(dtypes.int32)

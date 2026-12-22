@@ -33,6 +33,7 @@ def build_muse_jits(kv:dict, weights:dict[str, Tensor], max_context:int|None=Non
                     chunk_sizes:tuple[int, ...]|None=None) -> tuple[JitLLM, Callable[..., Tensor]]:
   c, dev = MuseConfig.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   assert dev is not None
+  assert getenv("SLOP", 1), "Muse slopkernels require SLOP!=0"
   tgt = ops.amd_target(dev)
   assert tgt is not None and tgt[0] in (11, 12), f"Muse slopkernels require AMD RDNA3/4 HIP renderer (got device={dev})"
   arch, ndev, d0 = tgt[0], (len(dev) if isinstance(dev, tuple) else 1), (dev[0] if isinstance(dev, tuple) else dev)

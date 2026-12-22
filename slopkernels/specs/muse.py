@@ -30,7 +30,7 @@ class MuseConfig:
     n_kv_heads = kv[f"{a}.attention.head_count_kv"]
     head_dim = kv.get(f"{a}.attention.key_length", dim // n_heads)
     sw, pat = kv.get(f"{a}.attention.sliding_window", 0), kv.get(f"{a}.attention.sliding_window_pattern", 0)
-    swa_pat = (tuple(bool(x) for x in pat) if isinstance(pat, list) else
+    swa_pat = (tuple(bool(x) for x in pat[:n_blk]) if isinstance(pat, list) else
                tuple((i + 1) % pat != 0 for i in range(n_blk)) if isinstance(pat, int) and pat > 0 else ())
     ctx = kv[f"{a}.context_length"]
     return MuseConfig(
