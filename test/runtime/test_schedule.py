@@ -33,6 +33,10 @@ class TestSchedule(unittest.TestCase):
     run_schedule(*check_schedule(out, 1))
     np.testing.assert_allclose(out.numpy(), 2*np.pad(b.numpy(), ((1, 1), (0, 0))).sum(axis=1), rtol=1e-6)
 
+  def test_reduce_as_index(self):
+    a, i = Tensor([2, 3, 5]).realize(), Tensor([0, 1]).realize()
+    with Context(CHECK_OOB=0): self.assertEqual(Tensor(a.uop.index(i.sum().uop)).item(), 3)
+
   def test_reduce_order_dependency(self):
     a = Tensor([2, 3], dtype=dtypes.int32).realize()
     c = Tensor([7], dtype=dtypes.int32).realize()
