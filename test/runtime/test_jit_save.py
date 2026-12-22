@@ -71,5 +71,14 @@ class TestJitSave(unittest.TestCase):
     jit_save({"f": self._capture(lambda x: state.assign(state+x.shard(devices, 0)).contiguous(), self.x)}, self.fn)
     self.assertEqual(jit_load(self.fn)["f"](self.x).tolist(), [3]*1024)
 
+  @needs_devices(3)
+  def test_refs_multi(self):
+    devices, disk = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2"), self._load_weight()
+    x = Tensor.ones(32, 32).contiguous().shard(devices).realize()
+    for axis in (0, 1, None):
+      w = disk.shard(devices, axis).realize()
+      jit_save({"f": self._capture(lambda x: (x+w).contiguous(), x)}, self.fn, refs={w: disk})
+      np.testing.assert_equal(jit_load(self.fn)["f"](x).numpy(), np.arange(1024).reshape(32, 32)+1)
+
 if __name__ == '__main__':
   unittest.main()
