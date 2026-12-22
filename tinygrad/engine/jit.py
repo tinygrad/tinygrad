@@ -1,8 +1,8 @@
 from typing import TypeVar, Generic, Callable, Any, overload
-import ast, functools, itertools
+import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
-from tinygrad.uop.ops import UOp, Variable, Ops
+from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
@@ -29,35 +29,37 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
 
 class JitError(Exception): pass
 
-def _check_no_non_tensor_return(ret):
-  if ret is None or isinstance(ret, Tensor): return
-  if isinstance(ret, (tuple, list, dict)):
-    for item in (ret.values() if isinstance(ret, dict) else ret): _check_no_non_tensor_return(item)
-    return
+def _ret_to_uop(ret) -> UOp:
+  if ret is None: return UOp.sink()
+  if isinstance(ret, Tensor): return ret.uop
+  if isinstance(ret, dict): return UOp.sink(*[_ret_to_uop(x) for x in ret.values()], arg=tuple(ret))
+  if isinstance(ret, (tuple, list)): return UOp.sink(*[_ret_to_uop(x) for x in ret], arg=type(ret).__name__)
   raise JitError(f"JIT return contains non-Tensor value of type {type(ret).__name__}")
+
+def _uop_to_ret(u:UOp) -> Any:
+  if u.op is not Ops.SINK: return Tensor(u)
+  if u.arg is None: return None
+  srcs = [_uop_to_ret(x) for x in u.src]
+  return dict(zip(u.arg, srcs)) if isinstance(u.arg, tuple) else tuple(srcs) if u.arg == "tuple" else srcs
 
 ReturnType = TypeVar('ReturnType')
 @dataclass
 class CapturedJit(Generic[ReturnType]):
-  ret: Any  # includes the Tensors or any other returned object
-  _linear: UOp
-  _externs: tuple[UOp, ...]  # the storage the jit holds, linked after the inputs
-  expected: UOp  # a SINK of each input as a view of its slots, the arg is the names
-  var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
+  uop: UOp  # SINK of the linear, the inputs as views of their slots, the held storage, the return and the bound Variables
   _linked: UOp|None = None
   _copies: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
 
   @functools.cached_property
-  def _jit_bufs(self) -> set[UOp]: return set(self._externs)
+  def _held(self) -> set[UOp]: return set(self.uop.src[2].src)
 
   @functools.cached_property
-  def _symbolic_ret(self) -> list[tuple[Tensor, UOp, dict[Variable, int]]]:
-    return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
+  def _ret_vars(self) -> list[UOp]: return [x for x in self.uop.src[3].toposort() if x.is_bound_var]
 
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
+    linear, _, held, ret, bound = self.uop.src
+    if self._linked is None: self._linked = link_linear(linear, [*input_uops, *held.src])
     # aliased inputs
-    if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
+    if (aliased:=tuple(u for u in input_uops if u in self._held)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
       staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
       self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
@@ -65,9 +67,9 @@ class CapturedJit(Generic[ReturnType]):
     copies, staging = self._copies[aliased]
     if DEBUG >= 1 and len(self._linked.src) >= 10: print(f"jit execs {len(self._linked.src)} calls")
     run_linear(copies, jit=True)
-    run_linear(self._linked, {**self.var_vals, **var_vals}, input_uops=tuple(staging.get(u, u) for u in input_uops)+self._externs, jit=True)
-    for t,u,vals in self._symbolic_ret: t.uop = u.substitute({v:v.bind(var_vals.get(v.expr, i)) for v,i in vals.items()}, walk=True)
-    return self.ret
+    var_vals = {x.expr:x.arg.val for x in bound.src} | var_vals
+    run_linear(self._linked, var_vals, input_uops=tuple(staging.get(u, u) for u in input_uops)+held.src, jit=True)
+    return _uop_to_ret(ret.substitute({x:x.unbound().bind(var_vals.get(x.expr, x.arg.val)) for x in self._ret_vars}, walk=True))
 
   def free_intermediates(self): self._linked, self._copies = None, {}
 
@@ -128,11 +130,12 @@ class _TinyJit(Generic[ReturnType]):
         if len(params:=get_parameters(ret)): Tensor.realize(*params)
       finally: capturing.clear()
       if not len(self._exports): raise JitError("didn't JIT anything!")
-      _check_no_non_tensor_return(ret)
+      ret_uop = _ret_to_uop(ret)
       if DEBUG >= 1: print(f"JIT captured {len(self._exports)} exports with {len(input_buf_uops)} inputs")
 
       # the values of the Variables at capture, inputs are replaced every call
-      capture_var_vals = merge_dicts([{x.expr: x.arg.val for x in externs.values() if x.is_bound_var} for _,externs in self._exports])
+      bound = dedup(x for _,externs in self._exports for x in externs.values() if x.is_bound_var)
+      capture_var_vals = merge_dicts([{x.expr: x.arg.val} for x in bound])
       exports, self._exports = self._exports, []
       if self.prune:
         input_vars = {x.unbound() for _,externs in exports for x in externs.values() if x.is_variable and x.expr in var_vals}
@@ -148,12 +151,12 @@ class _TinyJit(Generic[ReturnType]):
       linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
       linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))
       linear = compile_linear(memory_plan_rewrite(linear), beam=getenv("JITBEAM", BEAM.value), cache=SCACHE >= 2)
-      self.captured = CapturedJit(ret, linear, held, expected, capture_var_vals)
+      self.captured = CapturedJit(UOp.sink(linear, expected, UOp.sink(*held), ret_uop, UOp.sink(*bound)))
       ret = self.captured(input_buf_uops, var_vals)
     elif self.cnt >= 2:
       # jit exec
       assert self.captured is not None
-      if self.captured.expected is not expected: raise JitError(f"args mismatch in JIT: {self.captured.expected} != {expected}")
+      if self.captured.uop.src[1] is not expected: raise JitError(f"args mismatch in JIT: {self.captured.uop.src[1]} != {expected}")
       ret = self.captured(input_buf_uops, var_vals)
 
     if JIT: self.cnt += 1
@@ -166,35 +169,24 @@ def TinyJit(fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[Retu
 def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
 def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
 
-def _map_ret(ret, fxn:Callable):
-  if isinstance(ret, dict): return {k:_map_ret(v, fxn) for k,v in ret.items()}
-  if isinstance(ret, (tuple, list)): return type(ret)(_map_ret(v, fxn) for v in ret)
-  return None if ret is None else fxn(ret)
-
 def jit_save(jits:dict[str, _TinyJit], fn:str, weights=True, metadata:dict[str, str]|None=None):
-  captured = {k:unwrap(j.captured) for k,j in jits.items()}
-  args = {k:(_map_ret(c.ret, lambda _, i=itertools.count(): next(i)), c.var_vals) for k,c in captured.items()}
-  rets = [UOp.sink(*[t.uop for t in get_parameters(c.ret)]) for c in captured.values()]
-  sink = UOp.sink(*[UOp.sink(c._linear, UOp.sink(*c._externs), ret, c.expected) for c,ret in zip(captured.values(), rets)])
+  sink = UOp.sink(*[unwrap(j.captured).uop for j in jits.values()], arg=tuple(jits))
   bufs = [b for b in sink.toposort() if b.op is Ops.BUFFER and not b.on_disk()]
   refs = {b:b.buffer.origin for b in bufs if not weights and b.buffer.origin is not None}
   saved = {b:b.as_extern(i) for i,b in enumerate(bufs) if b not in refs}
   tensors = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in saved.items()}
-  uir = render_uir(sink.substitute(refs|saved, walk=True), color=False)
-  safe_save(tensors, fn, {**(metadata or {}), "jit":uir, "jit_args":repr(args)})
+  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(sink.substitute(refs|saved, walk=True), color=False)})
 
 @disable_gc()
 def jit_load(fn:str) -> tuple[dict[str, _TinyJit], dict[str, str]]:
   tensors, metadata = safe_load(fn), safe_load_metadata(fn)[2]["__metadata__"]
-  progs = parse_uir(metadata.pop("jit")).src
-  held = UOp.sink(*[UOp.sink(*p.src[1:3]) for p in progs])
-  saved = {e:tensors[str(e.arg.slot)].shard(to_tuple(e.device), 0) for e in held.toposort() if e.op is Ops.EXTERN}
+  sink = parse_uir(metadata.pop("jit"))
+  held = UOp.sink(*dedup(x for jit in sink.src for x in jit.src[2].src))
   disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in held.toposort() if b.op is Ops.BUFFER}
-  held = held.substitute(disk | {e:t.uop for e,t in saved.items()}, walk=True)
-  loaded = [[[Tensor(u) for u in x.src] for x in p.src] for p in held.src]
-  Tensor.realize(*saved.values(), *[t for externs,_ in loaded for t in externs])
+  saved = {x:tensors[str(x.arg.slot)].shard(to_tuple(x.device), 0) for x in held.src if x.op is Ops.EXTERN}
+  loaded = saved | {x:Tensor(x.substitute(disk, walk=True)) for x in held.src if x not in saved}
+  Tensor.realize(*loaded.values())
   for t in saved.values(): t.uop.storage_base.buffer.origin = None
-  jits: dict[str, _TinyJit] = {}
-  for (k,(ret,var_vals)),p,(externs,rets) in zip(ast.literal_eval(metadata.pop("jit_args")).items(), progs, loaded):
-    jits[k] = _TinyJit(None, CapturedJit(_map_ret(ret, rets.__getitem__), p.src[0], tuple(t.uop.storage_base for t in externs), p.src[3], var_vals))
-  return jits, metadata
+  bufs = {x:t.uop.storage_base for x,t in loaded.items()}
+  uops = [UOp.sink(*jit.src[:2], *UOp.sink(*jit.src[2:]).substitute(bufs, walk=True).src) for jit in sink.src]
+  return {name:_TinyJit(None, CapturedJit(u)) for name,u in zip(sink.arg, uops)}, metadata

@@ -3,8 +3,7 @@ import argparse
 from typing import NamedTuple
 import numpy as np
 from tinygrad import Tensor, Device, Context, TinyJit
-from tinygrad.codegen.compile import lower_and_compile
-from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, benchmark, make_retargetable
+from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, retarget, benchmark, make_retargetable
 
 
 class NV12Frame(NamedTuple):
@@ -143,5 +142,5 @@ if __name__ == '__main__':
 
   # test saved jit
   loaded = load_artifact(args.output)
-  if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
+  if args.retargetable: retarget(loaded['run'])
   np.testing.assert_array_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

@@ -6,8 +6,7 @@ from tinygrad import Tensor, Device, TinyJit, Context, dtypes
 from tinygrad.dtype import _to_np_dtype
 from tinygrad.helpers import fetch, DEBUG
 from tinygrad.nn.onnx import OnnxPBParser, OnnxRunner
-from tinygrad.codegen.compile import lower_and_compile
-from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, make_retargetable, benchmark
+from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, retarget, make_retargetable, benchmark
 
 def onnx_metadata(path):
   parser = OnnxPBParser(path, load_external_data=False)
@@ -72,5 +71,5 @@ if __name__ == '__main__':
 
   # test saved jit
   loaded = load_artifact(args.output)
-  if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
+  if args.retargetable: retarget(loaded['run'])
   np.testing.assert_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

@@ -4,7 +4,7 @@ from tinygrad.uop.ops import Ops
 from examples.openpilot.helpers import load_artifact
 
 # Inspect the actual compiled calls, including repeated launches of the same program.
-linear = load_artifact(sys.argv[1])['run'].captured._linear
+linear = load_artifact(sys.argv[1])['run'].captured.uop.src[0]
 by_key = {u.key: u for u in linear.toposort() if u.op is Ops.PROGRAM}
 programs = []
 for entry in linear.src:

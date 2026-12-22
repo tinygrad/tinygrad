@@ -6,8 +6,8 @@ from examples.test_onnx_imagenet import imagenet_dataloader
 
 if __name__ == "__main__":
   run_onnx_jit = jit_load(fetch(sys.argv[1]))[0]["run"]
-  input_name = run_onnx_jit.captured.expected.arg[0]
-  device = run_onnx_jit.captured.expected.src[0].device
+  input_name = run_onnx_jit.captured.uop.src[1].arg[0]
+  device = run_onnx_jit.captured.uop.src[1].src[0].device
   print(f"input goes into {input_name=} on {device=}")
   hit = 0
   for i,(img,y) in enumerate(imagenet_dataloader(cnt=getenv("CNT", 100))):
