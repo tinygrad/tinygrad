@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up
+from tinygrad.llm.runner import JitLLM
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -81,6 +82,7 @@ def main():
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--slop", action="store_true", help="Load prefill/decode JITs from slopkernels.models")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
@@ -89,14 +91,23 @@ def main():
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
-    model, kv = (Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
+    if args.slop:
+      assert not path.is_dir() and not args.draft, "--slop currently supports GGUF models without --draft"
+      try: from slopkernels.models import load_model
+      except ImportError as e: raise RuntimeError("--slop requires the optional slopkernels package (not included in wheels)") from e
+    model, kv = (load_model(path, max_context=args.max_context, shard=args.shard) if args.slop else
+                 Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
                  Transformer.from_gguf(path, args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
-  file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
-  print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
-        f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
-        f"max context {args.max_context} on {nn.state.get_parameters(model)[0].device}")
+  dev: str|tuple[str, ...]|None
+  if isinstance(model, JitLLM): nbytes, nparams, dev = model.param_bytes, model.param_count, model.dev
+  else:
+    params = nn.state.get_parameters(model)
+    nbytes = sum(y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in params]).toposort() if y.op is Ops.BUFFER)
+    nparams, dev = sum(int(x.numel()) for x in params), params[0].device
+  print(f"loaded model \"{model_name}\" at {nbytes*1e-9/(time.perf_counter()-st):.2f} GB/s with {nbytes:,} bytes "
+        f"and {nparams:,} params, max context {model.max_context} on {dev}")
 
   # get tokenizer
   tok = SimpleTokenizer.from_hf(path, preset='glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
