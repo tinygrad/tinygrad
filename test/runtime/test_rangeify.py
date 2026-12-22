@@ -47,6 +47,20 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_reshape_keeps_nested_index_gate(self):
+    # a reshape drops clauses only from its own index's gate, a read inside the index keeps its gate
+    x = Tensor([7, 8, 9, 10, 11, 12]).realize().reshape(3, 2)
+    a = Tensor([0, 1]).realize() + 1
+    v = Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(x.uop.index(a.uop.index(v.valid(v<2)), 1)).item(), 8)
+
+  def test_reshape_index_gate_in_index_math(self):
+    # a gate inside the index math gates the value through a reshape, also when the index needs it to stay in bounds
+    b = Tensor([1, 2, 3, 4]).realize()
+    w, v = Variable("w", 0, 1).bind(1), Variable("v", 0, 3).bind(2)
+    self.assertEqual(Tensor(b.reshape(2, 2).uop.index(UOp.const(1).valid(w<1)+0, 1)).item(), 0)
+    self.assertEqual(Tensor((b*3+1).reshape(2, 2).uop.index(v.valid(v<2)+0, 1)).item(), 0)
+
   def test_pad_inlined_stage(self):
     # a padded lane reads 0 from an inlined stage that uses its range as data and loads at it
     with Context(NOOPT=1):
@@ -58,6 +72,19 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     v = Variable("shared_v", 1, 10).bind(3)
     t = Tensor.ones(10)[:v] * Tensor(v.cast(dtypes.float))
     self.assertEqual(t.sum().item(), 9)
+
+  def test_variable_data_and_shape_one_arg(self):
+    v = Variable("v", 1, 10).bind(5)
+    call, = (Tensor.empty(10)[:v] + v).schedule_linear().src
+    self.assertEqual(sum(s.is_variable for s in call.src[1:]), 1)
+
+  def test_variable_nested_range_bound(self):
+    # a range bound by another range is kernel-local, it is not an arg
+    i = UOp.range(Variable("v", 1, 8).bind(3), 0)
+    j = UOp.range(i+1, 1)
+    x = Tensor.zeros(64, dtype=dtypes.int).contiguous().realize().uop
+    out = Tensor(x.after(x.index(i*8+j).store((i*8+j+1).cast(dtypes.int)).end(i, j)))
+    self.assertListEqual(out.tolist(), [k+1 if k%8 <= k//8 < 3 else 0 for k in range(64)])
 
   def test_matmul_relu_cat(self):
     a = Tensor.ones(100, 512).contiguous().realize()

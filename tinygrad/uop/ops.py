@@ -250,7 +250,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def replace(self, **kwargs) -> UOp:
     new_args = (kwargs.pop("op", self.op), kwargs.pop("src", self.src), kwargs.pop("arg", self.arg))
     assert len(kwargs) == 0, f"unused kwargs in replace {list(kwargs)}"
-    if (self.op, self.src, self.arg) == new_args: return self
     return UOp(*new_args)
   @property
   def val(self):
@@ -607,6 +606,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.RANGE, src=(sint_to_uop(end, dtype),), arg=(axis_type, axis_id))
   @staticmethod
   def loop(axis_id:int, *deps:UOp): return UOp.range(UOp(Ops.NOOP).after(*deps), axis_id, dtype=dtypes.void)
+  @staticmethod
+  def cond(pred:UOp, fn:Callable[[UOp], UOp], state:UOp) -> UOp:
+    r = UOp.range(pred.cast(dtypes.bool).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+    return state.after(UOp(Ops.NOOP).after(fn(state.after(r))).end(r))
   @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod
@@ -1421,7 +1424,7 @@ def exec_alu(op:Ops, dtype:DType, operands):
   if any(isinstance(x, tuple) for x in operands):
     count = max(len(x) for x in operands if isinstance(x, tuple))
     return tuple([exec_alu(op, dtype, [x[i] if isinstance(x, tuple) else x for x in operands]) for i in range(count)])
-  if op in GroupOp.Binary and Invalid in operands: return Invalid
+  if Invalid in (operands[:1] if op is Ops.WHERE else operands): return Invalid
   alu = python_alu[op](*operands)
   return alu if alu is Invalid or (truncate_fxn:=truncate.get(dtype)) is None else truncate_fxn(alu)
 

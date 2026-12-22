@@ -6,8 +6,8 @@ from examples.test_onnx_imagenet import imagenet_dataloader
 if __name__ == "__main__":
   with open(fetch(sys.argv[1]), "rb") as f:
     run_onnx_jit = pickle.load(f)
-  input_name = run_onnx_jit.captured.expected_names[0]
-  device = run_onnx_jit.captured.expected_input_info[0][0].device
+  input_name = run_onnx_jit.captured.src[1].arg[0]
+  device = run_onnx_jit.captured.src[1].src[0].device
   print(f"input goes into {input_name=} on {device=}")
   hit = 0
   for i,(img,y) in enumerate(imagenet_dataloader(cnt=getenv("CNT", 100))):

@@ -85,10 +85,8 @@ def _mop_index(r:UOp, idx:UOp):
 
 pm_views = PatternMatcher([
   # A store through a padded view gates the destination index, not its loaded value.
-  (UPat.var("a").where(UPat.var("b").where(UPat.var("dst"), 0), UPat.var("pad")).store(UPat.var("val")),
-   lambda a,b,dst,pad,val: (a&b).where(dst, 0).store(val) if pad.is_invalid else None),
-  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx")), 0).store(UPat.var("val")),
-   lambda cond,buf,idx,val: buf.index(idx.valid(cond)).store(val)),
+  (UPat.var("cond").where(UPat.var("buf").index(UPat.var("idx"), name="ind", allow_any_len=True), 0).store(UPat.var("val")),
+   lambda cond,buf,idx,ind,val: buf.index(idx.valid(cond), *ind.src[2:]).store(val)),
   # storage moves movement ops and INDEX after AFTER
   (UPat(GroupOp.Movement|{Ops.INDEX}, name="r").after(name="a", allow_any_len=True),
    lambda r,a: UOp(r.op, src=(a.replace(src=(r.src[0],)+a.src[1:]),)+r.src[1:], arg=r.arg) if r.addrspace is not AddrSpace.ALU else None),

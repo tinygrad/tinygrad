@@ -2,7 +2,7 @@ import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
-  GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
+  GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig, CompressedAttentionBlock,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
   sink_attention,
@@ -74,10 +74,10 @@ class TestAttention(unittest.TestCase):
     self.assertTrue(attention(True).allclose(x / 2, rtol=0, atol=1e-6).item())
 
   def test_sink_attention_mask(self):
-    # q is zero, so the weights are exp(mask) and exp(sink) per row, the sink has a zero value: 2/(1+1), (2 + 4*2)/(1+2+5)
-    mask, sink = Tensor([[[[0., -math.inf], [0., math.log(2)]]]]), Tensor([[[[0.], [math.log(5)]]]])
-    out = sink_attention(Tensor.zeros(1, 1, 2, 1), Tensor.zeros(1, 1, 2, 1), Tensor([[[[2.], [4.]]]]), mask, sink)
-    np.testing.assert_allclose(out.numpy().flatten(), [1., 1.25], rtol=1e-6)
+    # q is zero, so the weights are exp(mask) and exp(sink) per row, the sink has a zero value: 2/(1+1), (2 + 4*2)/(1+2+5), 0
+    mask, sink = Tensor([[[[0., -math.inf], [0., math.log(2)], [-math.inf, -math.inf]]]]), Tensor([[[[0.], [math.log(5)], [0.]]]])
+    out = sink_attention(Tensor.zeros(1, 1, 3, 1), Tensor.zeros(1, 1, 2, 1), Tensor([[[[2.], [4.]]]]), mask, sink)
+    np.testing.assert_allclose(out.numpy().flatten(), [1., 1.25, 0.], rtol=1e-6)
 
   def test_sliding_window(self):
     x = Tensor([[[1., 1.], [3., 3.], [5., 5.]]])
@@ -89,6 +89,39 @@ class TestAttention(unittest.TestCase):
                         [2., 2.],  # ([1,1] + [3,3]) / 2
                         [4., 4.]]]) # ([3,3] + [5,5]) / 2
     self.assertTrue(block._attention(x, (0,)).allclose(expected, rtol=0, atol=1e-6).item())
+
+  def test_sliding_window_ring_prefix_reuse(self):
+    # Checks ring gating and prefix reuse; ring wraparound numerics are covered by test_update_cache_ring / test_rel_swa_ring_cache.
+    blk = TransformerBlock(self._make_config(dim=2, hidden_dim=2, n_heads=1, max_context=128, sliding_window=4))
+    blk._init_state(Tensor.zeros(1, 8, 2)[:, :UOp.variable("toks", 1, 8).bind(4), :])
+    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 64), blk._reusable_prefix_len(39, 100), blk._reusable_prefix_len(38, 100)),
+                     (64, 10, 39, 0))
+    del blk.cache_kv
+    blk._init_state(Tensor.zeros(1, 1, 2))
+    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 16)), (0, 10))
+    blk._attention(Tensor.zeros(1, 5, 2), (0,))
+    del blk.cache_kv
+    blk._init_state(Tensor.zeros(2, 1, 2))
+    blk._attention(Tensor.zeros(2, 1, 2), (0, 1))
+
+  def test_muse_glimmer_block(self):
+    # NoPE (rope_dim=0) skips freqs_cis, attn_gate gates attention output, and post_*_norm are distinct norms on sublayer outputs
+    cfg = self._make_config(dim=1, hidden_dim=1, n_heads=1, head_dim=1, v_head_dim=1, rope_dim=0, max_context=1,
+                            attn_gate=True, post_norm_eps=1e-8)
+    blk = TransformerBlock(cfg)
+    self.assertIsNot(blk.post_attention_norm, blk.post_ffw_norm)
+    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(1, 1)
+    blk.attn_gate.weight = Tensor([[-10.0]])
+    blk.attn_v.weight = blk.attn_output.weight = blk.ffn_gate.weight = blk.ffn_up.weight = blk.ffn_down.weight = Tensor.ones(1, 1)
+    blk.attn_norm.weight = blk.ffn_norm.weight = Tensor.ones(1)
+    blk.post_attention_norm.weight, blk.post_ffw_norm.weight = Tensor([2.0]), Tensor([3.0])
+    x = Tensor([[[1.0]]])
+    blk._init_state(x)
+    self.assertFalse(hasattr(blk, 'freqs_cis'))
+    # gate=sigmoid(-10) keeps rmsnorm's 1e-8 eps active; tests attn_gate, post_norm_eps, and both distinct post_*_norm weights at once
+    s = 1.0 / (1.0 + math.exp(10.0))
+    expected = 1.0 + 2.0 * s / math.sqrt(s * s + 1e-8) + 3.0
+    np.testing.assert_allclose(blk(x, (0,))[0].numpy(), [[[expected]]], rtol=1e-3, atol=1e-3)
 
   def test_partial_rope_in_attention(self):
     dim, rope_dim, seqlen = 8, 4, 3
@@ -233,6 +266,7 @@ class TestAttention(unittest.TestCase):
     comp.kv.weight, comp.gate.weight, comp.ape["weight"] = Tensor(wkv), Tensor(wg), Tensor(ape)
     kvg = np.stack([x[0] @ wkv.T, x[0] @ wg.T], 1)  # (12, 2, 4)
     comp._init_state(xt:=Tensor(x))
+    self.assertEqual(comp.cache_pools.shape[1] % 64, 0)
     comp.cache_kg = Tensor(np.concatenate([np.zeros((6, 2, 4), np.float32), kvg[:2]])[None]).realize()
     out = comp(xt[:, 2:], (2,), Tensor([[1., 0.]] * 16)).numpy()[0, :3]  # identity rope
     np.testing.assert_allclose(comp.cache_kg.numpy()[0], kvg[4:], rtol=1e-6)  # the next state holds the last 8 tokens
@@ -342,6 +376,16 @@ class TestAttention(unittest.TestCase):
     np.testing.assert_allclose(o_r.numpy()[0, 0], ref, rtol=1e-4, atol=1e-4)
     np.testing.assert_array_equal(m_neg.numpy()[0, 0] == 0,
                                   [[True, False, False] + [False]*5, [True, True, False] + [False]*5, [True, True, True] + [False]*5])
+
+  def test_compressed_attn_ring_cache(self):
+    cfg = dict(q_lora_rank=2, o_groups=1, o_lora_rank=2, compress_ratios=(2,))
+    for max_ctx, sw, T, exp in ((128, 16, 8, (64, 64)), (48, 16, 8, (48, 0)), (512, 40, UOp.variable("t", 1, 48).bind(8), (128, 128))):
+      blk = CompressedAttentionBlock(self._make_config(max_context=max_ctx, sliding_window=sw, **cfg), ratio=0)
+      blk._init_state(Tensor.zeros(1, 48, 4)[:, :T])
+      self.assertEqual((blk.cache_kv.shape[1], blk.ring), exp)
+    # the ring must hold the window and the chunk, the wraparound is covered by test_update_cache_ring and test_rel_swa_ring_cache
+    blk._attend(Tensor.zeros(1, 88, 4), (0,), None)
+    with self.assertRaises(AssertionError): blk._attend(Tensor.zeros(1, 89, 4), (0,), None)
 
   def test_noncausal_mask(self):
     x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)

@@ -7,12 +7,12 @@ from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen.compile import compile_linear, lower_and_compile, lower_call
 import tinygrad.codegen.hcq2 as hcq2
 from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
 
 def lower_hcq(*body:UOp) -> UOp: # body through lower_call, as a linear
-  return UOp(Ops.LINEAR, src=(unwrap(hcq2.lower_call(UOp.sink(*body, arg=KernelInfo("test", optimized=True)).call(hcq=HCQInfo(("CPU",))))),))
+  return UOp(Ops.LINEAR, src=(unwrap(lower_call(UOp.sink(*body, arg=KernelInfo("test", optimized=True)).call(hcq=HCQInfo(("CPU",))))),))
 
 def chain(x:Tensor, n:int) -> Tensor:
   for _ in range(n): x = (x + 1).contiguous()
@@ -29,7 +29,7 @@ def compiled_chain(n:int, jit=False, device="NULL") -> tuple[Tensor, UOp, list[U
   if jit:
     f = TinyJit(lambda a: chain(a, n).realize())
     f(x)
-    return f(x), f.captured._linear, [x.uop.base, *f.captured._externs]
+    return f(x), f.captured.src[0], [x.uop.base, *f.captured.src[2].src]
   linear, externs = (out:=chain(x, n)).linear_with_externs()
   return out, compile_linear(linear, cache=True), list(externs)
 

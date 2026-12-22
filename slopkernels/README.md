@@ -7,16 +7,16 @@ Optional AMD RDNA3/RDNA4/CDNA static templated UIR kernel generator for `tinygra
 Generated `.uir` files live in `tinygrad/llm/kernels/` (gitignored, never committed to git):
 
 - **Development (`slopkernels` importable)** uses `get(name)` to cache rendered UIR across runs until the generator or tinygrad sources change. It restores missing or stale files before parsing them. Set `CACHELEVEL=0` to force regeneration.
-- **Release (only `tinygrad/llm/kernels/*.uir` distributed, no `slopkernels` package)**: when `from slopkernels import get` raises `ImportError`, `tinygrad.llm.model._load_kernel(name)` loads and parses `tinygrad/llm/kernels/<name>.uir` directly if present (otherwise falls back to pure `tinygrad`).
+- **Release (only `tinygrad/llm/kernels/*.uir` distributed, no `slopkernels` package)**: when `from slopkernels import get` raises `ImportError`, `tinygrad.llm.ops._load_kernel(name)` loads and parses `tinygrad/llm/kernels/<name>.uir` directly if present (otherwise falls back to pure `tinygrad`).
 
-Because release builds ship **only** the static `.uir` files—without `slopkernels`—everything required at runtime must live inside the `.uir` templates themselves or in `tinygrad/llm/model.py`.
+Because release builds ship **only** the static `.uir` files—without `slopkernels`—everything required at runtime must live inside the `.uir` templates themselves or in `tinygrad/llm/ops.py`.
 
 ## Rules
 
-- **No dispatch or dynamic stuff in `slopkernels`**: `slopkernels` is strictly an offline/dev `.uir` generator. It exposes **only** `{get, generate_all}` (`tinygrad` may only import `from slopkernels import get` inside `tinygrad/llm/model.py`). Never put dispatch logic, shape routing, runtime helpers, or dynamic UIR generation in `slopkernels`.
+- **No dispatch or dynamic stuff in `slopkernels`**: `slopkernels` is strictly an offline/dev `.uir` generator. It exposes **only** `{get, generate_all}` (`tinygrad` may only import `from slopkernels import get` inside `tinygrad/llm/ops.py`). Never put dispatch logic, shape routing, runtime helpers, or dynamic UIR generation in `slopkernels`.
 - **No runtime UIR editing**: every kernel is a static templated `.uir` file in `tinygrad/llm/kernels/<name>.uir`. Callers may **only** call `.specialize(**template_params)` on its `addrspace=TEMPLATE` parameters—never rewrite, patch, or edit UIR at runtime.
 - **Pure UOp builders only**: `slopkernels/__init__.py` and `slopkernels/src/*.py` must stay pure `UOp` builders (no `Tensor`, `Buffer`, `Device`, `getenv`, `nn`, or runtime dispatch modules).
-- **Compact & gitignored UIR**: `tinygrad/llm/kernels/` is gitignored and `.uir` files are never tracked in git (enforced by `test_narrow_api_and_purity_boundary`). Total generated UIR size must stay under 1 MB.
+- **Compact & gitignored UIR**: `tinygrad/llm/kernels/` is gitignored and `.uir` files are never tracked in git (enforced by `test_narrow_api_and_purity_boundary`). Total generated UIR size must stay under 1.5 MB.
 - **Under 2 minutes in CI**: all `slopkernels` CI jobs—including both Mock AMD test suites (`gfx1100`, `gfx1201`) and both real-GPU benchmark suites (`7900xtx`, `9060xt`)—must stay under 2 minutes total wall-clock time. Split unit tests into independent methods for `pytest -n` parallelism and keep MockGPU test shapes minimal while preserving full branch coverage.
 
 ## API

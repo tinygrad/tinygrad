@@ -106,14 +106,16 @@ def _b_qgemv() -> UOp:
   k_sdot4_pipe = UOp.sink(k_sd.call(p_out, p_raw, xq.after(cq8), xds.after(cq8), p_grid))
   cond_sdot4 = ((arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) &
                 (eff_tok <= gr.eq(0).where(24, 15)) & (xrows >= tok) & xs.eq(1))
-  # Routed MoE prefill pipelines: shared amd_moe_route + RDNA4 FP8 WMMA / RDNA3 SDOT4 MoE / RDNA3 FP16 WMMA
+  # Routed MoE prefill pipelines: shared amd_moe_route + RDNA4 FP8 WMMA / RDNA3 SDOT4 MoE / RDNA3 FP16 WMMA / CDNA MFMA
   ne_safe = ne.maximum(1)
   kt_m, kt_m64 = (inf // 128).maximum(1), (inf // 64).maximum(1)
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
+  is_cdna_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._CDNA_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   k_align = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4)).where(128, 256))
-  cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
+  cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | arch.eq(9) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
                    (outf >= 64) & (outf % 64).eq(0) & (inf >= 256) & (inf % k_align).eq(0) & ((outf * inf) >= 65536))
+  cond_moe_cdna = arch.eq(9) & cond_moe_base & is_cdna_moe & (inf % 256).eq(0) & ((tok >= ne) | qt.eq(_gguf.IQ1_S) | qt.eq(_gguf.IQ2_XXS))
   cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= ne_safe * 4) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
   cond_moe_fp8 = arch.eq(12) & cond_moe_base & is_otf
   cond_moe_r3 = arch.eq(11) & cond_moe_base & is_r3_moe & cond_moe_sdot.logical_not()
@@ -124,11 +126,12 @@ def _b_qgemv() -> UOp:
   tm_r3m, tn_r3m = use_r3_lg.where(2, 1), use_r3_bm32.where(2, 1)
   bm_r3m = wm_r3m * tm_r3m * 16
   bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not()).where(128, 64)
-  bm_rt = cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16), cond_moe_sdot.where(8, bm_r3m))
+  tm_cdna = (tok >= ne_safe * 12).where(2, 1)
+  bm_rt = cond_moe_cdna.where(tm_cdna * 16, cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16), cond_moe_sdot.where(8, bm_r3m)))
   mt_rt = (tok // bm_rt + ne).maximum(1)
   k_rt = _gguf._amd_moe_route_kernel(_p(0, (tok,), "i32"), _p(1, (mt_rt,), "i32"), _p(2, (mt_rt,), "i32"),
                                      _p(3, (mt_rt,), "i32"), _p(4, (2,), "i32"), _p(5, (tok,), "i32"),
-                                     num_experts=ne_safe, ndev=nd, bm=bm_rt)
+                                     num_experts=ne_safe, ndev=nd, bm=bm_rt, wave64=arch.eq(9))
   def _route_call(slot0:int) -> tuple[UOp, UOp, UOp, UOp, UOp]:
     t_i, t_e, t_o, t_c = (UOp.alloc((n,), dtypes.int32, slot=slot0 + j) for j, n in enumerate((tok, mt_rt, mt_rt, mt_rt)))
     t_t = UOp.alloc((2,), dtypes.int32, slot=slot0 + 4)
@@ -166,11 +169,15 @@ def _b_qgemv() -> UOp:
                                   rpw=2, stream_w=False)
   cq8m = k_q8m.call(xqm, xdsm, p_x)
   k_moe_sdot_pipe = UOp.sink(k_sdm.call(p_out, p_raw, xqm.after(cq8m), xdsm.after(cq8m), p_grid, *_route_call(23)))
+  k_cdna_m = _gguf._cdna_moe_mfma_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32"), _p(3, (gl,), "u32"),
+                                         _p(4, (tok,), "i32"), _p(5, (mt_rt,), "i32"), _p(6, (mt_rt,), "i32"), _p(7, (mt_rt,), "i32"),
+                                         _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
+  k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
   k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf, arch)
   cond_iq4_lds = (arch >= 11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS) & (inf >= 2048)
   k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))
-  return UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(cond_moe_sdot, k_moe_sdot_pipe,
-                                                                               UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))
+  return UOp(Ops.WHERE, src=(cond_moe_cdna, k_moe_cdna_pipe, UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(
+    cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))
 
 def _b_gemm(kg:int, ln:int) -> UOp:
   qt, mb, mt, inf, outf = _t("qtype", 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
@@ -182,7 +189,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
       ((tok // 64) * (outf // 32)) >= 96)
-    c_wn2 = c_lg & (tok >= 1024) & (outf % 128).eq(0) & (inf % 128).eq(0)
+    c_wn2 = (c_lg & (tok >= 1024) & (outf >= 16384) & (outf % 128).eq(0) & (inf % 128).eq(0)
+             & qt.ne(_gguf.IQ3_S) & qt.ne(_gguf.IQ3_XXS) & qt.ne(_gguf.IQ2_S))
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
     use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
     use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
@@ -258,27 +266,29 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
 
 def _b_flash_decode(rel:bool=False) -> UOp:
-  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
+  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
   voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
   ql_args, ql5 = ((_v(6, "q_len"),), _v(5, "q_len")) if rel else ((), None)
   W, E, T, causal, ring = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1), _t("ring", 0, 1)
   bhkv = B * H_KV
-  c_eff = (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
+  c_eff = (bhkv <= 4).where(((bhkv <= 2) & (nb >= 512) & (db <= 2) & W.eq(0)).where(48, ((nb >= 128) & (db <= 2)).where(16, C)),
                             (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
   c_eff = T.eq(1).where(c_eff, C)
   TC = T * c_eff
   b1 = G * (D * 2 + 8)
-  b1_d = ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1)
-  b1_s = ((db.eq(2) & (G % 4).eq(0) & c_eff.eq(12)).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1)))
+  use_g4_big = (G > 8) & (G % 4).eq(0) & (db >= 2)
+  use_g4_s = use_g4_big & (c_eff < 24)
+  b1_d = use_g4_big.where(b1 // 4, ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
+  b1_s = (use_g4_s | (db.eq(2) & (G % 4).eq(0) & c_eff.eq(12))).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
   w_cap_d = (db.eq(1) | (db >= 4)).where(16, 8)
   w_cap_s = (c_eff >= 24).where(8, 16)
   waves_d = (16 * b1_d <= 65536).where(
     16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
   waves_s = (16 * b1_s <= 65536).where(
     16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
-  gs_d = ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1)
-  gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(
-    4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
+  gs_d = (use_g4_big & (waves_d >= 4)).where(4, ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1))
+  gs_s = ((G % 4).eq(0) & (waves_s >= 4) & (use_g4_s | ((waves_s >= 16) & db.eq(2) & c_eff.eq(12)))).where(
+    4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2)).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
@@ -360,6 +370,23 @@ def _b_indexer_topk() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
 
+def _b_cdna_comp_attn() -> UOp:
+  B, H, D = _t("B", 1, 64), _t("H", 16, 256), _t("D", 64, 1024)
+  S, S_win, P, K_sel = _t("S", 1, 4096), _t("S_win", 1, 1 << 20), _t("P", 1, 1 << 20), _t("K_sel", 1, 4096)
+  ratio, use_idx, C, F_len, rope_dim = _t("ratio", 0, 128), _t("use_idx", 0, 1), _t("C", 1, 32), _t("F_len", 1, 1 << 20), _t("rope_dim", 0, 256)
+  pos, frq_s = _v(7, "start_pos"), (F_len, rope_dim.maximum(2))
+  p_out, p_q, p_frq = _p(0, (B, H, D), "f32"), _p(1, (B, H, D), "f32"), _p(6, frq_s, "f32")
+  p_kw, p_kp, p_idx, p_sink = _p(2, (B, S_win, D), "f16"), _p(3, (B, P, D), "f16"), _p(4, (B, K_sel), "i32"), _p(5, (H,), "f32")
+  partial, stats = UOp.alloc((B, H, C, D), dtypes.half, slot=0), UOp.alloc((B, H, C, 2), dtypes.float32, slot=1)
+  k_part = _amd._cdna_compressed_attn_partial(_p(0, (B, H, C, D), "f16"), _p(1, (B, H, C, 2), "f32"), _p(2, (B, H, D), "f32"),
+                                              _p(3, (B, S_win, D), "f16"), _p(4, (B, P, D), "f16"), _p(5, (B, K_sel), "i32"),
+                                              _p(6, (H,), "f32"), _p(7, frq_s, "f32"), start_pos=_v(8, "start_pos"), S=S, ratio=ratio,
+                                              use_idx=use_idx, C=C, rope_dim=rope_dim)
+  k_comb = _amd._cdna_compressed_attn_combine(p_out, _p(1, (B, H, C, D), "f16"), _p(2, (B, H, C, 2), "f32"), _p(3, frq_s, "f32"),
+                                              start_pos=_v(4, "start_pos"), C=C, rope_dim=rope_dim)
+  cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
+  return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -372,6 +399,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
+  "cdna_compressed_attn": _b_cdna_comp_attn,
 }
 
 def _emit(name:str) -> str:

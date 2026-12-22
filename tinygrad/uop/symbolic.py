@@ -75,14 +75,14 @@ def const_arg(u:UOp):
   return float(u.val) if isinstance(u.val, ConstFloat) else u.val
 
 def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  # a REDUCE moves inside the gate clauses without its ranges: they invalidate every lane at once, so that gate lifts out
-  # the clauses with its ranges invalidate single lanes, an Invalid lane is the reduce's identity
+  # an Invalid lane is the reduce's identity, and the clauses without its ranges select it once outside the loop
   op, horizontal = red.arg
   if horizontal != 0: return None
   keep, lift = partition(cond.split_uop(Ops.AND), lambda c: any(rr in c.ranges for r in red.src[1:] for rr in r.ranges))
-  inner = UOp.uprod(*keep).where(x, x.const_like(identity_element(op, red.dtype))) if keep else x
+  identity = x.const_like(identity_element(op, red.dtype))
+  inner = UOp.uprod(*keep).where(x, identity) if keep else x
   ret = red.replace(src=(inner,)+red.src[1:])
-  return UOp.uprod(*lift).where(ret, i) if lift else ret
+  return UOp.uprod(*lift).where(ret, identity) if lift else ret
 
 pm_data_invalid = PatternMatcher([
   # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)
@@ -93,7 +93,7 @@ pm_data_invalid = PatternMatcher([
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
+  (UPat(GroupOp.Binary, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()), lambda i: i),
@@ -240,7 +240,7 @@ commutative = PatternMatcher([
 def fold_where_closure(cond:UOp, t:UOp, f:UOp) -> UOp|None:
   """in cond.where(t, f), cond is True within t and False within f"""
   # INDEX gates are owned by the valid/store-coalescing machinery, leave them alone
-  if any(u.op_in_backward_slice_with_self(Ops.INDEX) for u in (cond, t, f)): return None
+  if any(u.op_in_backward_slice_with_self(Ops.INDEX, Ops.LOAD) for u in (cond, t, f)): return None
   nt, nf = t.substitute({cond: cond.const_like(True)}), f.substitute({cond: cond.const_like(False)})
   return None if nt is t and nf is f else cond.where(nt, nf)
 
@@ -360,7 +360,8 @@ def parse_valid(v:UOp) -> tuple[UOp, bool, int]|None:
 
 def _keep_range(ctx:dict[UOp, UOp], r:UOp) -> None:
   if r not in ctx: raise BottomUpGate
-pm_keep_range = PatternMatcher([(UPat(Ops.RANGE, name="r"), _keep_range)])
+# a load runs on every lane, so the substitution must not reach its address or gate
+pm_keep_range = PatternMatcher([(UPat((Ops.RANGE, Ops.LOAD), name="r"), _keep_range)])
 
 def uop_given_valid(valid:UOp, uop:UOp, try_simplex=True) -> UOp:
   # return simplified uop (might be the same as input)
@@ -421,11 +422,6 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
     else: inside.append(m)
   if len(outside) == 0: return None
   return r.replace(src=(prod(inside) if len(inside) else r.src[0].const_like(1),)+r.src[1:])*prod(outside)
-
-def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  keep, drop = partition(cond.split_uop(Ops.AND), lambda c: any(r in x.ranges for r in c.ranges))
-  return UOp.const(True).uprod(*keep).where(x, i) if drop else None
-pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where through CAST and MAX(0, x) to load's valid, drop clauses already in load
 def where_on_load(cond:UOp, x:UOp, zero:UOp) -> UOp|None:

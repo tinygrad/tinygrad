@@ -3,8 +3,7 @@ import argparse, pickle
 from typing import NamedTuple
 import numpy as np
 from tinygrad import Tensor, Device, Context, TinyJit
-from tinygrad.codegen.compile import lower_and_compile
-from examples.openpilot.helpers import allocate_inputs, benchmark, make_retargetable
+from examples.openpilot.helpers import allocate_inputs, benchmark, make_retargetable, retarget
 
 
 class NV12Frame(NamedTuple):
@@ -144,5 +143,5 @@ if __name__ == '__main__':
 
   # test pickled jit
   with open(args.output, 'rb') as f: loaded = pickle.load(f)
-  if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
+  if args.retargetable: retarget(loaded['run'])
   np.testing.assert_array_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

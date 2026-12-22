@@ -2,13 +2,13 @@ from __future__ import annotations
 import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
 from typing import Any
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, lower_call, QueueRenderer, assemble
+from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_and_compile
+from tinygrad.codegen.compile import lower_and_compile, lower_call
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace
@@ -17,6 +17,7 @@ from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
 from tinygrad.runtime.autogen import nv_570, mesa
+from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.nv.nvdev import NVDev, NVMemoryManager
 from tinygrad.renderer.nir import NAKRenderer
@@ -51,34 +52,15 @@ def nv_iowr(fd:FileIOInterface, nr, args, cmd=None):
 def nvm(subc:int, mthd:int|UOp, *vals, typ=2) -> list:
   return [(typ << 28) | (sum(v.dtype.itemsize // 4 if isinstance(v, UOp) else 1 for v in vals) << 16) | (subc << 13) | (mthd >> 2), *vals]
 
-class QMD:
-  fields: dict[str, dict[str, tuple[int, int]]] = {}
-
-  def __init__(self, dev:str, blob:bytearray|None=None):
-    self.ver, self.sz = (5, 0x60) if sm_version_for(dev) >= 0xa00 else (3, 0x40)
-
-    # Init fields from module
-    if (pref:="NVCEC0_QMDV05_00" if self.ver == 5 else "NVC6C0_QMDV03_00") not in QMD.fields:
-      QMD.fields[pref] = {**{name[len(pref)+1:]: dt for name,dt in nv_gpu.__dict__.items() if name.startswith(pref) and isinstance(dt, tuple)},
-        **{name[len(pref)+1:]+f"_{i}": dt(i) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith(pref) and callable(dt)}}
-
-    self.mv, self.pref = (bytearray(self.sz * 4) if blob is None else blob), pref
-    self.patches:dict[int, UOp] = {}
-
-  def read(self, k:str) -> int:
-    hi, lo = QMD.fields[self.pref][k.upper()]
-    return (int.from_bytes(self.mv[lo//8:hi//8+1], "little") >> (lo % 8)) & ((1 << (hi - lo + 1)) - 1)
-
+class QMD(c.Struct):
+  ver:int; bits:dict[str, tuple[int, int]]; patches:dict[int, UOp] # noqa: E702
   def write(self, **kwargs:int|UOp):
     for k, v in kwargs.items():
-      hi, lo = QMD.fields[self.pref][k.upper()]
+      hi, lo = self.bits[k.upper()]
       if isinstance(v, UOp):
         assert lo % 8 == 0, f"{k} is not byte aligned"
         self.patches[lo // 8] = v.ccast(next(t for t in (dtypes.uint64, dtypes.uint32, dtypes.uint16, dtypes.uint8) if t.itemsize * 8 <= hi - lo + 1))
-      else:
-        if v >> (hi - lo + 1): raise ValueError(f"{k}={v:#x} does not fit")
-        mask, num = ((1 << (hi - lo + 1)) - 1) << (lo % 8), int.from_bytes(self.mv[lo//8:hi//8+1], "little")
-        self.mv[lo//8:hi//8+1] = ((num & ~mask) | (v << (lo % 8))).to_bytes(hi//8 - lo//8 + 1, "little")
+      else: setattr(self, k, v)
 
   def set_addr(self, name:str, addr:UOp, sfx:str=""): self.write(**{f"{name}_lower{sfx}": addr, f"{name}_upper{sfx}": addr >> 32})
   def set_constant_buf_addr(self, i:int, addr:UOp):
@@ -87,7 +69,7 @@ class QMD:
     self.set_addr("program_address", addr >> (4 if self.ver >= 4 else 0), "_shifted4" if self.ver >= 4 else "")
     self.set_addr("program_prefetch_addr", addr >> 8, "_shifted")
   def set_release(self, addr:UOp, payload:UOp, timestamp:bool=False) -> bool:
-    if (i:=next((i for i in range(2) if not self.read(f"release{i}_enable")), None)) is None: return False
+    if (i:=next((i for i in range(2) if not getattr(self, f"release{i}_enable")), None)) is None: return False
     self.set_addr(f"release_semaphore{i}_addr" if self.ver >= 4 else f"release{i}_address", addr)
     self.set_addr(f"release_semaphore{i}_payload" if self.ver >= 4 else f"release{i}_payload", payload)
     self.write(**{f"release{i}_enable": 1, f"release_structure_size_{i}" if self.ver >= 4 else f"release{i}_structure_size": 0 if timestamp else 2},
@@ -96,6 +78,14 @@ class QMD:
   @property
   def grid(self) -> tuple[str, ...]:
     return ("grid_width", "grid_height", "grid_depth") if self.ver >= 4 else ("cta_raster_width", "cta_raster_height", "cta_raster_depth")
+
+@functools.cache
+def qmd_t(ver:int) -> type[QMD]:
+  pref, size = ("NVCEC0_QMDV05_00", 0x180) if ver == 5 else ("NVC6C0_QMDV03_00", 0x100)
+  bits = {**{name[len(pref)+1:]: dt for name,dt in nv_gpu.__dict__.items() if name.startswith(pref) and isinstance(dt, tuple)},
+    **{name[len(pref)+1:]+f"_{i}": dt(i) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith(pref) and callable(dt)}}
+  fields = {name.lower(): c.Field(ctypes.c_uint32, lo // 8, hi - lo + 1, lo % 8) for name, (hi, lo) in bits.items()}
+  return type(pref, (QMD,), {"_fields_": [("_mem_", ctypes.c_byte * size)], "ver": ver, "bits": bits, **fields})
 
 # *****************
 # queues
@@ -137,7 +127,7 @@ def nv_qmd(devs:tuple[str, ...], call:UOp, data:NVProgramData, lib:UOp) -> QMD:
      any(l > mx for l,mx in zip(local_size, [1024, 1024, 64])):
     raise RuntimeError(f"Invalid global/local dims {global_size=}, {local_size=}")
 
-  qmd = QMD(devs[0], bytearray(data.qmd.mv))
+  (qmd:=type(data.qmd).from_buffer_copy(data.qmd)).patches = {}
   qmd.write(**dict(zip(qmd.grid, global_size)), **{f"cta_thread_dimension{j}": l for j, l in enumerate(local_size)})
   qmd.set_program_addr(lib.getaddr(devs) + data.prog_off)
   args = get_call_kernel_args(call, call.body, devs)
@@ -177,7 +167,7 @@ class NVComputeRenderer(QueueRenderer):
         for qmd in reversed(chain):
           if block is not None:
             qmd.write(dependent_qmd0_pointer=block.getaddr(devs) >> 8, dependent_qmd0_action=1, dependent_qmd0_prefetch=1, dependent_qmd0_enable=1)
-          block = UOp(Ops.LINEAR, src=tuple(pack_args(list(qmd.patches.items()), round_up(qmd.sz * 4, 256), bytes(qmd.mv))), arg="qmd")
+          block = UOp(Ops.LINEAR, src=tuple(pack_args(list(qmd.patches.items()), round_up(ctypes.sizeof(qmd), 256), bytes(qmd))), arg="qmd")
         words += setup
         if PMA.value > 0 and PROFILE >= 1: words += nvm(1, nv_gpu.NVC6C0_PM_TRIGGER, 0)
         words += nvm(1, nv_gpu.NVC6C0_SEND_PCAS_A, (unwrap(block).getaddr(devs) >> 8).cast(dtypes.uint32))
@@ -304,8 +294,7 @@ class NVProgramData:
     smem_cfg = min(shmem_conf * 1024 for shmem_conf in [32, 64, 100] if shmem_conf * 1024 >= shmem) // 4096 + 1
 
     # the program and constant buffer addresses are patched into a copy of this at exec, everything else is the same for every launch
-    self.qmd = QMD(dev)
-    self.qmd.write(**qmd, qmd_group_id=0x3f, invalidate_texture_header_cache=1, invalidate_texture_sampler_cache=1,
+    self.qmd = qmd_t(5 if sm >= 0xa00 else 3)(**qmd, qmd_group_id=0x3f, invalidate_texture_header_cache=1, invalidate_texture_sampler_cache=1,
       invalidate_texture_data_cache=1, invalidate_shader_data_cache=1, api_visible_call_limit=1, sampler_index=1, barrier_count=1,
       cwd_membar_type=nv_gpu.NVC6C0_QMDV03_00_CWD_MEMBAR_TYPE_L1_SYSMEMBAR, constant_buffer_invalidate_0=1, min_sm_config_shared_mem_size=smem_cfg,
       target_sm_config_shared_mem_size=smem_cfg, max_sm_config_shared_mem_size=0x1a, program_prefetch_size=min(prog_sz>>8, 0x1ff),
