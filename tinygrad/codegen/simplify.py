@@ -134,7 +134,7 @@ pm_reduce_load_collapse = pm_reduce_collapse + PatternMatcher([
 def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp|None:
   for r in red.src[1:]:
     included = u.toposort(gate=lambda x: r in x.ranges)
-    if any(x.op in GroupOp.Effect|{Ops.REDUCE} for x in included): return None
+    if any(x.op in GroupOp.Effect|{Ops.REDUCE, Ops.AFTER} for x in included): return None
     replaces: dict[UOp, UOp] = {}
     for u in included:
       for s in u.src:
@@ -143,6 +143,9 @@ def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp
     collapse_fxn = u.substitute(replaces).reduce(r, arg=Ops.ADD)
     sink = graph_rewrite(collapse_fxn, pm_flatten_range+pm, name="reduce_collapse")
     if not no_range(sink): return None
+    # an input that depends on an effect can't fold away
+    folded = [k for k,v in replaces.items() if v is not sink and v not in sink.backward_slice]
+    if any(k.op_in_backward_slice_with_self(*GroupOp.Effect) for k in folded): return None
     u = sink.substitute({v:k for k,v in replaces.items()})
   return u
 
