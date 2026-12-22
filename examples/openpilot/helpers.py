@@ -17,7 +17,7 @@ def save_artifact(path, run, **metadata): run.save(path, metadata={k:json.dumps(
 
 def load_artifact(path):
   metadata = safe_load_metadata(path)[2]['__metadata__']
-  return {'run': TinyJit.load(path)} | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
+  return {'run': TinyJit.load(path)} | {k:json.loads(v) for k,v in metadata.items() if k not in ('jit', 'refs')}
 
 @Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}}.get(Device.DEFAULT, {}))
 def benchmark(fxn:Callable, cb=None, **kwargs):

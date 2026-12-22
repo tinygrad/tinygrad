@@ -1,7 +1,7 @@
-from typing import TypeVar, Generic, Callable, Any
-import functools, pathlib
+from typing import TypeVar, Generic, Callable, Any, overload
+import functools, json, pathlib
 from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
+from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, prod, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
@@ -60,10 +60,8 @@ def _prepare_jit_inputs(args, kwargs):
   return input_buf_uops, var_vals, UOp.sink(*[x[0] for x in inputs], arg=tuple(names))
 
 ReturnType = TypeVar('ReturnType')
-class TinyJit(Generic[ReturnType]):
-  def __new__(cls, fxn=None, captured=None, **kwargs):
-    return functools.partial(cls, **kwargs) if fxn is None and captured is None else super().__new__(cls)
-  def __init__(self, fxn:Callable[..., ReturnType]|None=None, captured:UOp|None=None, prune=False):
+class _TinyJit(Generic[ReturnType]):
+  def __init__(self, fxn:Callable[..., ReturnType]|None, captured:UOp|None=None, prune=False):
     assert fxn is not None or captured is not None, "need either a function or a captured jit"
     self.fxn = fxn
     self.captured: UOp|None = captured  # SINK of the linear, the inputs as views of their slots, the held storage and the return
@@ -106,25 +104,43 @@ class TinyJit(Generic[ReturnType]):
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 
   def save(self, fn:str, refs:dict[Tensor, Tensor]|None=None, metadata:dict[str, str]|None=None):
-    srcs = {t.uop.storage_base:UOp.sink(src.uop, arg=t.uop.axis) for t,src in (refs or {}).items()}
-    bufs = [b for b in UOp.sink(*unwrap(self.captured).src[2:]).toposort() if b.op is Ops.BUFFER]
-    uir = UOp.sink(unwrap(self.captured), UOp.sink(*bufs), UOp.sink(*[srcs.get(b, b) for b in bufs]))
-    table = {b:b.as_extern(-1-i) for i,b in enumerate(u for u in UOp.sink(*uir.src[1:]).toposort() if u.op is Ops.BUFFER)}
-    weights = {str(table[b].arg.slot):Tensor(b if isinstance(b.device, str) else b.unshard(0)) for b in bufs if b not in srcs and not b.on_disk()}
-    safe_save(weights, fn, {**(metadata or {}), "jit":render_uir(uir.substitute(table, walk=True), color=False)}, align=256)
+    captured = unwrap(self.captured)
+    bufs = [b for b in UOp.sink(*captured.src[2:]).toposort() if b.op is Ops.BUFFER]
+    externs = {b:b.as_extern(-1-i) for i,b in enumerate(bufs)}
+    sources = {t.uop.storage_base:(src, t.uop.axis) for t,src in (refs or {}).items()}
+
+    weights, paths = {}, {}
+    for b,e in externs.items():
+      if b in sources or b.on_disk():
+        src, axis = sources.get(b, (Tensor(b), None))
+        disk, offset = src.uop.buffer_view
+        paths[str(e.arg.slot)] = (disk.device.removeprefix("DISK:"), offset, src.shape, axis)
+      else: weights[str(e.arg.slot)] = Tensor(b.unshard(0) if isinstance(b.device, tuple) else b)
+    uir = render_uir(captured.substitute(externs, walk=True), color=False)
+    safe_save(weights, fn, {**(metadata or {}), "jit":uir, "refs":json.dumps(paths)}, align=256)
 
   @staticmethod
   @disable_gc()
-  def load(fn:str) -> 'TinyJit':
+  def load(fn:str) -> '_TinyJit':
     file, start, header = safe_load_metadata(fn)
-    data, (captured, bufs, srcs) = file[start:], parse_uir(header["__metadata__"]["jit"]).src
-    disk = {e:Tensor(pathlib.Path(e.device.removeprefix("DISK:")), dtype=e.dtype).uop for e in srcs.toposort() if e.op is Ops.EXTERN and e.on_disk()}
-    loaded = {e:Tensor(src.src[0].substitute(disk)).shard(to_tuple(e.device), src.arg) for e,src in zip(bufs.src, srcs.src) if src is not e}
-    offs = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in bufs.src if e not in loaded and e not in disk}
-    staged = {d:data if isinstance(d, tuple) or e.contiguous_view() is None else data.to(d).realize() for d,e in {e.device:e for e in offs}.items()}
-    loaded |= {e:staged[e.device].shrink((off,)).shard(to_tuple(e.device), 0) for e,off in offs.items()}
+    captured, paths = parse_uir(header["__metadata__"]["jit"]), json.loads(header["__metadata__"]["refs"])
+
+    data: dict[str|tuple[str, ...], Tensor] = {}
+    loaded: dict[UOp, Tensor] = {}
+    for e in captured.toposort():
+      if e.op is not Ops.EXTERN or e.arg.slot >= 0: continue
+      if (name:=str(e.arg.slot)) in paths:
+        path, offset, shape, axis = paths[name]
+        src = Tensor(pathlib.Path(path))[offset:offset+prod(shape)*e.dtype.itemsize].bitcast(e.dtype).reshape(shape)
+      else:
+        if e.device not in data:
+          has_views = isinstance(e.device, str) and e.contiguous_view() is not None
+          data[e.device] = file[start:].to(e.device).realize() if has_views else file[start:]
+        lo, hi = header[name]["data_offsets"]
+        src, axis = data[e.device].shrink(((lo, hi),)), 0
+      loaded[e] = src if e.on_disk() else src.shard(to_tuple(e.device), axis)
     if loaded: Tensor.realize(*loaded.values())
-    return TinyJit(None, captured.substitute(disk | {e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in loaded.items()}, walk=True))
+    return _TinyJit(None, captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in loaded.items()}, walk=True))
 
   @disable_gc()
   def __call__(self, *args, **kwargs) -> ReturnType:
@@ -176,3 +192,13 @@ class TinyJit(Generic[ReturnType]):
 
     if JIT: self.cnt += 1
     return ret
+
+class _TinyJitDecorator:
+  load = staticmethod(_TinyJit.load)
+  # overload signatures support both @TinyJit and @TinyJit(prune=True) syntax
+  @overload
+  def __call__(self, fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[ReturnType]: ...
+  @overload
+  def __call__(self, fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
+  def __call__(self, fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
+TinyJit = _TinyJitDecorator()
