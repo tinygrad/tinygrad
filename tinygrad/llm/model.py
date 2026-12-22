@@ -3,7 +3,6 @@ import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
-from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
@@ -97,7 +96,6 @@ class ExpertWeights:
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
 class ExpertGating(enum.IntEnum):
-  def __repr__(self): return str(self)
   SOFTMAX = 1
   SIGMOID = 2
   SOFTMAX_WEIGHT = 3  # softmax over the top-k selected logits
@@ -490,7 +488,6 @@ class LoopCtrl:
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
 class FFNBlock:
-  ring:int = 0
   def __init__(self, config:TransformerConfig):
     self.config = config
 
@@ -1547,24 +1544,6 @@ class Transformer:
       Tensor.realize(*packed)
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
-
-  def save(self, fn:str, kv:dict, weights=False):
-    assert not self.config.ple and not self.config.dflash, "can't save per-layer embeddings or a draft model"
-    for b in [t.uop.storage_base for k,t in nn.state.get_state_dict(self.blk).items() if re.search(r"\bcache_|_states?\b", k)]:
-      b.buffer.origin = Tensor.zeros(b.max_numel(), dtype=b.dtype, device=b.device).contiguous().uop
-    jits = {k:j for k,j in (("prefill_jit", self.prefill_jit), ("rollout_jit", self.rollout_jit)) if j.captured is not None}
-    args = repr((self.config, self.token_embd.weight.device, [b.ring for b in self.blk]))
-    jit_save(jits, fn, weights, {"args":args, "kv":json.dumps(kv)})
-
-  @staticmethod
-  def load(fn:str) -> tuple[Transformer, dict]:
-    jits, metadata = jit_load(fn)
-    config, device, rings = eval(metadata["args"])
-    model = Transformer(config)
-    model.token_embd.weight.to_(device)
-    for b,ring in zip(model.blk, rings): b.ring = ring
-    for k,jit in jits.items(): setattr(model, k, jit)
-    return model, json.loads(metadata["kv"])
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))

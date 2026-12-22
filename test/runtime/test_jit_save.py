@@ -3,7 +3,6 @@ import numpy as np
 from tinygrad import Tensor, TinyJit, Variable, dtypes
 from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.nn.state import safe_save, safe_load
-from tinygrad.llm.model import Transformer, TransformerConfig
 
 class TestJitSave(unittest.TestCase):
   def setUp(self):
@@ -53,16 +52,6 @@ class TestJitSave(unittest.TestCase):
     a.assign(a*2).realize()
     jit_save({"f": self._capture(lambda x: b.assign(b+x)+a, self.x)}, self.fn, weights=False)
     np.testing.assert_equal(jit_load(self.fn)[0]["f"](self.x).numpy(), np.arange(1024)*3+3)
-
-  def test_transformer(self):
-    model = Transformer(TransformerConfig(num_blocks=2, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2, norm_eps=1e-5, vocab_size=100,
-                                          head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32))
-    model.warmup()
-    expected = [tok for tok,_ in zip(model.generate([5, 6, 7, 8]), range(8))]
-    model.save(self.fn, {"general.name": "test"})
-    loaded, kv = Transformer.load(self.fn)
-    self.assertEqual((loaded.config, kv), (model.config, {"general.name": "test"}))
-    self.assertEqual([tok for tok,_ in zip(loaded.generate([5, 6, 7, 8]), range(8))], expected)
 
 if __name__ == '__main__':
   unittest.main()

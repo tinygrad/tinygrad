@@ -181,7 +181,7 @@ def jit_save(jits:dict[str, _TinyJit], fn:str, weights=True, metadata:dict[str, 
           for k,c in captured.items()}
   sink = UOp.sink(*[UOp.sink(c._linear, UOp.sink(*c._externs), UOp.sink(*[t.uop for t in get_parameters(c.ret)])) for c in captured.values()])
   bufs = [b for b in sink.toposort() if b.op is Ops.BUFFER and not b.on_disk()]
-  refs = {b:o for b in bufs if (o:=b.buffer.origin) is not None and not (weights and o.op is Ops.COPY)}
+  refs = {b:b.buffer.origin for b in bufs if not weights and b.buffer.origin is not None}
   saved = {b:b.as_extern(i) for i,b in enumerate(bufs) if b not in refs}
   tensors = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in saved.items()}
   uir = render_uir(sink.substitute(refs|saved, walk=True), color=False)
