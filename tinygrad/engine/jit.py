@@ -1,5 +1,5 @@
 from typing import TypeVar, Generic, Callable, Any, overload
-import functools
+import functools, os
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
@@ -174,6 +174,8 @@ def jit_load(fn:str) -> tuple[dict[str, _TinyJit], dict[str, str]]:
   tensors, metadata = safe_load(fn), safe_load_metadata(fn)[2]["__metadata__"]
   uir = parse_uir(metadata.pop("jit"))
   disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in uir.toposort() if b.op is Ops.BUFFER and b.on_disk()}
+  for b in disk:
+    if not os.path.exists(path:=b.device.removeprefix("DISK:")): raise FileNotFoundError(path)
   sink, bufs, srcs = uir.substitute(disk, walk=True).src
   loaded = {b:(tensors[str(b.arg.slot)] if src is b else Tensor(src)).shard(to_tuple(b.device), 0) for b,src in zip(bufs.src, srcs.src)}
   Tensor.realize(*loaded.values())

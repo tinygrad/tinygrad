@@ -48,6 +48,14 @@ class TestJitSave(unittest.TestCase):
       self.assertEqual(sum(t.nbytes() for t in safe_load(self.fn).values()), w.nbytes() * (1 if refs else 2))
       np.testing.assert_equal(jit_load(self.fn)[0]["f"](self.x).numpy(), np.arange(1024)+1)
 
+  def test_refs_missing_file(self):
+    disk = self._load_weight()
+    w = disk.to(None).realize()
+    jit_save({"f": self._capture(lambda x: x+w.flatten(), self.x)}, self.fn, refs={w: disk})
+    (path:=pathlib.Path(self.dir.name) / "w.safetensors").unlink()
+    with self.assertRaises(FileNotFoundError): jit_load(self.fn)
+    self.assertFalse(path.exists())
+
   def test_refs_same_source(self):
     disk = self._load_weight()
     a, b = disk.to(None).realize(), disk.to(None).realize()
