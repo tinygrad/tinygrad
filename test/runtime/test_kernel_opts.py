@@ -2,6 +2,7 @@ import unittest
 from tinygrad import Device, Tensor, dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.uop.ops import AxisType
+from tinygrad.helpers import DEV
 
 # TODO: write a clean version of this
 from test.runtime.test_linearizer import helper_linearizer_opt
@@ -26,6 +27,7 @@ class TestKernelOpts(unittest.TestCase):
       [Opt(OptOps.SPLIT, 5, (0, AxisType.LOCAL, True)), Opt(OptOps.SPLIT, 1, (0, AxisType.LOCAL))],
     ])
 
+  @unittest.skipIf(Device.DEFAULT == "AMD" and DEV.interface.startswith("MOCK"), "AMD emulator doesn't support direct pc read and write")
   def test_unrolled_padded_cumsum(self):
     Tensor.manual_seed(7)
     a = Tensor.rand(13, 17)
