@@ -207,7 +207,7 @@ def jit_save(jits:dict[str, _TinyJit], fn:str|pathlib.Path, weights:bool=True, z
 @disable_gc()
 def jit_load(fn:str|pathlib.Path) -> tuple[dict[str, _TinyJit], dict[str, str]]:
   """
-  Loads the jits and the metadata from a `jit_save` file, nothing is traced or compiled.
+  Loads the jits and the metadata from a `jit_save` file. The jits aren't traced or compiled again, only the copies that load the tensors are.
   NOTE: a `python object` in UIR is eval'd, only load files you trust.
   """
   _, data_start, header = safe_load_metadata(fn)
