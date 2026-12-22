@@ -6,6 +6,7 @@ from tinygrad import Tensor, Device, Context
 from tinygrad.device import Buffer
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, graph_rewrite
 from tinygrad.nn.state import get_parameters
+from tinygrad.codegen.compile import lower_and_compile
 
 def allocate_inputs(input_specs, initialize=None):
   """Initialize inputs before copying to devices."""
@@ -58,4 +59,6 @@ pm_retargetable = PatternMatcher([
   (UPat(Ops.PROGRAM, src=(UPat(), UPat(), UPat(), UPat()), name="p"), lambda p: p.replace(src=p.src[:-1]) if p.arg.target.device == "CPU" else None)
 ])
 
-def make_retargetable(jit): jit.captured._linear = graph_rewrite(jit.captured._linear, pm_retargetable, walk=True, enter_calls=True)
+def make_retargetable(jit): jit.captured = graph_rewrite(jit.captured, pm_retargetable, walk=True, enter_calls=True)
+
+def retarget(jit): jit.captured = jit.captured.replace(src=(lower_and_compile(jit.captured.src[0]), *jit.captured.src[1:]))

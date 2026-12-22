@@ -3,7 +3,7 @@ from tinygrad.helpers import getenv, is_image_shape
 from tinygrad.uop.ops import Ops
 
 # Inspect the actual compiled calls, including repeated launches of the same program.
-with open(sys.argv[1], "rb") as f: linear = pickle.load(f)['run'].captured._linear
+with open(sys.argv[1], "rb") as f: linear = pickle.load(f)['run'].captured.src[0]
 by_key = {u.key: u for u in linear.toposort() if u.op is Ops.PROGRAM}
 programs = []
 for entry in linear.src:

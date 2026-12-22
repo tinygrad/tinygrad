@@ -29,7 +29,7 @@ def compiled_chain(n:int, jit=False, device="NULL") -> tuple[Tensor, UOp, list[U
   if jit:
     f = TinyJit(lambda a: chain(a, n).realize())
     f(x)
-    return f(x), f.captured._linear, [x.uop.base, *f.captured._externs]
+    return f(x), f.captured.src[0], [x.uop.base, *f.captured.src[2].src]
   linear, externs = (out:=chain(x, n)).linear_with_externs()
   return out, compile_linear(linear, cache=True), list(externs)
 

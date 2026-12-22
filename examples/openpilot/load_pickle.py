@@ -1,11 +1,10 @@
 import argparse, time
 import numpy as np
 from tinygrad import Device
-from tinygrad.codegen.compile import lower_and_compile
 from extra.bench_log import WallTimeEvent, BenchEvent
 from tinygrad.helpers import getenv
 from tinygrad.nn.state import get_parameters
-from examples.openpilot.helpers import allocate_inputs, load_pickle
+from examples.openpilot.helpers import allocate_inputs, load_pickle, retarget
 
 
 def make_inputs(artifact, seed=100):
@@ -37,7 +36,7 @@ if __name__ == '__main__':
       assert min(load_times) < limit, f"Speed regression, expected < {limit} s but took {min(load_times)} s"
   else:
     artifact = load_pickle(args.pickle, out_of_band=args.out_of_band)
-    if args.retarget: artifact['run'].captured._linear = lower_and_compile(artifact['run'].captured._linear)
+    if args.retarget: retarget(artifact['run'])
     inputs = make_inputs(artifact)
     times = []
     for _ in range(args.runs or 20):
