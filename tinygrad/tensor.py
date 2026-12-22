@@ -302,8 +302,7 @@ class Tensor(Mixin):
 
     # TODO: this is a hack for writing to DISK. remove with working assign
     if is_disk:
-      b = cast(Buffer, self.uop.buffer).ensure_allocated() if self.uop.storage_base.op is Ops.BUFFER else self._buffer()
-      b.copy_from(Buffer("PYTHON", b.nbytes, opaque=x._data()))
+      (b:=self._buffer()).copy_from(Buffer("PYTHON", b.nbytes, opaque=x._data()))
       return self
     if isinstance(self.device, str) or x.uop.on_disk(): x = Tensor(x.uop, device=self.device)
     assigned_to = self.uop.storage_base
@@ -337,6 +336,7 @@ class Tensor(Mixin):
     if capturing and not getenv("UNSAFE_ALLOW_JIT_BUFFER"):
       from tinygrad.engine.jit import JitError
       raise JitError("cannot access tensor data during JIT capture, the value will be baked in")
+    if self.uop.on_disk() and self.uop.storage_base.op is Ops.BUFFER: return cast(Buffer, self.uop.buffer).ensure_allocated()
     x = self.contiguous()
     if self.uop.device is None or isinstance(self.device, tuple): x = x.clone("CPU")
     return cast(Buffer, x.realize().uop.buffer).ensure_allocated()
