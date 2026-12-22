@@ -99,7 +99,6 @@ class BufferSpec:
   external_ptr: int|None = None
 
 class MultiBuffer:
-  origin:Any = None
   def __init__(self, device:tuple[str, ...], nbytes:int):
     self.bufs = [Buffer(d, nbytes) for d in device]
   @property
@@ -114,7 +113,6 @@ class BufferStorage: buf:Any; meta:Any=None; host:MMIOInterface|None=None; maps:
 
 class Buffer:
   profile_events:list[ProfileEvent] = []
-  origin:Any = None
   def __init__(self, device:str, nbytes:int, opaque:Any=None, options:BufferSpec|None=None,
                initial_value:bytes|pickle.PickleBuffer|None=None, base:Buffer|None=None, offset:int=0, preallocate=False,
                allocator:Allocator|None=None):

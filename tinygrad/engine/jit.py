@@ -161,22 +161,21 @@ def TinyJit(fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[Retu
 def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
 def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
 
-def jit_save(jits:dict[str, _TinyJit], fn:str, weights=True, metadata:dict[str, str]|None=None):
+def jit_save(jits:dict[str, _TinyJit], fn:str, refs:dict[Tensor, Tensor]|None=None, metadata:dict[str, str]|None=None):
   sink = UOp.sink(*[unwrap(j.captured) for j in jits.values()], arg=tuple(jits))
   bufs = [b for b in sink.toposort() if b.op is Ops.BUFFER and not b.on_disk()]
-  refs = {b:b.buffer.origin for b in bufs if not weights and b.buffer.origin is not None}
-  tensors = {str(b.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b in bufs if b not in refs}
-  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(UOp.sink(sink, UOp.sink(*bufs)).substitute(refs, walk=True), color=False)})
+  srcs = {t.uop.storage_base:src.flatten().uop for t,src in (refs or {}).items()}
+  tensors = {str(b.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b in bufs if b not in srcs}
+  uir = UOp.sink(sink, UOp.sink(*bufs), UOp.sink(*[srcs.get(b, b) for b in bufs]))
+  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(uir, color=False)})
 
 @disable_gc()
 def jit_load(fn:str) -> tuple[dict[str, _TinyJit], dict[str, str]]:
   tensors, metadata = safe_load(fn), safe_load_metadata(fn)[2]["__metadata__"]
   uir = parse_uir(metadata.pop("jit"))
   disk = {b:UOp.new_buffer(b.device, b.max_numel(), b.dtype) for b in uir.toposort() if b.op is Ops.BUFFER and b.on_disk()}
-  sink, storage = uir.substitute(disk, walk=True).src
-  saved = {x:tensors[str(x.arg.slot)].shard(to_tuple(x.device), 0) for x in storage.src if x.op is Ops.BUFFER}
-  loaded = saved | {x:Tensor(x) for x in storage.src if x not in saved}
+  sink, bufs, srcs = uir.substitute(disk, walk=True).src
+  loaded = {b:(tensors[str(b.arg.slot)] if src is b else Tensor(src)).shard(to_tuple(b.device), 0) for b,src in zip(bufs.src, srcs.src)}
   Tensor.realize(*loaded.values())
-  for t in saved.values(): t.uop.storage_base.buffer.origin = None
-  uops = sink.substitute({x:t.uop.storage_base for x,t in loaded.items()}, walk=True).src
+  uops = sink.substitute({b:t.uop.storage_base for b,t in loaded.items()}, walk=True).src
   return {name:_TinyJit(None, u) for name,u in zip(sink.arg, uops)}, metadata

@@ -36,23 +36,25 @@ class TestJitSave(unittest.TestCase):
     jits, _ = jit_load(self.fn)
     jits["write"](self.x)
     self.assertEqual((jits["read"](self.x)[0].item(), read(self.x)[0].item()), (3, 2))
-    jit_save(jits, self.fn2, weights=False)
+    jit_save(jits, self.fn2)
     self.assertEqual(jit_load(self.fn2)[0]["read"](self.x)[0].item(), 3)
 
-  def test_weights(self):
-    w = self._load_weight().to(None).realize()
+  def test_refs(self):
+    disk = self._load_weight()
+    w = disk.to(None).realize()
     f = self._capture(lambda x: x+w.flatten(), self.x)
-    for weights in (True, False):
-      jit_save({"f": f}, self.fn, weights=weights)
-      self.assertEqual(sum(t.nbytes() for t in safe_load(self.fn).values()), w.nbytes() * (2 if weights else 1))
+    for refs in ({}, {w: disk}):
+      jit_save({"f": f}, self.fn, refs=refs)
+      self.assertEqual(sum(t.nbytes() for t in safe_load(self.fn).values()), w.nbytes() * (1 if refs else 2))
       np.testing.assert_equal(jit_load(self.fn)[0]["f"](self.x).numpy(), np.arange(1024)+1)
 
-  def test_written_weights(self):
-    w = self._load_weight()
-    a, b = w.to(None).realize(), w.to(None).realize()
-    a.assign(a*2).realize()
-    jit_save({"f": self._capture(lambda x: (b.assign(b+x.reshape(32, 32))+a).flatten(), self.x)}, self.fn, weights=False)
-    np.testing.assert_equal(jit_load(self.fn)[0]["f"](self.x).numpy(), np.arange(1024)*3+3)
+  def test_refs_same_source(self):
+    disk = self._load_weight()
+    a, b = disk.to(None).realize(), disk.to(None).realize()
+    f = self._capture(lambda x: (b.assign(b+x.reshape(32, 32))+a).flatten(), self.x)
+    jit_save({"f": f}, self.fn, refs={a: disk, b: disk})
+    f = jit_load(self.fn)[0]["f"]
+    for i in range(1, 3): np.testing.assert_equal(f(self.x).numpy(), np.arange(1024)*2+i)
 
   @needs_devices(3)
   def test_multi(self):
