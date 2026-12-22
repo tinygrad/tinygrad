@@ -1,7 +1,8 @@
 import pathlib, tempfile, unittest
 import numpy as np
 from test.helpers import needs_devices
-from tinygrad import Tensor, TinyJit, Variable, Device, dtypes
+from tinygrad import Tensor, TinyJit, Variable, Device
+from tinygrad.engine.jit import JitError
 from tinygrad.nn.state import safe_save, safe_load, safe_load_metadata
 
 class TestJitSave(unittest.TestCase):
@@ -15,10 +16,6 @@ class TestJitSave(unittest.TestCase):
     jit = TinyJit(fxn)
     for _ in range(2): jit(*args)
     return jit
-
-  def _load_weight(self) -> Tensor:
-    safe_save({"w": Tensor.arange(1024).cast(dtypes.float32).reshape(32, 32).contiguous()}, w:=str(pathlib.Path(self.dir.name) / "w.safetensors"))
-    return safe_load(w)["w"]
 
   def test_ret_and_variable(self):
     v = Variable("v", 1, 1024)
@@ -37,41 +34,19 @@ class TestJitSave(unittest.TestCase):
     loaded.save(self.fn2)
     self.assertEqual((TinyJit.load(self.fn2)(self.x)[0].item(), loaded(self.x)[0].item()), (4, 4))
 
-  def test_refs(self):
-    disk = self._load_weight()
-    w = disk.to(None).realize()
-    f = self._capture(lambda x: x+w.flatten(), self.x)
-    for refs in ({}, {w: disk, disk.to(None).realize(): disk}):
-      f.save(self.fn, refs=refs)
-      self.assertEqual(sum(t.nbytes() for t in safe_load(self.fn).values()), w.nbytes() * (1 if refs else 2))
-      np.testing.assert_equal(TinyJit.load(self.fn)(self.x).numpy(), np.arange(1024)+1)
-
-  def test_refs_missing_file(self):
-    disk = self._load_weight()
-    w = disk.to(None).realize()
-    self._capture(lambda x: x+w.flatten(), self.x).save(self.fn, refs={w: disk})
-    (path:=pathlib.Path(self.dir.name) / "w.safetensors").unlink()
-    with self.assertRaises(FileNotFoundError): TinyJit.load(self.fn)
-    self.assertFalse(path.exists())
-
-  def test_refs_same_source(self):
-    disk = self._load_weight()
-    a, b = disk.to(None).realize(), disk.to(None).realize()
-    f = self._capture(lambda x: (b.assign(b+x.reshape(32, 32))+a).flatten(), self.x)
-    f.save(self.fn, refs={a: disk, b: disk})
-    f = TinyJit.load(self.fn)
-    for i in range(1, 3): np.testing.assert_equal(f(self.x).numpy(), np.arange(1024)*2+i)
+  def test_disk(self):
+    safe_save({"w": Tensor.arange(1024).contiguous()}, self.fn2)
+    w = safe_load(self.fn2)["w"]
+    with self.assertRaises(JitError): self._capture(lambda x: x+w.to(None), self.x).save(self.fn)
 
   @needs_devices(3)
   def test_multi(self):
-    devices, disk = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2"), self._load_weight()
+    devices = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2")
     x = Tensor.ones(32, 32).contiguous().shard(devices).realize()
     for axis in (0, 1, None):
-      w = disk.shard(devices, axis).realize()
-      f = self._capture(lambda x: (x+w).contiguous(), x)
-      for refs in ({}, {w: disk}):
-        f.save(self.fn, refs=refs)
-        np.testing.assert_equal(TinyJit.load(self.fn)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
+      w = Tensor.arange(1024).reshape(32, 32).contiguous().shard(devices, axis).realize()
+      self._capture(lambda x: (x+w).contiguous(), x).save(self.fn)
+      np.testing.assert_equal(TinyJit.load(self.fn)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
 
 if __name__ == '__main__':
   unittest.main()
