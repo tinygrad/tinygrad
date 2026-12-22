@@ -701,11 +701,18 @@ class TestOps(TensorTestCase):
         else:
           self.assertAlmostEqual(tiny_out, torch_out, msg=f"{x}, {c}")
 
+  @unittest.skipIf(COMPILE_ONLY, "test requires runtime")
+  def test_pow_special_values(self):
+    for e in (math.inf, -math.inf, math.nan):
+      self.assertEqual((Tensor([1.])**e).item(), 1.)
+    self.assertEqual((Tensor([-1., -1., 1., 1.])**Tensor([2.**31, math.inf, -math.inf, math.nan])).tolist(), [1.]*4)
+    self.assertEqual((math.inf**Tensor([0.])).item(), 1.)
+
   def test_pow_neg_inf_frac_exponent(self):
     # pow(-inf, 0.3) is +inf, so the gradient 0.3*pow(-inf, -0.7) is 0, never nan
     helper_test_op(None, lambda x: x**0.3, vals=[[-math.inf]])
-    # is_odd truncates, so it calls 3.3 odd: only the non_int guard keeps pow(-inf, 3.3) from negating to -inf
     helper_test_op(None, lambda x: x**3.3, vals=[[-math.inf]])
+    helper_test_op(None, lambda x,y: x**y, vals=[[-math.inf], [3.3]])
 
   def test_pow_zero_exponent(self):
     # x ** 0 is the constant 1 for every x, so the gradient with respect to the base is 0, never nan
