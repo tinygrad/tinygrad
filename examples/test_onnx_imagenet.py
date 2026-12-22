@@ -77,6 +77,4 @@ if __name__ == "__main__":
   MS_TARGET = 13.4
   print(f"need {GlobalCounters.global_ops/1e9*(1000/MS_TARGET):.2f} GFLOPS for {MS_TARGET:.2f} ms")
 
-  if cnt >= 2:
-    from tinygrad.engine.jit import jit_save
-    jit_save({"run": run_onnx_jit}, "/tmp/im.safetensors")
+  if cnt >= 2: run_onnx_jit.save("/tmp/im.safetensors")
