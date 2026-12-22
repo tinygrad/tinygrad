@@ -181,12 +181,9 @@ class _TinyJit(Generic[ReturnType]):
     if JIT: self.cnt += 1
     return ret
 
-class _TinyJitDecorator:
-  load = staticmethod(_TinyJit.load)
-  # overload signatures support both @TinyJit and @TinyJit(prune=True) syntax
-  @overload
-  def __call__(self, fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[ReturnType]: ...
-  @overload
-  def __call__(self, fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
-  def __call__(self, fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
-TinyJit = _TinyJitDecorator()
+# overload signatures support both @TinyJit and @TinyJit(prune=True) syntax
+@overload
+def TinyJit(fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[ReturnType]: ...
+@overload
+def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
+def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
