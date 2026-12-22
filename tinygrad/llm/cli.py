@@ -1,7 +1,8 @@
 from __future__ import annotations
-import sys, argparse, json, pathlib, time, re
+import sys, argparse, json, time, re
 from typing import TYPE_CHECKING
 from tinygrad import nn
+from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -70,12 +71,11 @@ from tinygrad.llm.serve import LLMServer
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument("--model", "-m", default=list(models.keys())[0],
-                      help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory/--save file")
+                      help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
-  parser.add_argument("--save", metavar="FILE", help="Save the compiled model to a .safetensors file and exit, --model FILE loads it")
-  parser.add_argument("--save_weights", action="store_true", help="Put the weights in the --save file instead of the path of the GGUF")
+  parser.add_argument("--save", metavar="FILE", help="Save the compiled model to a .safetensors file, --model FILE loads it")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
   parser.add_argument("--no_chat_template", action="store_true", help="Don't use the model's chat template, always use the fallback template")
@@ -88,22 +88,21 @@ def main():
   # load the model
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
-    path = pathlib.Path(args.model) if args.model.endswith(".safetensors") else fetch(models.get(args.model, args.model))
-    if args.save and (path.is_dir() or path.suffix == ".safetensors" or args.draft): parser.error("--save only supports GGUF models without a draft")
+    path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
-    model, kv = (Transformer.load(path) if path.suffix == ".safetensors" else
+    model, kv = (Transformer.load(str(path)) if path.suffix == ".safetensors" else
                  Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
                  Transformer.from_gguf(path, args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
-  print(f"loaded model \"{model_name}\" at {GlobalCounters.mem_used*1e-9/(time.perf_counter()-st):.2f} GB/s with {GlobalCounters.mem_used:,} bytes "
+  file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
+  print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
         f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
-        f"max context {model.max_context} on {model.token_embd.weight.device}")
+        f"max context {args.max_context} on {nn.state.get_parameters(model)[0].device}")
 
   if args.save:
-    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup()
-    model.save(args.save, kv, weights=args.save_weights)
-    return print(f"saved {args.save}, {pathlib.Path(args.save).stat().st_size:,} bytes")
+    model.warmup()
+    return model.save(args.save, kv)
 
   # get tokenizer
   tok = SimpleTokenizer.from_hf(path, preset='glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
