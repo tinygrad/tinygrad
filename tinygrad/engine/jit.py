@@ -75,11 +75,10 @@ class _TinyJit(Generic[ReturnType]):
 
   def run(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
     linear, _, held, ret = unwrap(self.captured).src
-    if self._linked is None:
-      self._linked, self._held = link_linear(linear, [*input_uops, *held.src]), set(held.src)
-      self._ret_vars, self._ret = [x for x in ret.toposort() if x.is_bound_var], _uop_to_ret(ret)
+    if self._linked is None: self._linked = link_linear(linear, [*input_uops, *held.src])
     # aliased inputs
-    if (aliased:=tuple(u for u in input_uops if u in self._held)) not in self._copies:
+    held_bufs = set(held.src)
+    if (aliased:=tuple(u for u in input_uops if u in held_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
       staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
       self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
@@ -89,8 +88,8 @@ class _TinyJit(Generic[ReturnType]):
     run_linear(copies, jit=True)
     var_vals = dict(unwrap(self.captured).arg) | var_vals
     run_linear(self._linked, var_vals, input_uops=tuple(staging.get(u, u) for u in input_uops)+held.src, jit=True)
-    if not self._ret_vars: return self._ret
-    return _uop_to_ret(ret.substitute({x:x.unbound().bind(var_vals.get(x.expr, x.arg.val)) for x in self._ret_vars}, walk=True))
+    ret_vars = {x:x.unbound().bind(var_vals.get(x.expr, x.arg.val)) for x in ret.toposort() if x.is_bound_var}
+    return _uop_to_ret(ret.substitute(ret_vars, walk=True))
 
   def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
     with Context(NO_MEMORY_PLANNER=1): used = (linear:=create_linear(fn)).toposort()
