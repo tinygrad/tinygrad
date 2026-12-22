@@ -36,7 +36,8 @@ class JitLLM:
     buckets = [] if prefill <= 0 else ([cs for cs in self.chunk_sizes if cs <= self._pick_chunk(prefill)] if prefill > 1 else self.chunk_sizes)
     temp_t = Tensor([0.0], dtype=dtypes.float32, device=self.d0).contiguous().realize()
     for cs in [1, *buckets]:
-      for i in range(max(0, 2 - self.jits["decode" if cs == 1 else f"prefill_{cs}"].cnt)):
+      j = self.jits["decode" if cs == 1 else f"prefill_{cs}"]
+      for i in range(2 - j.cnt if j.cnt < 2 else int(j._linked is None)):
         self._run(Tensor([[i] * cs], dtype=dtypes.int32, device=self.d0).contiguous().realize(), cs, 0, temp_t, 0, cs)
     self.reset()
 

@@ -747,12 +747,16 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual(m.chunk_sizes, [4, 8])
     m.warmup(0)
     self.assertEqual((m.jits["decode"].cnt, m.jits["prefill_4"].cnt, m.jits["prefill_8"].cnt), (2, 0, 0))
-    m.warmup(0)  # idempotent once captured
+    m.warmup(0)  # idempotent once captured and linked
     self.assertEqual(m.jits["decode"].cnt, 2)
     m.warmup(3)
     self.assertEqual((m.jits["decode"].cnt, m.jits["prefill_4"].cnt, m.jits["prefill_8"].cnt), (2, 2, 0))
     m.warmup(10)
-    self.assertTrue(all(j.cnt >= 2 for j in m.jits.values()))
+    self.assertTrue(all(j.cnt >= 2 and j._linked is not None for j in m.jits.values()))
+    # Pre-captured unlinked JIT (e.g. jit_load: cnt=2, _linked=None): warmup runs 1x to link
+    m.jits["prefill_8"]._linked = None
+    m.warmup(10)
+    self.assertTrue(m.jits["prefill_8"].cnt == 3 and m.jits["prefill_8"]._linked is not None)
     with self.assertRaises(AssertionError): next(m.generate([]))
     toks = list(range(10))
     gen = m.generate(toks, temperature=0.0)
@@ -956,9 +960,9 @@ class TestSlopKernelsUIR(unittest.TestCase):
     kv, w_q, w_ref = self._make_muse_synth(np.random.default_rng(101), dev, half=True)
     cfg = MuseConfig.from_kv(kv, w_ref, max_context=128)
     with self.assertRaises(AssertionError): build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(48,))
-    model, step_fn = build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(16,))
-    self.assertEqual((model.chunk_sizes, model.ring), ([16], 64))
-    # 66-token prompt (4x16 + 2 -> crosses ring=64) + 4 steps (1 prefill + 3 decode) verifies TinyJit capture + replay on both
+    model, step_fn = build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(32,))
+    self.assertEqual((model.chunk_sizes, model.ring), ([32], 64))
+    # 66-token prompt (2x32 + 2 -> crosses ring=64, covers rdna3/4_flash_attn) + 4 steps (1 prefill + 3 decode) verifies capture + replay
     prompt = [int(x) for x in np.random.default_rng(7).integers(0, cfg.vocab_size, size=66)]
     ref_lg = self._assert_muse_gen(model, w_ref, cfg, prompt, 4)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
