@@ -170,8 +170,7 @@ def jit_save(jits:dict[str, _TinyJit], fn:str, refs:dict[Tensor, Tensor]|None=No
   uir = UOp.sink(sink, UOp.sink(*bufs), UOp.sink(*[srcs.get(b, b) for b in bufs]))
   externs = {b:b.as_extern(-1-i) for i,b in enumerate(x for x in uir.toposort() if x.op is Ops.BUFFER and x.addrspace is AddrSpace.GLOBAL)}
   weights = {str(externs[b].arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b in bufs if b not in srcs}
-  tensors = {k:t for name,w in weights.items() for k,t in ((name, w), (f"{name}_pad", Tensor(bytes(-w.nbytes() % 256)))) if t.nbytes()}
-  safe_save(tensors, fn, {**(metadata or {}), "jit":render_uir(uir.substitute(externs, walk=True), color=False)})
+  safe_save(weights, fn, {**(metadata or {}), "jit":render_uir(uir.substitute(externs, walk=True), color=False)}, align=256)
 
 @disable_gc()
 def jit_load(fn:str) -> dict[str, _TinyJit]:
