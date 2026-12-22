@@ -114,7 +114,7 @@ class BufferStorage: buf:Any; meta:Any=None; host:MMIOInterface|None=None; maps:
 class Buffer:
   profile_events:list[ProfileEvent] = []
   def __init__(self, device:str, nbytes:int, opaque:Any=None, options:BufferSpec|None=None,
-               initial_value:bytes|pickle.PickleBuffer|None=None, base:Buffer|None=None, offset:int=0, preallocate=False,
+               initial_value:bytes|None=None, base:Buffer|None=None, offset:int=0, preallocate=False,
                allocator:Allocator|None=None):
     self.device, self.nbytes, self.offset, self._base = Device.canonicalize(device), nbytes, offset, base
     if allocator is not None: self.allocator = allocator
@@ -127,7 +127,6 @@ class Buffer:
         self.allocate()
         if (host:=self.get_storage().host) is not None: host[:] = memoryview(initial_value).cast('B')
         else: self.copy_from(Buffer("PYTHON", self.nbytes, initial_value=initial_value))
-        if isinstance(initial_value, pickle.PickleBuffer): initial_value.release()
     else:
       assert base._base is None, "base can't have a base"
       assert self.device == base.device, "base must have the same device"
@@ -203,17 +202,7 @@ class Buffer:
       self.allocator.free(self._storage, self.nbytes, self.options)
     self._storage, self._base_storage = None, None
 
-  def __reduce_ex__(self, protocol):
-    buf:bytearray|pickle.PickleBuffer|None = None
-    if self._base is not None:
-      return self.__class__, (self.device, self.nbytes, None, None, None, self.base, self.offset, self.is_allocated())
-    if self.device == "NPY" and self.is_allocated():
-      import numpy as np
-      arr = np.frombuffer(self.meta, np.uint8, count=self.nbytes) # an out-of-band pickle buffer keeps the storage alive
-      return self.__class__, (self.device, self.nbytes, arr, self.options, None)
-    if self.is_allocated():
-      buf = pickle.PickleBuffer(self.as_memoryview()) if protocol >= 5 else bytearray(self.as_memoryview())
-    return self.__class__, (self.device, self.nbytes, None, self.options, buf)
+  def __reduce__(self): raise RuntimeError("cannot pickle a Buffer, use safe_save")
 
   @property
   def trace_num(self) -> int:
