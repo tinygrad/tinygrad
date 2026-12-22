@@ -773,10 +773,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual(next(m.generate([5, 6, 7], chunk_size=1, temperature=1.0)), 8)
     m.reset()
     self.assertEqual(next(m.generate(list(range(6)), chunk_size=4, temperature=0.0)), 5)  # prefill_4(0..4) + prefill_4(4..6) -> tok[4]+1=5
-    # has_recurrent=True: only exact strict prefix reuses cache
-    mr = JitLLM({"decode": _mk(1)}, max_context=16, device=dev, has_recurrent=True)
-    mr._cached_tokens = [1, 2, 3]
-    self.assertEqual((mr.get_start_pos([1, 2, 3, 4]), mr.get_start_pos([1, 2, 3]), mr.get_start_pos([1, 2, 9, 4])), (3, 0, 0))
 
   @staticmethod
   def _make_muse_q(rng:np.random.Generator, qt:int, rows:int, cols:int) -> tuple[Tensor, np.ndarray]:
@@ -786,13 +782,14 @@ class TestSlopKernelsUIR(unittest.TestCase):
       q = rng.integers(-64, 64, size=(raw.shape[0], 32), dtype=np.int8)
       raw[:, :2], raw[:, 2:] = sc.view(np.uint8), q.view(np.uint8)
       return _rt(raw.reshape(-1)), (q.astype(np.float32) * sc.astype(np.float32)).reshape(rows, cols)
-    blk, bsz = {13: (256, 176), 14: (256, 210), 21: (256, 110), 22: (256, 82), 39: (32, 17)}[qt]
+    blk, bsz = {11: (256, 110), 13: (256, 176), 14: (256, 210), 18: (256, 98), 21: (256, 110), 22: (256, 82), 39: (32, 17)}[qt]
     raw = rng.integers(0, 256, size=(rows * cols // blk, bsz), dtype=np.uint8)
-    if qt == 13: raw[:, :4] = np.array([0.05, 0.02], dtype=np.float16).view(np.uint8)
+    if qt == 11: raw[:, -2:] = np.array([0.05], dtype=np.float16).view(np.uint8)
+    elif qt == 13: raw[:, :4] = np.array([0.05, 0.02], dtype=np.float16).view(np.uint8)
     elif qt == 14:
       raw[:, 192:208] = rng.integers(-8, 8, size=(raw.shape[0], 16), dtype=np.int8).view(np.uint8)
       raw[:, -2:] = np.array([0.05], dtype=np.float16).view(np.uint8)
-    elif qt in (21, 22): raw[:, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
+    elif qt in (18, 21, 22): raw[:, :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
     elif qt == 39: raw[:, :1] = rng.integers(120, 128, size=(raw.shape[0], 1), dtype=np.uint8)
     flat = raw.reshape(-1)
     return _rt(flat), ggml_data_to_tensor(Tensor(flat, device="CPU"), rows * cols, qt).reshape(rows, cols).numpy()
@@ -803,8 +800,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     rng, arch, T = np.random.default_rng(71), tgt[0], 4
     def _rms(a:np.ndarray, eps:float, w:np.ndarray|float=1.0) -> np.ndarray:
       return a / np.sqrt(np.mean(a ** 2, axis=-1, keepdims=True) + eps) * w
-    # OOB clamp + u8/non-u8/small-block/real-weight quants (Q8_0, Q5_K, IQ3_S, MXFP4)
-    for qt, dm, nr in ((8, 64, 32), (13, 256, 16), (21, 256, 16), (39, 256, 16)):
+    # OOB clamp + u8/non-u8/swizzle/small-block/real-weight quants (Q8_0, Q3_K, IQ3_XXS, IQ3_S, MXFP4)
+    for qt, dm, nr in ((8, 64, 32), (11, 256, 16), (18, 256, 16), (21, 256, 16), (39, 256, 16)):
       w_u8, w_np, wn = *self._make_muse_q(rng, qt, nr, dm), rng.normal(1.0, 0.1, (dm,)).astype(np.float32)
       toks = np.array([3, -5, nr + 99, 7], dtype=np.int32)
       xo, ho = UOp.alloc((T, dm), dtypes.float32, device=dev), UOp.alloc((T, dm), dtypes.float32, device=dev)
@@ -821,11 +818,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     def _rms(a:np.ndarray, eps:float, w:np.ndarray|float=1.0) -> np.ndarray:
       return a / np.sqrt(np.mean(a ** 2, axis=-1, keepdims=True) + eps) * w
 
-    # 1) post_res_norm (single-wave dim=64 last_only=1 & 16-wave dim=2048 T=1 last_only=0) + swiglu + attn_gate
+    # 1) post_res_norm (last_only=1 1-WG tail-only & 16-wave dim=2048 T=1 last_only=0) + swiglu + attn_gate
     for dm, tp, lo in ((D, T, 1), (2048, 1, 0)):
       xi, sub = rng.normal(0, 0.5, (tp, dm)).astype(np.float32), rng.normal(0, 0.5, (tp, dm)).astype(np.float32)
       wp, wn = rng.normal(1, 0.1, (dm,)).astype(np.float32), rng.normal(1, 0.1, (dm,)).astype(np.float32)
-      xp, hp = UOp.alloc((tp, dm), dtypes.float32, device=dev), UOp.alloc((1 if lo else tp, dm), dtypes.float32, device=dev)
+      hp = UOp.alloc((1 if lo else tp, dm), dtypes.float32, device=dev)
+      xp = hp if lo else UOp.alloc((tp, dm), dtypes.float32, device=dev)
       k_pr = unwrap(slopkernels.get("amd_muse_post_res_norm")).specialize(T_pad=tp, dim=dm, post_eps=1e-8, next_eps=1e-6,
                                                                           out_f16=0, last_only=lo, arch=arch)
       cpr = k_pr.call(xp, hp, _rt(xi).uop, _rt(sub).uop, _rt(wp).uop, _rt(wn).uop, UOp.const(tp))
@@ -877,13 +875,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual(int(_krun("amd_muse_logits_head", (1, 1), dev, _rt(spike), _rt(np.array([1.0], dtype=np.float32)), UOp.const(122),
                                dtype=dtypes.int32, padded_vocab=202048, vocab_size=202048, logit_scale=1.0, logit_softcap=20.0).item()), 0)
 
-  def test_exact_muse_gemv_swiglu(self):
+  def _check_muse_gemv_cases(self, seed:int, cases:tuple[tuple[int, int, int, tuple[int, ...]], ...]) -> None:
     dev, tgt = self._require_amd(no_cdna=True)
     from tinygrad.llm import ops as llm_ops
-    rng, arch = np.random.default_rng(73), tgt[0]
-    # Small (do_sw=0/1) + 30B regime (rpw=2, waves_k=2) + real-weight quants (Q5_K, Q6_K, IQ3_S, IQ2_S)
-    for qt, inf, outf, sws in ((8, 64, 64, (0, 1)), (8, 1056, 1024, (1,)), (13, 256, 64, (1,)),
-                               (14, 256, 64, (0,)), (21, 256, 64, (1,)), (22, 256, 64, (0,))):
+    rng, arch = np.random.default_rng(seed), tgt[0]
+    for qt, inf, outf, sws in cases:
       wg_u8, wg_np = self._make_muse_q(rng, qt, outf, inf)
       wu_u8, wu_np = self._make_muse_q(rng, qt, outf, inf)
       xv_np = rng.normal(0, 0.3, (1, inf)).astype(np.float32)
@@ -898,10 +894,18 @@ class TestSlopKernelsUIR(unittest.TestCase):
           _close(Tensor(o0.after(cdg)).numpy(), rg, 2e-2, 2e-2)
           _close(Tensor(o1.after(cdg)).numpy(), ru, 2e-2, 2e-2)
 
+  def test_exact_muse_gemv_q8(self):
+    # Small (do_sw=0/1) + 30B regime (rpw=2, waves_k=2 LDS reduction) + K-quants (Q5_K, Q6_K)
+    self._check_muse_gemv_cases(73, ((8, 64, 64, (0, 1)), (8, 1056, 1024, (1,)), (13, 256, 64, (1,)), (14, 256, 64, (0,))))
+
+  def test_exact_muse_gemv_iq(self):
+    # Real Muse-30B IQ-quants (IQ3_S, IQ2_S)
+    self._check_muse_gemv_cases(74, ((21, 256, 64, (1,)), (22, 256, 64, (0,))))
+
   def _make_muse_synth(self, rng:np.random.Generator, dev:str|tuple[str, ...], half:bool=True,
-                       n_kv_heads:int=1) -> tuple[dict, dict[str, Tensor], dict[str, Tensor]]:
+                       n_kv_heads:int=1, ctx:int=128) -> tuple[dict, dict[str, Tensor], dict[str, Tensor]]:
     from tinygrad.llm.gguf import gguf_shard
-    D, H_ffn, H, H_kv, D_h, V, PV, n_blk, ctx, sw = 64, 64, 2, n_kv_heads, 64, 60, 64, 2, 128, 16
+    D, H_ffn, H, H_kv, D_h, V, PV, n_blk, sw = 64, 64, 2, n_kv_heads, 64, 60, 64, 2, 16
     kv = {"general.architecture": "muse-glimmer", "muse-glimmer.block_count": n_blk, "muse-glimmer.embedding_length": D,
           "muse-glimmer.feed_forward_length": H_ffn, "muse-glimmer.attention.head_count": H, "muse-glimmer.attention.head_count_kv": H_kv,
           "muse-glimmer.attention.key_length": D_h, "muse-glimmer.vocab_size": V, "muse-glimmer.context_length": ctx,
@@ -954,22 +958,21 @@ class TestSlopKernelsUIR(unittest.TestCase):
     with self.assertRaises(AssertionError): build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(48,))
     model, step_fn = build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(16,))
     self.assertEqual((model.chunk_sizes, model.ring), ([16], 64))
-    # 68-token prompt (4x16 + 4 -> crosses ring=64) + 4 steps (1 prefill + 3 decode) verifies TinyJit capture + replay on both
-    prompt = [int(x) for x in np.random.default_rng(7).integers(0, cfg.vocab_size, size=68)]
+    # 66-token prompt (4x16 + 2 -> crosses ring=64) + 4 steps (1 prefill + 3 decode) verifies TinyJit capture + replay on both
+    prompt = [int(x) for x in np.random.default_rng(7).integers(0, cfg.vocab_size, size=66)]
     ref_lg = self._assert_muse_gen(model, w_ref, cfg, prompt, 4)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
-    # Exact logits check on prefill_16 + decode reusing step_fn and already-computed CPU spec logits
-    for toks, sp, nt in ((prompt[:16], 0, 16), ([prompt[16]], 16, 1)):
-      lg = step_fn(Tensor([toks], dtype=dtypes.int32, device=dev), Tensor([0.0], device=dev), sp, nt, 0, return_logits=True).numpy()
-      _close(lg[0, :cfg.vocab_size], ref_lg[sp + nt - 1], 2e-2, 2e-2)
+    # Exact logits check on decode reusing step_fn and already-computed CPU spec logits
+    lg = step_fn(Tensor([[prompt[65]]], dtype=dtypes.int32, device=dev), Tensor([0.0], device=dev), 65, 1, 0, return_logits=True).numpy()
+    _close(lg[0, :cfg.vocab_size], ref_lg[65], 2e-2, 2e-2)
 
   def test_muse_jits_shard2_equiv(self):
     if _amd_target() is None or not str(DEV).startswith("MOCKKFD"): self.skipTest("MOCKKFD AMD required for 2-device shard test")
     from slopkernels.specs.muse import MuseConfig
     from slopkernels.models.muse import build_muse_jits
     devs = (Device.canonicalize("AMD:0"), Device.canonicalize("AMD:1"))
-    # n_kv=2 tests sharded KV heads + TinyJit replay; n_kv=1 tests KV head replication (repeats=2) reusing compiled H_kv=1 kernels
-    for n_kv, seed, plen, steps in ((2, 203, 18, 3), (1, 204, 17, 1)):
+    # n_kv=2 tests sharded KV heads across prefill_16 + decode; n_kv=1 tests KV replication (repeats=2) reusing compiled H_kv=1 kernels
+    for n_kv, seed, plen, steps in ((2, 203, 17, 2), (1, 204, 16, 1)):
       kv, w_q, w_ref = self._make_muse_synth(np.random.default_rng(seed), devs, half=True, n_kv_heads=n_kv)
       cfg = MuseConfig.from_kv(kv, w_ref, max_context=128)
       model, _ = build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(16,))

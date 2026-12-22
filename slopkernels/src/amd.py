@@ -1392,6 +1392,20 @@ def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:U
   val = (_ds_bpermute(n2.cast(dtypes.int32) << 2, c_n) * x2).reduce(n2, arg=(Ops.ADD, 0))
   return out[tok, q, (d0_2 + ko).valid(ok2)].store(val).end(ko, it2, lane, wave, q, tok).sink(arg=KernelInfo(name="attn_res_mix", opts_to_apply=()))
 
+def _argmax_wg_reduce(bv:UOp, bi:UOp, wave:UOp, lane:UOp, waves:int, masks:tuple[int, ...], inf_i:UOp) -> tuple[UOp, UOp, UOp]:
+  def _red(v:UOp, i:UOp, ms:tuple[int, ...]) -> tuple[UOp, UOp]:
+    for m in ms:
+      ov, oi = _lane_xor(v, m), _lane_xor(i, m)
+      v, i = (tk := (ov > v) | (ov.eq(v) & (oi < i))).where(ov, v), tk.where(oi, i)
+    return v, i
+  wv, wi = _red(bv, bi, masks)
+  lds_v, lds_i = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((waves,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  b1 = UOp.group(lds_v[wave.valid(lane.eq(0))].store(wv), lds_i[wave.valid(lane.eq(0))].store(wi)).barrier()
+  ok_w, lw = lane < waves, lane.minimum(waves - 1)
+  fv, fi = _red(ok_w.where(lds_v.after(b1)[lw].load(), -math.inf), ok_w.where(lds_i.after(b1)[lw].load(), inf_i),
+                tuple(m for m in masks if m < waves))
+  return fv, fi, wave.eq(0) & lane.eq(0)
+
 def _argmax_kernel(out_i:UOp, out_v:UOp|None, x:UOp, x_i:UOp|None, n:UOp, chunks:int=1, waves:int=8) -> UOp:
   nt, inf_i, masks = waves * 32, UOp.const(0x7fffffff, dtypes.int32), (16, 8, 4, 2, 1)
   b, c = UOp.range(x.shape[0], 0, AxisType.GLOBAL), UOp.range(chunks, 1, AxisType.GLOBAL)
@@ -1402,17 +1416,7 @@ def _argmax_kernel(out_i:UOp, out_v:UOp|None, x:UOp, x_i:UOp|None, n:UOp, chunks
   xv, xi = x[b, idx_s := idx.minimum(n - 1)].load(), x_i[b, idx_s].load() if x_i is not None else idx.cast(dtypes.int32)
   t = ok & ((xv > cv) | (xv.eq(cv) & (xi < ci)))
   upd = UOp.group(bv[0].store(t.where(xv, cv)), bi[0].store(t.where(xi, ci))).end(it)
-  def _red(v:UOp, i:UOp, ms:tuple[int, ...]) -> tuple[UOp, UOp]:
-    for m in ms:
-      ov, oi = _lane_xor(v, m), _lane_xor(i, m)
-      v, i = (tk := (ov > v) | (ov.eq(v) & (oi < i))).where(ov, v), tk.where(oi, i)
-    return v, i
-  wv, wi = _red(bv.after(upd)[0].load(), bi.after(upd)[0].load(), masks)
-  lds_v, lds_i = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((waves,), dtypes.int32, addrspace=AddrSpace.LOCAL)
-  b1 = UOp.group(lds_v[wave.valid(lane.eq(0))].store(wv), lds_i[wave.valid(lane.eq(0))].store(wi)).barrier()
-  ok_w, lw, w0 = lane < waves, lane.minimum(waves - 1), wave.eq(0) & lane.eq(0)
-  fv, fi = _red(ok_w.where(lds_v.after(b1)[lw].load(), -math.inf), ok_w.where(lds_i.after(b1)[lw].load(), inf_i),
-                tuple(m for m in masks if m < waves))
+  fv, fi, w0 = _argmax_wg_reduce(bv.after(upd)[0].load(), bi.after(upd)[0].load(), wave, lane, waves, masks, inf_i)
   st = UOp.group(out_i[b.valid(w0), c].store(fi), *(() if out_v is None else (out_v[b.valid(w0), c].store(fv),)))
   return st.end(lane, wave, c, b).sink(arg=KernelInfo(name="argmax_part" if out_v is not None else "argmax", opts_to_apply=()))
 
@@ -1675,9 +1679,11 @@ def _amd_attn_gate_kernel(out:UOp, attn:UOp, gate:UOp, *, valid_tokens:UOp, H:UO
 @functools.cache
 def _amd_post_res_norm_kernel(x_out:UOp, h_out:UOp, x_in:UOp, sub_out:UOp, w_post:UOp, w_next:UOp, *,
                               valid_tokens:UOp, dim:UOp, post_eps:UOp, next_eps:UOp, last_only:UOp, dpp:bool|UOp=True) -> UOp:
-  vtok, n4, waves = _unbind(valid_tokens).minimum(x_out.shape[0]).maximum(1), dim // 4, 16
+  is_last = last_only.ne(0)
+  vtok, n4, waves = _unbind(valid_tokens).minimum(x_in.shape[0]).maximum(1), dim // 4, 16
   threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
-  tok = UOp.range(vtok, 0, AxisType.GLOBAL)
+  tok_i = UOp.range(is_last.where(UOp.const(1, dtypes.weakint), vtok), 0, AxisType.GLOBAL)
+  tok = is_last.where(vtok - 1, tok_i)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   tid, z = wave * 32 + lane, UOp.const(0.0, dtypes.float32)
   lds = UOp.alloc((2, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
@@ -1693,12 +1699,11 @@ def _amd_post_res_norm_kernel(x_out:UOp, h_out:UOp, x_in:UOp, sub_out:UOp, w_pos
   wi1 = UOp.range(waves, 3)
   inv_post = (lds.after(b1)[0, wi1].load().reduce(wi1, arg=(Ops.ADD, 0)) / dim.cast(dtypes.float32) + post_eps).rsqrt()
 
-  is_last = last_only.ne(0)
   buf1, ss2, s2 = buf.after(p1, b1), _reg((1,), 0.0, b1), UOp.range(steps, 4)
   ok2, d2 = (i2 := tid + s2 * threads) < n4, i2.minimum(n4 - 1) * 4
   xv2, wp2 = _amd_load(x_in[tok, d2], 4), _amd_load(w_post[d2], 4)
   xn = [xv2[j] + buf1[s2, j].load() * inv_post * wp2[j] for j in range(4)]
-  p2 = UOp.group(*(x_out[tok, (d2 + j).valid(ok2 & is_last.logical_not())].store(xn[j]) for j in range(4)),
+  p2 = UOp.group(*(x_out[tok_i, (d2 + j).valid(ok2 & is_last.logical_not())].store(xn[j]) for j in range(4)),
                  *(buf[s2, j].store(xn[j]) for j in range(4)),
                  ss2[0].store(ss2.after(s2)[0].load() + ok2.where(
                    xn[0]*xn[0] + xn[1]*xn[1] + xn[2]*xn[2] + xn[3]*xn[3], z))).end(s2)
@@ -1706,12 +1711,11 @@ def _amd_post_res_norm_kernel(x_out:UOp, h_out:UOp, x_in:UOp, sub_out:UOp, w_pos
   wi2 = UOp.range(waves, 5)
   inv_next = (lds.after(b2)[1, wi2].load().reduce(wi2, arg=(Ops.ADD, 0)) / dim.cast(dtypes.float32) + next_eps).rsqrt()
 
-  do_h, h_row = is_last.logical_not() | tok.eq(vtok - 1), is_last.where(UOp.const(0, dtypes.weakint), tok)
   buf2, s3 = buf.after(p2, b2), UOp.range(steps, 6)
-  ok3, d3 = do_h & ((i3 := tid + s3 * threads) < n4), i3.minimum(n4 - 1) * 4
+  ok3, d3 = (i3 := tid + s3 * threads) < n4, i3.minimum(n4 - 1) * 4
   wn3 = _amd_load(w_next[d3], 4)
-  p3 = UOp.group(*(h_out[h_row, (d3 + j).valid(ok3)].store((buf2[s3, j].load() * inv_next * wn3[j]).cast(h_out.dtype)) for j in range(4))).end(s3)
-  return UOp.group(p2, p3).end(lane, wave, tok).sink(arg=KernelInfo(name="post_res_norm", opts_to_apply=()))
+  p3 = UOp.group(*(h_out[tok_i, (d3 + j).valid(ok3)].store((buf2[s3, j].load() * inv_next * wn3[j]).cast(h_out.dtype)) for j in range(4))).end(s3)
+  return UOp.group(p2, p3).end(lane, wave, tok_i).sink(arg=KernelInfo(name="post_res_norm", opts_to_apply=()))
 
 @functools.cache
 def _amd_swiglu_kernel(out:UOp, gate:UOp, up:UOp, *, valid_tokens:UOp, hidden:UOp) -> UOp:
@@ -1753,17 +1757,7 @@ def _amd_logits_head_partial(out_i:UOp, out_v:UOp, logits:UOp, temp:UOp, seed:UO
   xi = idx.cast(dtypes.int32)
   t = ok & ((xv > cv) | (xv.eq(cv) & (xi < ci)))
   upd = UOp.group(bv[0].store(t.where(xv, cv)), bi[0].store(t.where(xi, ci))).end(it)
-  def _red(v:UOp, i:UOp, ms:tuple[int, ...]) -> tuple[UOp, UOp]:
-    for m in ms:
-      ov, oi = _lane_xor(v, m), _lane_xor(i, m)
-      v, i = (tk := (ov > v) | (ov.eq(v) & (oi < i))).where(ov, v), tk.where(oi, i)
-    return v, i
-  wv, wi = _red(bv.after(upd)[0].load(), bi.after(upd)[0].load(), masks)
-  lds_v, lds_i = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((waves,), dtypes.int32, addrspace=AddrSpace.LOCAL)
-  b1 = UOp.group(lds_v[wave.valid(lane.eq(0))].store(wv), lds_i[wave.valid(lane.eq(0))].store(wi)).barrier()
-  ok_w, lw, w0 = lane < waves, lane.minimum(waves - 1), wave.eq(0) & lane.eq(0)
-  fv, fi = _red(ok_w.where(lds_v.after(b1)[lw].load(), -math.inf), ok_w.where(lds_i.after(b1)[lw].load(), inf_i),
-                tuple(m for m in masks if m < waves))
+  fv, fi, w0 = _argmax_wg_reduce(bv.after(upd)[0].load(), bi.after(upd)[0].load(), wave, lane, waves, masks, inf_i)
   return UOp.group(out_i[UOp.const(0, dtypes.weakint).valid(w0), c].store(fi),
                    out_v[UOp.const(0, dtypes.weakint).valid(w0), c].store(fv)).end(lane, wave, c).sink(
     arg=KernelInfo(name="logits_head_part", opts_to_apply=()))

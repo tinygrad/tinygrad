@@ -416,11 +416,12 @@ def _b_attn_gate() -> UOp:
 def _b_muse_post_res_norm() -> UOp:
   tok, dim, out_f16, last_o = _t("T_pad", 1, 2048), _t("dim", 32, 65536), _t("out_f16", 0, 1), _t("last_only", 0, 1)
   pe, ne, dpp = _t("post_eps", 0.0, 1.0, dtypes.float32), _t("next_eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
-  h_rows, px = last_o.eq(1).where(1, tok), _p(0, (tok, dim), "f32")
+  out_rows = last_o.eq(1).where(1, tok)
+  px = _p(0, (out_rows, dim), "f32")
   tail = (_p(2, (tok, dim), "f32"), _p(3, (tok, dim), "f32"), _p(4, (dim,), "f32"), _p(5, (dim,), "f32"))
   kw = dict(valid_tokens=_v(6, "valid_tokens"), dim=dim, post_eps=pe, next_eps=ne, last_only=last_o, dpp=dpp)
-  return UOp(Ops.WHERE, src=(out_f16.eq(1), _amd._amd_post_res_norm_kernel(px, _p(1, (h_rows, dim), "f16"), *tail, **kw),
-                             _amd._amd_post_res_norm_kernel(px, _p(1, (h_rows, dim), "f32"), *tail, **kw)))
+  return UOp(Ops.WHERE, src=(out_f16.eq(1), _amd._amd_post_res_norm_kernel(px, _p(1, (out_rows, dim), "f16"), *tail, **kw),
+                             _amd._amd_post_res_norm_kernel(px, _p(1, (out_rows, dim), "f32"), *tail, **kw)))
 
 def _b_muse_swiglu() -> UOp:
   tok, hid, out_f16 = _t("T_pad", 1, 2048), _t("hidden", 32, 131072), _t("out_f16", 0, 1)

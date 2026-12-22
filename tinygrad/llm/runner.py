@@ -5,11 +5,11 @@ from tinygrad.engine.jit import _TinyJit
 
 class JitLLM:
   def __init__(self, jits:dict[str, _TinyJit], max_context:int, device:str|tuple[str, ...]|None=None,
-               sliding_window:int=0, ring:int=0, has_recurrent:bool=False, param_bytes:int=0, param_count:int=0):
+               sliding_window:int=0, ring:int=0, param_bytes:int=0, param_count:int=0):
     assert "decode" in jits, "JitLLM requires a 'decode' TinyJit"
     dev = Device.DEFAULT if device is None else device
     self.jits, self.max_context, self.dev, self.sw, self.ring = jits, max_context, dev, sliding_window, ring
-    self.has_recurrent, self.param_bytes, self.param_count = has_recurrent, param_bytes, param_count
+    self.param_bytes, self.param_count = param_bytes, param_count
     self.d0, self._cached_tokens, self._ring_hwm = dev[0] if isinstance(dev, tuple) else dev, list[int](), 0
     self.chunk_sizes = sorted(int(k.removeprefix("prefill_")) for k in jits if k.startswith("prefill_"))
     self._v_sp, self._v_seed = UOp.variable("start_pos", 0, max(1, max_context - 1)), UOp.variable("seed", 0, 0x7ffffffe)
@@ -21,7 +21,6 @@ class JitLLM:
 
   def get_start_pos(self, tokens:list[int]) -> int:
     n = len(self._cached_tokens)
-    if self.has_recurrent: return n if 0 < n < len(tokens) and tokens[:n] == self._cached_tokens else 0
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
     hwm = max(n, self._ring_hwm)
     if self.ring and self.sw > 0 and hwm > self.ring and hwm - prefix_len > self.ring - self.sw + 1: return 0

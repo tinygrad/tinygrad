@@ -7,7 +7,7 @@ Optional AMD RDNA3/RDNA4/CDNA static templated UIR kernel generator for `tinygra
 Generated generic `.uir` files live in `tinygrad/llm/kernels/` (gitignored, never committed to git); model-specific `_MODEL_BUILDERS` kernels live in diskcache only and are never written to `tinygrad/llm/kernels/`:
 
 - **Development (`slopkernels` importable)** uses `get(name)` to cache rendered UIR across runs until the generator or tinygrad sources change. It restores missing or stale files before parsing them. Set `CACHELEVEL=0` to force regeneration. Model-level JIT builders in `slopkernels/models/` (paired with pure-Tensor reference specs in `slopkernels/specs/`) can be invoked via `tinygrad.llm.cli --slop`.
-- **Release (only `tinygrad/llm/kernels/*.uir` distributed, no `slopkernels` package)**: when `from slopkernels import get` raises `ImportError`, `tinygrad.llm.ops._load_kernel(name)` loads and parses `tinygrad/llm/kernels/<name>.uir` directly if present (otherwise falls back to pure `tinygrad`), and `--slop` raises a clear `ImportError`.
+- **Release (only `tinygrad/llm/kernels/*.uir` distributed, no `slopkernels` package)**: when `from slopkernels import get` raises `ImportError`, `tinygrad.llm.ops._load_kernel(name)` loads and parses `tinygrad/llm/kernels/<name>.uir` directly if present (otherwise falls back to pure `tinygrad`), and `--slop` raises a clear `RuntimeError`.
 
 Because release builds ship **only** the static generic `.uir` files—without `slopkernels`—everything required at runtime by the default `tinygrad.llm` path must live inside those `.uir` templates or in `tinygrad/llm/ops.py`.
 

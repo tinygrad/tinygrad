@@ -141,7 +141,8 @@ def build_muse_jits(kv:dict, weights:dict[str, Tensor], max_context:int|None=Non
       cf = _allreduce(_qproj(p+"ffn_down.weight", fs_r, H_ffn, D, T, v_vt))
       last = int(i == c.n_blk - 1)
       wn = f32_u["output_norm.weight"] if last else f32_u[f"blk.{i + 1}.attn_norm.weight"]
-      x2, h2 = _alloc((T, D), dtypes.float32), _alloc((1 if last else T, D), dtypes.float32 if last else dt)
+      h2 = _alloc((1 if last else T, D), dtypes.float32 if last else dt)
+      x2 = h2 if last else _alloc((T, D), dtypes.float32)
       cr2 = _kcall("amd_muse_post_res_norm", (x2, h2, x1.after(cr1), cf, f32_u[p+"post_ffw_norm.weight"], wn, v_vt), dev,
                    T_pad=T, dim=D, post_eps=c.post_norm_eps, next_eps=c.norm_eps, out_f16=0 if last else f16, last_only=last, arch=arch)
       x, h = x2.after(cr2), h2.after(cr2)
@@ -175,6 +176,7 @@ def load_muse_jits(gguf:str|pathlib.Path, max_context:int|None=None, chunk_sizes
     if n_kv < shard and shard % n_kv == 0:
       repeats, n_kv = {k: shard // n_kv for k in entries if k.split(".", 2)[-1] in ("attn_k.weight", "attn_v.weight")}, shard
     assert n_kv % shard == 0, f"tensor parallel needs KV heads divisible by {shard}"
+    # Replicate token_embd/output.weight across shards to avoid logits allgather and keep logits_head single-device.
     rules = {**{w: 0 for w in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "ffn_gate.weight", "ffn_up.weight")},
              **{w: 1 for w in ("attn_output.weight", "ffn_down.weight")}}
     shard_map = {n: rules[k] for n in entries if (k := re.sub(r"^blk\.\d+\.", "", n)) in rules}
