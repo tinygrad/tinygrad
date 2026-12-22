@@ -1,6 +1,7 @@
 import pathlib, tempfile, unittest
 import numpy as np
-from tinygrad import Tensor, TinyJit, Variable, dtypes
+from test.helpers import needs_devices
+from tinygrad import Tensor, TinyJit, Variable, Device, dtypes
 from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.nn.state import safe_save, safe_load
 
@@ -17,7 +18,7 @@ class TestJitSave(unittest.TestCase):
     return jit
 
   def _load_weight(self) -> Tensor:
-    safe_save({"w": Tensor.arange(1024).cast(dtypes.float32).contiguous()}, w:=str(pathlib.Path(self.dir.name) / "w.safetensors"))
+    safe_save({"w": Tensor.arange(1024).cast(dtypes.float32).reshape(32, 32).contiguous()}, w:=str(pathlib.Path(self.dir.name) / "w.safetensors"))
     return safe_load(w)["w"]
 
   def test_ret_and_variable(self):
@@ -40,7 +41,7 @@ class TestJitSave(unittest.TestCase):
 
   def test_weights(self):
     w = self._load_weight().to(None).realize()
-    f = self._capture(lambda x: x+w, self.x)
+    f = self._capture(lambda x: x+w.flatten(), self.x)
     for weights in (True, False):
       jit_save({"f": f}, self.fn, weights=weights)
       self.assertEqual(sum(t.nbytes() for t in safe_load(self.fn).values()), w.nbytes() * (2 if weights else 1))
@@ -50,8 +51,15 @@ class TestJitSave(unittest.TestCase):
     w = self._load_weight()
     a, b = w.to(None).realize(), w.to(None).realize()
     a.assign(a*2).realize()
-    jit_save({"f": self._capture(lambda x: b.assign(b+x)+a, self.x)}, self.fn, weights=False)
+    jit_save({"f": self._capture(lambda x: (b.assign(b+x.reshape(32, 32))+a).flatten(), self.x)}, self.fn, weights=False)
     np.testing.assert_equal(jit_load(self.fn)[0]["f"](self.x).numpy(), np.arange(1024)*3+3)
+
+  @needs_devices(3)
+  def test_multi(self):
+    devices = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2")
+    state = Tensor.zeros(1024).contiguous().shard(devices, 0).realize()
+    jit_save({"f": self._capture(lambda x: state.assign(state+x.shard(devices, 0)).contiguous(), self.x)}, self.fn)
+    self.assertEqual(jit_load(self.fn)[0]["f"](self.x).tolist(), [3]*1024)
 
 if __name__ == '__main__':
   unittest.main()

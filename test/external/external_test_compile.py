@@ -53,7 +53,7 @@ class TestCompiledModel(unittest.TestCase):
   def test_retarget(self):
     from tinygrad.runtime.autogen.libc import Elf64_Ehdr, EM_AARCH64
     make_retargetable(self.model)
-    with Context(DEV=replace(DEV.target("CPU"), arch="arm64,generic")): linear = lower_and_compile(self.model.captured.uop.src[0])
+    with Context(DEV=replace(DEV.target("CPU"), arch="arm64,generic")): linear = lower_and_compile(self.model.captured.src[0])
     for p in linear.toposort(enter_calls=True):
       if p.op is Ops.PROGRAM and p.arg.target.device == "CPU":
         self.assertEqual(Elf64_Ehdr.from_buffer_copy(p.src[-1].arg).e_machine, EM_AARCH64)

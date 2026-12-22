@@ -34,6 +34,6 @@ pm_retargetable = PatternMatcher([
   (UPat(Ops.PROGRAM, src=(UPat(), UPat(), UPat(), UPat()), name="p"), lambda p: p.replace(src=p.src[:-1]) if p.arg.target.device == "CPU" else None)
 ])
 
-def make_retargetable(jit): jit.captured.uop = graph_rewrite(jit.captured.uop, pm_retargetable, walk=True, enter_calls=True)
+def make_retargetable(jit): jit.captured = graph_rewrite(jit.captured, pm_retargetable, walk=True, enter_calls=True)
 
-def retarget(jit): jit.captured.uop = jit.captured.uop.replace(src=(lower_and_compile(jit.captured.uop.src[0]), *jit.captured.uop.src[1:]))
+def retarget(jit): jit.captured = jit.captured.replace(src=(lower_and_compile(jit.captured.src[0]), *jit.captured.src[1:]))

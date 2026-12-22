@@ -237,8 +237,8 @@ class Tensor(Mixin):
     tensor_map = dict(zip(tensor_map, UOp.sink(*tensor_map.values()).substitute(becomes_map, walk=True).src))
     _apply_map_to_tensors(becomes_map | tensor_map, name="bufferize")
     for b,s in [(x.src[0].storage_base, x.src[-1]) for x in stores.src if x.src[0].storage_base.op is Ops.BUFFER]:
-      from_disk = s.src[0] is b and s.src[1].op is Ops.COPY and s.src[1].src[0].on_disk() and not b.buffer.is_allocated()
-      b.buffer.origin = s.src[1] if from_disk else None
+      from_disk = s.src[0].has_buffer_identity() and s.src[1].op is Ops.COPY and s.src[1].src[0].on_disk() and not b.buffer.is_allocated()
+      b.buffer.origin = s.src[1].reshape(b.shape) if from_disk else None
     fn = graph_rewrite(stores, pm_export, ctx=(ctx:=ExportCtx()), bottom_up=True, name="export")
     if len(names:=[v.expr for v in ctx.externs if v.is_bound_var]) != len(set(names)): raise RuntimeError(f"bind mismatch on a Variable in {names}")
     return fn, tuple(ctx.externs)
