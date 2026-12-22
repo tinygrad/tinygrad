@@ -198,9 +198,17 @@ class TestCustomKernel(unittest.TestCase):
       return C[0].store(A[1].reduce(UOp.range(1, 0), arg=Ops.ADD)).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(1, dtype=dtypes.int), Tensor([2, 3]).contiguous(), fxn=kernel)[0].item(), 3)
 
+  def test_reduce_axis_mul(self):
+    def kernel(C:UOp, A:UOp) -> UOp: return C.store((A*A).sum()).sink(arg=KernelInfo())
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(Tensor([1, 2]), fxn=kernel)[0].tolist(), [5, 5])
+
   def test_reduce_axis_and_range(self):
     def kernel(C:UOp, A:UOp) -> UOp: return C[0].store(A.reduce(UOp.range(3, 0), arg=(Ops.ADD, 1))).sink()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(1, dtype=dtypes.int), Tensor([2, 3]), fxn=kernel)[0].item(), 15)
+
+  def test_reduce_axis_and_unparented_range(self):
+    def kernel(C:UOp, A:UOp) -> UOp: return C.store(A.reduce(UOp.range(3, 0), arg=(Ops.ADD, 1))).sink(arg=KernelInfo())
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(Tensor([1, 2]), fxn=kernel)[0].tolist(), [9, 9])
 
   def test_reduce_singleton_axis_and_range(self):
     assert Tensor(Tensor([[2], [3]]).uop.reduce(UOp.range(3, 0), arg=(Ops.ADD, 2))).item() == 15
