@@ -3,7 +3,7 @@ import json, time
 import numpy as np
 from typing import Callable
 from tinygrad import Tensor, Device, Context
-from tinygrad.engine.jit import _TinyJit
+from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, graph_rewrite
 from tinygrad.nn.state import get_parameters, safe_load_metadata
 from tinygrad.codegen.compile import lower_and_compile
@@ -14,11 +14,11 @@ def allocate_inputs(input_specs, initialize=None):
   if initialize is not None: initialize(arrays)
   return {name: Tensor(arrays[name], device=device).realize() for name, (_, _, device) in input_specs.items()}
 
-def save_artifact(path, run, **metadata): run.save(path, metadata={k:json.dumps(v) for k,v in metadata.items()})
+def save_artifact(path, run, **metadata): jit_save(run, path, metadata={k:json.dumps(v) for k,v in metadata.items()})
 
 def load_artifact(path):
   metadata = safe_load_metadata(path)[2]['__metadata__']
-  return {'run': _TinyJit.load(path)} | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
+  return {'run': jit_load(path)} | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
 
 @Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}}.get(Device.DEFAULT, {}))
 def benchmark(fxn:Callable, cb=None, **kwargs):
