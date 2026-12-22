@@ -1,14 +1,15 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, unwrap
+from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
-from tinygrad.nn.state import get_parameters
+from tinygrad.nn.state import get_parameters, safe_save, safe_load_metadata
 from tinygrad.uop.movement import mop_cleanup
+from tinygrad.uop.uir import render_uir, parse_uir
 
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
@@ -100,10 +101,6 @@ class _TinyJit(Generic[ReturnType]):
     self.captured = None
     self.free_intermediates()
 
-  def __reduce__(self):
-    assert self.captured is not None, "can't pickle an uncaptured JIT"
-    return self.__class__, (None, self.captured)
-
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 
   @disable_gc()
@@ -163,3 +160,26 @@ def TinyJit(fxn:Callable[..., ReturnType], *, prune:bool=False) -> _TinyJit[Retu
 @overload
 def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., ReturnType]], _TinyJit[ReturnType]]: ...
 def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
+
+def jit_save(jit:_TinyJit, fn:str, metadata:dict[str, str]|None=None):
+  captured = unwrap(jit.captured)
+  bufs = [b for b in UOp.sink(*captured.src[2:]).toposort() if b.op is Ops.BUFFER]
+  if any(b.on_disk() for b in bufs): raise JitError("cannot save a JIT that reads from DISK")
+  externs = {b:b.as_extern(-1-i) for i,b in enumerate(bufs)}
+  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items()}
+  uir = render_uir(captured.substitute(externs, walk=True), color=False)
+  safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
+
+@disable_gc()
+def jit_load(fn:str) -> _TinyJit:
+  file, start, header = safe_load_metadata(fn)
+  captured, data = parse_uir(header["__metadata__"]["jit"]), file[start:]
+  externs = [e for e in captured.toposort() if e.op is Ops.EXTERN and e.arg.slot < 0]
+
+  extern_of = {e.device:e for e in externs}
+  staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
+  spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs}
+  weights = {e:staged.get(e.device, data).shrink((spans[e],)).shard(to_tuple(e.device), 0) for e in externs}
+  if weights: Tensor.realize(*weights.values())
+
+  return _TinyJit(None, captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()}, walk=True))

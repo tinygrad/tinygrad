@@ -61,7 +61,7 @@ def safe_load(fn:Tensor|str|pathlib.Path) -> dict[str, Tensor]:
   return { k: data[v['data_offsets'][0]:v['data_offsets'][1]].bitcast(safe_dtypes[v['dtype']]).reshape(v['shape'])
           for k, v in metadata.items() if k != "__metadata__" }
 
-def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=None):
+def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=None, align:int=1):
   """
   Saves a `state_dict` to disk in a .safetensor file with optional metadata.
 
@@ -75,7 +75,7 @@ def safe_save(tensors:dict[str, Tensor], fn:str, metadata:dict[str, Any]|None=No
   if metadata: headers['__metadata__'] = metadata
   for k,v in tensors.items():
     headers[k] = {'dtype': inverse_safe_dtypes[v.dtype], 'shape': list(v.shape), 'data_offsets':[offset, offset+v.nbytes()]}
-    offset += v.nbytes()
+    offset = round_up(offset+v.nbytes(), align)
   j = json.dumps(headers, separators=(',', ':'))
   j += "\x20"*(round_up(len(j),8)-len(j))
   pathlib.Path(fn).unlink(missing_ok=True)
