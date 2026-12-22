@@ -116,18 +116,15 @@ class _TinyJit(Generic[ReturnType]):
   @disable_gc()
   def load(fn:str) -> '_TinyJit':
     file, start, header = safe_load_metadata(fn)
-    captured = parse_uir(header["__metadata__"]["jit"])
+    captured, data = parse_uir(header["__metadata__"]["jit"]), file[start:]
+    externs = [e for e in captured.toposort() if e.op is Ops.EXTERN and e.arg.slot < 0]
 
-    data: dict[str|tuple[str, ...], Tensor] = {}
-    weights: dict[UOp, Tensor] = {}
-    for e in captured.toposort():
-      if e.op is not Ops.EXTERN or e.arg.slot >= 0: continue
-      if e.device not in data:
-        has_views = isinstance(e.device, str) and e.contiguous_view() is not None
-        data[e.device] = file[start:].to(e.device).realize() if has_views else file[start:]
-      lo, hi = header[str(e.arg.slot)]["data_offsets"]
-      weights[e] = data[e.device].shrink(((lo, hi),)).shard(to_tuple(e.device), 0)
+    extern_of = {e.device:e for e in externs}
+    staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
+    spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs}
+    weights = {e:staged.get(e.device, data).shrink((spans[e],)).shard(to_tuple(e.device), 0) for e in externs}
     if weights: Tensor.realize(*weights.values())
+
     return _TinyJit(None, captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()}, walk=True))
 
   @disable_gc()
