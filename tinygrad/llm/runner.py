@@ -1,11 +1,11 @@
 from __future__ import annotations
 import itertools
-from typing import Callable
 from tinygrad import Tensor, UOp
+from tinygrad.engine.jit import _TinyJit
 from tinygrad.helpers import unwrap
 
 class LLMRunner:
-  def __init__(self, jits:dict[int, Callable], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
+  def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
