@@ -396,10 +396,9 @@ def gmc_flush_tlb(s:UOp, arch:str) -> UOp:
       s, _ = RREG32(s, mm.regMMVM_L2_BANK_SELECT_RESERVED_CID2)
   return s
 
-def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False,
-            valid=True) -> int:
+def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False) -> int:
   gfx9, gfx12, mtype = arch == "gfx950", arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
-  flags = (am.AMDGPU_PTE_VALID * valid) | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
+  flags = am.AMDGPU_PTE_VALID | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
   flags |= (am.AMDGPU_PTE_MTYPE_VG10 if gfx9 else am.AMDGPU_PTE_MTYPE_GFX12 if gfx12 else am.AMDGPU_PTE_MTYPE_NV10)(0, mtype)
 
   # A page is an entry of the last level or a huge one. The ones that are aligned are one tlb fragment: 0 is 4KB, 1 is 8KB and so on
