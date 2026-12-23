@@ -507,6 +507,7 @@ post_regalloc_matcher = PatternMatcher([
   # rewrite two address instructions to two address form, if reused src wasn't coalesced insert a move
   (UPat(Ops.CALL, name="x"), lambda ctx,x: (nx:=x.replace(src=(x.body,)+x.src[2:]),
    [ctx.ren.copy(x.src[1], rdef(x)), nx] if rdef(x) is not rdef(x.src[1]) else [nx]) if x.body.arg.code in X86GroupOp.TwoAddress else None),
+  (UPat(tuple(set(Ops)-{Ops.CALL}), name="x"), lambda x: (x, [])),
 ])
 
 # ***** X86 instruction encoding *****

@@ -467,7 +467,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
     regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ctx)
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
     lst = lin_ctx.insert_linearized(lst)
-    lst = [u for u in line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx) if u.op is Ops.CALL]
+    lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
   return prg.replace(src=prg.src + (UOp(Ops.LINEAR, src=tuple(lst)),))
 
 def do_assemble(ctx:Renderer, prg:UOp) -> UOp:

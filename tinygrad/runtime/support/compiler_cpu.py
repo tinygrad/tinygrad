@@ -37,4 +37,4 @@ class TCCCompiler(ClangCompiler):
       return pathlib.Path(f.name).read_bytes()
 
 class X86Compiler(Compiler):
-  def disassemble(self, lib:bytes) -> None: capstone_flatdump(lib, "x86_64")
+  def disassemble(self, lib:bytes): return capstone_flatdump(lib, "x86_64")
