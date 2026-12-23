@@ -473,9 +473,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
 def do_assemble(ctx:Renderer, prg:UOp) -> UOp:
   src = render_uir(prg.src[1], color=False)
   if DEBUG >= 4: print(src)
-  lib = ctx.asm(prg)
-  if DEBUG >= 7: ctx.disassemble(lib)
-  return prg.replace(src=prg.src + (UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+  return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=ctx.asm(prg))))
 
 def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
   src = ctx.render(list(lin.src))
@@ -484,7 +482,7 @@ def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
 def do_compile(ctx:Renderer, prg:UOp, source:UOp) -> UOp|None:
   if DEBUG >= 4: print(source.arg)
   lib = ctx.compiler.compile_cached(source.arg)
-  if DEBUG >= 7: ctx.disassemble(lib)
+  if DEBUG >= 7: ctx.compiler.disassemble(lib)
   return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=lib),))
 
 pm_to_program = PatternMatcher([

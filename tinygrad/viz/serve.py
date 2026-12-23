@@ -664,7 +664,7 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
         vgpr_gran = kd.compute_pgm_rsrc1 & amdgpu_kd.COMPUTE_PGM_RSRC1_GRANULATED_WORKITEM_VGPR_COUNT
         ret["metadata"] = [[{"label":f"{r} Alloc", "value":v} for r,v in [("VGPR", (vgpr_gran+1)*8-7), ("LDS", kd.group_segment_fixed_size),
                                                                           ("Scratch", kd.private_segment_fixed_size)] if v>0]]
-    else: ret["src"] = get_stdout(lambda: renderer.disassemble(lib))
+    else: ret["src"] = get_stdout(lambda: renderer.compiler.disassemble(lib))
     return ret
   if fmt == "all-pmc":
     durations, pmc = data
