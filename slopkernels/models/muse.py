@@ -2,13 +2,12 @@ from __future__ import annotations
 from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import round_up, unwrap
 from tinygrad.llm import ops
-from slopkernels.models._ops import embed, kv_update, make_lin, prefill_sizes, sample
-from slopkernels.models._runner import JitRunner
-from slopkernels.specs._ops import apply_rope, rmsnorm, rope_freqs
+from tinygrad.llm.runner import LLMRunner
+from slopkernels.models.helpers import embed, kv_update, make_lin, prefill_sizes, sample
+from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
 from slopkernels.specs.muse import MuseConfig
 
-def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None,
-          chunk_sizes:tuple[int, ...]|None=None) -> JitRunner:
+def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
   c, dev = MuseConfig.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk}
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
@@ -50,4 +49,4 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None,
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap)
 
-  return JitRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring)
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring)

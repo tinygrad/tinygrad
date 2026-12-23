@@ -4,7 +4,7 @@ from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
-from slopkernels.specs._ops import finalize_logits, linear
+from slopkernels.specs.ops import finalize_logits, linear
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
   default_cs: tuple[int, ...] = ((64, 256) if max_context >= 512 else (32,) if max_context >= 32 else ())

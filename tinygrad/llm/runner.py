@@ -2,8 +2,9 @@ from __future__ import annotations
 import itertools
 from typing import Callable
 from tinygrad import Tensor, UOp
+from tinygrad.helpers import unwrap
 
-class JitRunner:
+class LLMRunner:
   def __init__(self, jits:dict[int, Callable], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
@@ -13,7 +14,6 @@ class JitRunner:
     self._ring_hwm = 0
 
   def warmup(self, prefill:int=1):
-    # prefill==1 (default / --serve --warmup) warms decode + all prefill buckets; <=0 decode only; >1 up to covering bucket
     lim = next((c for c in self._buckets if c >= prefill), self._buckets[-1]) if self._buckets else 1
     warm = [1, *([] if prefill <= 0 else self._buckets if prefill == 1 else [c for c in self._buckets if c <= lim])]
     for cs in warm:
@@ -46,7 +46,7 @@ class JitRunner:
       if start_pos < prompt_len:
         inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
         if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
-      else: inp = Tensor([[tokens[-1]]], dtype="int32") if out is None else out
+      else: inp = unwrap(out)
       self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
       out = self.jits[cs](inp.contiguous(), temp, sp).realize()
       start_pos += n_toks

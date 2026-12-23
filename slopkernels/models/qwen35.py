@@ -3,13 +3,12 @@ import functools
 from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import unwrap
 from tinygrad.llm import ops
-from slopkernels.models._ops import embed, kv_update, make_lin, prefill_sizes, sample
-from slopkernels.models._runner import JitRunner
-from slopkernels.specs._ops import apply_rope, rmsnorm, rope_freqs
+from tinygrad.llm.runner import LLMRunner
+from slopkernels.models.helpers import embed, kv_update, make_lin, prefill_sizes, sample
+from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
 from slopkernels.specs.qwen35 import Qwen35Config
 
-def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None,
-          chunk_sizes:tuple[int, ...]|None=None) -> JitRunner:
+def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
   c, dev = Qwen35Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk}
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
@@ -78,4 +77,4 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None,
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size)
 
-  return JitRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers))
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers))

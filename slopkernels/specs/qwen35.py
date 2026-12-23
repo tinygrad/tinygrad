@@ -2,7 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import functools
 from tinygrad import Tensor
-from slopkernels.specs._ops import apply_rope, causal_sdpa, finalize_logits, linear, rmsnorm, rope_freqs
+from slopkernels.specs.ops import apply_rope, causal_sdpa, finalize_logits, linear, rmsnorm, rope_freqs
 
 @dataclass(frozen=True)
 class Qwen35Config:
