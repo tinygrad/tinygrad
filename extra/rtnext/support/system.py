@@ -7,7 +7,7 @@ from tinygrad.helpers import round_up
 from tinygrad.codegen.hcq2 import ccall, patch
 from tinygrad.runtime.autogen import libc
 
-# *** for the programs of a driver: s is the state, what they do is after it
+# *** uops helpers
 
 def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
 def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
@@ -18,7 +18,7 @@ def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=()) -> UOp: # rows: 
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
 
-# *** the pci devices of this machine
+# *** pci
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
   rows = [line.split() for line in open("/proc/bus/pci/devices").read().splitlines()]
@@ -41,7 +41,7 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
-# *** the memory of this machine
+# *** host
 
 def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this machine's memory are, from now on
   if libc.mlock(vaddr, size): raise RuntimeError(f"Failed to lock memory at {vaddr:#x} with size {size:#x}")
