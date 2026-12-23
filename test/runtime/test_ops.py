@@ -2571,6 +2571,10 @@ class TestOps(TensorTestCase):
         lambda x: x.scatter(1, b, float("nan"), reduce="multiply"),
         lambda x: x.scatter(1, a, float("nan"), reduce="multiply"), forward_only=True)
 
+  def test_scatter_tensor_src_with_reduce_raises(self):
+    x, idx, src = Tensor.ones(3, 4), Tensor([[0, 1]], dtype=dtypes.int32), Tensor.ones(1, 2)
+    with self.assertRaises(TypeError): x.scatter(1, idx, src, reduce="add")
+
   @slow_test
   def test_scatter_reduce(self):
     b = torch.randint(3, size=[3,4,5], dtype=torch.int64, requires_grad=False)
