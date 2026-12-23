@@ -1311,7 +1311,7 @@ class Transformer:
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
     ep_axis = 0 if amd_custom_kernels_supported(devices) else None
     files: dict[UOp, Tensor] = {}
-    if shard == 1 and ple_entry is None:
+    if (export or jit) and shard == 1 and ple_entry is None:
       files = {f:Tensor(f).to(None).realize() for f in dedup([data.uop.storage_base for data, _, _ in entries.values()])}
       entries = {k:(files[(view:=data.uop.buffer_view)[0]][view[1]:view[1]+data.nbytes()], shape, typ) for k, (data, shape, typ) in entries.items()}
       if jit is not None: return LLMRunner.load(jit, _buffers(files)), kv
