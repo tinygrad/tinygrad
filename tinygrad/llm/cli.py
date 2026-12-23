@@ -127,7 +127,7 @@ def main():
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT
-  if args.warmup or args.serve or args.jit:
+  if args.warmup or args.serve or (args.jit and not load_jit):
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark and not args.jit else 1)
 
   if args.jit and not load_jit:
