@@ -46,7 +46,6 @@ class TestNaNEdgeCases(unittest.TestCase):
     else:
       np.testing.assert_equal(out, torch_out)
 
-  @unittest.skip("passes on webgpu")
   @unittest.expectedFailure
   def test_argmax_nan(self):
     # PyTorch returns the index of the NaN, tinygrad returns the index of the maximum value.
