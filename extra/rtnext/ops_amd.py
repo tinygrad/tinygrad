@@ -17,7 +17,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
-from extra.rtnext.drivers.am import PCI_IDS, ERRORS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring
+from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring
 from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
 
 RING_SIZE = 16 << 20
@@ -271,7 +271,7 @@ class PCIIface:
     call = UOp.sink(fn(state_for(self.host_dev), self.arch, *args), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call()
     run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
     err, self.state.err = self.state.err, 0
-    if err: raise RuntimeError(f"am {self.name}: {ERRORS[err & 0xff]} {err >> 8:#x}")
+    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
 
   def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer) -> Buffer: # its doorbell
     self.run(gfx_setup_ring, ring._buf, ring.nbytes, gart._buf + rptr, gart._buf + wptr, eop._buf, eop.nbytes, 0)

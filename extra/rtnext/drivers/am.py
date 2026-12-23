@@ -42,11 +42,7 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(c.Struct):
   _fields_ = [(name, ctypes.c_uint64) for name in ("err", "ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
-
-ERRORS = ("", "the hive is in a bad state, use extra/amdpci/hive_reset.py", "no return from mode1 reset, reboot required",
-  "mm tlb flush timeout", "tlb flush timeout", "smu message timeout", "rlc autoload timeout", "rlc safe mode timeout", "psp bootloader not ready",
-  "sos failed to start", "sos not ready", "sos ring not created", "sos ring not responding", "psp command failed")
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")] + [("err_msg", ctypes.c_char * 64)]
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
@@ -54,7 +50,7 @@ def mmio_for(s:UOp) -> UOp: return UOp.extern((1 << 17,), dtypes.uint32, s.devic
 def vram_for(s:UOp) -> UOp: return UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram", volatile=True)
 
 # boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
-VERSION = 0xA000000E
+VERSION = 0xA0000010
 ROOT_PT, SYSTEM_PAGE, FAULT_PAGE, IH_RINGS, IH_RING_SIZE = 0x0, 0x1000, 0x2000, ((0x3000, 0x43000, ""), (0x44000, 0x84000, "_RING1")), 256 << 10
 PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1, TMR = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000, 0x300000
 SMU_TABLE, MQDS = 0x97000, 0x9b000
@@ -188,7 +184,7 @@ def WREG32_AID(s:UOp, reg:AMDReg, val:int, aid:int) -> UOp: # of another aid: BI
   s = mem_store(s, mmio_for(s), 0xf, val)
   return mem_store(s, mmio_for(s), 0x11, 0) if hi32(addr) > 0 else s
 
-def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="", arg=0) -> UOp: # may time out without err
+def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
   start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
   loop = UOp.loop(next(UOp.unique_num), s, start)
   read, val = cb(s.after(loop))
@@ -199,7 +195,8 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
 
   # The first error stays, the waits after it do not wait
   failed = miss.after(s).index(0).load() & cfield(s, State.err).load().eq(0)
-  return UOp.cond(failed, lambda s: s.after(cfield(s, State.err).store(ERRORS.index(err) | arg << 8)), s)
+  msg = err.encode().ljust(State.err_msg.size, b"\0")
+  return UOp.cond(failed, lambda s: mem_copy(s.after(cfield(s, State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
 
 def wait_reg(s:UOp, reg:AMDReg, mask:int, value:int, **kwargs) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)
@@ -437,7 +434,7 @@ def smu_send_msg(s:UOp, arch:str, msg:int, param:UOp|int=0, timeout_ms=10000, er
   s = WREG32(s, resp, 0)
   s = WREG32(s, arg, param)
   s = WREG32(s, msg_reg, msg)
-  return wait_reg(s, resp, 0xffffffff, 1, timeout_ms=timeout_ms, err=err, arg=msg)
+  return wait_reg(s, resp, 0xffffffff, 1, timeout_ms=timeout_ms, err=err and f"{err} {msg:#x}")
 
 @uopfunc
 def smu_query(s:UOp, arch:str, msg:int) -> UOp: # State.ret is the param, then the answer
@@ -862,7 +859,7 @@ def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) ->
   s = WREG32(s, psp_reg(arch, 67), prev_wptr + ctypes.sizeof(frame_t) // 4)
   s = wait_cond(s, lambda s: mem_load(s, vram_for(s), PSP_FENCE // 4), value=prev_wptr + 1, err="sos ring not responding")
   status = PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.status.offset
-  return wait_cond(s, lambda s: mem_load(s, vram_for(s), status // 4), value=0, timeout_ms=0, err="psp command failed", arg=cmd.cmd_id)
+  return wait_cond(s, lambda s: mem_load(s, vram_for(s), status // 4), value=0, timeout_ms=0, err=f"psp command {cmd.cmd_id:#x} failed")
 
 @uopfunc
 def psp_init_hw(s:UOp, arch:str) -> UOp:
