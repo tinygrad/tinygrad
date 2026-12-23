@@ -42,10 +42,10 @@ class TestJitSave(unittest.TestCase):
 
   def test_refs(self):
     safe_save({"w": Tensor.arange(1024, dtype="float32").contiguous()}, self.fn2)
-    w, state = safe_load(self.fn2)["w"].to(None), Tensor.zeros(1024).contiguous().realize()
-    refs = {w: w.uop, state: Tensor.zeros(1024, device=state.device).uop}
-    w.realize()
-    jits = {"step": self._capture(lambda x: state.assign(state+x+w)+0, self.x), "read": self._capture(lambda x: state*2+x, self.x)}
+    w, state, two = safe_load(self.fn2)["w"].to(None), Tensor.zeros(1024).contiguous().realize(), Tensor([2.0])
+    refs = {w: w.uop, state: Tensor.zeros(1024, device=state.device).uop, two: two.uop}  # two isn't read from DISK: saved
+    Tensor.realize(w, two)
+    jits = {"step": self._capture(lambda x: state.assign(state+x+w)+0, self.x), "read": self._capture(lambda x: state*two+x, self.x)}
     jit_save(jits, self.fn, refs=refs)
     loaded = jit_load(self.fn)
     self.assertEqual(loaded["step"](self.x).tolist(), list(range(1, 1025)))

@@ -164,10 +164,11 @@ def TinyJit(fxn:None=None, *, prune:bool=False) -> Callable[[Callable[..., Retur
 def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn is None else _TinyJit(fxn, **kwargs)
 
 def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|None=None, refs:dict[Tensor, UOp]|None=None):
-  """`refs` aren't saved: jit_load makes the buffer of each Tensor again from its UOp, like a copy from DISK or zeros."""
+  """`refs` aren't saved: jit_load makes the buffer of each Tensor again from its UOp, if that reads only DISK: a copy from DISK, zeros."""
   jits = [unwrap(j.captured) for j in (jit.values() if isinstance(jit, dict) else [jit])]
   held = {b for b in UOp.sink(*(x for j in jits for x in j.src[2:])).toposort() if b.op is Ops.BUFFER}
-  made = {b:src for t,src in (refs or {}).items() if (b:=t.uop.storage_base) in held}
+  lazy = {t:src for t,src in (refs or {}).items() if all(b.on_disk() for b in src.toposort() if b.op is Ops.BUFFER)}
+  made = {b:src for t,src in lazy.items() if (b:=t.uop.storage_base) in held}
 
   root = UOp.sink(UOp.sink(*jits, arg=tuple(jit) if isinstance(jit, dict) else None), UOp.sink(*made), UOp.sink(*made.values()))
   externs = {b:b.as_extern(-1-i) for i,b in enumerate(b for b in root.toposort() if b.op is Ops.BUFFER)}
