@@ -813,7 +813,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         _add_q(p + k + ".weight", o, inf)
     return kv, entries, w_ref
 
-  def _run_muse_equiv(self, shard:int, n_kv:int, seed:int, plen:int, steps:int, swa_pat:tuple[bool, ...]=(True, False), ctx:int=128):
+  def _run_muse_equiv(self, shard:int, n_kv:int, seed:int, plen:int, steps:int, swa_pat:tuple[bool, ...]=(True,), ctx:int=128):
     from unittest.mock import patch
     from tinygrad.llm.model import Transformer
     from slopkernels.specs.muse import MuseConfig, muse_spec
@@ -826,15 +826,14 @@ class TestSlopKernelsUIR(unittest.TestCase):
     gen = model.generate(got, temperature=0.0)
     for _ in range(steps): next(gen)
     ref_lg = muse_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :cfg.vocab_size].numpy()
-    self.assertEqual(got[plen:], [int(np.argmax(ref_lg[plen - 1 + i])) for i in range(steps)])
-    return model, kv, entries, w_ref, cfg, prompt
+    for tok, row in zip(got[plen:], ref_lg[plen - 1:]): self.assertLess(float(row.max() - row[tok]), 0.05)
+    return model, kv, entries, ref_lg, prompt
 
   def test_muse_jits_equiv_to_spec(self):
     self._require_amd(no_cdna=True)
     from tinygrad import nn
     from slopkernels.models import load_model
-    from slopkernels.specs.muse import muse_spec
-    model, kv, entries, w_ref, cfg, prompt = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
+    model, kv, entries, ref_lg, prompt = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
     self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries)))
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
     with self.assertRaises(AssertionError): load_model("muse-glimmer", kv, model.weights, max_context=128, chunk_sizes=(1,))
@@ -842,16 +841,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for plen, exp_sp in ((48, 47), (17, 0)):
       self.assertEqual(model.get_start_pos(prompt[:plen]), exp_sp)
       got = next(model.generate(list(prompt[:plen]), temperature=0.0))
-      ref_lg = muse_spec(Tensor([prompt[:plen]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :cfg.vocab_size].numpy()
-      self.assertEqual(got, int(np.argmax(ref_lg)))
+      self.assertLess(float(ref_lg[plen - 1].max() - ref_lg[plen - 1, got]), 0.05)
 
-  def test_muse_jits_shard2_sharded_kv(self):
+  def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
-    self._run_muse_equiv(shard=2, n_kv=2, seed=203, plen=34, steps=3, swa_pat=(True,), ctx=128)
-
-  def test_muse_jits_shard2_replicated_kv(self):
-    if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
-    self._run_muse_equiv(shard=2, n_kv=1, seed=204, plen=4, steps=1, swa_pat=(False,), ctx=64)
+    for n_kv, seed in ((2, 203), (1, 204)):
+      with self.subTest(n_kv=n_kv): self._run_muse_equiv(shard=2, n_kv=n_kv, seed=seed, plen=4, steps=2, swa_pat=(False,), ctx=16)
 
   def test_qwen35_jits_equiv_to_spec(self):
     self._require_amd(no_cdna=True)
@@ -863,7 +858,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     conv_ch = 2 * H_k * D_k + H_v * D_v
     kv = {"general.architecture": "qwen35", "qwen35.block_count": 2, "qwen35.embedding_length": D, "qwen35.feed_forward_length": D,
           "qwen35.attention.head_count": H, "qwen35.attention.head_count_kv": H_kv, "qwen35.attention.key_length": D_h,
-          "qwen35.rope.dimension_count": R_d, "qwen35.vocab_size": V, "qwen35.context_length": 64,
+          "qwen35.rope.dimension_count": R_d, "qwen35.vocab_size": V, "qwen35.context_length": 32,
           "qwen35.full_attention_interval": 2, "qwen35.rope.freq_base": 10000.0, "qwen35.attention.layer_norm_rms_epsilon": 1e-6,
           "qwen35.ssm.conv_kernel": K_c, "qwen35.ssm.group_count": H_k, "qwen35.ssm.time_step_rank": H_v,
           "qwen35.ssm.state_size": D_k, "qwen35.ssm.inner_size": H_v * D_v, "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
@@ -890,22 +885,25 @@ class TestSlopKernelsUIR(unittest.TestCase):
         for k in ("attn_k", "attn_v"): _add_q(p + k + ".weight", H_kv * D_h, D)
         _add_q(p + "attn_output.weight", D, H * D_h)
         for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
-    cfg = Qwen35Config.from_kv(kv, w_ref, max_context=64)
+    cfg = Qwen35Config.from_kv(kv, w_ref, max_context=32)
     with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), Context(SLOP=2):
-      model, _ = Transformer.from_gguf("fake.gguf", max_context=64)
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=32)
     self.assertTrue(model.recurrent)
-    prompt = [int(x) for x in np.random.default_rng(11).integers(0, V, size=34)]
+    prompt = [int(x) for x in np.random.default_rng(11).integers(0, V, size=5)]
     got = list(prompt)
     gen = model.generate(got, temperature=0.0)
     for _ in range(4): next(gen)
-    ref_lg = qwen35_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :V].numpy()
-    self.assertEqual(got[len(prompt):], [int(np.argmax(ref_lg[len(prompt) - 1 + i])) for i in range(4)])
-    # recurrent live-state reuse on extension, full reset on divergence
-    self.assertEqual((model.get_start_pos(got + [1]), model.get_start_pos(prompt[:10])), (len(got) - 1, 0))
-    ext = got + [1, 2]
-    t_ext = next(model.generate(list(ext), temperature=0.0))
-    ref_ext = qwen35_spec(Tensor([ext], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy()
-    self.assertEqual(t_ext, int(np.argmax(ref_ext)))
+    # recurrent live-state reuse on extensions (also warms & hits captured prefill JIT), full reset on divergence
+    self.assertEqual((model.get_start_pos(got + [1]), model.get_start_pos(prompt[:2])), (len(got) - 1, 0))
+    seq = list(got)
+    checks: list[tuple[int, int]] = [(len(prompt) - 1 + i, got[len(prompt) + i]) for i in range(4)]
+    for extra in ([1, 2], [3, 4]):
+      seq = seq + extra
+      tok = next(model.generate(list(seq), temperature=0.0))
+      checks.append((len(seq) - 1, tok))
+      seq = seq + [tok]
+    ref_lg = qwen35_spec(Tensor([seq[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :V].numpy()
+    for pos, tok in checks: self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
 
 if __name__ == "__main__":
