@@ -110,13 +110,15 @@ def _b_qgemv() -> UOp:
   ne_safe = ne.maximum(1)
   kt_m, kt_m64 = (inf // 128).maximum(1), (inf // 64).maximum(1)
   is_otf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf.OTF_FP8_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
+  is_r3_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   is_cdna_moe = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._CDNA_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  k_align = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4)).where(128, 256))
+  k_align = qt.eq(_gguf.MXFP4).where(64, (qt.eq(_gguf.Q8_0) | qt.eq(_gguf.NVFP4) | qt.eq(_gguf.IQ4_NL)).where(128, 256))
   cond_moe_base = (is_moe & nd.eq(1) & (arch.eq(12) | arch.eq(9) | (tok >= ne)) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
                    (outf >= 64) & (outf % 64).eq(0) & (inf >= 256) & (inf % k_align).eq(0) & ((outf * inf) >= 65536))
   cond_moe_cdna = arch.eq(9) & cond_moe_base & is_cdna_moe & (inf % 256).eq(0) & ((tok >= ne) | qt.eq(_gguf.IQ1_S) | qt.eq(_gguf.IQ2_XXS))
-  cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= ne_safe * 4) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
+  is_r3_iq3 = qt.eq(_gguf.IQ3_XXS) | qt.eq(_gguf.IQ3_S)
+  r3_sdot_hi = (is_r3_iq3 | qt.eq(_gguf.IQ2_S)).where(ne_safe * 7, ne_safe * 4)
+  cond_moe_sdot = cond_moe_base & ((arch.eq(11) & ((tok <= r3_sdot_hi) | is_r3_moe.logical_not())) | (arch.eq(12) & is_otf.logical_not()))
   cond_moe_fp8 = arch.eq(12) & cond_moe_base & is_otf
   cond_moe_r3 = arch.eq(11) & cond_moe_base & is_r3_moe & cond_moe_sdot.logical_not()
   tm_m128 = (tok >= ne_safe * 32).where(2, 1)
@@ -125,7 +127,7 @@ def _b_qgemv() -> UOp:
   wm_r3m, wn_r3m = (use_r3_lg | use_r3_bm32).where(2, 1), use_r3_bm32.where(2, 4)
   tm_r3m, tn_r3m = use_r3_lg.where(2, 1), use_r3_bm32.where(2, 1)
   bm_r3m = wm_r3m * tm_r3m * 16
-  bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not()).where(128, 64)
+  bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not() & is_r3_iq3.logical_not()).where(128, 64)
   tm_cdna = (tok >= ne_safe * 12).where(2, 1)
   bm_rt = cond_moe_cdna.where(tm_cdna * 16, cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16), cond_moe_sdot.where(8, bm_r3m)))
   mt_rt = (tok // bm_rt + ne).maximum(1)
