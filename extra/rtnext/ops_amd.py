@@ -398,6 +398,7 @@ class AMDDevice(Compiled):
     ses, cus = CUS[arch]
     waves = (32 * cus // (ses if arch != "gfx950" else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
+    Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
 
   @functools.cache
   def queue(self, name:str) -> AMDQueue:
@@ -408,6 +409,18 @@ class AMDDevice(Compiled):
     eop = Buffer(self.device, 0x1000, preallocate=True) if name.startswith("COMPUTE") else None
     doorbell = self.iface.create_queue(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))
     return AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, Buffer(host_of(), 8, initial_value=bytes(8)), eop)
+
+  @functools.cached_property
+  def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did
+    from tinygrad.runtime.autogen.amd.cdna import ins
+    from tinygrad.renderer.amd.dsl import v, s
+    enter = [ins.buffer_wbl2(sc0=1, sc1=1), ins.s_waitcnt(0x0f70), ins.v_mov_b32_e32(v[0], 0), ins.v_mov_b32_e32(v[1], 1)]
+    enter += [ins.global_atomic_add(vdst=v[1], addr=v[0], data=v[1], saddr=s[0:1], sc0=1, sc1=1), ins.buffer_inv(sc0=1, sc1=1), ins.s_waitcnt(0x0f70)]
+    # the count leaves the block of xccs it was in once every xcc counted in
+    spin = [ins.global_load_dword(vdst=v[2], addr=v[0], saddr=s[0:1], sc0=1, sc1=1), ins.s_waitcnt(0x0f70), ins.v_xor_b32_e32(v[2], v[2], v[1])]
+    spin += [ins.v_cmp_gt_u32_e32(xccs_for(self.device), v[2]), ins.s_cbranch_vccnz(-6 & 0xffff), ins.s_endpgm()]
+    image = bytes(256) + b"".join(i.to_bytes() for i in enter + spin)
+    return Buffer(self.device, 0x1000, options=BufferSpec(nolru=True, cpu_access=True), initial_value=image.ljust(0x1000, b"\0"))
 
   def scratch_buffer(self, private_segment_size:int) -> Buffer: # one for every kernel: it grows to the largest private segment
     if getattr(self, "scratch_psize", 0) < (psize:=max(private_segment_size, 128)):
