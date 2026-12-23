@@ -13,7 +13,8 @@ Because release builds ship **only** the static `.uir` files—without `slopkern
 
 ## Rules
 
-- **No dispatch or dynamic stuff in `slopkernels`**: `slopkernels` is strictly an offline/dev `.uir` generator. It exposes **only** `{get, generate_all}` (`tinygrad` may only import `from slopkernels import get` inside `tinygrad/llm/ops.py`). Never put dispatch logic, shape routing, runtime helpers, or dynamic UIR generation in `slopkernels`.
+- **No dispatch or dynamic stuff in `slopkernels`**: `slopkernels` is strictly an offline/dev `.uir` generator. It exposes **only** `{get, generate_all}` (`tinygrad` may only import `get` in `tinygrad/llm/ops.py` and `slopkernels.models` in `tinygrad/llm/model.py` when `SLOP=2`). Never put dispatch logic, shape routing, runtime helpers, or dynamic UIR generation in `slopkernels/src/`.
+- **Model JITs & specs (`SLOP=2`)**: dev-only prefill/decode `TinyJit` builders live in `slopkernels/models/` (verified against stateless pure-`Tensor` specs in `slopkernels/specs/`), without importing `tinygrad.llm.model`.
 - **No runtime UIR editing**: every kernel is a static templated `.uir` file in `tinygrad/llm/kernels/<name>.uir`. Callers may **only** call `.specialize(**template_params)` on its `addrspace=TEMPLATE` parameters—never rewrite, patch, or edit UIR at runtime.
 - **Pure UOp builders only**: `slopkernels/__init__.py` and `slopkernels/src/*.py` must stay pure `UOp` builders (no `Tensor`, `Buffer`, `Device`, `getenv`, `nn`, or runtime dispatch modules).
 - **Compact & gitignored UIR**: `tinygrad/llm/kernels/` is gitignored and `.uir` files are never tracked in git (enforced by `test_narrow_api_and_purity_boundary`). Total generated UIR size must stay under 1.5 MB.

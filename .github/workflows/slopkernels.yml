@@ -33,7 +33,7 @@ jobs:
     - name: Lint & typecheck slopkernels
       run: |
         python3 -m ruff check slopkernels/ & P1=$!
-        python3 -m mypy slopkernels/__init__.py slopkernels/__main__.py slopkernels/bench.py slopkernels/src & P2=$!
+        python3 -m mypy slopkernels/__init__.py slopkernels/__main__.py slopkernels/bench.py slopkernels/src slopkernels/models slopkernels/specs & P2=$!
         wait $P1 && wait $P2
 
   mock:
