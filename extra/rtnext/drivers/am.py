@@ -26,7 +26,7 @@ VERSIONS:dict[str, dict[str, tuple[int, int, int]]] = {
 MI3XX = dict(gc=[(0x2000 + 0x10000 * xcc, 0xa000 + 0x10000 * xcc) for xcc in range(8)], mmhub=[(0x18000 + 0x20000 * aid,) for aid in range(4)],
   sdma=[(base + 0x20000 * aid,) for aid in range(4) for base in (0x1260, 0x1860, 0x19400, 0x19800)], hdp=[(0xf20,)], osssys=[(0x10a0,)],
   mp=[(0x16000,)], mp1=[(0x16000,)], nbio=[(0x0, 0x14, 0xd20, 0xea0, 0x10400, 0x500000, 0x241b000, 0x2420000, 0x4040000)])
-NAVI = dict(gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x2408800)],
+NAVI = dict(gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x2408800)], sdma=[(0x1260, 0xa000, 0x1c000, 0x2402c00)] * 2,
   hdp=[(0xf20, 0x240a400)], osssys=[(0x10a0, 0x240a000)], mp=[(0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00)], mp1=[(0x16000,)],
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
@@ -777,8 +777,6 @@ def ih_interrupt_handler(iface:Any): # print what the gpu interrupted for, and m
 
 # **** sdma
 
-SDMA_ENGINES = {"gfx950": 16, "gfx1100": 2, "gfx1200": 2, "gfx1201": 2}
-
 def sdma_reg(arch:str, name:str, idx:int) -> AMDReg: # a register of an engine: an instance of the sdma block on mi3xx, a part of the gc on navi
   if arch == "gfx950": return getattr(ips_for(arch, "sdma")[idx], f"regSDMA_{name}")
   return getattr(ip_for(arch, "gc"), f"regSDMA{idx}_{name}")
@@ -786,7 +784,7 @@ def sdma_reg(arch:str, name:str, idx:int) -> AMDReg: # a register of an engine: 
 @uopfunc
 def sdma_init_hw(s:UOp, arch:str) -> UOp:
   gfx12 = arch.startswith("gfx12")
-  for idx in range(SDMA_ENGINES[arch]):
+  for idx in range(len(ips_for(arch, "sdma"))):
     if arch != "gfx950":
       s = WREG32_FIELD(s, sdma_reg(arch, "WATCHDOG_CNTL", idx), queue_hang_count=100) # 10s, 100ms per unit
       s = WREG32_FIELD(s, sdma_reg(arch, "UTCL1_CNTL", idx), resp_mode=3, redo_delay=9)
@@ -797,8 +795,8 @@ def sdma_init_hw(s:UOp, arch:str) -> UOp:
 
   # Doorbells of the engines, in every aid on mi3xx
   doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 * 2
-  if arch != "gfx950": return soc_doorbell_enable(s, arch, port=2, awid=0xe, awaddr_31_28_value=0x3, offset=doorbell, size=20 * SDMA_ENGINES[arch])
-  for idx in range(SDMA_ENGINES[arch]):
+  if arch != "gfx950": return soc_doorbell_enable(s, arch, port=2, awid=0xe, awaddr_31_28_value=0x3, offset=doorbell, size=20 * 2)
+  for idx in range(len(ips_for(arch, "sdma"))):
     port, awid, awaddr = [(1, 0xe, 0x1), (2, 0x8, 0x2), (5, 0x9, 0x8), (6, 0xa, 0x9)][idx % 4]
     entry = getattr(ip_for(arch, "nbio"), f"regDOORBELL0_CTRL_ENTRY_{idx + 1}")
     s = WREG32(s, entry, **{f"bif_doorbell{idx + 1}_range_size_entry": 20, f"bif_doorbell{idx + 1}_range_offset_entry": doorbell + idx * 20})
@@ -807,13 +805,14 @@ def sdma_init_hw(s:UOp, arch:str) -> UOp:
 
 def sdma_halt_engines(s:UOp, arch:str) -> UOp:
   if arch == "gfx950": return s
-  for idx in range(SDMA_ENGINES[arch]): s = WREG32_FIELD(s, sdma_reg(arch, "MCU_CNTL" if arch.startswith("gfx12") else "F32_CNTL", idx), halt=1)
+  for idx in range(len(ips_for(arch, "sdma"))):
+    s = WREG32_FIELD(s, sdma_reg(arch, "MCU_CNTL" if arch.startswith("gfx12") else "F32_CNTL", idx), halt=1)
   return s
 
 @uopfunc
 def sdma_fini_hw(s:UOp, arch:str) -> UOp:
   queue, soft_reset = "GFX" if arch == "gfx950" else "QUEUE0", ip_for(arch, "gc").regGRBM_SOFT_RESET
-  for idx in range(SDMA_ENGINES[arch]):
+  for idx in range(len(ips_for(arch, "sdma"))):
     for name, field in [("RB_CNTL", "rb_enable"), ("IB_CNTL", "ib_enable"), ("DOORBELL", "enable"), ("DOORBELL_OFFSET", "offset")]:
       s = WREG32_FIELD(s, sdma_reg(arch, f"{queue}_{name}", idx), **{field: 0})
   if arch == "gfx950": return s
