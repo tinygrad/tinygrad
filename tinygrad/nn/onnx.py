@@ -346,7 +346,7 @@ class OnnxRunner:
     """Convert tensor to python const with name-based caching for JIT stability."""
     t = self.graph_values[name]
     # a Constant/initializer Gather index is a python const too, for the shrink fast path
-    const_inputs = (1,) if op == "Gather" and name in self.const_names else required_input_python_consts.get(op, ())
+    const_inputs = (1,) if op == "Gather" and name in self.const_names and t.ndim <= 1 else required_input_python_consts.get(op, ())
     if idx not in const_inputs or not isinstance(t, Tensor): return t
     if name in self.graph_inputs: return _to_python_const(t)
     # cache by name - safe because JIT requires fixed input shapes, so computed values (Shape ops) are deterministic
