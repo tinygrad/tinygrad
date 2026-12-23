@@ -17,25 +17,26 @@ from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep
 PCI_IDS = {0x744c: "gfx1100", 0x7550: "gfx1201", 0x7551: "gfx1201", 0x7590: "gfx1200", 0x75a0: "gfx950"}
 
 VERSIONS:dict[str, dict[str, tuple[int, int, int]]] = {
-  "gfx950": dict(gc=(9,5,0), sdma=(4,4,4), mp=(13,0,12), nbio=(7,9,1), hdp=(4,4,2), mmhub=(1,8,1), osssys=(4,4,2), mp1=(11,0,0)),
-  "gfx1100": dict(gc=(11,0,0), sdma=(6,0,0), mp=(13,0,0), nbio=(4,3,0), hdp=(6,0,0), mmhub=(3,0,0), osssys=(6,0,0), mp1=(11,0,0)),
-  "gfx1200": dict(gc=(12,0,0), sdma=(7,0,0), mp=(14,0,2), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0), mp1=(11,0,0)),
-  "gfx1201": dict(gc=(12,0,1), sdma=(7,0,1), mp=(14,0,3), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0), mp1=(11,0,0))}
+  "gfx950": dict(gc=(9,5,0), sdma=(4,4,4), mp=(13,0,12), nbio=(7,9,1), hdp=(4,4,2), mmhub=(1,8,1), osssys=(4,4,2)),
+  "gfx1100": dict(gc=(11,0,0), sdma=(6,0,0), mp=(13,0,0), nbio=(4,3,0), hdp=(6,0,0), mmhub=(3,0,0), osssys=(6,0,0)),
+  "gfx1200": dict(gc=(12,0,0), sdma=(7,0,0), mp=(14,0,2), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0)),
+  "gfx1201": dict(gc=(12,0,1), sdma=(7,0,1), mp=(14,0,3), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0))}
 
 # the register segments of every instance of an ip block. mi3xx has 4 aids, with 2 xccs and 4 sdmas each
 MI3XX = dict(gc=[(0x2000 + 0x10000 * xcc, 0xa000 + 0x10000 * xcc) for xcc in range(8)], mmhub=[(0x18000 + 0x20000 * aid,) for aid in range(4)],
   sdma=[(base + 0x20000 * aid,) for aid in range(4) for base in (0x1260, 0x1860, 0x19400, 0x19800)], hdp=[(0xf20,)], osssys=[(0x10a0,)],
-  mp=[(0x16000,)], mp1=[(0x16000,)], nbio=[(0x0, 0x14, 0xd20, 0xea0, 0x10400, 0x500000, 0x241b000, 0x2420000, 0x4040000)])
+  mp=[(0x16000,)], nbio=[(0x0, 0x14, 0xd20, 0xea0, 0x10400, 0x500000, 0x241b000, 0x2420000, 0x4040000)])
 NAVI = dict(gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x2408800)], sdma=[(0x1260, 0xa000, 0x1c000, 0x2402c00)] * 2,
-  hdp=[(0xf20, 0x240a400)], osssys=[(0x10a0, 0x240a000)], mp=[(0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00)], mp1=[(0x16000,)],
+  hdp=[(0xf20, 0x240a400)], osssys=[(0x10a0, 0x240a000)], mp=[(0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00)],
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
 @functools.cache
 def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the registers of each are its own
-  name = {"mp1": "mp", "nbio": "nbif" if arch.startswith("gfx12") else "nbio"}.get(ip, ip)
+  name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
   return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch == "gfx950" else NAVI)[ip]]
 def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
 
+MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 # **** state: what the programs know only when they run. python reads it too
@@ -127,7 +128,7 @@ def am_reset(s:UOp, arch:str) -> UOp:
   s = WCFG(s, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
   s, sos = psp_sos_alive(s, arch)
   s = UOp.cond(sos, lambda s: smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GetSmuVersion, timeout_ms=100, err=""), s)
-  s, smu = RREG32(s, ip_for(arch, "mp1").regMP1_SMN_C2PMSG_90)
+  s, smu = RREG32(s, MP1.regMP1_SMN_C2PMSG_90)
   live, hive = sos & smu.ne(0), cfield(s, State.hive).load().ne(0)
   s = wait_cond(s, lambda s: (s, live & hive), value=False, timeout_ms=0, err="the hive is in a bad state, use extra/amdpci/hive_reset.py")
   s = UOp.cond(live & hive.logical_not(), lambda s: am_mode1_reset(s, arch), s)
@@ -429,8 +430,7 @@ def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and
 
 @uopfunc
 def smu_send_msg(s:UOp, arch:str, msg:int, param:UOp|int=0, timeout_ms=10000, err="smu message timeout", debug=False) -> UOp:
-  mp1 = ip_for(arch, "mp1")
-  resp, arg, msg_reg = [getattr(mp1, f"regMP1_SMN_C2PMSG_{i}") for i in ((54, 53, 75) if debug else (90, 82, 66))]
+  resp, arg, msg_reg = [getattr(MP1, f"regMP1_SMN_C2PMSG_{i}") for i in ((54, 53, 75) if debug else (90, 82, 66))]
   s = WREG32(s, resp, 0)
   s = WREG32(s, arg, param)
   s = WREG32(s, msg_reg, msg)
@@ -439,7 +439,7 @@ def smu_send_msg(s:UOp, arch:str, msg:int, param:UOp|int=0, timeout_ms=10000, er
 @uopfunc
 def smu_query(s:UOp, arch:str, msg:int) -> UOp: # State.ret is the param, then the answer
   s = smu_send_msg(s, arch, msg, cfield(s, State.ret).load().cast(dtypes.uint32))
-  s, val = RREG32(s, ip_for(arch, "mp1").regMP1_SMN_C2PMSG_82)
+  s, val = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
   return s.after(cfield(s, State.ret).store(val.cast(dtypes.uint64)))
 
 @uopfunc
@@ -462,7 +462,7 @@ def smu_set_soft_freq(s:UOp, arch:str, clk:int, lo:UOp|int, hi:UOp|int) -> UOp:
 @uopfunc
 def smu_set_dpm_level(s:UOp, arch:str, clk:int, idx:UOp) -> UOp: # pin a clock to the frequency of a dpm level
   s = smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | idx)
-  s, freq = RREG32(s, ip_for(arch, "mp1").regMP1_SMN_C2PMSG_82)
+  s, freq = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
   return smu_set_soft_freq(s, arch, clk, freq & 0x7fffffff, freq & 0x7fffffff)
 
 @uopfunc
@@ -473,7 +473,7 @@ def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequenc
       s = smu_set_soft_freq(s, arch, clk, 0, 0xffff)
       continue
     s = smu_send_msg(s, arch, smu.PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | 0xff)
-    s, levels = RREG32(s, ip_for(arch, "mp1").regMP1_SMN_C2PMSG_82)
+    s, levels = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
     idx = (levels & 0x7fffffff) + level if level < 0 else UOp.const(level, dtypes.uint32)
     s = UOp.cond((levels & 0x7fffffff).ne(0), lambda s: smu_set_dpm_level(s, arch, clk, idx), s)
   return s
