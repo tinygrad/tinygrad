@@ -72,6 +72,14 @@ class TestDevice(unittest.TestCase):
     result = subprocess.run(['python3', '-c', 'import runpy, tinygrad; runpy.run_module("tinygrad.device")'], capture_output=True)
     self.assertEqual(result.returncode, 0, result.stderr.decode())
 
+  def test_finalize_at_exit_with_device_usage_disallowed(self):
+    # ALLOW_DEVICE_USAGE is process-wide, a thread still inside Context(ALLOW_DEVICE_USAGE=0) at exit leaves it 0
+    code = ("from types import SimpleNamespace; from tinygrad import Tensor, Device; from tinygrad.helpers import Context; "
+            "Tensor([1.0], device='NULL').realize(); Device['NULL'].iface = SimpleNamespace(device_fini=lambda: print('device_fini ran')); "
+            "Context(ALLOW_DEVICE_USAGE=0).__enter__()")
+    result = subprocess.run(['python3', '-c', code], env={**os.environ, "DEV": "NULL"}, capture_output=True)
+    self.assertIn(b"device_fini ran", result.stdout, result.stderr.decode())
+
   def test_env_overwrite_default_compiler(self):
     if Device.DEFAULT == "CPU":
       from tinygrad.runtime.support.compiler_cpu import ClangCompiler

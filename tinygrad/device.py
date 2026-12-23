@@ -66,7 +66,7 @@ class _Device:
       return device
     except StopIteration as exc: raise RuntimeError("no usable devices") from exc
 Device: _Device = _Device()
-atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
+atexit.register(Context(ALLOW_DEVICE_USAGE=1)(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)]))
 def host_of(dev:str="") -> str:
   local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
