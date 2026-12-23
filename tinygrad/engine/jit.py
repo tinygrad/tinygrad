@@ -3,6 +3,7 @@ import functools, pathlib
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
+from tinygrad.dtype import AddrSpace
 from tinygrad.engine.realize import capturing, link_linear, run_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
@@ -166,7 +167,7 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   jits = jit if isinstance(jit, dict) else {"": jit}
   made = {t.uop.storage_base:src for t,src in (refs or {}).items() if all(b.on_disk() for b in src.toposort() if b.op is Ops.BUFFER)}
   root = UOp.sink(UOp.sink(*[unwrap(j.captured) for j in jits.values()], arg=tuple(jits)), *[b.after(src) for b,src in made.items()])
-  externs = {b:b.as_extern(-1-i) for i,b in enumerate(b for b in root.toposort() if b.op is Ops.BUFFER)}
+  externs = {b:b.as_extern(-1-i) for i,b in enumerate(b for b in root.toposort() if b.op is Ops.BUFFER and b.addrspace is AddrSpace.GLOBAL)}
   saved = {b:e for b,e in externs.items() if b not in made and not b.on_disk()}
   weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in saved.items()}
   uir = render_uir(root.substitute(externs, walk=True), color=False)
