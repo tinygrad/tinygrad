@@ -307,7 +307,7 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
 
 def copy_op(dt:DType) -> X86Ops:
-  return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD, dtypes.bool:X86Ops.MOVZX}.get(dt, X86Ops.MOV)
+  return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD}.get(dt, X86Ops.MOV)
 
 def mov_op(s:UOp) -> UOp:
   if s.op is Ops.AFTER: return s.replace(src=(mov_op(s.src[0]),)+s.src[1:])
@@ -434,7 +434,7 @@ isel_matcher = PatternMatcher([
   (UPat.var("a").store(UPat.var("b", dtypes.floats), name="x"), lambda a,b,x:
    addr_base(a).ins(X86Ops.VPEXTRW, *fold_address(a), b, UOp.cconst(0, dtypes.u8), dtype=x.dtype) if b.max_numel() * b.dtype.itemsize == 2 else
    addr_base(a).ins(X86Ops[_xmm_sz(b).name+"m"], *fold_address(a), b, dtype=x.dtype)),
-  (UPat.var("a").store(UPat.var("b", dtypes.ints+(dtypes.bool,)), name="x"), lambda a,b,x:
+  (UPat.var("a").store(UPat.var("b", dtypes.ints), name="x"), lambda a,b,x:
    addr_base(a).ins(X86Ops[_xmm_sz(b).name+"m"], *fold_address(a), b, dtype=x.dtype) if b.max_numel() > 1 else
    addr_base(a).ins(X86Ops.MOVm, *fold_address(a), b, dtype=x.dtype) if (i:=to_imm(b)) is None else
    addr_base(a).ins(X86Ops.MOVi, *fold_address(a), i, dtype=x.dtype)),
