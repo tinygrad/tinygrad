@@ -174,5 +174,8 @@ class TestTranscendentalVectorized(unittest.TestCase):
   def test_sqrt_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sqrt, np.sqrt, (0, 100), vec_size)
 
+  def test_trunc_vectorized(self):
+    for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.trunc, np.trunc, (-100, 100), vec_size)
+
 if __name__ == '__main__':
   unittest.main()
