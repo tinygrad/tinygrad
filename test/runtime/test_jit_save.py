@@ -49,7 +49,7 @@ class TestJitSave(unittest.TestCase):
     loaded = jit_load(self.fn, refs=safe_load(self.fn2))
     self.assertEqual(loaded["step"](self.x).tolist(), list(range(1, 1025)))
     self.assertEqual(loaded["read"](self.x).tolist(), list(range(3, 2051, 2)))
-    with self.assertRaises(AssertionError): jit_load(self.fn)["read"](self.x)
+    with self.assertRaises(KeyError): jit_load(self.fn)
 
   @needs_devices(3)
   def test_multi(self):

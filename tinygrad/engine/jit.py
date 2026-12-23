@@ -1,4 +1,5 @@
 from typing import TypeVar, Generic, Callable, Any, overload
+from dataclasses import replace
 import functools
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
@@ -167,7 +168,7 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   bufs = [b for b in UOp.sink(*flatten(c.src[2:] for c in captured.src)).toposort() if b.op is Ops.BUFFER]
   if any(b.on_disk() for b in bufs): raise JitError("cannot save a JIT that reads from DISK")
   names = {t.uop.storage_base:name for name,t in get_state_dict(refs).items()}
-  externs = {b:UOp.extern(b.shape, b.dtype, b.device, names[b]) if b in names else b.as_extern(-1-i) for i,b in enumerate(bufs)}
+  externs = {b:(e:=b.as_extern(-1-i)).replace(arg=replace(e.arg, name=names.get(b))) for i,b in enumerate(bufs)}
   weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items() if b not in names}
   uir = render_uir(captured.substitute(externs, walk=True), color=False)
   safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
@@ -177,16 +178,15 @@ def jit_load(fn:str, refs:Any=None) -> Any:
   file, start, header = safe_load_metadata(fn)
   captured, data = parse_uir(header["__metadata__"]["jit"]), file[start:]
   externs = [e for e in captured.toposort() if e.op is Ops.EXTERN and e.arg.slot < 0]
-
-  extern_of = {e.device:e for e in externs}
-  staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
-  spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs}
-  weights = {e:staged.get(e.device, data).shrink((spans[e],)).shard(to_tuple(e.device), 0) for e in externs}
   state = get_state_dict(refs)
-  named = {e:state[e.arg.name].to(e.device) for e in captured.toposort() if e.op is Ops.EXTERN and e.arg.name in state}
-  if loads:=[*weights.values(), *named.values()]: Tensor.realize(*loads)
 
-  bufs = {e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()} | {e:t.uop.storage_base for e,t in named.items()}
-  captured = captured.substitute(bufs, walk=True)
+  spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs if e.arg.name is None}
+  extern_of = {e.device:e for e in spans}
+  staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
+  weights = {e:staged.get(e.device, data).shrink((span,)).shard(to_tuple(e.device), 0) for e,span in spans.items()}
+  weights |= {e:state[e.arg.name].to(e.device) for e in externs if e.arg.name is not None}
+  if weights: Tensor.realize(*weights.values())
+
+  captured = captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()}, walk=True)
   jits: dict[str, _TinyJit] = {name:_TinyJit(None, x) for name,x in zip(captured.arg, captured.src)}
   return jits.get("", jits)
