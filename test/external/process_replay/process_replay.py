@@ -56,7 +56,8 @@ def replay_to_program(p:UOp, ast:UOp, renderer:Renderer) -> tuple[str, str, tupl
     src = next(x.arg for x in ret.src if x.op is Ops.SOURCE)
     if isinstance(renderer, X86Renderer):
       import capstone
-      return "\n".join(f"{i.mnemonic} {i.op_str}" for i in capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64).disasm(bytes.fromhex(src), 0))
+      lib = next(x.arg for x in ret.src if x.op is Ops.BINARY)
+      return "\n".join(f"{i.mnemonic} {i.op_str}" for i in capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64).disasm(lib, 0))
     # PYTHON renderer pickles UOps, first unpickle and decode here
     # a nested PROGRAM prints its LINEAR, its SOURCE/BINARY are pickles of that LINEAR whose bytes depend on object identity
     if device.startswith("PYTHON"):

@@ -470,8 +470,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
     lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
   return prg.replace(src=prg.src + (UOp(Ops.LINEAR, src=tuple(lst)),))
 
-def do_assemble(ctx:Renderer, prg:UOp) -> UOp|None:
-  if getattr(type(ctx), "asm") is Renderer.asm: return None
+def do_assemble(ctx:Renderer, prg:UOp) -> UOp:
   src = render_uir(prg.src[1], color=False)
   if DEBUG >= 4: print(src)
   return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=ctx.asm(prg))))
