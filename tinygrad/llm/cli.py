@@ -101,7 +101,7 @@ def main():
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   dev: str|tuple[str, ...]|None
-  if isinstance(model, JitLLM): nbytes, nparams, dev = model.param_bytes, model.param_count, model.dev
+  if isinstance(model, JitLLM): nbytes, nparams, dev = model.nbytes, model.nparams, model.device
   else:
     params = nn.state.get_parameters(model)
     nbytes = sum(y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in params]).toposort() if y.op is Ops.BUFFER)

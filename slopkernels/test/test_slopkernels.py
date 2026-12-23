@@ -742,41 +742,51 @@ class TestSlopKernelsUIR(unittest.TestCase):
       def fn(tok_t:Tensor, temp_t:Tensor, sp:UOp, *rest) -> Tensor: return (tok_t[:, 0:1] + 1).contiguous().realize()
       return fn
     with self.assertRaises(AssertionError): JitLLM({}, max_context=32, device=dev)
-    self.assertEqual(JitLLM({"decode": _mk(1)}, max_context=16).dev, Device.DEFAULT)
-    m = JitLLM({"decode": _mk(1), "prefill_8": _mk(8), "prefill_4": _mk(4)}, max_context=32, device=dev, sliding_window=4, ring=8)
-    self.assertEqual(m.chunk_sizes, [4, 8])
+    self.assertEqual(JitLLM({1: _mk(1)}, max_context=16).device, Device.DEFAULT)
+    j1, j4, j8 = _mk(1), _mk(4), _mk(8)
+    m = JitLLM({1: j1, 8: j8, 4: j4}, max_context=32, device=dev, sliding_window=4, ring=8)
     m.warmup(0)
-    self.assertEqual((m.jits["decode"].cnt, m.jits["prefill_4"].cnt, m.jits["prefill_8"].cnt), (2, 0, 0))
-    m.warmup(0)  # idempotent once captured and linked
-    self.assertEqual(m.jits["decode"].cnt, 2)
-    m.warmup(3)
-    self.assertEqual((m.jits["decode"].cnt, m.jits["prefill_4"].cnt, m.jits["prefill_8"].cnt), (2, 2, 0))
-    m.warmup(10)
-    self.assertTrue(all(j.cnt >= 2 and j._linked is not None for j in m.jits.values()))
-    # Pre-captured unlinked JIT (e.g. jit_load: cnt=2, _linked=None): warmup runs 1x to link
-    m.jits["prefill_8"]._linked = None
-    m.warmup(10)
-    self.assertTrue(m.jits["prefill_8"].cnt == 3 and m.jits["prefill_8"]._linked is not None)
+    self.assertEqual((j1.cnt, j4.cnt, j8.cnt), (2, 0, 0))
+    m.warmup(1)
+    self.assertTrue(all(j.cnt >= 2 and j._linked is not None for j in (j1, j4, j8)))
+    # Pre-captured unlinked JIT (e.g. jit_load / UIR cache hit: captured != None, _linked=None): warmup runs 1x to link
+    j8._linked = None
+    prev_cnt = j8.cnt
+    m.warmup(1)
+    self.assertTrue(j8.cnt == prev_cnt + 1 and j8._linked is not None)
     with self.assertRaises(AssertionError): next(m.generate([]))
     toks = list(range(10))
     gen = m.generate(toks, temperature=0.0)
-    self.assertEqual([next(gen), next(gen)], [9, 10])  # prefill_8(0..8) + prefill_4(8..10, n=2) -> tok[8]+1=9, decode(9) -> 10
+    self.assertEqual([next(gen), next(gen)], [9, 10])  # prefill 8(0..8) + prefill 4(8..10, n=2) -> tok[8]+1=9, decode(9) -> 10
     self.assertEqual((m.get_start_pos(toks + [1]), m.get_start_pos([99] + toks[1:])), (len(toks) - 1, 0))
     # Multi-turn SWA ring HWM regression: turn 1 writes to 10 (> ring=8), turn 2 shortens cache to 6, turn 3 matching 4 must invalidate (10-4 > 5)
     t2 = list(range(6)) + [99]
     self.assertEqual(m.get_start_pos(t2), 6)
     next(m.generate(t2, temperature=0.0))
-    self.assertEqual((len(m._cached_tokens), m._ring_hwm), (7, 11))
+    self.assertEqual((len(m._cached_tokens), m._max_pos), (7, 11))
     self.assertEqual(m.get_start_pos(list(range(4)) + [88, 77]), 0)
     # len(tokens) >= max_context yields nothing without clobbering _cached_tokens
     saved = list(m._cached_tokens)
     self.assertEqual(list(m.generate(list(range(32)))), [])
     self.assertEqual(m._cached_tokens, saved)
     # chunk_size=1 forces decode-only prefill; chunk_size=4 caps chunk bucket; temperature>0 exercises random seed path
-    m.reset()
+    m._cached_tokens.clear()
     self.assertEqual(next(m.generate([5, 6, 7], chunk_size=1, temperature=1.0)), 8)
-    m.reset()
-    self.assertEqual(next(m.generate(list(range(6)), chunk_size=4, temperature=0.0)), 5)  # prefill_4(0..4) + prefill_4(4..6) -> tok[4]+1=5
+    m._cached_tokens.clear()
+    self.assertEqual(next(m.generate(list(range(6)), chunk_size=4, temperature=0.0)), 5)  # prefill 4(0..4) + prefill 4(4..6) -> tok[4]+1=5
+    # cached_steps auto-saves once all buckets are captured (without any JitLLM hook) and reloads pre-captured JITs
+    from unittest.mock import patch
+    from slopkernels.models._cache import cached_steps, jit_cache_key, jit_cache_load
+    store: dict[str, object] = {}
+    with patch("slopkernels.models._cache.diskcache_get", lambda _, k: store.get(k)), \
+         patch("slopkernels.models._cache.diskcache_put", lambda _, k, v: store.__setitem__(k, v)):
+      ck = jit_cache_key(("test-runner", 1), "dummy", 16, (4,), dev, 0)
+      m_c = JitLLM(cached_steps(ck, {1: _mk(1), 4: _mk(4)}, {}), max_context=16, device=dev)
+      m_c.warmup(0)
+      self.assertIsNone(jit_cache_load(ck, {}))  # not saved until all buckets captured
+      m_c.warmup(1)
+      loaded = jit_cache_load(ck, {})
+      assert loaded is not None and all(j.captured is not None for j in loaded.values())
 
   @staticmethod
   def _make_muse_q(rng:np.random.Generator, qt:int, rows:int, cols:int) -> tuple[Tensor, np.ndarray]:
@@ -961,14 +971,27 @@ class TestSlopKernelsUIR(unittest.TestCase):
     cfg = MuseConfig.from_kv(kv, w_ref, max_context=128)
     with self.assertRaises(AssertionError): build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(48,))
     model, step_fn = build_muse_jits(kv, w_q, max_context=128, chunk_sizes=(32,))
-    self.assertEqual((model.chunk_sizes, model.ring), ([32], 64))
+    self.assertEqual((sorted(model.steps), model.ring), ([1, 32], 64))
     # 66-token prompt (2x32 + 2 -> crosses ring=64, covers rdna3/4_flash_attn) + 4 steps (1 prefill + 3 decode) verifies capture + replay
     prompt = [int(x) for x in np.random.default_rng(7).integers(0, cfg.vocab_size, size=66)]
     ref_lg = self._assert_muse_gen(model, w_ref, cfg, prompt, 4)
-    self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
+    self.assertTrue(all(j.cnt >= 3 for j in model.steps.values()))
     # Exact logits check on decode reusing step_fn and already-computed CPU spec logits
     lg = step_fn(Tensor([[prompt[65]]], dtype=dtypes.int32, device=dev), Tensor([0.0], device=dev), 65, 1, 0, return_logits=True).numpy()
     _close(lg[0, :cfg.vocab_size], ref_lg[65], 2e-2, 2e-2)
+    from slopkernels.models._cache import cached_steps, jit_cache_key, jit_cache_load, jit_cache_save
+    bufs = [b for b in UOp.sink(*(u for j in model.steps.values() for u in unwrap(j.captured).src[2:])).toposort() if b.op is Ops.BUFFER]
+    named = {f"b{i}": b for i, b in enumerate(bufs)}
+    ck1, ck2 = (jit_cache_key(("test-muse", 1, 1, True), "muse-glimmer", ctx, (32,), dev, 11) for ctx in (128, 256))
+    jit_cache_save(ck1, model.steps, named)
+    self.assertIsNone(jit_cache_load(ck2, named))
+    csteps = cached_steps(ck1, model.steps, named)
+    assert all(j.cnt == 2 and j._linked is None for j in csteps.values())
+    m_hit = type(model)(csteps, 128, device=dev, sliding_window=cfg.sw, ring=model.ring)
+    m_hit.warmup()
+    self.assertTrue(all(j.cnt == 3 and j._linked is not None for j in m_hit.steps.values()))
+    gc_gen = m_hit.generate(list(prompt), temperature=0.0)
+    self.assertEqual([next(gc_gen), next(gc_gen)], [int(np.argmax(ref_lg[65])), int(np.argmax(ref_lg[66]))])
 
   def test_muse_jits_shard2_equiv(self):
     if _amd_target() is None or not str(DEV).startswith("MOCKKFD"): self.skipTest("MOCKKFD AMD required for 2-device shard test")

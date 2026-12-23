@@ -11,6 +11,7 @@ from tinygrad.llm.gguf import find_packed, gguf_parse, gguf_shard
 from tinygrad.llm.runner import JitLLM
 from tinygrad.uop.ops import Ops
 import slopkernels
+from slopkernels.models._cache import cached_steps, gguf_file_sig, jit_cache_key
 from slopkernels.specs._ops import finalize_logits, on_dev, rope_freqs
 from slopkernels.specs.muse import MuseConfig
 
@@ -30,7 +31,7 @@ def _buf_uop(t:Tensor) -> UOp:
   return u
 
 def build_muse_jits(kv:dict, weights:dict[str, Tensor], max_context:int|None=None,
-                    chunk_sizes:tuple[int, ...]|None=None) -> tuple[JitLLM, Callable[..., Tensor]]:
+                    chunk_sizes:tuple[int, ...]|None=None, cache_id:tuple|None=None) -> tuple[JitLLM, Callable[..., Tensor]]:
   c, dev = MuseConfig.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   assert dev is not None
   assert getenv("SLOP", 1), "Muse slopkernels require SLOP!=0"
@@ -91,7 +92,7 @@ def build_muse_jits(kv:dict, weights:dict[str, Tensor], max_context:int|None=Non
     T = int(tokens.shape[1])
     p_tok, p_tmp = on_dev(tokens, dev).reshape(T).uop, on_dev(temperature, dev).float().reshape(1).uop
     v_sp = sp if isinstance(sp, UOp) else UOp.const(sp)
-    v_vt = n_toks if isinstance(n_toks, UOp) else UOp.const(T if n_toks is None else n_toks)
+    v_vt = UOp.const(1) if T == 1 else (n_toks if isinstance(n_toks, UOp) else UOp.const(T if n_toks is None else n_toks))
     v_sd = seed if isinstance(seed, UOp) else UOp.const(seed)
     is_dec, (dt, f16) = T == 1, ((dtypes.float32, 0) if T == 1 else (dtypes.half, 1))
 
@@ -155,14 +156,16 @@ def build_muse_jits(kv:dict, weights:dict[str, Tensor], max_context:int|None=Non
                 vocab_size=c.vocab_size, logit_scale=c.logit_scale, logit_softcap=c.logit_softcap)
     return Tensor(tok).to(d0) if isinstance(dev, tuple) else Tensor(tok)
 
-  jits: dict[str, _TinyJit] = {
-    "decode": TinyJit(lambda tokens, temp, sp, seed: _step(tokens, temp, sp, 1, seed)),
-    **{f"prefill_{cs}": TinyJit(lambda tokens, temp, sp, nt, seed: _step(tokens, temp, sp, nt, seed)) for cs in cs_list},
-  }
+  jits: dict[int, _TinyJit] = {cs: TinyJit(_step) for cs in (1, *cs_list)}
+  named_bufs: dict[str, UOp] = {**{f"q:{k}": raw_u for k, (_, _, raw_u, _) in qraw.items()}, **{f"f:{k}": u for k, u in f32_u.items()},
+                                **{f"kv:{i}": u for i, u in enumerate(kv_u)}, **{f"lut:{qt}": u for qt, u in lut_u.items()},
+                                "frq": frq_u, "zfrq": zfrq_u}
+  ckey = jit_cache_key(cache_id, "muse-glimmer", c.max_context, cs_list, dev, arch) if cache_id is not None else None
+  steps = cached_steps(ckey, jits, named_bufs)
+  ring_val = ring_n if any(np_i < c.max_context for np_i in n_phys) else 0
   nbytes = sum(y.nbytes() * ndev for y in UOp.sink(*[w.uop for w in weights.values()]).toposort() if y.op is Ops.BUFFER)
   nparams = sum(int(w.numel()) for w in {id(w): w for w in weights.values()}.values())
-  model = JitLLM(jits, c.max_context, device=dev, sliding_window=c.sw, ring=ring_n if any(np_i < c.max_context for np_i in n_phys) else 0,
-                 param_bytes=nbytes, param_count=nparams)
+  model = JitLLM(steps, c.max_context, device=dev, sliding_window=c.sw, ring=ring_val, nbytes=nbytes, nparams=nparams)
   return model, _step
 
 def load_muse_jits(gguf:str|pathlib.Path, max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None, shard:int=1) -> tuple[JitLLM, dict]:
@@ -182,6 +185,7 @@ def load_muse_jits(gguf:str|pathlib.Path, max_context:int|None=None, chunk_sizes
     shard_map = {n: rules[k] for n in entries if (k := re.sub(r"^blk\.\d+\.", "", n)) in rules}
   devices = tuple(Device.canonicalize(f"{Device.DEFAULT}:{i}") for i in range(shard))
   w = gguf_shard(entries, devices, shard_map, repeats)
-  if getenv("HALF", 1): w = {k: v.cast("float16") if dtypes.is_float(v.dtype) else v for k, v in w.items()}
+  half = bool(getenv("HALF", 1))
+  if half: w = {k: v.cast("float16") if dtypes.is_float(v.dtype) else v for k, v in w.items()}
   if "output.weight" not in w: w["output.weight"] = w["token_embd.weight"]
-  return build_muse_jits(kv, w, max_context=max_context, chunk_sizes=chunk_sizes)[0], kv
+  return build_muse_jits(kv, w, max_context=max_context, chunk_sizes=chunk_sizes, cache_id=(gguf_file_sig(gguf, entries), half))[0], kv
