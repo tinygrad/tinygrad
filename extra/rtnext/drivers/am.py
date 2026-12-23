@@ -436,10 +436,12 @@ def smu_send_msg(s:UOp, arch:str, msg:int, param:UOp|int=0, timeout_ms=10000, er
   s = WREG32(s, msg_reg, msg)
   return wait_reg(s, resp, 0xffffffff, 1, timeout_ms=timeout_ms, err=err and f"{err} {msg:#x}")
 
+def smu_read(s:UOp, arch:str, msg:int, param:UOp|int) -> tuple[UOp, UOp]: # send a message, read the answer
+  return RREG32(smu_send_msg(s, arch, msg, param), MP1.regMP1_SMN_C2PMSG_82)
+
 @uopfunc
 def smu_query(s:UOp, arch:str, msg:int) -> UOp: # State.ret is the param, then the answer
-  s = smu_send_msg(s, arch, msg, cfield(s, State.ret).load().cast(dtypes.uint32))
-  s, val = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
+  s, val = smu_read(s, arch, msg, cfield(s, State.ret).load().cast(dtypes.uint32))
   return s.after(cfield(s, State.ret).store(val.cast(dtypes.uint64)))
 
 @uopfunc
@@ -461,8 +463,7 @@ def smu_set_soft_freq(s:UOp, arch:str, clk:int, lo:UOp|int, hi:UOp|int) -> UOp:
 
 @uopfunc
 def smu_set_dpm_level(s:UOp, arch:str, clk:int, idx:UOp) -> UOp: # pin a clock to the frequency of a dpm level
-  s = smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | idx)
-  s, freq = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
+  s, freq = smu_read(s, arch, smu_for(arch).PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | idx)
   return smu_set_soft_freq(s, arch, clk, freq & 0x7fffffff, freq & 0x7fffffff)
 
 @uopfunc
@@ -472,8 +473,7 @@ def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequenc
     if level is None:
       s = smu_set_soft_freq(s, arch, clk, 0, 0xffff)
       continue
-    s = smu_send_msg(s, arch, smu.PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | 0xff)
-    s, levels = RREG32(s, MP1.regMP1_SMN_C2PMSG_82)
+    s, levels = smu_read(s, arch, smu.PPSMC_MSG_GetDpmFreqByIndex, (clk << 16) | 0xff)
     idx = (levels & 0x7fffffff) + level if level < 0 else UOp.const(level, dtypes.uint32)
     s = UOp.cond((levels & 0x7fffffff).ne(0), lambda s: smu_set_dpm_level(s, arch, clk, idx), s)
   return s
