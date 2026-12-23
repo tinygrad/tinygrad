@@ -20,10 +20,10 @@ from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_so
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
-SQTT = ContextVar("SQTT", abs(VIZ.value)>=2)
+SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
   ContextVar("SQTT_ITRACE_SE_MASK", 0b11), ContextVar("SQTT_LIMIT_SE", 0), ContextVar("SQTT_SIMD_SEL", 0), ContextVar("SQTT_TOKEN_EXCLUDE", 0)
-PMC = ContextVar("PMC", abs(VIZ.value)>=2)
+PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 
 RING_SIZE = 16 << 20
 SDMA_MAX_COPY = 1 << 30
