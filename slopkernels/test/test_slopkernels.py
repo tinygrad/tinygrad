@@ -666,6 +666,24 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
+  def test_exact_rdna3_moe_iq(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 11: self.skipTest("RDNA3 only")
+    from slopkernels.bench import _dequant_rows_np, _iq_lut
+    rng, mn, mk, tok, ne, qtype = np.random.default_rng(49), 256, 256, 16, 2, 18
+    tile = rng.integers(0, 256, size=(ne, mn, 98), dtype=np.uint8)
+    tile[..., :2] = np.array([0.01], dtype=np.float16).view(np.uint8)
+    x_np = rng.normal(0, 0.3, (tok, mk)).astype(np.float32)
+    x_t, w_u8, sel_t = Tensor(x_np), Tensor(tile.reshape(-1)), Tensor(np.array([1] * 14 + [-1, -1], dtype=np.int32))
+    Tensor.realize(x_t, w_u8, sel_t)
+    out = _qgemv(dev, w_u8, x_t, sel_t, _iq_lut(qtype, dev)[0], qtype=qtype, tokens=tok, out_features=mn, in_features=mk,
+                 use_sel=1, arch=11, num_experts=ne)
+    self.assertEqual({u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg},
+                     {"amd_moe_route", "linear_quant_moe_wmma"})
+    got = out.numpy()
+    np.testing.assert_array_equal(got[14:], 0.0)
+    _close(got[:14], x_np[:14] @ _dequant_rows_np(tile[1].reshape(-1), qtype, 0, mn, 98, mk).T, 4e-2, 5e-2)
+
   def test_exact_cdna_moe_mfma(self):
     dev, tgt = self._require_amd()
     if tgt[0] != 9: self.skipTest("CDNA only")
