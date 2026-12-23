@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, argparse, gc, json, time, re
+import sys, argparse, json, time, re
 from typing import TYPE_CHECKING
 from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
@@ -87,7 +87,6 @@ def main():
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
   # load the model
-  gc.disable()
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
@@ -104,8 +103,6 @@ def main():
 
   # get tokenizer
   tok = SimpleTokenizer.from_hf(path, preset='glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
-  gc.freeze()  # the model and the vocab stay alive, scanning them is slow
-  gc.enable()
 
   # use the model's chat template if jinja2 is available (enables model-specific formatting)
   template: jinja2.Template|FallbackTemplate = FallbackTemplate(tok)
