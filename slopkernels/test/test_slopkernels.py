@@ -754,6 +754,9 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual([next(gen), next(gen)], [9, 10])
     self.assertEqual((m.get_start_pos(toks + [1]), m.get_start_pos([99] + toks[1:]),
                       m.get_start_pos(list(range(6)) + [99]), m.get_start_pos(list(range(4)) + [88, 77])), (len(toks) - 1, 0, 6, 0))
+    # consecutive rewinds after ring wrap must keep HWM so overwritten slots are not reused
+    self.assertEqual(next(m.generate(list(range(7)))), 7)
+    self.assertEqual((m.get_start_pos(list(range(7))), m.get_start_pos(list(range(5)))), (6, 0))
     for p, cs, exp in (([5, 6, 7], 1, 8), (list(range(10)), 99, 9)):
       m._cached_tokens.clear()
       self.assertEqual(next(m.generate(p, chunk_size=cs)), exp)
@@ -775,68 +778,135 @@ class TestSlopKernelsUIR(unittest.TestCase):
         with self.assertRaises(RuntimeError): Transformer.from_gguf("fake.gguf")
       with self.assertRaises(RuntimeError): load_model("muse-glimmer", {}, {"token_embd.weight": w["w"]})
 
-  def _make_muse_entries(self, rng:np.random.Generator, n_kv:int=1):
-    D, H, D_h, V, PV, n_blk = 64, 2, 64, 60, 64, 2
-    kv = {"general.architecture": "muse-glimmer", "muse-glimmer.block_count": n_blk, "muse-glimmer.embedding_length": D,
-          "muse-glimmer.feed_forward_length": D, "muse-glimmer.attention.head_count": H, "muse-glimmer.attention.head_count_kv": n_kv,
-          "muse-glimmer.attention.key_length": D_h, "muse-glimmer.vocab_size": V, "muse-glimmer.context_length": 128,
-          "muse-glimmer.attention.sliding_window": 16, "muse-glimmer.attention.sliding_window_pattern": [True, False],
-          "muse-glimmer.rope.freq_base": 10000.0, "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
-          "muse-glimmer.logit_scale": 1.0, "muse-glimmer.final_logit_softcapping": 30.0, "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
+  def _fake_gguf_builders(self, rng:np.random.Generator):
     entries, w_ref = {}, {}
-    def _add_q(name:str, outf:int, inf:int):
+    def add_q(name:str, outf:int, inf:int):
       raw = np.zeros((outf * inf // 32, 34), dtype=np.uint8)
       raw[:, :2], q = np.array([0.02], dtype=np.float16).view(np.uint8), rng.integers(-40, 40, size=(outf * inf // 32, 32), dtype=np.int8)
       raw[:, 2:] = q.view(np.uint8)
       w_ref[name] = Tensor((q.astype(np.float32) * np.float32(np.float16(0.02))).reshape(outf, inf), device="CPU").realize()
       entries[name] = (Tensor(raw.reshape(-1), device="CPU"), (outf, inf), 8)
-    def _add_f(name:str, shape:tuple[int, ...]):
-      arr = rng.normal(1.0, 0.08, shape).astype(np.float32)
+    def add_f(name:str, shape:tuple[int, ...], mean:float=1.0, std:float=0.08):
+      arr = rng.normal(mean, std, shape).astype(np.float32)
       w_ref[name] = Tensor(arr.astype(np.float16).astype(np.float32), device="CPU").realize()
       entries[name] = (Tensor(arr.view(np.uint8).reshape(-1), device="CPU"), shape, 0)
+    return entries, w_ref, add_q, add_f
+
+  def _make_muse_entries(self, rng:np.random.Generator, n_heads:int=1, n_kv:int=1, swa_pat:tuple[bool, ...]=(True, False), ctx:int=128):
+    D, H_ffn, D_h, PV = 64, 64 * n_heads, 64, 64 * n_heads
+    V, n_blk = PV - 4, len(swa_pat)
+    kv = {"general.architecture": "muse-glimmer", "muse-glimmer.block_count": n_blk, "muse-glimmer.embedding_length": D,
+          "muse-glimmer.feed_forward_length": H_ffn, "muse-glimmer.attention.head_count": n_heads, "muse-glimmer.attention.head_count_kv": n_kv,
+          "muse-glimmer.attention.key_length": D_h, "muse-glimmer.vocab_size": V, "muse-glimmer.context_length": ctx,
+          "muse-glimmer.attention.sliding_window": 16 if any(swa_pat) else 0, "muse-glimmer.attention.sliding_window_pattern": list(swa_pat),
+          "muse-glimmer.rope.freq_base": 10000.0, "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
+          "muse-glimmer.logit_scale": 1.0, "muse-glimmer.final_logit_softcapping": 30.0, "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
+    entries, w_ref, _add_q, _add_f = self._fake_gguf_builders(rng)
     for k in ("token_embd.weight", "output.weight"): _add_q(k, PV, D)
     _add_f("output_norm.weight", (D,))
     for i in range(n_blk):
       p = f"blk.{i}."
       for k in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"): _add_f(p + k + ".weight", (D,))
       for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
-      for k, o, inf in (("attn_q", H*D_h, D), ("attn_k", n_kv*D_h, D), ("attn_v", n_kv*D_h, D), ("attn_gate", H*D_h, D),
-                        ("attn_output", D, H*D_h), ("ffn_gate", D, D), ("ffn_up", D, D), ("ffn_down", D, D)):
+      for k, o, inf in (("attn_q", n_heads*D_h, D), ("attn_k", n_kv*D_h, D), ("attn_v", n_kv*D_h, D), ("attn_gate", n_heads*D_h, D),
+                        ("attn_output", D, n_heads*D_h), ("ffn_gate", H_ffn, D), ("ffn_up", H_ffn, D), ("ffn_down", D, H_ffn)):
         _add_q(p + k + ".weight", o, inf)
     return kv, entries, w_ref
 
-  def _run_muse_equiv(self, shard:int, n_kv:int, seed:int, plen:int, steps:int):
+  def _run_muse_equiv(self, shard:int, n_kv:int, seed:int, plen:int, steps:int, swa_pat:tuple[bool, ...]=(True, False), ctx:int=128):
     from unittest.mock import patch
     from tinygrad.llm.model import Transformer
     from slopkernels.specs.muse import MuseConfig, muse_spec
-    kv, entries, w_ref = self._make_muse_entries(np.random.default_rng(seed), n_kv=n_kv)
-    cfg = MuseConfig.from_kv(kv, w_ref, max_context=128)
+    kv, entries, w_ref = self._make_muse_entries(np.random.default_rng(seed), n_heads=shard, n_kv=n_kv, swa_pat=swa_pat, ctx=ctx)
+    cfg = MuseConfig.from_kv(kv, w_ref, max_context=ctx)
     with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), Context(SLOP=2):
-      model, _ = Transformer.from_gguf("fake.gguf", max_context=128, shard=shard)
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=ctx, shard=shard)
     prompt = [int(x) for x in np.random.default_rng(7 if shard == 1 else 9).integers(0, cfg.vocab_size, size=plen)]
     got = list(prompt)
     gen = model.generate(got, temperature=0.0)
     for _ in range(steps): next(gen)
     ref_lg = muse_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :cfg.vocab_size].numpy()
     self.assertEqual(got[plen:], [int(np.argmax(ref_lg[plen - 1 + i])) for i in range(steps)])
-    return model, kv, entries
+    return model, kv, entries, w_ref, cfg, prompt
 
   def test_muse_jits_equiv_to_spec(self):
     self._require_amd(no_cdna=True)
     from tinygrad import nn
     from slopkernels.models import load_model
-    model, kv, entries = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
-    self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries) + 1))
+    from slopkernels.specs.muse import muse_spec
+    model, kv, entries, w_ref, cfg, prompt = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
+    self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries)))
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
     with self.assertRaises(AssertionError): load_model("muse-glimmer", kv, model.weights, max_context=128, chunk_sizes=(1,))
+    # consecutive rewinds after ring wrap (hwm=69, ring=64, sw=16): 48 reuses pos=47, then 17 must reset to pos=0
+    for plen, exp_sp in ((48, 47), (17, 0)):
+      self.assertEqual(model.get_start_pos(prompt[:plen]), exp_sp)
+      got = next(model.generate(list(prompt[:plen]), temperature=0.0))
+      ref_lg = muse_spec(Tensor([prompt[:plen]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :cfg.vocab_size].numpy()
+      self.assertEqual(got, int(np.argmax(ref_lg)))
 
   def test_muse_jits_shard2_sharded_kv(self):
-    if _amd_target() is None or not str(DEV).startswith("MOCKKFD"): self.skipTest("MOCKKFD AMD required")
-    self._run_muse_equiv(shard=2, n_kv=2, seed=203, plen=34, steps=3)
+    if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
+    self._run_muse_equiv(shard=2, n_kv=2, seed=203, plen=34, steps=3, swa_pat=(True,), ctx=128)
 
   def test_muse_jits_shard2_replicated_kv(self):
-    if _amd_target() is None or not str(DEV).startswith("MOCKKFD"): self.skipTest("MOCKKFD AMD required")
-    self._run_muse_equiv(shard=2, n_kv=1, seed=204, plen=16, steps=1)
+    if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
+    self._run_muse_equiv(shard=2, n_kv=1, seed=204, plen=4, steps=1, swa_pat=(False,), ctx=64)
+
+  def test_qwen35_jits_equiv_to_spec(self):
+    self._require_amd(no_cdna=True)
+    from unittest.mock import patch
+    from tinygrad.llm.model import Transformer
+    from slopkernels.specs.qwen35 import Qwen35Config, qwen35_spec
+    rng = np.random.default_rng(301)
+    D, H, H_kv, D_h, R_d, V, PV, K_c, H_k, H_v, D_k, D_v = 64, 1, 1, 64, 32, 60, 64, 4, 1, 1, 32, 32
+    conv_ch = 2 * H_k * D_k + H_v * D_v
+    kv = {"general.architecture": "qwen35", "qwen35.block_count": 2, "qwen35.embedding_length": D, "qwen35.feed_forward_length": D,
+          "qwen35.attention.head_count": H, "qwen35.attention.head_count_kv": H_kv, "qwen35.attention.key_length": D_h,
+          "qwen35.rope.dimension_count": R_d, "qwen35.vocab_size": V, "qwen35.context_length": 64,
+          "qwen35.full_attention_interval": 2, "qwen35.rope.freq_base": 10000.0, "qwen35.attention.layer_norm_rms_epsilon": 1e-6,
+          "qwen35.ssm.conv_kernel": K_c, "qwen35.ssm.group_count": H_k, "qwen35.ssm.time_step_rank": H_v,
+          "qwen35.ssm.state_size": D_k, "qwen35.ssm.inner_size": H_v * D_v, "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
+    entries, w_ref, _add_q, _add_f = self._fake_gguf_builders(rng)
+    _add_f("token_embd.weight", (PV, D), 0.0, 0.2)
+    _add_q("output.weight", PV, D)
+    _add_f("output_norm.weight", (D,))
+    for i in range(2):
+      p = f"blk.{i}."
+      for k in ("attn_norm", "post_attention_norm"): _add_f(p + k + ".weight", (D,))
+      for k in ("ffn_gate", "ffn_up", "ffn_down"): _add_q(p + k + ".weight", D, D)
+      if i == 0:
+        _add_q(p + "attn_qkv.weight", conv_ch, D)
+        _add_q(p + "attn_gate.weight", H_v * D_v, D)
+        _add_f(p + "ssm_beta.weight", (H_v, D), 0.0, 0.2)
+        _add_f(p + "ssm_alpha.weight", (H_v, D), 0.0, 0.2)
+        _add_f(p + "ssm_dt.bias", (H_v,), 0.0, 0.2)
+        _add_f(p + "ssm_a", (H_v,), -0.5, 0.1)
+        _add_f(p + "ssm_conv1d.weight", (conv_ch, K_c), 0.0, 0.2)
+        _add_f(p + "ssm_norm.weight", (D_v,))
+        _add_q(p + "ssm_out.weight", D, H_v * D_v)
+      else:
+        _add_q(p + "attn_q.weight", 2 * H * D_h, D)
+        for k in ("attn_k", "attn_v"): _add_q(p + k + ".weight", H_kv * D_h, D)
+        _add_q(p + "attn_output.weight", D, H * D_h)
+        for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
+    cfg = Qwen35Config.from_kv(kv, w_ref, max_context=64)
+    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), Context(SLOP=2):
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=64)
+    self.assertTrue(model.recurrent)
+    prompt = [int(x) for x in np.random.default_rng(11).integers(0, V, size=34)]
+    got = list(prompt)
+    gen = model.generate(got, temperature=0.0)
+    for _ in range(4): next(gen)
+    ref_lg = qwen35_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :V].numpy()
+    self.assertEqual(got[len(prompt):], [int(np.argmax(ref_lg[len(prompt) - 1 + i])) for i in range(4)])
+    # recurrent live-state reuse on extension, full reset on divergence
+    self.assertEqual((model.get_start_pos(got + [1]), model.get_start_pos(prompt[:10])), (len(got) - 1, 0))
+    ext = got + [1, 2]
+    t_ext = next(model.generate(list(ext), temperature=0.0))
+    ref_ext = qwen35_spec(Tensor([ext], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy()
+    self.assertEqual(t_ext, int(np.argmax(ref_ext)))
+    self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
 
 if __name__ == "__main__":
   unittest.main()

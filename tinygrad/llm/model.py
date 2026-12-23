@@ -1315,6 +1315,10 @@ class Transformer:
 
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
+    if load_model is not None:
+      m = load_model(arch, kv, state_dict, max_context=max_context)
+      if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
+      return m, kv
 
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
                   kv.get(f'{arch}.hyper_connection.epsilon', 0.0),
@@ -1470,7 +1474,6 @@ class Transformer:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
       Tensor.realize(*params)
     for i in config.ple.layers if config.ple else (): model.blk[i].ple.table = GGUFPackedTable(unwrap(ple_entry))
-    if load_model is not None: return load_model(arch, kv, nn.state.get_state_dict(model), max_context=config.max_context), kv
     return model, kv
 
   @staticmethod
