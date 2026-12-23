@@ -374,7 +374,7 @@ def gmc_flush_hdp(s:UOp, arch:str) -> UOp:
   s, flush = RREG32(s, ip_for(arch, "nbio").regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL)
   return mem_store(s, mmio_for(s), flush // 4, 0)
 
-@functools.cache # it runs on every free
+@functools.cache # it runs on every unmap of host memory
 @uopfunc
 def gmc_flush_tlb(s:UOp, arch:str) -> UOp:
   s = gmc_flush_hdp(s, arch)
