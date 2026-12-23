@@ -1330,6 +1330,10 @@ class Transformer:
     if load_model is not None:
       m = load_model(arch, kv, state_dict, max_context=max_context)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
+      if export is not None:
+        m.warmup()
+        m.weights = weights
+        m.save(export)
       return m, kv
 
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
@@ -1581,7 +1585,7 @@ class Transformer:
     ring = max(getattr(b, "ring", 0) for b in self.blk)
     recurrent = self.has_recurrent_block or bool(self.config.rel_attn or self.config.compress_ratios)
     caches = [t for name, t in nn.state.get_state_dict(self).items() if re.search(r"\bcache_|_states?\b", name)]
-    LLMRunner(jits, weights, self.max_context, self.config.sliding_window, ring, recurrent).save(fn, caches)
+    LLMRunner(jits, weights, self.max_context, self.config.sliding_window, ring, recurrent, caches).save(fn)
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix

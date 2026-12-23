@@ -77,4 +77,5 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers))
+  caches = [*kvs.values(), *conv_states.values(), *rec_states.values()]
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers), caches=caches)
