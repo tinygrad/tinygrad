@@ -58,6 +58,11 @@ class WebGPUProgram(Program['WebGpuDevice']):
     # Creating shader module
     shader = webgpu.WGPUShaderModuleWGSLDescriptor(code=to_wgpu_str(obj.lib.decode()),
                                                    chain=webgpu.WGPUChainedStruct(sType=webgpu.WGPUSType_ShaderSourceWGSL))
+    # dawn compiles Metal shaders with fast math unless strict math is requested
+    if webgpu.WGPUFeatureName_ShaderModuleCompilationOptions in self.dev.features:
+      options = webgpu.WGPUShaderModuleCompilationOptions(
+        chain=webgpu.WGPUChainedStruct(sType=webgpu.WGPUSType_ShaderModuleCompilationOptions), strictMath=True)
+      shader.chain.next = c.pointer(options.chain)
     module = webgpu.WGPUShaderModuleDescriptor(nextInChain=ctypes.cast(ctypes.pointer(shader), ctypes.POINTER(webgpu.struct_WGPUChainedStruct)))
 
     # Check compiler error
@@ -174,7 +179,8 @@ class WebGpuDevice(Compiled):
     # Get supported features
     webgpu.wgpuAdapterGetFeatures(adapter_res, supported_features:=webgpu.WGPUSupportedFeatures())
     self.features = [feat for i in range(supported_features.featureCount)
-                     if (feat:=supported_features.features[i]) in [webgpu.WGPUFeatureName_TimestampQuery, webgpu.WGPUFeatureName_ShaderF16]]
+                     if (feat:=supported_features.features[i]) in [webgpu.WGPUFeatureName_TimestampQuery, webgpu.WGPUFeatureName_ShaderF16,
+                                                                   webgpu.WGPUFeatureName_ShaderModuleCompilationOptions]]
     webgpu.wgpuSupportedFeaturesFreeMembers(supported_features)
     dev_desc = webgpu.WGPUDeviceDescriptor(requiredFeatureCount=len(self.features),
                                            requiredFeatures=(webgpu.WGPUFeatureName * len(self.features))(*self.features))

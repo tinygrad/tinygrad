@@ -129,7 +129,6 @@ class TestQ8Quantize(QuantLinearMixin, unittest.TestCase):
     with patch("tinygrad.llm.ops._get_kernel", return_value=None):
       np.testing.assert_allclose(linear(Tensor(x)).numpy(), x @ weight.T, rtol=1e-4, atol=1e-4)
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "slow on WEBGPU")
   def test_quant_linear_fallback(self):
     if amd_custom_kernels_supported(Tensor.empty(1).device): self.skipTest("run with SLOP=0")
     # per-type dequant math on the generic path is covered by test_gguf, check fallback dispatch with Q4_K here
