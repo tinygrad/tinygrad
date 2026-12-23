@@ -387,7 +387,6 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
     for xcc_id in range(xccs): # architected flat scratch: each xcc gets its ring of waves. xccs are gfx9, its wave size is in 1024 bytes
       pkts += pred_exec(xccs, 1 << xcc_id, wreg(gc.regCOMPUTE_DISPATCH_SCRATCH_BASE_LO, scratch_addr >> 8))
       scratch_addr += waves_for(dev).cast(dtypes.uint64) * (scratch_wavesize(dev, data.private_segment_size) * 1024)
-  pkts += acquire_mem(gc, gli=0, gl2=0)
   if pmc_on() or sqtt_on():
     slot = prof_slot(dev, next(ctx.nth))
     if sqtt_on(): pkts += sqtt_start(devs, slot) + sqtt_setup_exec(dev, xccs, prg.arg)
@@ -421,14 +420,15 @@ def mec_exec_barrier(ctx:MECCtx) -> list[sint]:
     dispatch_init = ctx.gc.regCOMPUTE_DISPATCH_INITIATOR.encode(force_start_at_000=1, compute_shader_en=1)
     pkts += pkt3(pm4.PACKET3_DISPATCH_DIRECT, ctx.xccs, 1, 1, dispatch_init)
     pkts += pkt3(pm4.PACKET3_EVENT_WRITE, pm4.EVENT_TYPE(import_soc(ctx.gc.version).CS_PARTIAL_FLUSH) | pm4.EVENT_INDEX(EVENT_INDEX_PARTIAL_FLUSH))
-  return pkts
+  # invalidate once nothing runs. invalidating while an earlier kernel still runs sometimes gives the next kernel wrong results
+  return pkts + acquire_mem(ctx.gc, gli=0, gl2=0)
 
 def mec_release(ctx:MECCtx, address:UOp, value, data_sel:int, int_sel:int, cache_flush=False) -> list[sint]:
   barrier = mec_exec_barrier(ctx) if ctx.xccs > 1 else []
   return barrier + pred_exec(ctx.xccs, 0b1, release_mem(ctx.gc, address, value, data_sel, int_sel, cache_flush))
 
 def mec_start(ctx:MECCtx) -> list[sint]:
-  pkts = list[sint]()
+  pkts = acquire_mem(ctx.gc, gli=0, gl2=0)
   if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch. kfd leaves that unset on a pm4 queue
     pkts += wreg(ctx.gc.regCOMPUTE_TG_CHUNK_SIZE, 1)
     xcc_id = AMDReg("regCOMPUTE_CURRENT_LOGIC_XCC_ID", 0xe25, 0, {}, ctx.gc.bases)
