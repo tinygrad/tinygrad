@@ -254,14 +254,15 @@ def xlog2(d:UOp) -> UOp:
   return d.ne(d).where(r.const_like(math.nan), r)
 
 def xpow(base:UOp, exponent:UOp) -> UOp:
-  # start with b ** e = exp2(e * log2(b))
-  ret = (base < 0).where(-base, base).log2().mul(exponent).exp2()
-  # negative base: nan for non-integer exponent, negate for odd integer exponent. -inf is never nan, it stays |base| ** exponent
-  non_int = exponent != exponent.cast(dtypes.int32).cast(exponent.dtype)
-  is_odd = (exponent < 0).where(-exponent, exponent).cast(dtypes.int32).mod(2).cast(dtypes.bool)
-  neg_base = non_int.where(base.ne(-math.inf).where(ret.const_like(math.nan), ret), is_odd.where(-ret, ret))
-  # x ** 0 = 1, including 0 ** 0 and inf ** 0
-  return exponent.eq(0).where(ret.const_like(1), (base < 0).where(neg_base, ret))
+  neg = base < 0
+  mag = neg.where(-base, base)
+  # x ** 0 and 1 ** x are 1 for every x, including when exponent * log2(mag) is 0 * inf or 0 * nan
+  ret = (mag.eq(1) | exponent.eq(0)).where(base.const_like(1), (mag.log2()*exponent).exp2())
+  # an integer is odd exactly when its half is fractional, infinities are even integers
+  half = exponent * 0.5
+  is_int, is_odd = exponent.eq(exponent.trunc()), half.ne(half.trunc())
+  # negative base: negate for odd integer exponent, nan for non-integer exponent. -inf is never nan, it stays mag ** exponent
+  return neg.where(is_int.where(is_odd.where(-ret, ret), base.eq(-math.inf).where(ret, ret.const_like(math.nan))), ret)
 
 def xpow_int(base:UOp, exponent:UOp, dt:DType) -> UOp|None:
   if dt not in dtypes.ints: return None
@@ -288,6 +289,6 @@ def get_transcendental_patterns(ops:tuple[Ops, ...], force_transcendental:bool) 
       pat += [(UPat(op, dtype=TRANSCENDENTAL_DTYPES, src=(UPat.var("d"),)), f),
               (UPat(op, dtype=tuple(dt for dt in dtypes.floats if dt not in TRANSCENDENTAL_DTYPES), src=(UPat.var("d"),), name="x"),
                 lambda x,d: d.cast(dtypes.float32).alu(x.op).cast(x.dtype))]
-  # rewrite SQRT to xpow 0.5
-  if Ops.SQRT not in ops or force_transcendental: pat.append((UPat(Ops.SQRT, src=UPat.var("d")), lambda d: xpow(d, d.const_like(0.5))))
+  # rewrite SQRT to exp2(log2(d) * 0.5), log2 gives the nan for d < 0
+  if Ops.SQRT not in ops or force_transcendental: pat.append((UPat(Ops.SQRT, src=UPat.var("d")), lambda d: (d.log2()*0.5).exp2()))
   return PatternMatcher(pat)
