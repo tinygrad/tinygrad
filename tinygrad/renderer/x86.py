@@ -681,8 +681,6 @@ class X86Renderer(ISARenderer):
   def __init__(self, target:Target):
     if target.arch.split(",")[0] != "x86_64": raise RuntimeError(f"X86Renderer only supports x86_64, got {target.arch}")
     super().__init__(target)
-    from tinygrad.runtime.support.compiler_cpu import X86Compiler
-    self.compiler = X86Compiler()
   def is_two_address(self, x:UOp) -> bool: return x.op is Ops.CALL and x.body.arg.code in X86GroupOp.TwoAddress
   def copy(self, x:UOp, reg:UOp) -> UOp: return x.ins(X86Ops.MOV, regs=(reg,))
 
@@ -694,12 +692,12 @@ class X86Renderer(ISARenderer):
     disp = UOp.cconst(spill_slot, dtypes.int32)
     return RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))
 
-  def render(self, uops:list[UOp]) -> str:
+  def asm(self, prg:UOp) -> bytes:
+    uops = prg.src[1].src
     targets: dict[UOp, int] = {}
     jumps: dict[UOp, int] = {}
     binary = bytearray()
     for u in uops:
-      if u.op is not Ops.CALL: continue
       if u.body.arg.code is X86Ops.LABEL:
         targets[u.src[1]] = len(binary)
         continue
@@ -710,6 +708,6 @@ class X86Renderer(ISARenderer):
     # fixup jump targets now that encoding size is known
     for u in uops:
       if (t:=jumps.get(u)) is not None: binary[t-4:t] = (targets[u.src[1]] - t).to_bytes(4, 'little', signed=True)
-    return binary.hex()
+    return bytes(binary)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s+(dtypes.bfloat16,)}

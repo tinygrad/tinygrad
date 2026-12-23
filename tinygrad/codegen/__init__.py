@@ -468,10 +468,12 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
     lst = lin_ctx.insert_linearized(lst)
     lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
+    # Only instructions belong in the assembly stream. Operands remain reachable through their sources.
+    lst = [u for u in lst if u.op is Ops.CALL]
+    assert all(u.body.op is Ops.NATIVE for u in lst)
   return prg.replace(src=prg.src + (UOp(Ops.LINEAR, src=tuple(lst)),))
 
 def do_assemble(ctx:Renderer, prg:UOp) -> UOp|None:
-  if getattr(type(ctx), "asm") is Renderer.asm: return None
   src = render_uir(prg.src[1], color=False)
   if DEBUG >= 4: print(src)
   return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=ctx.asm(prg))))

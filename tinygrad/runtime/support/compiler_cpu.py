@@ -1,6 +1,6 @@
 import subprocess, tempfile, pathlib
 from tinygrad.renderer import Compiler, CompileError
-from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump
+from tinygrad.helpers import getenv, cpu_objdump
 from tinygrad.runtime.autogen import tcc
 
 class ClangCompiler(Compiler):
@@ -35,8 +35,3 @@ class TCCCompiler(ClangCompiler):
       err = tcc.tcc_compile_string(s, src.encode()) or tcc.tcc_output_file(s, f.name.encode())
       if tcc.tcc_delete(s) or err: raise CompileError("tcc")
       return pathlib.Path(f.name).read_bytes()
-
-class X86Compiler(Compiler):
-  def __init__(self): super().__init__(None)
-  def compile(self, src:str) -> bytes: return bytes.fromhex(src)
-  def disassemble(self, lib:bytes): return capstone_flatdump(lib, "x86_64")
