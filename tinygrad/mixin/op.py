@@ -1228,7 +1228,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       counts = self.zeros(mask_cumsum[-1].item() if mask.numel() else 0, dtype=dtypes.int32, buffer=False)
       return x[counts.scatter(0, mask_cumsum, 1, reduce='add').cumsum()]
     counts = self.zeros(size, dtype=dtypes.int32, buffer=False).scatter(0, mask_cumsum, 1, reduce='add')
-    return (self.arange(size) < mask.sum()).where(x[counts.cumsum()], fill_value).cast(self.dtype)
+    return (self.arange(size) < mask.sum()).where(x[counts.cumsum()], self.const(fill_value, self.dtype))
 
   def nonzero(self, size:int|None=None, fill_value:ConstType=0) -> Self:
     """

@@ -2723,6 +2723,9 @@ class TestOps(TensorTestCase):
     helper_test_op([(4, 5)], lambda x: x.masked_select(x>0.5), lambda x: x.masked_select(x>0.5), forward_only=True)
     helper_test_op([(4, 5)], lambda x: x.masked_select(torch.tensor(True)), lambda x: x.masked_select(Tensor(True)), forward_only=True)
 
+  def test_masked_select_float_fill(self):
+    helper_test_op(None, lambda x: x.masked_select(x>0), lambda x: x.masked_select(x>0, size=1, fill_value=0.), vals=[[2**25+1]], forward_only=True)
+
   @unittest.skipIf(COMPILE_ONLY, "test requires runtime")
   def test_masked_select_size(self):
     t = Tensor([0, 1, 2, 3, 4, 5, 6, 7, 8])
