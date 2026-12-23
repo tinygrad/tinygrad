@@ -3,7 +3,6 @@ import functools, html, json, pathlib, queue, re, socket, socketserver, threadin
 from tinygrad.helpers import DEBUG, colored, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
-from tinygrad.llm.runner import JitLLM
 from tinygrad.llm.model import Transformer
 
 DSML = "\uff5cDSML\uff5c"  # the DeepSeek tool call tags, between fullwidth bars
@@ -230,7 +229,7 @@ class Handler(VizHandler):
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|JitLLM, model_name:str, tok:SimpleTokenizer, template:typing.Any):
+  def __init__(self, server_address:tuple, model:Transformer, model_name:str, tok:SimpleTokenizer, template:typing.Any):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)

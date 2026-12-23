@@ -1,11 +1,6 @@
 from __future__ import annotations
-import functools, math
+import math
 from tinygrad import Tensor
-
-def on_dev(t:Tensor, dev:str|tuple[str, ...]|None) -> Tensor:
-  if dev is None or t.device == dev: return t
-  if isinstance(dev, tuple): return t.shard(dev, axis=None) if not isinstance(t.device, tuple) else t
-  return t.to(dev)
 
 def rmsnorm(x:Tensor, w:Tensor|None, eps:float) -> Tensor:
   y = x.float() * (x.float().square().mean(-1, keepdim=True) + eps).rsqrt()
@@ -13,7 +8,6 @@ def rmsnorm(x:Tensor, w:Tensor|None, eps:float) -> Tensor:
 
 def linear(x:Tensor, w:Tensor) -> Tensor: return x.linear(w.transpose())
 
-@functools.cache
 def rope_freqs(dim:int, end:int, theta:float, device:str|tuple[str, ...]|None=None) -> Tensor:
   freqs = 1.0 / (theta ** (Tensor.arange(0, dim, 2) / dim))
   freqs = Tensor.arange(end).unsqueeze(1) * freqs.unsqueeze(0)
@@ -29,7 +23,7 @@ def apply_rope(x:Tensor, freqs:Tensor, interleaved:bool=False) -> Tensor:
 
 def causal_sdpa(q:Tensor, k:Tensor, v:Tensor, window:int=0) -> Tensor:
   T = q.shape[2]
-  q_pos, k_pos = on_dev(Tensor.arange(T), q.device).reshape(1, 1, T, 1), on_dev(Tensor.arange(T), q.device).reshape(1, 1, 1, T)
+  q_pos, k_pos = Tensor.arange(T).to(q.device).reshape(1, 1, T, 1), Tensor.arange(T).to(q.device).reshape(1, 1, 1, T)
   valid = (k_pos <= q_pos) & (k_pos > q_pos - window) if window else (k_pos <= q_pos)
   mask = valid.where(0.0, -math.inf).cast(q.dtype)
   return q.scaled_dot_product_attention(k, v, attn_mask=mask, enable_gqa=True)

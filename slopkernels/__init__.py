@@ -387,66 +387,6 @@ def _b_cdna_comp_attn() -> UOp:
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
 
-def _b_embd_norm() -> UOp:
-  qt, tok, dim, vocab, rb = _t("qtype", 8, 40), _t("tokens", 1, 2048), _t("dim", 32, 65536), _t("vocab", 1, 1 << 24), _t("raw_bytes", 1, 1 << 40)
-  eps, out_f16, dpp, gl = _t("eps", 0.0, 1.0, dtypes.float32), _t("out_f16", 0, 1), _t("arch", 9, 12) >= 11, _grid_len(qt)
-  p_x = _p(0, (tok, dim), "f32")
-  tail = (_p(2, (rb,), "u8"), _p(3, (gl,), "u32"), _p(4, (tok,), "i32"), _p(5, (dim,), "f32"))
-  kw = dict(valid_tokens=_v(6, "valid_tokens"), dim=dim, vocab=vocab, qt=qt, eps=eps, dpp=dpp)
-  return UOp(Ops.WHERE, src=(out_f16.eq(1), _gguf._amd_embd_norm_kernel(p_x, _p(1, (tok, dim), "f16"), *tail, **kw),
-                             _gguf._amd_embd_norm_kernel(p_x, _p(1, (tok, dim), "f32"), *tail, **kw)))
-
-def _b_qk_norm_rope_kv() -> UOp:
-  tok, H, H_kv, db = _t("T_pad", 1, 2048), _t("H", 1, 256), _t("H_kv", 1, 64), _t("d_blks", 1, 8)
-  nb, F_len, use_r, ring = _t("n_blks", 1, 16384), _t("F_len", 1, 1 << 20), _t("use_rope", 0, 1), _t("ring", 0, 1)
-  eps, dpp, D_h = _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11, db * 64
-  return _amd._amd_qk_norm_rope_kv_kernel(_p(0, (1, H, tok, D_h), "f16"), _p(1, (2, 1, H_kv, nb * 64, D_h), "f16"),
-                                          _p(2, (tok, H * D_h), "f32"), _p(3, (tok, H_kv * D_h), "f32"), _p(4, (tok, H_kv * D_h), "f32"),
-                                          _p(5, (D_h,), "f32"), _p(6, (D_h,), "f32"), _p(7, (F_len, use_r.eq(1).where(D_h, 2)), "f32"),
-                                          start_pos=_v(8, "start_pos"), valid_tokens=_v(9, "valid_tokens"), H=H, H_kv=H_kv, D_h=D_h,
-                                          use_rope=use_r, ring=ring, eps=eps, dpp=dpp)
-
-def _b_attn_gate() -> UOp:
-  tok, H, db, out_f16 = _t("T_pad", 1, 2048), _t("H", 1, 256), _t("d_blks", 1, 8), _t("out_f16", 0, 1)
-  D_h = db * 64
-  tail, kw = (_p(1, (1, H, tok, D_h), "f32"), _p(2, (tok, H * D_h), "f32")), dict(valid_tokens=_v(3, "valid_tokens"), H=H, D_h=D_h)
-  return UOp(Ops.WHERE, src=(out_f16.eq(1), _amd._amd_attn_gate_kernel(_p(0, (tok, H * D_h), "f16"), *tail, **kw),
-                             _amd._amd_attn_gate_kernel(_p(0, (tok, H * D_h), "f32"), *tail, **kw)))
-
-def _b_muse_post_res_norm() -> UOp:
-  tok, dim, out_f16, last_o = _t("T_pad", 1, 2048), _t("dim", 32, 65536), _t("out_f16", 0, 1), _t("last_only", 0, 1)
-  pe, ne, dpp = _t("post_eps", 0.0, 1.0, dtypes.float32), _t("next_eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
-  out_rows = last_o.eq(1).where(1, tok)
-  px = _p(0, (out_rows, dim), "f32")
-  tail = (_p(2, (tok, dim), "f32"), _p(3, (tok, dim), "f32"), _p(4, (dim,), "f32"), _p(5, (dim,), "f32"))
-  kw = dict(valid_tokens=_v(6, "valid_tokens"), dim=dim, post_eps=pe, next_eps=ne, last_only=last_o, dpp=dpp)
-  return UOp(Ops.WHERE, src=(out_f16.eq(1), _amd._amd_post_res_norm_kernel(px, _p(1, (out_rows, dim), "f16"), *tail, **kw),
-                             _amd._amd_post_res_norm_kernel(px, _p(1, (out_rows, dim), "f32"), *tail, **kw)))
-
-def _b_muse_swiglu() -> UOp:
-  tok, hid, out_f16 = _t("T_pad", 1, 2048), _t("hidden", 32, 131072), _t("out_f16", 0, 1)
-  tail, kw = (_p(1, (tok, hid), "f32"), _p(2, (tok, hid), "f32")), dict(valid_tokens=_v(3, "valid_tokens"), hidden=hid)
-  return UOp(Ops.WHERE, src=(out_f16.eq(1), _amd._amd_swiglu_kernel(_p(0, (tok, hid), "f16"), *tail, **kw),
-                             _amd._amd_swiglu_kernel(_p(0, (tok, hid), "f32"), *tail, **kw)))
-
-def _b_muse_logits_head() -> UOp:
-  pv_sz, v_sz, C = _t("padded_vocab", 1), _t("vocab_size", 1), 128
-  scale, cap = _t("logit_scale", 0.0, 100.0, dtypes.float32), _t("logit_softcap", 0.0, 1000.0, dtypes.float32)
-  po, pl, pt, sd = _p(0, (1, 1), "i32"), _p(1, (1, pv_sz), "f32"), _p(2, (1,), "f32"), _v(3, "seed")
-  pv, pi = UOp.alloc((1, C), dtypes.float32, slot=0), UOp.alloc((1, C), dtypes.int32, slot=1)
-  kp = _amd._amd_logits_head_partial(_p(0, (1, C), "i32"), _p(1, (1, C), "f32"), _p(2, (1, pv_sz), "f32"), _p(3, (1,), "f32"), _v(4, "seed"),
-                                     vocab_size=v_sz, logit_scale=scale, logit_softcap=cap, chunks=C, waves=8)
-  kc = _amd._argmax_kernel(po, None, _p(1, (1, C), "f32"), _p(2, (1, C), "i32"), UOp.const(C, dtypes.weakint), 1, C // 32)
-  cp = kp.call(pi, pv, pl, pt, sd)
-  return UOp.sink(kc.call(po, pv.after(cp), pi.after(cp)))
-
-def _b_qgemv_swiglu() -> UOp:
-  qt, inf, outf = _t("qtype", 8, 40), _t("in_features", 32), _t("out_features")
-  rb, arch, do_sw, gl = _t("raw_bytes", 1, 1 << 40), _t("arch", 9, 12), _t("do_swiglu", 0, 1), _grid_len(qt)
-  return _gguf._direct_swiglu_gemv_body(_p(0, (1, outf), "f32"), _p(1, (1, outf), "f32"), _p(2, (rb,), "u8"), _p(3, (rb,), "u8"),
-                                        _p(4, (1, inf), "f32"), _p(5, (gl,), "u32"), out_features=outf, in_features=inf,
-                                        qt=qt, do_swiglu=do_sw, dpp=(arch >= 11))
-
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -462,28 +402,16 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "cdna_compressed_attn": _b_cdna_comp_attn,
 }
 
-_MODEL_BUILDERS: dict[str, Callable[[], UOp]] = {
-  "amd_embd_norm": _b_embd_norm,
-  "amd_qk_norm_rope_kv": _b_qk_norm_rope_kv,
-  "amd_attn_gate": _b_attn_gate,
-  "amd_muse_post_res_norm": _b_muse_post_res_norm,
-  "amd_muse_swiglu": _b_muse_swiglu,
-  "amd_gemv_swiglu_quant": _b_qgemv_swiglu,
-  "amd_muse_logits_head": _b_muse_logits_head,
-}
-
-def _emit(name:str, write_disk:bool=True) -> str:
+def _emit(name:str) -> str:
   dst = UIR_DIR / f"{name}.uir"
   if (cached:=diskcache_get("slop_uir", str(dst))) is None or cached[0] != _UIR_KEY:
     with Context(TRACK_MATCH_STATS=0, SPEC=0):
-      builder = _BUILDERS[name] if name in _BUILDERS else _MODEL_BUILDERS[name]
-      u = graph_rewrite(builder(), _UIR_PM, enter_calls=True)
+      u = graph_rewrite(_BUILDERS[name](), _UIR_PM, enter_calls=True)
       if allocs := [x for x in u.toposort(enter_calls=True) if x.op is Ops.ALLOC]:
         u = u.substitute({b: b.replace(arg=replace(b.arg, slot=-1 - i)) for i, b in enumerate(allocs)}, enter_calls=True)
         u = u.substitute({b.replace(arg=replace(b.arg, slot=-1 - i)): b.replace(arg=replace(b.arg, slot=i))
                           for i, b in enumerate(allocs)}, enter_calls=True)
       cached = diskcache_put("slop_uir", str(dst), (_UIR_KEY, (render_uir(u, color=False) + "\n").encode()))
-  if not write_disk: return cached[1].decode().removesuffix("\n")
   if not dst.is_file() or (data:=dst.read_bytes()) != cached[1]:
     UIR_DIR.mkdir(parents=True, exist_ok=True)
     (tmp:=dst.with_suffix(f".{uuid.uuid4().hex}.tmp")).write_bytes(cached[1])
@@ -491,13 +419,13 @@ def _emit(name:str, write_disk:bool=True) -> str:
   return data.decode().removesuffix("\n")
 
 def generate_all() -> dict[str, str]:
-  """Ensure all wheel-shipped generic ops `.uir` files are up to date in `tinygrad/llm/kernels/`."""
-  return {name: _emit(name, write_disk=True) for name in sorted(_BUILDERS)}
+  """Ensure all static templated `.uir` files are up to date in `tinygrad/llm/kernels/`."""
+  return {name: _emit(name) for name in sorted(_BUILDERS)}
 
 @functools.cache
 def get(name:str) -> UOp|None:
-  """Load a templated UOp, emitting generic ops kernels to `tinygrad/llm/kernels/` and caching model-step kernels."""
-  if name not in _BUILDERS and name not in _MODEL_BUILDERS: return None
-  with Context(SPEC=0): return parse_uir(_emit(name, write_disk=name in _BUILDERS))
+  """Load a templated UOp, regenerating its UIR when the sources change."""
+  if name not in _BUILDERS: return None
+  with Context(SPEC=0): return parse_uir(_emit(name))
 
 __all__ = ["generate_all", "get"]
