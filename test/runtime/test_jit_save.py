@@ -39,14 +39,28 @@ class TestJitSave(unittest.TestCase):
     w = safe_load(self.fn2)["w"]
     with self.assertRaises(JitError): jit_save(self._capture(lambda x: x+w.to(None), self.x), self.fn)
 
+  def test_refs(self):
+    model = {"w": Tensor.arange(1024, dtype="float32").contiguous(), "state": Tensor.zeros(1024).contiguous()}
+    safe_save(model, self.fn2)
+    Tensor.realize(*model.values())
+    w, state = model.values()
+    jits = {"step": self._capture(lambda x: state.assign(state+x+w)+0, self.x), "read": self._capture(lambda x: state*2+x, self.x)}
+    jit_save(jits, self.fn, refs=model)
+    loaded = jit_load(self.fn, refs=safe_load(self.fn2))
+    self.assertEqual(loaded["step"](self.x).tolist(), list(range(1, 1025)))
+    self.assertEqual(loaded["read"](self.x).tolist(), list(range(3, 2051, 2)))
+    with self.assertRaises(KeyError): jit_load(self.fn)
+
   @needs_devices(3)
   def test_multi(self):
     devices = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2")
     x = Tensor.ones(32, 32).contiguous().shard(devices).realize()
     for axis in (0, 1, None):
       w = Tensor.arange(1024).reshape(32, 32).contiguous().shard(devices, axis).realize()
-      jit_save(self._capture(lambda x: (x+w).contiguous(), x), self.fn)
-      np.testing.assert_equal(jit_load(self.fn)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
+      jit = self._capture(lambda x: (x+w).contiguous(), x)
+      for refs in (None, [w]):
+        jit_save(jit, self.fn, refs=refs)
+        np.testing.assert_equal(jit_load(self.fn, refs=refs)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
 
 if __name__ == '__main__':
   unittest.main()
