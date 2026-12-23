@@ -1,10 +1,9 @@
-import tempfile, unittest
+import unittest
 import numpy as np
 from unittest.mock import patch
 from tinygrad import Tensor, UOp
 from tinygrad.nn.state import get_state_dict
 from tinygrad.llm.model import Transformer, TransformerConfig
-from tinygrad.llm.runner import LLMRunner
 
 TEST_CONFIG = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2,
                            norm_eps=1e-5, vocab_size=100, head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32)
@@ -164,14 +163,6 @@ class TestTransformerGenerate(unittest.TestCase):
     # all runs should produce the same tokens
     self.assertEqual(results[0], results[1])
     self.assertEqual(results[1], results[2])
-
-  def test_export_load(self):
-    model, prompt = Transformer(TEST_CONFIG), list(range(1, 6))
-    weights = {name:t.realize() for name, t in get_state_dict(model).items()}
-    with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
-      model.export(f.name, weights)
-      loaded = LLMRunner.load(f.name, weights)
-    self.assertEqual(list(zip(range(5), loaded.generate(list(prompt)))), list(zip(range(5), model.generate(list(prompt)))))
 
   def test_recurrent_temperature_high_produces_variety(self):
     model = Transformer(TEST_CONFIG)

@@ -49,4 +49,4 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring, caches=kvs)
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring)

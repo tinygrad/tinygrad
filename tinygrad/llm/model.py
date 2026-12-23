@@ -1,15 +1,15 @@
 from __future__ import annotations
 import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.llm.runner import LLMRunner
-from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, dedup, unwrap, round_up, ceildiv, get_child
+from tinygrad.uop.ops import resolve, smax, ssimplify
+from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -1178,9 +1178,6 @@ class GatedDeltaNetBlock(FFNBlock):
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None)
 
-def _buffers(tensors:dict[Any, Tensor]) -> dict[str, Tensor]:
-  return {str(i):Tensor(u) for i, u in enumerate(u for u in UOp.sink(*[t.uop for t in tensors.values()]).toposort() if u.op is Ops.BUFFER)}
-
 class Transformer:
   def __init__(self, config:TransformerConfig):
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
@@ -1261,8 +1258,7 @@ class Transformer:
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3,
-                export:str|None=None, jit:str|None=None) -> tuple[Transformer|LLMRunner, dict]:
+                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1310,15 +1306,8 @@ class Transformer:
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
     ep_axis = 0 if amd_custom_kernels_supported(devices) else None
-    files: dict[UOp, Tensor] = {}
-    if (export or jit) and shard == 1 and ple_entry is None:
-      files = {f:Tensor(f).to(None).realize() for f in dedup([data.uop.storage_base for data, _, _ in entries.values()])}
-      entries = {k:(files[(view:=data.uop.buffer_view)[0]][view[1]:view[1]+data.nbytes()], shape, typ) for k, (data, shape, typ) in entries.items()}
-      if jit is not None: return LLMRunner.load(jit, _buffers(files)), kv
     state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
                                                if v is not None}, repeats)
-    weights = _buffers(files or state_dict)
-    if jit is not None: return LLMRunner.load(jit, weights), kv
 
     # all float state items should be float16, not float32
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
@@ -1330,9 +1319,6 @@ class Transformer:
     if load_model is not None:
       m = load_model(arch, kv, state_dict, max_context=max_context)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
-      if export is not None:
-        m.warmup()
-        m.save(export, weights)
       return m, kv
 
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
@@ -1489,12 +1475,11 @@ class Transformer:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
       Tensor.realize(*params)
     for i in config.ple.layers if config.ple else (): model.blk[i].ple.table = GGUFPackedTable(unwrap(ple_entry))
-    if export is not None: model.export(export, weights)
     return model, kv
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1, export:str|None=None, jit:str|None=None) -> tuple[Transformer|LLMRunner, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
@@ -1524,8 +1509,7 @@ class Transformer:
         source = f'model.layers.{layer}.' + source
         sources[f'blk.{layer}.{key}'] = [source.format(i) for i in range(cfg['n_routed_experts'])] if '{}' in source else source
     shard_map = {name: shard_axes[key] for name in sources if (key:=re.sub(r'^blk\.\d+\.', '', name)) in shard_axes}
-    weights = _buffers(state_dict:=hf_load(path, devices, sources, shard_map))
-    if jit is not None: return LLMRunner.load(jit, weights), cfg
+    state_dict = hf_load(path, devices, sources, shard_map)
     block_size = tuple(cfg['quantization_config']['weight_block_size'])
     nope, value = cfg['qk_nope_head_dim'], cfg['v_head_dim']
     step = math.gcd(block_size[0], nope, value)
@@ -1570,21 +1554,10 @@ class Transformer:
       packed = [s.bitcast(dtypes.uint8).contiguous() for s in params]
       Tensor.realize(*packed)
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
-    if export is not None: model.export(export, weights)
     return model, cfg
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
-
-  def export(self, fn:str, weights:dict[str, Tensor]):
-    assert not self.config.ple and not self.config.dflash, "can't export per-layer embeddings or a draft model"
-    self.warmup()
-    chunk_size = _default_chunk_size(self.config, self.token_embd.weight.device)
-    jits = {cs:jit for cs, jit in ((1, self.rollout_jit), (chunk_size, self.prefill_jit)) if jit.captured is not None}
-    ring = max(getattr(b, "ring", 0) for b in self.blk)
-    recurrent = self.has_recurrent_block or bool(self.config.rel_attn or self.config.compress_ratios)
-    caches = [t for name, t in nn.state.get_state_dict(self).items() if re.search(r"\bcache_|_states?\b", name)]
-    LLMRunner(jits, weights, self.max_context, self.config.sliding_window, ring, recurrent, caches).save(fn, weights)
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix

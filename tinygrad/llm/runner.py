@@ -1,30 +1,17 @@
 from __future__ import annotations
 import itertools
-from tinygrad import Tensor, UOp, nn
-from tinygrad.engine.jit import _TinyJit, jit_save, jit_load
+from tinygrad import Tensor, UOp
+from tinygrad.engine.jit import _TinyJit
 from tinygrad.helpers import unwrap
 
 class LLMRunner:
-  def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
-               caches:list[Tensor]|None=None):
+  def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
-    self._caches = [t.uop.storage_base for t in caches or []]
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
-
-  def save(self, fn:str, weights:dict[str, Tensor]):
-    zeros = [(b.shape, b.dtype.name, b.device) for b in self._caches]
-    args = repr((self.max_context, self.sw, self.ring, self.recurrent, zeros))
-    jit_save({str(cs):jit for cs, jit in self.jits.items()}, fn, {"args":args}, refs=[weights, [Tensor(b) for b in self._caches]])
-
-  @staticmethod
-  def load(fn:str, weights:dict[str, Tensor]) -> LLMRunner:
-    *args, zeros = eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["args"])
-    caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in zeros]
-    return LLMRunner({int(cs):jit for cs, jit in jit_load(fn, refs=[weights, caches]).items()}, weights, *args)
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
