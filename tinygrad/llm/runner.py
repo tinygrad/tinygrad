@@ -1,17 +1,38 @@
 from __future__ import annotations
 import itertools
-from typing import Callable
+from dataclasses import replace
 from tinygrad import Tensor, UOp
+from tinygrad.engine.jit import _TinyJit, jit_save, jit_load
 from tinygrad.helpers import unwrap
+from tinygrad.nn.state import safe_load_metadata
+from tinygrad.uop.ops import Ops, UPat, PatternMatcher, KernelInfo, graph_rewrite
+
+# the debug info of the kernels is slow to load
+pm_strip_debug = PatternMatcher([
+  (UPat(Ops.CALL, name="c"), lambda c: c.replace(arg=replace(c.arg, hcq=replace(c.arg.hcq, kernels=()))) if c.arg.hcq else None),
+  (UPat(Ops.SINK, name="s"), lambda s: s.replace(arg=replace(s.arg, estimates=None)) if isinstance(s.arg, KernelInfo) else None),
+])
 
 class LLMRunner:
-  def __init__(self, jits:dict[int, Callable], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
+  def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
+
+  def save(self, fn:str, caches:list[Tensor]):
+    for jit in self.jits.values(): jit.captured = graph_rewrite(unwrap(jit.captured), pm_strip_debug, walk=True, enter_calls=True)
+    zeros = [((b:=t.uop.storage_base).shape, b.dtype.name, b.device) for t in caches]
+    args = repr((self.max_context, self.sw, self.ring, self.recurrent, zeros))
+    jit_save({str(cs):jit for cs, jit in self.jits.items()}, fn, {"args":args}, refs=[self.weights, caches])
+
+  @staticmethod
+  def load(fn:str, weights:dict[str, Tensor]) -> LLMRunner:
+    *args, zeros = eval(safe_load_metadata(fn)[2]["__metadata__"]["args"])
+    caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in zeros]
+    return LLMRunner({int(cs):jit for cs, jit in jit_load(fn, refs=[weights, caches]).items()}, weights, *args)
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
