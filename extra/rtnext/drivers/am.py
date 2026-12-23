@@ -396,6 +396,40 @@ def gmc_flush_tlb(s:UOp, arch:str) -> UOp:
       s, _ = RREG32(s, mm.regMMVM_L2_BANK_SELECT_RESERVED_CID2)
   return s
 
+def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False,
+            valid=True) -> int:
+  gfx9, gfx12, mtype = arch == "gfx950", arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
+  flags = (am.AMDGPU_PTE_VALID * valid) | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
+  flags |= (am.AMDGPU_PTE_MTYPE_VG10 if gfx9 else am.AMDGPU_PTE_MTYPE_GFX12 if gfx12 else am.AMDGPU_PTE_MTYPE_NV10)(0, mtype)
+
+  # A page is an entry of the last level or a huge one. The ones that are aligned are one tlb fragment: 0 is 4KB, 1 is 8KB and so on
+  if not table:
+    flags |= am.AMDGPU_PTE_WRITEABLE | am.AMDGPU_PTE_READABLE | am.AMDGPU_PTE_EXECUTABLE | am.AMDGPU_PTE_FRAG(align.bit_length() - 13)
+    if lv != am.AMDGPU_VM_PTB: flags |= am.AMDGPU_PDE_PTE_GFX12 if gfx12 else am.AMDGPU_PDE_PTE * (not gfx9 or lv != am.AMDGPU_VM_PDB0)
+    elif gfx12: flags |= am.AMDGPU_PTE_IS_PTE
+  elif gfx9: flags |= {am.AMDGPU_VM_PDB1: am.AMDGPU_PDE_BFS(0x9), am.AMDGPU_VM_PDB0: am.AMDGPU_PTE_TF}.get(lv, 0)
+  return flags | (paddr + (0 if system else paddr_base))
+
+# the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
+VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
+
+def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
+  state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
+  phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch == "gfx950" else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
+  if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
+
+  # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
+  gbs, vram_gbs = HOST_SIZE >> 30, ceildiv(state.vram_size, 1 << 30)
+  tables = phys.alloc((3 + gbs + gbs * 512) * 0x1000)
+  pdb0, ptb = tables + 3 * 0x1000, tables + (3 + gbs) * 0x1000
+  parts = [[pte(am.AMDGPU_VM_PDB1, i << 30, align=1 << 30, uncached=uncached) for i in range(vram_gbs)] for uncached in (False, True)]
+  parts += [[pte(am.AMDGPU_VM_PDB1, pdb0 + i * 0x1000, table=True) for i in range(gbs)]]
+  words = array.array('Q', [x for part in parts for x in part + [0] * (512 - len(part))])
+  words.extend(pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(gbs * 512))
+  mem[tables:ptb + gbs * 512 * 0x1000] = words.tobytes() + bytes(gbs * 512 * 0x1000)
+  for i, va in enumerate((*VRAM, HOST)): mem.view(ROOT_PT, 0x1000, fmt='Q')[va >> 39] = pte(am.AMDGPU_VM_PDB2, tables + i * 0x1000, table=True)
+  return phys, ptb
+
 # **** smu
 
 @uopfunc
@@ -452,6 +486,17 @@ def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequenc
 @uopfunc
 def smu_set_power_limit(s:UOp, arch:str, watts:float) -> UOp:
   return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetPptLimit, max(int(round(watts)), 1))
+
+def smu_aca_read_banks(iface:Any, ue:bool) -> list[list[int]]: # 16 registers of each bank, a register is two dwords
+  if not hasattr(smu:=smu_for(iface.arch), 'PPSMC_MSG_QueryValidMcaCount'): return []
+  count_msg, dump_msg = (smu.PPSMC_MSG_QueryValidMcaCount, smu.PPSMC_MSG_McaBankDumpDW) if ue else \
+                        (smu.PPSMC_MSG_QueryValidMcaCeCount, smu.PPSMC_MSG_McaBankCeDumpDW)
+  def query(msg:int, param:int) -> int:
+    iface.state.ret = param
+    iface.run(smu_query, msg)
+    return iface.state.ret
+  dwords = [[query(dump_msg, (bank << 16) | off) for off in range(0, 16 * 8, 4)] for bank in range(query(count_msg, 0))]
+  return [[lo | (hi << 32) for lo, hi in zip(bank[0::2], bank[1::2])] for bank in dwords]
 
 # **** gfx
 
@@ -693,6 +738,48 @@ def ih_drain(s:UOp, arch:str) -> UOp: # what is new in the ring, the last page f
   s = s.after(*[cfield(s, field).store(val.cast(dtypes.uint64)) for field, val in fields])
   return s.after(cfield(s, State.pf_addr).store((addr_hi.cast(dtypes.uint64) << 32 | addr_lo) << 12))
 
+@functools.cache
+def ih_sources(arch:str) -> dict[int, dict[int, str]]: # the names of the sources of interrupts, by client
+  def srcs(pref:str, ver:int) -> dict[int, str]:
+    return {getattr(am, k): k[off+9:] for k in dir(am) if k.startswith(f'{pref}_{ver}') and (off:=k.find('__SRCID__')) != -1}
+  if arch != "gfx950": return {k: srcs('GFX', VERSIONS[arch]["gc"][0]) for k in (am.SOC21_IH_CLIENTID_GRBM_CP, am.SOC21_IH_CLIENTID_GFX)}
+  gfx_clients = [am.SOC15_IH_CLIENTID_GRBM_CP, *[getattr(am, f'SOC15_IH_CLIENTID_SE{i}SH') for i in range(4)]]
+  return {**{k: srcs('GFX', 9) for k in gfx_clients}, **{getattr(am, f'SOC15_IH_CLIENTID_SDMA{i}'): srcs('SDMA0', 4) for i in range(8)}}
+
+def ih_interrupt_handler(iface:Any): # print what the gpu interrupted for, and mark a fault. iface runs the programs of its gpu
+  iface.run(ih_drain)
+  state, soc21, rptr, ring = iface.state, iface.arch != "gfx950", iface.state.ih_rptr, iface.bars[0].host.view(IH_RINGS[0][0], IH_RING_SIZE, fmt='I')
+  clients = am.enum_soc21_ih_clientid if soc21 else am.enum_soc15_ih_clientid
+  while rptr != state.ih_wptr:
+    entry = [ring[(rptr + i) % (IH_RING_SIZE // 4)] for i in range(8)]
+    rptr = (rptr + 8) % (IH_RING_SIZE // 4)
+    client, src, ring_id, vmid, vmid_type, pasid, node = \
+      [getattr(am, f'SOC15_{n}_FROM_IH_ENTRY')(entry) for n in ['CLIENT_ID', 'SOURCE_ID', 'RING_ID', 'VMID', 'VMID_TYPE', 'PASID', 'NODEID']]
+    ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
+    src_name = ih_sources(iface.arch).get(client, {}).get(src, '')
+    if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: continue
+    print(f"am {iface.name}: IH ({rptr:#x}/{state.ih_wptr:#x}) client={clients.get(client)} src={src_name}({src}) "
+          f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{', '.join(f'{x:#x}' for x in ctx)}]")
+    if src_name == "SQ_INTERRUPT_ID":
+      enc_type = getbits(ctx[1], 6, 7) if soc21 else getbits(ctx[0], 26, 27)
+      err_type = getbits(ctx[0], 21, 24) if soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
+      err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
+      print(f"am {iface.name}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
+      state.fault |= enc_type == 2
+    else: state.fault = 1
+  if state.pf_status:
+    print(f"am {iface.name}: GCVM_L2_PROTECTION_FAULT_STATUS: {gmc_pf_status_reg(iface.arch).decode(state.pf_status)} {state.pf_addr:#x}")
+
+  # Fatal hardware errors: dump the aca banks
+  if state.ras:
+    print(f"am {iface.name}: fatal hardware error detected: {'RAS_CNTLR ' * (state.ras & 1)}{'RAS_ATHUB_ERR_EVENT' * (state.ras >> 1)}")
+    hwid_names = {v:k.removesuffix('_HWID') for k,v in vars(am).items() if k.endswith('_HWID') and isinstance(v, int)}
+    for regs in smu_aca_read_banks(iface, ue=True) + smu_aca_read_banks(iface, ue=False):
+      acatyp = 'Uncorrectable' if (regs[1] >> 61) & 1 and (regs[1] >> 57) & 1 else 'Correctable'
+      hwname = f'{hwid_names.get((regs[5] >> 32) & 0xFFF, "")} ({(regs[5] >> 32) & 0xFFF:#03x})'
+      print(f"am {iface.name}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{x:#x}' for x in regs)}]")
+    state.fault = 1
+
 # **** sdma
 
 SDMA_ENGINES = {"gfx950": 16, "gfx1100": 2, "gfx1200": 2, "gfx1201": 2}
@@ -860,92 +947,3 @@ def psp_setup_tmr(s:UOp, arch:str) -> UOp:
   mc_base, paddr_base, tmr_size = [cfield(s, field).load() for field in (State.mc_base, State.paddr_base, State.tmr_size)]
   return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY + tmr_t.buf_phy_addr_lo.offset, mc_base + TMR),
     (PSP_CMD_BODY + tmr_t.system_phy_addr_lo.offset, paddr_base + TMR), (PSP_CMD_BODY + tmr_t.buf_size.offset, tmr_size.cast(dtypes.uint32))])
-
-# **** helpers in python, for the iface of a booted gpu: its address space and its interrupts
-
-def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False,
-            valid=True) -> int:
-  gfx9, gfx12, mtype = arch == "gfx950", arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
-  flags = (am.AMDGPU_PTE_VALID * valid) | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
-  flags |= (am.AMDGPU_PTE_MTYPE_VG10 if gfx9 else am.AMDGPU_PTE_MTYPE_GFX12 if gfx12 else am.AMDGPU_PTE_MTYPE_NV10)(0, mtype)
-
-  # A page is an entry of the last level or a huge one. The ones that are aligned are one tlb fragment: 0 is 4KB, 1 is 8KB and so on
-  if not table:
-    flags |= am.AMDGPU_PTE_WRITEABLE | am.AMDGPU_PTE_READABLE | am.AMDGPU_PTE_EXECUTABLE | am.AMDGPU_PTE_FRAG(align.bit_length() - 13)
-    if lv != am.AMDGPU_VM_PTB: flags |= am.AMDGPU_PDE_PTE_GFX12 if gfx12 else am.AMDGPU_PDE_PTE * (not gfx9 or lv != am.AMDGPU_VM_PDB0)
-    elif gfx12: flags |= am.AMDGPU_PTE_IS_PTE
-  elif gfx9: flags |= {am.AMDGPU_VM_PDB1: am.AMDGPU_PDE_BFS(0x9), am.AMDGPU_VM_PDB0: am.AMDGPU_PTE_TF}.get(lv, 0)
-  return flags | (paddr + (0 if system else paddr_base))
-
-# the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
-VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
-
-def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
-  state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
-  phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch == "gfx950" else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
-  if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
-
-  # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
-  gbs, vram_gbs = HOST_SIZE >> 30, ceildiv(state.vram_size, 1 << 30)
-  tables = phys.alloc((3 + gbs + gbs * 512) * 0x1000)
-  pdb0, ptb = tables + 3 * 0x1000, tables + (3 + gbs) * 0x1000
-  parts = [[pte(am.AMDGPU_VM_PDB1, i << 30, align=1 << 30, uncached=uncached) for i in range(vram_gbs)] for uncached in (False, True)]
-  parts += [[pte(am.AMDGPU_VM_PDB1, pdb0 + i * 0x1000, table=True) for i in range(gbs)]]
-  words = array.array('Q', [x for part in parts for x in part + [0] * (512 - len(part))])
-  words.extend(pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(gbs * 512))
-  mem[tables:ptb + gbs * 512 * 0x1000] = words.tobytes() + bytes(gbs * 512 * 0x1000)
-  for i, va in enumerate((*VRAM, HOST)): mem.view(ROOT_PT, 0x1000, fmt='Q')[va >> 39] = pte(am.AMDGPU_VM_PDB2, tables + i * 0x1000, table=True)
-  return phys, ptb
-
-def smu_aca_read_banks(iface:Any, ue:bool) -> list[list[int]]: # 16 registers of each bank, a register is two dwords
-  if not hasattr(smu:=smu_for(iface.arch), 'PPSMC_MSG_QueryValidMcaCount'): return []
-  count_msg, dump_msg = (smu.PPSMC_MSG_QueryValidMcaCount, smu.PPSMC_MSG_McaBankDumpDW) if ue else \
-                        (smu.PPSMC_MSG_QueryValidMcaCeCount, smu.PPSMC_MSG_McaBankCeDumpDW)
-  def query(msg:int, param:int) -> int:
-    iface.state.ret = param
-    iface.run(smu_query, msg)
-    return iface.state.ret
-  dwords = [[query(dump_msg, (bank << 16) | off) for off in range(0, 16 * 8, 4)] for bank in range(query(count_msg, 0))]
-  return [[lo | (hi << 32) for lo, hi in zip(bank[0::2], bank[1::2])] for bank in dwords]
-
-@functools.cache
-def ih_sources(arch:str) -> dict[int, dict[int, str]]: # the names of the sources of interrupts, by client
-  def srcs(pref:str, ver:int) -> dict[int, str]:
-    return {getattr(am, k): k[off+9:] for k in dir(am) if k.startswith(f'{pref}_{ver}') and (off:=k.find('__SRCID__')) != -1}
-  if arch != "gfx950": return {k: srcs('GFX', VERSIONS[arch]["gc"][0]) for k in (am.SOC21_IH_CLIENTID_GRBM_CP, am.SOC21_IH_CLIENTID_GFX)}
-  gfx_clients = [am.SOC15_IH_CLIENTID_GRBM_CP, *[getattr(am, f'SOC15_IH_CLIENTID_SE{i}SH') for i in range(4)]]
-  return {**{k: srcs('GFX', 9) for k in gfx_clients}, **{getattr(am, f'SOC15_IH_CLIENTID_SDMA{i}'): srcs('SDMA0', 4) for i in range(8)}}
-
-def ih_interrupt_handler(iface:Any): # print what the gpu interrupted for, and mark a fault. iface runs the programs of its gpu
-  iface.run(ih_drain)
-  state, soc21, rptr, ring = iface.state, iface.arch != "gfx950", iface.state.ih_rptr, iface.bars[0].host.view(IH_RINGS[0][0], IH_RING_SIZE, fmt='I')
-  clients = am.enum_soc21_ih_clientid if soc21 else am.enum_soc15_ih_clientid
-  while rptr != state.ih_wptr:
-    entry = [ring[(rptr + i) % (IH_RING_SIZE // 4)] for i in range(8)]
-    rptr = (rptr + 8) % (IH_RING_SIZE // 4)
-    client, src, ring_id, vmid, vmid_type, pasid, node = \
-      [getattr(am, f'SOC15_{n}_FROM_IH_ENTRY')(entry) for n in ['CLIENT_ID', 'SOURCE_ID', 'RING_ID', 'VMID', 'VMID_TYPE', 'PASID', 'NODEID']]
-    ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
-    src_name = ih_sources(iface.arch).get(client, {}).get(src, '')
-    if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: continue
-    print(f"am {iface.name}: IH ({rptr:#x}/{state.ih_wptr:#x}) client={clients.get(client)} src={src_name}({src}) "
-          f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{', '.join(f'{x:#x}' for x in ctx)}]")
-    if src_name == "SQ_INTERRUPT_ID":
-      enc_type = getbits(ctx[1], 6, 7) if soc21 else getbits(ctx[0], 26, 27)
-      err_type = getbits(ctx[0], 21, 24) if soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
-      err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
-      print(f"am {iface.name}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
-      state.fault |= enc_type == 2
-    else: state.fault = 1
-  if state.pf_status:
-    print(f"am {iface.name}: GCVM_L2_PROTECTION_FAULT_STATUS: {gmc_pf_status_reg(iface.arch).decode(state.pf_status)} {state.pf_addr:#x}")
-
-  # Fatal hardware errors: dump the aca banks
-  if state.ras:
-    print(f"am {iface.name}: fatal hardware error detected: {'RAS_CNTLR ' * (state.ras & 1)}{'RAS_ATHUB_ERR_EVENT' * (state.ras >> 1)}")
-    hwid_names = {v:k.removesuffix('_HWID') for k,v in vars(am).items() if k.endswith('_HWID') and isinstance(v, int)}
-    for regs in smu_aca_read_banks(iface, ue=True) + smu_aca_read_banks(iface, ue=False):
-      acatyp = 'Uncorrectable' if (regs[1] >> 61) & 1 and (regs[1] >> 57) & 1 else 'Correctable'
-      hwname = f'{hwid_names.get((regs[5] >> 32) & 0xFFF, "")} ({(regs[5] >> 32) & 0xFFF:#03x})'
-      print(f"am {iface.name}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{x:#x}' for x in regs)}]")
-    state.fault = 1
