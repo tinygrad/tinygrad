@@ -842,6 +842,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         got_lg.append(lg_buf.numpy()[0].copy())
     ref_lg = muse_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :cfg.vocab_size].numpy()
     np.testing.assert_allclose(np.stack(got_lg), ref_lg[plen - 1:], rtol=2e-2, atol=5e-2)
+    for tok, row in zip(got[plen:], ref_lg[plen - 1:]): self.assertLess(float(row.max() - row[tok]), 0.05)
     return model, kv, entries, ref_lg, prompt, lg_buf
 
   def test_muse_jits_equiv_to_spec(self):
@@ -855,8 +856,9 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # consecutive rewinds after ring wrap (hwm=69, ring=64, sw=16): 48 reuses pos=47, then 17 must reset to pos=0
     for plen, exp_sp in ((48, 47), (17, 0)):
       self.assertEqual(model.get_start_pos(prompt[:plen]), exp_sp)
-      next(model.generate(list(prompt[:plen]), temperature=0.0))
+      tok = next(model.generate(list(prompt[:plen]), temperature=0.0))
       np.testing.assert_allclose(lg_buf.numpy()[0], ref_lg[plen - 1], rtol=2e-2, atol=5e-2)
+      self.assertLess(float(ref_lg[plen - 1].max() - ref_lg[plen - 1, tok]), 0.05)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
@@ -911,18 +913,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
       got, checks = list(prompt), []
       gen = model.generate(got, temperature=0.0)
       for i in range(4):
-        next(gen)
-        checks.append((len(prompt) - 1 + i, lg_buf.numpy()[0].copy()))
+        tok = next(gen)
+        checks.append((len(prompt) - 1 + i, tok, lg_buf.numpy()[0].copy()))
       # recurrent live-state reuse on extensions (also warms & hits captured prefill JIT), full reset on divergence
       self.assertEqual((model.get_start_pos(got + [1]), model.get_start_pos(prompt[:2])), (len(got) - 1, 0))
       seq = list(got)
       for extra in ([1, 2], [3, 4]):
         seq = seq + extra
         tok = next(model.generate(list(seq), temperature=0.0))
-        checks.append((len(seq) - 1, lg_buf.numpy()[0].copy()))
+        checks.append((len(seq) - 1, tok, lg_buf.numpy()[0].copy()))
         seq = seq + [tok]
     ref_lg = qwen35_spec(Tensor([seq[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :V].numpy()
-    for pos, got_lg in checks: np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
+    for pos, tok, got_lg in checks:
+      np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
+      self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
 
 if __name__ == "__main__":

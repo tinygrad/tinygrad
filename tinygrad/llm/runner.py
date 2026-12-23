@@ -14,12 +14,11 @@ class LLMRunner:
     self._ring_hwm = 0
 
   def warmup(self, prefill:int=1):
-    lim = next((c for c in self._buckets if c >= prefill), self._buckets[-1]) if self._buckets else 1
-    warm = [1, *([] if prefill <= 0 else self._buckets if prefill == 1 else [c for c in self._buckets if c <= lim])]
-    for cs in warm:
+    for cs in (1, *self._buckets):
       for i in range(2):
         next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
         self._cached_tokens.clear()
+      if prefill != 1 and cs >= prefill: break
 
   def get_start_pos(self, tokens:list[int]) -> int:
     if self.recurrent:
