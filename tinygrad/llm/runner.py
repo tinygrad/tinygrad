@@ -1,9 +1,8 @@
 from __future__ import annotations
 import itertools
-from tinygrad import Tensor, UOp
+from tinygrad import Tensor, UOp, nn
 from tinygrad.engine.jit import _TinyJit, jit_save, jit_load
 from tinygrad.helpers import unwrap
-from tinygrad.nn.state import safe_load_metadata
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
@@ -23,7 +22,7 @@ class LLMRunner:
 
   @staticmethod
   def load(fn:str, weights:dict[str, Tensor]) -> LLMRunner:
-    *args, zeros = eval(safe_load_metadata(fn)[2]["__metadata__"]["args"])
+    *args, zeros = eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["args"])
     caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in zeros]
     return LLMRunner({int(cs):jit for cs, jit in jit_load(fn, refs=[weights, caches]).items()}, weights, *args)
 
