@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 import array, ctypes, struct, functools
 from dataclasses import dataclass
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, ccall, get_call_kernel_args
@@ -15,12 +15,12 @@ from tinygrad.runtime.autogen import hsa, amdgpu_kd, libc
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc
+from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc, import_module
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
-from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring
+from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
 
-RING_SIZE = 16 << 20
+RING_SIZE, SDMA_MAX_COPY = 16 << 20, 1 << 30
 CUS = {"gfx950": (4, 36), "gfx1100": (6, 96), "gfx1200": (2, 32), "gfx1201": (4, 64)} # of an xcc: shader engines, cus
 
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
@@ -245,6 +245,64 @@ def _amd_program_image(dev:str, lib:bytes) -> tuple[AMDProgramData, bytes]:
   return data, bytes(image).ljust(round_up(len(image), 4), b"\x00") # the program is uploaded as whole dwords
 
 # *****************
+# SDMA
+
+class SDMACtx(NamedTuple): devs:tuple[str, ...]; gc:AMDIP; sdma:Any # noqa: E702
+
+def sdma_copy(ctx:SDMACtx, dst:UOp, src:UOp, size:int) -> list[sint]:
+  op, pkts = ctx.sdma.SDMA_OP_COPY | ctx.sdma.SDMA_PKT_COPY_LINEAR_HEADER_SUB_OP(ctx.sdma.SDMA_SUBOP_COPY_LINEAR), list[sint]()
+  for off in range(0, size, SDMA_MAX_COPY):
+    addrs = [b.getaddr(ctx.devs) + UOp.const(off, dtypes.uint64) if off else b.getaddr(ctx.devs) for b in (src, dst)]
+    pkts += [op, min(size - off, SDMA_MAX_COPY) - 1, 0, *addrs]
+  return pkts
+
+def sdma_memory_barrier(ctx:SDMACtx) -> list[sint]:
+  (req, done), sdma = hdp_flush_for(ctx.devs[0]), ctx.sdma
+  op = sdma.SDMA_OP_POLL_REGMEM | sdma.SDMA_PKT_POLL_REGMEM_HEADER_HDP_FLUSH(1) | sdma.SDMA_PKT_POLL_REGMEM_HEADER_FUNC(WAIT_REG_MEM_FUNCTION_EQ)
+  retry = sdma.SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(10) | sdma.SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff)
+  return [op, done.addr[0] << 2, req.addr[0] << 2, m:=req.fields_mask('sdma0'), m, retry]
+
+def sdma_wait(ctx:SDMACtx, sig:UOp, val:UOp) -> list[sint]:
+  sdma, mask = ctx.sdma, (1 << 8 * min(val.dtype.itemsize, 4)) - 1
+  op = sdma.SDMA_OP_POLL_REGMEM | sdma.SDMA_PKT_POLL_REGMEM_HEADER_FUNC(WAIT_REG_MEM_FUNCTION_GEQ) | sdma.SDMA_PKT_POLL_REGMEM_HEADER_MEM_POLL(1)
+  retry = sdma.SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(4) | sdma.SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff)
+  return [op, sig.getaddr(ctx.devs), val.cast(dtypes.uint32), mask, retry]
+
+def sdma_timestamp(ctx:SDMACtx, sig:UOp) -> list[sint]:
+  op = ctx.sdma.SDMA_OP_TIMESTAMP | ctx.sdma.SDMA_PKT_TIMESTAMP_GET_HEADER_SUB_OP(ctx.sdma.SDMA_SUBOP_TIMESTAMP_GET_GLOBAL)
+  return [op, sig.getaddr(ctx.devs) + UOp.const(8, dtypes.uint64)]
+
+def sdma_signal(ctx:SDMACtx, sig:UOp, val:UOp) -> list[sint]:
+  op = ctx.sdma.SDMA_OP_FENCE | (ctx.sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if ctx.gc.version[0] != 9 else 0)
+  return [op, sig.getaddr(ctx.devs), val.cast(dtypes.uint32), ctx.sdma.SDMA_OP_TRAP, 0]
+
+class SDMARenderer(QueueRenderer):
+  isel_matcher = PatternMatcher([
+    (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
+     lambda ctx, st, dst, src: sdma_copy(ctx, dst, src, st.src[1].max_numel() * st.src[1].dtype.itemsize)),
+    (UPat(Ops.BARRIER, arg="system"), sdma_memory_barrier),
+    (UPat.var("sig").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
+     lambda ctx, sig, x, r, val: sdma_wait(ctx, sig, val)),
+    (UPat.native("timestamp").call(UPat.var("sig")), sdma_timestamp),
+    (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), sdma_signal),
+  ])
+  def ctx(self, q:UOp) -> SDMACtx:
+    return SDMACtx((q.device,), gc:=gc_for(q.device), import_module("sdma", (4, 0, 0) if gc.version[0] == 9 else (6, 0, 0)))
+
+@uopfunc
+def amd_sdma_push(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
+  # a command buffer is in one piece in the ring: one that does not fit before the end starts at 0, the tail is zeros. put is in bytes
+  rs, size, p = ring.max_numel() * 4, cmdbuf.max_numel(), put.index(0).load()
+  if size > rs: raise RuntimeError(f"SDMA command buffer ({size} bytes) exceeds ring size ({rs} bytes)")
+  tail = (p % rs).cast(dtypes.int)
+  fits = (size <= rs - tail).cast(dtypes.int)
+  start, pad = fits * tail, (1 - fits) * (rs - tail)
+  zeros = ccall(libc.memset, ring.after(cmdbuf).index(tail // 4), 0, pad.cast(dtypes.uint64))
+  copy = ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size, dtypes.uint64))
+  w = put.after(wptr.after(copy).index(0).store(nxt:=p + (pad + size).cast(p.dtype)).barrier()).index(0).store(nxt)
+  return UOp.sink(doorbell.after(w).index(0).store(nxt))
+
+# *****************
 # the gpu of a pci device: am boots it, python and the programs of am share its state
 
 class PCIIface:
@@ -273,9 +331,12 @@ class PCIIface:
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
 
-  def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer) -> Buffer: # its doorbell
-    self.run(gfx_setup_ring, ring._buf, ring.nbytes, gart._buf + rptr, gart._buf + wptr, eop._buf, eop.nbytes, 0)
-    return self.bars[2].view(8, am.AMDGPU_NAVI10_DOORBELL_MEC_RING0 * 8).ensure_allocated()
+  def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer|None, idx:int) -> Buffer: # its doorbell. sdma has no eop
+    args = (ring._buf, ring.nbytes, gart._buf + rptr, gart._buf + wptr)
+    if eop is None: self.run(sdma_setup_ring, *args, idx)
+    else: self.run(gfx_setup_ring, *args, eop._buf, eop.nbytes, idx)
+    doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA if eop is None else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
+    return self.bars[2].view(8, doorbell * 8).ensure_allocated()
 
   def sleep(self, timeout:int):
     ih_interrupt_handler(self)
@@ -319,7 +380,7 @@ class AMDAllocator(Allocator['AMDDevice']):
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 @dataclass(frozen=True)
-class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; eop:Buffer # noqa: E702
+class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; eop:Buffer|None # noqa: E702
 
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
@@ -329,23 +390,23 @@ class AMDDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch), props={"copy": 0})
+    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch))
 
     # the ring and its pointers are made when a program first links them
-    names = ("ring", "write_ptr", "doorbell", "put_value")
-    Compiled.link_bufs |= {to_name(self.device, n, "COMPUTE:0"): lambda b, n=n: getattr(self.compute_queue, n) for n in names}
+    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(len(ips_for(arch, "sdma")))])
+    Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, q=q: getattr(self.queue(q), n) for q in queues for n in names}
     ses, cus = CUS[arch]
     waves = (32 * cus // (ses if arch != "gfx950" else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
 
-  @functools.cached_property
-  def compute_queue(self) -> AMDQueue:
+  @functools.cache
+  def queue(self, name:str) -> AMDQueue:
     rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
     spec = BufferSpec(uncached=True, cpu_access=True)
     ring = Buffer(self.device, RING_SIZE, options=spec, preallocate=True)
     gart = Buffer(self.device, 0x100, options=spec, initial_value=bytes(0x100))
-    eop = Buffer(self.device, 0x1000, preallocate=True)
-    doorbell = self.iface.create_queue(ring, gart, rptr, wptr, eop)
+    eop = Buffer(self.device, 0x1000, preallocate=True) if name.startswith("COMPUTE") else None
+    doorbell = self.iface.create_queue(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))
     return AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, Buffer(host_of(), 8, initial_value=bytes(8)), eop)
 
   def scratch_buffer(self, private_segment_size:int) -> Buffer: # one for every kernel: it grows to the largest private segment
@@ -357,4 +418,6 @@ class AMDDevice(Compiled):
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("amd_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), amd_compute_submit),
+  (UPat.sink(arg=KernelInfo("amd_copy_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"),
+   lambda s, q: amd_sdma_push(assemble(s, SDMARenderer, host_of(q.device)), *_queue_args(q))),
 ])
