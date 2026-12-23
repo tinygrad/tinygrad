@@ -467,16 +467,15 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
     regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ctx)
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
     lst = lin_ctx.insert_linearized(lst)
-    lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
-    # Only instructions belong in the assembly stream. Operands remain reachable through their sources.
-    lst = [u for u in lst if u.op is Ops.CALL]
-    assert all(u.body.op is Ops.NATIVE for u in lst)
+    lst = [u for u in line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx) if u.op is Ops.CALL]
   return prg.replace(src=prg.src + (UOp(Ops.LINEAR, src=tuple(lst)),))
 
-def do_assemble(ctx:Renderer, prg:UOp) -> UOp|None:
+def do_assemble(ctx:Renderer, prg:UOp) -> UOp:
   src = render_uir(prg.src[1], color=False)
   if DEBUG >= 4: print(src)
-  return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=ctx.asm(prg))))
+  lib = ctx.asm(prg)
+  if DEBUG >= 7: ctx.disassemble(lib)
+  return prg.replace(src=prg.src + (UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
 def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
   src = ctx.render(list(lin.src))
@@ -485,7 +484,7 @@ def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
 def do_compile(ctx:Renderer, prg:UOp, source:UOp) -> UOp|None:
   if DEBUG >= 4: print(source.arg)
   lib = ctx.compiler.compile_cached(source.arg)
-  if DEBUG >= 7: ctx.compiler.disassemble(lib)
+  if DEBUG >= 7: ctx.disassemble(lib)
   return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=lib),))
 
 pm_to_program = PatternMatcher([

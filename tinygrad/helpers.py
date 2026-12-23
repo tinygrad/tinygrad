@@ -543,6 +543,20 @@ def cpu_objdump(lib, objdump_tool='objdump'):
     path.write_bytes(lib)
     print(system(f"{objdump_tool} -d {path}"))
 
+def capstone_flatdump(lib: bytes, arch:str):
+  try: import capstone
+  except ImportError:
+    print("Disassembler Error: Capstone not installed.")
+    return
+  match arch:
+    case 'x86_64': cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    case 'arm64': cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    case machine: raise NotImplementedError(f"Capstone disassembly isn't supported for {machine}")
+  cs.skipdata = True
+  for instr in cs.disasm(lib, 0):
+    print(f"{instr.address:#08x}: {instr.mnemonic}\t{instr.op_str}")
+  sys.stdout.flush()
+
 def _find_llvm_objdump():
   if OSX: return '/opt/homebrew/opt/llvm/bin/llvm-objdump'
   # Try ROCm path first, then versioned, then unversioned
