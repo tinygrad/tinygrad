@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, ctypes, functools, mmap, struct, array, math, select, contextlib, time
+import os, sys, ctypes, functools, mmap, struct, array, math, select, contextlib, time
 from typing import Any
 from tinygrad.device import Compiled, BufferStorage, BufferSpec, Buffer, Device, Allocator
 from tinygrad.renderer import TinyELF
@@ -49,10 +49,29 @@ def pkt4_hdr(reg: int, cnt: int): return mesa.CP_TYPE4_PKT | cnt & 0x7F | parity
 def _read_lib(lib, off) -> int: return struct.unpack("I", lib[off:off+4])[0]
 
 @uopfunc
-def qcom_submit(req:UOp, ret:UOp, fd:UOp, ioctl:functools.partial) -> UOp: # the kernel driver takes the command buffer
+def qcom_submit(req:UOp, ret:UOp, err_state:UOp, fd:UOp, ioctl:functools.partial) -> UOp: # the kernel driver takes the command buffer
   idir, base, nr, struct_t = ioctl.args
   ioctl_cmd = (idir << 30) | (ctypes.sizeof(struct_t) << 16) | (base << 8) | nr
-  return ret.index(0).store(ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.index(0))).sink()
+  if sys.platform != "linux":
+    rc = ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.index(0))
+    return ret.index(0).store(rc).sink()
+  # Retry transient EINTR (4) / EAGAIN (11) returns just like libdrm's drmIoctl().
+  tries = (t:=UOp.placeholder((1,), dtypes.int32, addrspace=AddrSpace.REG)).after(t.index(0).store(UOp.const(0, dtypes.int32)))
+  err_code = (e:=UOp.placeholder((1,), dtypes.int32, addrspace=AddrSpace.REG)).after(e.index(0).store(UOp.const(0, dtypes.int32)))
+  loop = UOp.loop(next(UOp.unique_num), req, tries, err_code)
+  rc = ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.after(loop).index(0))
+  stored = ret.after(rc).index(0).store(rc)
+  err_ptr = UOp.native("__errno_location", dtype=dtypes.uint64).call().after(stored)
+  copied = ccall(libc.memcpy, err_code.after(err_ptr).index(0), err_ptr, UOp.const(4, dtypes.uint64))
+  ev = err_code.after(copied).index(0).load()
+  n = tries.after(copied).index(0).load() + 1
+  bump = tries.after(n).index(0).store(n)
+  done = bump.backedge(loop, (rc < 0) & (ev.eq(4) | ev.eq(11)) & (n < 64))
+  final_rc = ret.after(done).index(0).load()
+  final_err = err_code.after(done).index(0).load()
+  fail_val = final_err.ne(0).where(-final_err, final_rc).cast(dtypes.int64)
+  set_err = err_state.index(UOp.const(0).valid((final_rc < 0) & err_state.after(done).index(0).load().eq(0))).store(fail_val)
+  return set_err.sink()
 
 def pkt7(op:int, *vals) -> list[sint]: return [pkt7_hdr(op, sum(x.dtype.itemsize // 4 if isinstance(x, UOp) else 1 for x in vals)), *vals]
 
@@ -186,11 +205,19 @@ def qcom_compute_submit(s:UOp) -> UOp:
   fd, ctx = [UOp.extern((), dt, None, to_name(dev, n)) for n, dt in (("fd", dtypes.i32), ("ctx", dtypes.u32))]
   iface = MSMIface if Device.target_for(dev).interface == "MSM" else KGSLIface
   req = iface.submit_req(cmdbuf.storage_base.getaddr(devs), cmdbuf.max_numel(), ctx)
-  return qcom_submit(req.after(cmdbuf), UOp.alloc((1,), dtypes.int32, device=dev, name="submit_ret"), fd, iface.submit_ioctl)
+  err_state = UOp.extern((1,), dtypes.int64, dev, "error_state")
+  return qcom_submit(req.after(cmdbuf), UOp.alloc((1,), dtypes.int32, device=dev, name="submit_ret"), err_state, fd, iface.submit_ioctl)
+
+def _is_ir3_lib(lib:bytes) -> bool:
+  v_sz, cs_sz = ctypes.sizeof(mesa.struct_ir3_shader_variant), ctypes.sizeof(mesa.struct_ir3_const_state)
+  if len(lib) < v_sz + cs_sz: return False
+  v = mesa.struct_ir3_shader_variant.from_buffer_copy(lib)
+  return (v.type == mesa.MESA_SHADER_COMPUTE and v.info.size > 0 and
+          v_sz + cs_sz + v.imm_state.count * 4 + v.info.size == len(lib))
 
 class QCOMProgramData:
   def __init__(self, dev:str, obj:TinyELF):
-    self.signature, self.name, self.NIR = obj.signature, obj.name, isinstance(Device.renderer_for(dev), IR3Renderer)
+    self.signature, self.name, self.NIR = obj.signature, obj.name, _is_ir3_lib(obj.lib)
 
     if self.NIR:
       from tinygrad.runtime.support.compiler_mesa import IR3Compiler
@@ -410,13 +437,19 @@ class QCOMDevice(Compiled):
     # the cache flush target, and zeros: the samplers clamp to a black border
     dummy = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), preallocate=True, allocator=self.allocator)
     border_color = Buffer(self.device, 0x1000, options=BufferSpec(nolru=True), initial_value=bytes(0x1000), allocator=self.allocator)
+    self.error_state.host.view(fmt='q')[0] = 0
     Compiled.link_bufs |= {to_name(self.device, "fd"): self.iface.fd.fd, to_name(self.device, "ctx"): self.iface.ctx,
                            to_name(self.device, "dummy"): dummy, to_name(self.device, "border_color"): border_color,
+                           to_name(self.device, "error_state"): self.error_state,
                            to_name(self.device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
-    if sig[0] < value: self.iface.sleep(int(timeout or self.wait_timeout_ms))
+    if sig[0] < value and not self.error_state.host.view(fmt='q')[0]: self.iface.sleep(int(timeout or self.wait_timeout_ms))
     super()._wait_signal(sig, value, timeout)
+
+  def on_device_hang(self):
+    if (err := self.error_state.host.view(fmt='q')[0]): raise RuntimeError(f"{self.device} submit failed with errno {-err}")
+    super().on_device_hang()
 
   def _ensure_stack_size(self, sz:int) -> Buffer: # one stack for the device, grown to the deepest program's private memory
     if self._stack is None or self._stack.nbytes < sz:
