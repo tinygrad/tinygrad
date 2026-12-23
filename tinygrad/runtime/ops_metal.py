@@ -272,6 +272,7 @@ class MetalDevice(Compiled):
     if sys.is_finalizing(): return # the event doesn't wake at exit
     wait = objc.msg("waitUntilSignaledValue:timeoutMS:", ctypes.c_bool, [ctypes.c_uint64, ctypes.c_uint64])
     if not wait(self.event, value, int(self.wait_timeout_ms)): raise RuntimeError(f"{self.device} signal wait timed out")
+    sig[0] = max(sig[0], value)
 
   def _read_cb_times(self):
     for slots, start in [(buf.host.view(fmt='Q'), start) for buf, start in self.prof_ents]:

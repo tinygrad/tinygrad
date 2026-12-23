@@ -507,6 +507,7 @@ post_regalloc_matcher = PatternMatcher([
   # rewrite two address instructions to two address form, if reused src wasn't coalesced insert a move
   (UPat(Ops.CALL, name="x"), lambda ctx,x: (nx:=x.replace(src=(x.body,)+x.src[2:]),
    [ctx.ren.copy(x.src[1], rdef(x)), nx] if rdef(x) is not rdef(x.src[1]) else [nx]) if x.body.arg.code in X86GroupOp.TwoAddress else None),
+  (UPat(tuple(set(Ops)-{Ops.CALL}), name="x"), lambda x: (x, [])),
 ])
 
 # ***** X86 instruction encoding *****
@@ -694,12 +695,12 @@ class X86Renderer(ISARenderer):
     disp = UOp.cconst(spill_slot, dtypes.int32)
     return RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))
 
-  def render(self, uops:list[UOp]) -> str:
+  def asm(self, prg:UOp) -> bytes:
+    uops = prg.src[1].src
     targets: dict[UOp, int] = {}
     jumps: dict[UOp, int] = {}
     binary = bytearray()
     for u in uops:
-      if u.op is not Ops.CALL: continue
       if u.body.arg.code is X86Ops.LABEL:
         targets[u.src[1]] = len(binary)
         continue
@@ -710,6 +711,6 @@ class X86Renderer(ISARenderer):
     # fixup jump targets now that encoding size is known
     for u in uops:
       if (t:=jumps.get(u)) is not None: binary[t-4:t] = (targets[u.src[1]] - t).to_bytes(4, 'little', signed=True)
-    return binary.hex()
+    return bytes(binary)
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s+(dtypes.bfloat16,)}
