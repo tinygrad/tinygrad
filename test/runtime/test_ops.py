@@ -707,6 +707,10 @@ class TestOps(TensorTestCase):
       self.assertEqual((Tensor([1.])**e).item(), 1.)
     self.assertEqual((Tensor([-1., -1., 1., 1.])**Tensor([2.**31, math.inf, -math.inf, math.nan])).tolist(), [1.]*4)
     self.assertEqual((math.inf**Tensor([0.])).item(), 1.)
+    self.assertEqual((Tensor(10.)**Tensor(401.)).item(), math.inf)
+    self.assertEqual((Tensor(-10.)**Tensor(400.)).item(), math.inf)
+    self.assertEqual((Tensor(-10.)**Tensor(401.)).item(), -math.inf)
+    self.assertTrue(math.isnan((Tensor(-10.)**Tensor(400.5)).item()))
 
   def test_pow_neg_inf_frac_exponent(self):
     # pow(-inf, 0.3) is +inf, so the gradient 0.3*pow(-inf, -0.7) is 0, never nan
@@ -1586,6 +1590,8 @@ class TestOps(TensorTestCase):
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=3, dim=0), lambda x: x.normalize(p=3, dim=0), atol=1e-7, grad_atol=1e-7)
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=0), lambda x: x.normalize(p=0), atol=1e-7, grad_atol=1e-7)
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=-1), lambda x: x.normalize(p=-1), atol=1e-7, grad_atol=1e-7)
+    for p in (math.inf, -math.inf):
+      helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=p), lambda x: x.normalize(p=p), atol=1e-7, grad_atol=1e-7)
   def test_rmsnorm(self):
     helper_test_op([(5,7)], lambda x: torch.nn.functional.rms_norm(x, (7,), eps=1e-6), lambda x: x.rmsnorm(), atol=1e-6, grad_atol=1e-6)
     helper_test_op([(3,4,5)], lambda x: torch.nn.functional.rms_norm(x, (4,5), eps=1e-3), lambda x: x.rmsnorm((1,2), eps=1e-3),

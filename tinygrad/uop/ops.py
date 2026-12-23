@@ -1408,7 +1408,7 @@ def safe_pow(x, y):
   if isinstance(x, int) and isinstance(y, int) and y < 0: return x**(y%2) if abs(x) == 1 else 0
   try: return math.nan if isinstance(p:=pow(x, y), complex) else p
   except ZeroDivisionError: return math.inf
-  except ValueError: return math.inf if x > 0 else -math.inf
+  except OverflowError: return safe_pow(math.copysign(1, x), y) * math.inf  # sign or nan comes from (+-1)**y
 
 python_alu: dict[Ops, Callable]  = {
   Ops.LOG2: lambda x: math.log2(x) if x > 0 else -math.inf if x == 0 else math.nan, Ops.EXP2: safe_exp2,
