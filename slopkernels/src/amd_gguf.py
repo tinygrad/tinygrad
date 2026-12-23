@@ -1909,7 +1909,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
           ).maximum(0).minimum(x_rows - 1)
   sl_done = src_lds.after(guard, r_sl)[tid_m.valid(tid < bm)].store(sr_t).end(r_sl).barrier()
   src_r, gdep = src_lds.after(sl_done), (guard, sl_done)
-  grid_lds = _load_grid_lds(grid.after(guard), ggml_type, tid, threads, expand_iq3s=True)
+  grid_g = grid.after(guard)
+  grid_lds = _load_grid_lds(grid_g, ggml_type, tid, threads, expand_iq3s=True)
   B_lds = UOp.alloc((1, bn, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
   B_h2 = B_lds.reshape(1, bn, k8_cnt, 4, 2)
   A_lds = UOp.alloc((1, bm, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
@@ -1940,7 +1941,7 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
     td = tmp_h2.after(*dep, bi)
     tr = tmp_h2.after(_qswitch(ggml_type, [
       (q, _r3_dequant_b_q(q, _qraw(raw_g, q), b_reg_m[q].after(b_dep), bi, gn, gbg, in_features, td, rid,
-                          grid=grid_lds, exact_q=UOp.const(False, dtypes.bool), fast_h2=True))
+                          grid=grid_lds if q in (IQ3_XXS, IQ3_S) else grid_g, exact_q=UOp.const(False, dtypes.bool), fast_h2=True))
       for q in qts]))
     ki_r, ji_r = UOp.range(2, rid + 4), UOp.range(4, rid + 5)
     is_q4 = (ggml_type in (Q4_K, Q5_K)) if isinstance(ggml_type, int) else (ggml_type.eq(Q4_K) | ggml_type.eq(Q5_K))
