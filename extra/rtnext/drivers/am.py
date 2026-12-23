@@ -44,7 +44,7 @@ class State(c.Struct):
   _fields_ = [(name, ctypes.c_uint64) for name in ("err", "ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
     "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
 
-ERRORS = ("", "a VF is not supported", "the hive is in a bad state, use extra/amdpci/hive_reset.py", "no return from mode1 reset, reboot required",
+ERRORS = ("", "the hive is in a bad state, use extra/amdpci/hive_reset.py", "no return from mode1 reset, reboot required",
   "mm tlb flush timeout", "tlb flush timeout", "smu message timeout", "rlc autoload timeout", "rlc safe mode timeout", "psp bootloader not ready",
   "sos failed to start", "sos not ready", "sos ring not created", "sos ring not responding", "psp command failed")
 
@@ -302,7 +302,6 @@ def soc_doorbell_enable(s:UOp, arch:str, port:int, awid=0, awaddr_31_28_value=0,
 @uopfunc
 def gmc_init_state(s:UOp, arch:str) -> UOp:
   mm, gc = ip_for(arch, "mmhub"), ip_for(arch, "gc")
-  s = wait_cond(s, lambda s: mem_load(s, mmio_for(s), am.mmRCC_IOV_FUNC_IDENTIFIER), 0x1, 0, timeout_ms=0, err="a VF is not supported")
 
   # Vram, and its aperture in the memory controller
   s, vram_mb = mem_load(s, mmio_for(s), 0xde3)
