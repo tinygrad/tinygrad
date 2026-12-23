@@ -432,7 +432,7 @@ def add_arg(ctx:list[UOp], u:UOp) -> UOp|None:
   if u.op is Ops.GETADDR or u.is_variable:
     return UOp.param(slot, u.commit_dtype(dtypes.i32), name=u.arg.name if u.is_variable else None, addrspace=AddrSpace.ALU).cast(u.dtype)
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
-  return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
+  return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name, volatile=u.arg.volatile)
 pm_add_args = PatternMatcher([(UPat((Ops.PARAM, Ops.GETADDR, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN), name="u"), add_arg)])
 
 def lift(call:UOp) -> UOp: # callees are lifted already
