@@ -43,7 +43,7 @@ class TestJitSave(unittest.TestCase):
   def test_refs(self):
     safe_save({"w": Tensor.arange(1024, dtype="float32").contiguous()}, self.fn2)
     w, state, two = safe_load(self.fn2)["w"].to(None), Tensor.zeros(1024).contiguous().realize(), Tensor([2.0])
-    refs = {w: w.uop, state: Tensor.zeros(1024, device=state.device).uop, two: two.uop}  # two isn't read from DISK: saved
+    refs = {w: w.uop, state: state.zeros_like().uop, two: two.uop}  # two isn't read from DISK: saved
     Tensor.realize(w, two)
     jits = {"step": self._capture(lambda x: state.assign(state+x+w)+0, self.x), "read": self._capture(lambda x: state*two+x, self.x)}
     jit_save(jits, self.fn, refs=refs)
@@ -67,7 +67,7 @@ class TestJitSave(unittest.TestCase):
     safe_save({"w": Tensor.arange(1024, dtype="float32").contiguous()}, self.fn2)
     for axis in (0, None):
       w, state = safe_load(self.fn2)["w"].reshape(32, 32).shard(devices, axis), Tensor.zeros(32, 32).contiguous().shard(devices, axis).realize()
-      refs = {w: w.uop, state: Tensor.zeros(state.uop.storage_base.shape, device=devices).uop}
+      refs = {w: w.uop, state: state.zeros_like().uop}
       w.realize()
       jit_save(self._capture(lambda x: state.assign(state+x+w)+0, x), self.fn, refs=refs)
       np.testing.assert_equal(jit_load(self.fn)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
