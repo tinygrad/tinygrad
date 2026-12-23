@@ -12,7 +12,7 @@ a value is a literal, a bare word, a 'string', a [list], a %id, or a `python obj
 hash-consed, when every python object's repr evaluates back to it. runtime objects aren't rendered: a BUFFER's Buffer and a CALL's grad_fxn.
 parse_uir also reads studentgrad's hand-written UIR: %names, nested (op ...), [stacks] of expressions and {scoped blocks}.
 """
-import re, math, ast, importlib
+import re, math, ast, importlib, functools
 from collections import deque
 from enum import Enum
 from dataclasses import fields
@@ -116,6 +116,7 @@ _dtypes = {v.name: v for v in vars(type(dtypes)).values() if isinstance(v, DType
 _named_parse: dict[str, Callable[[str], Any]] = {"dtype": lambda v: _dtypes[v], "addrspace": lambda v: AddrSpace[v],
                                                   "axis": lambda v: AxisType[v], "op": lambda v: _ops[v]}
 
+@functools.cache
 def _lit(t:str) -> Any:
   """literals: true false 0x2a -3 1.5 1e+20 -inf nan. anything else is a bare word"""
   if t in ("true", "false"): return t == "true"
