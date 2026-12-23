@@ -19,7 +19,6 @@ DLL("CoreGraphics", "CoreGraphics")
 
 # FIXME: these need autogen to support objc categories
 # https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/ObjectiveC/Chapters/ocCategories.html
-@functools.cache
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
