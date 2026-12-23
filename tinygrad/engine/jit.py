@@ -166,7 +166,7 @@ def TinyJit(fxn=None, **kwargs): return (lambda f: _TinyJit(f, **kwargs)) if fxn
 def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|None=None, refs:dict[Tensor, UOp]|None=None):
   """`refs` aren't saved: jit_load makes the buffer of each Tensor again from its UOp, if that reads only DISK: a copy from DISK, zeros."""
   jits = [unwrap(j.captured) for j in (jit.values() if isinstance(jit, dict) else [jit])]
-  held = {b for b in UOp.sink(*(x for j in jits for x in j.src[2:])).toposort() if b.op is Ops.BUFFER}
+  held = {b for j in jits for b in j.toposort() if b.op is Ops.BUFFER}
   lazy = {t:src for t,src in (refs or {}).items() if all(b.on_disk() for b in src.toposort() if b.op is Ops.BUFFER)}
   made = {b:src for t,src in lazy.items() if (b:=t.uop.storage_base) in held}
 
