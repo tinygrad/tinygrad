@@ -184,9 +184,9 @@ def jit_load(fn:str|pathlib.Path) -> Any:
   captured, refs, srcs = root.src
   externs = [e for e in root.toposort() if e.op is Ops.EXTERN and e.arg.slot < 0]
 
-  disk = {e:Tensor(pathlib.Path(e.device.removeprefix("DISK:"))) for e in externs if e.on_disk()}
+  disk = {e:Tensor(pathlib.Path(e.device.removeprefix("DISK:")), dtype=e.dtype).uop for e in externs if e.on_disk()}
   allocs = {a:UOp.alloc(a.shape, a.dtype, device=a.device) for a in srcs.toposort() if a.op is Ops.ALLOC}
-  made = {e:Tensor(src) for e,src in zip(refs.src, srcs.substitute({e:t.uop for e,t in disk.items()} | allocs, walk=True).src)}
+  made = {e:Tensor(src) for e,src in zip(refs.src, srcs.substitute(disk | allocs, walk=True).src)}
 
   spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs if str(e.arg.slot) in header}
   extern_of = {e.device:e for e in spans}
@@ -194,6 +194,6 @@ def jit_load(fn:str|pathlib.Path) -> Any:
   weights = {e:staged.get(e.device, data).shrink((span,)).shard(to_tuple(e.device), 0) for e,span in spans.items()} | made
   if weights: Tensor.realize(*weights.values())
 
-  bufs = {e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in (weights | disk).items()}
+  bufs = {e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()} | disk
   jits: list[_TinyJit] = [_TinyJit(None, x) for x in captured.substitute(bufs, walk=True).src]
   return jits[0] if captured.arg is None else dict(zip(captured.arg, jits))
