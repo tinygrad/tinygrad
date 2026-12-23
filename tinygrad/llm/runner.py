@@ -16,10 +16,10 @@ class LLMRunner:
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
 
-  def save(self, fn:str):
+  def save(self, fn:str, weights:dict[str, Tensor]):
     zeros = [(b.shape, b.dtype.name, b.device) for b in self._caches]
     args = repr((self.max_context, self.sw, self.ring, self.recurrent, zeros))
-    jit_save({str(cs):jit for cs, jit in self.jits.items()}, fn, {"args":args}, refs=[self.weights, [Tensor(b) for b in self._caches]])
+    jit_save({str(cs):jit for cs, jit in self.jits.items()}, fn, {"args":args}, refs=[weights, [Tensor(b) for b in self._caches]])
 
   @staticmethod
   def load(fn:str, weights:dict[str, Tensor]) -> LLMRunner:

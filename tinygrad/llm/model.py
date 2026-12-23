@@ -1311,7 +1311,7 @@ class Transformer:
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
     ep_axis = 0 if amd_custom_kernels_supported(devices) else None
     files: dict[UOp, Tensor] = {}
-    if shard == 1 and ple_entry is None:  # one copy per file
+    if shard == 1 and ple_entry is None:
       files = {f:Tensor(f).to(None).realize() for f in dedup([data.uop.storage_base for data, _, _ in entries.values()])}
       entries = {k:(files[(view:=data.uop.buffer_view)[0]][view[1]:view[1]+data.nbytes()], shape, typ) for k, (data, shape, typ) in entries.items()}
       if jit is not None: return LLMRunner.load(jit, _buffers(files)), kv
@@ -1332,8 +1332,7 @@ class Transformer:
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       if export is not None:
         m.warmup()
-        m.weights = weights
-        m.save(export)
+        m.save(export, weights)
       return m, kv
 
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
@@ -1585,7 +1584,7 @@ class Transformer:
     ring = max(getattr(b, "ring", 0) for b in self.blk)
     recurrent = self.has_recurrent_block or bool(self.config.rel_attn or self.config.compress_ratios)
     caches = [t for name, t in nn.state.get_state_dict(self).items() if re.search(r"\bcache_|_states?\b", name)]
-    LLMRunner(jits, weights, self.max_context, self.config.sliding_window, ring, recurrent, caches).save(fn)
+    LLMRunner(jits, weights, self.max_context, self.config.sliding_window, ring, recurrent, caches).save(fn, weights)
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix
