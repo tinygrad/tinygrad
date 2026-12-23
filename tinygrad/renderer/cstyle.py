@@ -557,9 +557,9 @@ class HIPRenderer(CStyleLanguage):
   type_map = {**CStyleLanguage.type_map, **{d: ("hip_fp8", "hip_bf8")[fp8_index(d)] for d in dtypes.fp8s}}
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16, *dtypes.fp8s))
 
-  def asm(self, prg:UOp, lin:UOp) -> bytes:
+  def asm(self, prg:UOp) -> bytes:
     from tinygrad.renderer.amd.elf import assemble_linear
-    return assemble_linear(prg, lin, self.target.arch)
+    return assemble_linear(prg, self.target.arch)
 
   def render_vector_prefix(self, dtype:DType, count:int) -> str:
     vec, scal = self._render_dtype(dtype, count, AddrSpace.REG), self.render_dtype(dtype)

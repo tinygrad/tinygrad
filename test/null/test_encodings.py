@@ -1,13 +1,14 @@
 import unittest
 from tinygrad.helpers import Target
-from tinygrad.uop.ops import UOp
+from tinygrad.uop.ops import Ops, UOp
 from tinygrad.dtype import dtypes
 from tinygrad.renderer.x86 import X86Ops, X86Renderer, RBP, RDI, RSP, RSI, RAX, RDX, XMM, GPR, fold_address
 
 class TestEncodingsX86(unittest.TestCase):
   # NOTE: x86 supports a single displacement as memory address and index without base memory address
   # these have no use cases so they aren't supported
-  def encode(self, u:UOp): return X86Renderer(Target(device="CPU", arch="x86_64")).render([u])
+  def encode(self, u:UOp):
+    return X86Renderer(Target(device="CPU", arch="x86_64")).asm(UOp(Ops.PROGRAM, src=(UOp.sink(), UOp(Ops.LINEAR, src=(u,))))).hex()
 
   def test_large_offset(self):
     base = RDI.cast(dtypes.u32)
