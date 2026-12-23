@@ -173,8 +173,8 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   root = UOp.sink(UOp.sink(*jits, arg=tuple(jit) if isinstance(jit, dict) else None), UOp.sink(*made), UOp.sink(*made.values()))
   externs = {b:b.as_extern(-1-i) for i,b in enumerate(b for b in root.toposort() if b.op is Ops.BUFFER)}
   no_kernels = {c:c.replace(arg=replace(c.arg, hcq=replace(c.arg.hcq, kernels=()))) for c in root.toposort() if c.op is Ops.CALL and c.arg.hcq}
-  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items()
-             if b not in made and not b.on_disk()}
+  saved = {b:e for b,e in externs.items() if b not in made and not b.on_disk()}
+  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in saved.items()}
   safe_save(weights, fn, {**(metadata or {}), "jit":render_uir(root.substitute(externs | no_kernels, walk=True), color=False)}, align=256)
 
 @disable_gc()
