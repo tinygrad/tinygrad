@@ -83,10 +83,9 @@ def am_init(s:UOp, arch:str) -> UOp:
   s = s.after(cfield(s, State.partial).store(partial.cast(dtypes.uint64)))
 
   # A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these. It ends at the first block that fails
-  full_only = [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]
-  for init_hw in [*full_only, gfx_init_hw, sdma_init_hw, am_late_init]:
-    ok = cfield(s, State.err).load().eq(0)
-    s = UOp.cond(ok & partial.logical_not() if init_hw in full_only else ok, lambda s: init_hw(s, arch), s)
+  for init_hw in [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]:
+    s = UOp.cond(cfield(s, State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch), s)
+  for init_hw in [gfx_init_hw, sdma_init_hw, am_late_init]: s = UOp.cond(cfield(s, State.err).load().eq(0), lambda s: init_hw(s, arch), s)
   return s
 
 @uopfunc
