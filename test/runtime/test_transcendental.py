@@ -162,7 +162,6 @@ class TestTranscendentalVectorized(unittest.TestCase):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.log2, np.log2, (0.001, 200), vec_size)
 
   @unittest.skipIf(Device.DEFAULT == "DSP", "requires int division")
-  @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
   @unittest.skipIf(Device.DEFAULT == "WEBGPU" and OSX, "WEBGPU Metal backend is not accurate enough")
   def test_sin_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sin, np.sin, (-100, 100), vec_size)
@@ -173,6 +172,9 @@ class TestTranscendentalVectorized(unittest.TestCase):
 
   def test_sqrt_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sqrt, np.sqrt, (0, 100), vec_size)
+
+  def test_trunc_vectorized(self):
+    for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.trunc, np.trunc, (-100, 100), vec_size)
 
 if __name__ == '__main__':
   unittest.main()
