@@ -28,17 +28,15 @@ class _Device:
   def __getitem__(self, ix:str) -> Compiled:
     ix = self.canonicalize(ix)
     assert ALLOW_DEVICE_USAGE or ix.split(":")[0] in ["DISK", "NPY", "PYTHON"], f"usage of device {ix} disallowed"
-    return self.__get_canonicalized_item(ix)
+    if ix not in self._opened_devices:
+      self._opened_devices[ix] = self.get_class(ix)(ix)
+      if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
+    return self._opened_devices[ix]
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
     x = ix.split(":")[0].lower()
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
-  @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
-  def __get_canonicalized_item(self, ix:str) -> Compiled:
-    self._opened_devices[ix] = ret = self.get_class(ix)(ix)
-    if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
-    return ret
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
     try: d = self._opened_devices.get(device:=self.canonicalize(device)) or self[device]

@@ -124,7 +124,6 @@ def pad_bytes(b:bytes, align:int) -> bytes: return b + b'\x00' * ((align - (len(
 # NOTE: you must create the exception inside the function where it's raised or you will get a GC cycle!
 def panic(e:type[Exception]|None=None, *arg): raise e(*arg) if e is not None else RuntimeError("PANIC!")
 
-@functools.cache
 def strides_for_shape(shape:tuple[T, ...]) -> tuple[T|int, ...]:
   strides = tuple(itertools.accumulate(reversed(shape[1:]), operator.mul, initial=1))[::-1]
   return tuple(0 if s == 1 else st for s, st in zip(shape, strides))

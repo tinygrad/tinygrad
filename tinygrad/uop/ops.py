@@ -1559,7 +1559,6 @@ def deconstruct_function(fxn:Callable) -> tuple:
   ret = fxn.__code__, new_globals, fxn.__name__, fxn.__defaults__
   return pickle.loads(pickle.dumps(ret)) if getenv("TEST_PICKLE") else ret
 
-@functools.cache
 def upat_interpret(p:UPat, fxn:Callable) -> Callable:
   if 'ctx' in inspect.signature(fxn).parameters:
     def universal_match(uop, ctx):
