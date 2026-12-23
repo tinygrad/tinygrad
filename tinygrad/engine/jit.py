@@ -82,8 +82,8 @@ class _TinyJit(Generic[ReturnType]):
     if (aliased:=tuple(u for u in input_uops if u in held_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
       staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
-      copies = UOp(Ops.LINEAR, src=tuple(s.as_extern(2*i).store_call(u.as_extern(2*i+1)) for i,(u,s) in enumerate(staging.items())))
-      self._copies[aliased] = (link_linear(compile_linear(copies, cache=True), [x for u,s in staging.items() for x in (s, u)]), staging)
+      copies = UOp(Ops.LINEAR, src=tuple(s.as_extern(2*i+1).store_call(u.as_extern(2*i)) for i,(u,s) in enumerate(staging.items())))
+      self._copies[aliased] = (link_linear(compile_linear(copies, cache=True), flatten(staging.items())), staging)
 
     copies, staging = self._copies[aliased]
     if DEBUG >= 1 and len(self._linked.src) >= 10: print(f"jit execs {len(self._linked.src)} calls")
