@@ -42,11 +42,12 @@ def packed_weights(weights:dict[str, Tensor]) -> dict[str, tuple[int, Tensor, in
   return {k: (fp[0], fp[1], int(w.shape[1]), int(w.shape[0]), w.uop.axis)
           for k, w in weights.items() if w.ndim == 2 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
 
-def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None) -> Callable[[str, Tensor], Tensor]:
+def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None) -> Callable[..., Tensor]:
   packed = packed_weights(weights) if packed is None else packed
-  def _lin(key:str, x:Tensor) -> Tensor:
+  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
     if (p := packed.get(key)) is not None:
-      if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4])) is not None: return o
+      if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4], valid_tokens=valid_tokens)) is not None:
+        return o
     elif (o := ops.linear_dense(weights[key], x)) is not None: return o
     return linear(x, weights[key])
   return _lin

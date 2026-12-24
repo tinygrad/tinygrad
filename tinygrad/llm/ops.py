@@ -63,7 +63,7 @@ def _unview_float(t:Tensor) -> Tensor:
   return Tensor(uop).reshape(t.shape)
 
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
-                 shard_axis:int|None=None, bias:Tensor|None=None) -> Tensor|None:
+                 shard_axis:int|None=None, bias:Tensor|None=None, valid_tokens:int|UOp|None=None) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
   xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
   dev, x_shape, x_shard = packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
@@ -81,7 +81,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
     mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
-    vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else out_shape[0]
+    vt = (valid_tokens if valid_tokens is not None else x.shape[1]) if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1) else out_shape[0]
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
                       axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                       raw_bytes=raw_bytes)
@@ -190,14 +190,15 @@ def loop_ctrl(msgs:Tensor, h:Tensor, w_down:Tensor, w_forget:Tensor, w_gain:Tens
                     rank=R, h_stride=hs, h_off=ho, m_stride=ms, m_off=i, round_w=rw, arch=target[0])
   return None if out is None else out.reshape(B, Tm, D).shrink_to(*h.shape[:2], D)
 
-def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, sw:int, causal:bool, ring:int) -> Tensor|None:
+def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, sw:int, causal:bool, ring:int,
+               q_len:int|UOp|None=None) -> Tensor|None:
   if not (len(start_pos) == 1 and (target := amd_target(q.device)) is not None): return None
-  kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
-  q_in = (q if not isinstance(T_real, UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
+  kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2] if q_len is None else q_len, start_pos[0]
+  q_in = (q if not isinstance(q.shape[2], UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
   q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
   sh_b, sh_h, sh_m, D = q_shard
   _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
-  q_axis, valid_kv_offset, attn = q_in.uop.axis, T_real if isinstance(T_real, int) else 0, None
+  q_axis, attn = q_in.uop.axis, None
   if (((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256))
       and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 16 and N_phys % 64 == 0):
     sw_eff = sw + sh_m - 1 if sw and not causal else sw
@@ -206,11 +207,12 @@ def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, s
                        n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
                        causal=int(causal), ring=int(ring > 0))
   elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0 and sw <= 65536:
+    var_q = isinstance(T_real, UOp) or T_real != q_t
     attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, sp,
-                       T_real if isinstance(T_real, UOp) else q_t, axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                       d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1,
+                       T_real, axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
+                       d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=0 if var_q else q_t, q_start_from_end=int(not var_q),
                        window=sw, ring=int(ring > 0), extent=0)
-  return None if attn is None else (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real])
+  return None if attn is None else (attn if not isinstance(q.shape[2], UOp) else attn[:, :, :T_real])
 
 def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:int|UOp, *, window:int, ring:int) -> Tensor|None:
   if (target := amd_target(q.device)) is None or not isinstance(B := q.shape[0], int): return None

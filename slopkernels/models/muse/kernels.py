@@ -13,18 +13,26 @@ _GRID_LEN = {16: 512, 17: 1024, 18: 256, 19: 4096, 21: 512, 22: 2048}
 def _p(slot:int, shape:tuple[int, ...], dt:DType) -> UOp: return UOp.param(slot, dt, shape)
 def _v(slot:int, name:str) -> UOp:
   return UOp.variable(name, 0, 1 << 20).replace(arg=ParamArg(slot, dtypes.weakint, (0, 1 << 20), name, AddrSpace.ALU, None))
+def _vtok(T_pad:int, slot:int) -> UOp:
+  return UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(slot, "valid_tokens")).minimum(T_pad).maximum(1)
+
+def _block_sum(val:UOp, wave:UOp, lane:UOp, waves:int, lds:UOp|None, rid:int, dep:UOp) -> tuple[UOp, tuple[UOp, ...]]:
+  wsum = warp_reduce(val, full_wave=True, dpp=True)
+  if lds is None: return wsum, (dep,)
+  b = lds[wave.valid(lane.eq(0))].store(wsum).barrier()
+  wi = UOp.range(waves, rid)
+  return lds.after(b)[wi].load().reduce(wi, arg=(Ops.ADD, 0)), (dep, b)
 
 @functools.cache
-def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DType, h_dt:DType, dpp:bool=True) -> UOp:
+def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DType, h_dt:DType) -> UOp:
   assert dim % 32 == 0, f"embd_norm requires dim % 32 == 0, got {dim}"
   x_out, h_out = _p(0, (1, T_pad, dim), dtypes.float32), _p(1, (1, T_pad, dim), h_dt)
   raw, grid = _p(2, (raw_bytes,), dtypes.uint8), _p(3, (_GRID_LEN.get(qt, 1),), dtypes.uint32)
   tokens, w_attn = _p(4, (1, T_pad), dtypes.int32), _p(5, (dim,), w_dt)
-  vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(6, "valid_tokens")).minimum(T_pad).maximum(1)
   groups = dim // 32
   waves = min(8, max(1, (groups + 31) // 32))
   threads, steps = waves * 32, (groups + waves * 32 - 1) // (waves * 32)
-  tok = UOp.range(vtok, 0, AxisType.GLOBAL)
+  tok = UOp.range(_vtok(T_pad, 6), 0, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid, tok_id = wave * 32 + lane, tokens[0, tok].load().cast(dtypes.weakint)
   grid_use = _load_grid_lds(grid, qt, tid, threads) if qt == IQ3_XXS else grid
@@ -55,42 +63,29 @@ def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DTyp
     v0, v1 = h2[0].float() * a_h, h2[1].float() * a_h
     p1 = UOp.group(x_out[0, tok, grp * 32 + jd * 2].store(v0), x_out[0, tok, grp * 32 + jd * 2 + 1].store(v1),
                    ss1[0].store(ss1.after(s1, r_ok, jd)[0].load() + v0 * v0 + v1 * v1)).end(jd, r_ok, s1)
-  wsum = warp_reduce(ss1.after(p1)[0].load(), full_wave=True, dpp=dpp)
-  dep1: tuple[UOp, ...]
-  if waves > 1:
-    lds = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL)
-    b1 = lds[wave.valid(lane.eq(0))].store(wsum).barrier()
-    wi1 = UOp.range(waves, 40)
-    tot1, dep1 = lds.after(b1)[wi1].load().reduce(wi1, arg=(Ops.ADD, 0)), (p1, b1)
-  else:
-    tot1, dep1 = wsum, (p1,)
+  lds = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) if waves > 1 else None
+  tot1, dep1 = _block_sum(ss1.after(p1)[0].load(), wave, lane, waves, lds, 40, p1)
   mean1 = tot1 * UOp.const(1.0 / dim, dtypes.float32)
   inv1 = (mean1 + UOp.const(eps, dtypes.float32)).rsqrt()
   inv2 = (mean1 * inv1 * inv1 + UOp.const(eps, dtypes.float32)).rsqrt()
 
-  # Pass 2: write x_out = rmsnorm(embd) and h_out = rmsnorm(x_out) * w_attn in a single pass
   x_r1, s2, k2 = x_out.after(*dep1), UOp.range(steps, 41), UOp.range(8, 42)
   g2_raw = tid + s2 * threads
   ok2, g2 = g2_raw < groups, g2_raw.minimum(groups - 1)
   d2 = g2 * 32 + k2 * 4
   xv2, wa2 = _amd_load(x_r1[0, tok, d2], 4), _amd_load(w_attn[d2], 4)
   xn = [xv2[j] * inv1 for j in range(4)]
-  p2 = UOp.group(*(x_out.after(*dep1)[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
+  p2 = UOp.group(*(x_r1[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
                  *(h_out[0, tok, (d2 + j).valid(ok2)].store((xn[j] * inv2 * wa2[j].float()).cast(h_dt)) for j in range(4))).end(k2, s2)
   return p2.end(lane, wave, tok).sink(arg=KernelInfo(name="muse_embd_norm", opts_to_apply=()))
 
 @functools.cache
-def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *,
-                    do_swiglu:bool, dpp:bool=True) -> UOp:
+def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *, do_swiglu:bool) -> UOp:
   assert in_features % 32 == 0, f"dual_quant_gemv requires in_features % 32 == 0, got {in_features}"
-  if do_swiglu:
-    out0, out1 = _p(0, (1, 1, out_features), dtypes.float32), None
-    raw0, raw1, x = _p(1, (raw_bytes0,), dtypes.uint8), _p(2, (raw_bytes1,), dtypes.uint8), _p(3, (1, 1, in_features), dtypes.float32)
-    grid0, grid1 = _p(4, (_GRID_LEN.get(qt0, 1),), dtypes.uint32), _p(5, (_GRID_LEN.get(qt1, 1),), dtypes.uint32)
-  else:
-    out0, out1 = _p(0, (1, 1, out_features), dtypes.float32), _p(1, (1, 1, out_features), dtypes.float32)
-    raw0, raw1, x = _p(2, (raw_bytes0,), dtypes.uint8), _p(3, (raw_bytes1,), dtypes.uint8), _p(4, (1, 1, in_features), dtypes.float32)
-    grid0, grid1 = _p(5, (_GRID_LEN.get(qt0, 1),), dtypes.uint32), _p(6, (_GRID_LEN.get(qt1, 1),), dtypes.uint32)
+  s0 = 1 if do_swiglu else 2
+  out0, out1 = _p(0, (1, 1, out_features), dtypes.float32), None if do_swiglu else _p(1, (1, 1, out_features), dtypes.float32)
+  raw0, raw1, x = _p(s0, (raw_bytes0,), dtypes.uint8), _p(s0 + 1, (raw_bytes1,), dtypes.uint8), _p(s0 + 2, (1, 1, in_features), dtypes.float32)
+  grid0, grid1 = _p(s0 + 3, (_GRID_LEN.get(qt0, 1),), dtypes.uint32), _p(s0 + 4, (_GRID_LEN.get(qt1, 1),), dtypes.uint32)
   group_count = in_features // 32
   rpw = 2 if in_features > 1024 and out_features >= 1024 and out_features % 2 == 0 else 1
   k_waves = (group_count + 31) // 32
@@ -126,7 +121,7 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
     rq = _qraw(raw_p, qt)
     base = _gemv_base(qt, rq.dtype.itemsize, row_base + r_i, grp, UOp.const(out_features, dtypes.weakint),
                       UOp.const(in_features, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
-    fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, g_use, wr, sc_r, stream_w=False, lane=lane, deps=dep, dpp=dpp, fill_rid=fill_rid)
+    fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, g_use, wr, sc_r, stream_w=False, lane=lane, deps=dep, dpp=True, fill_rid=fill_rid)
     wr_r, sc_v = wr.after(fill_done), sc_r.after(fill_done)
     d0i, d1i = d0r.after(d0r.after(*dep, fill_done)[0].store(z)), d1r.after(d1r.after(*dep, fill_done)[0].store(z))
     if qt in _DOT_U8_QUANTS:
@@ -151,14 +146,12 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
   acc_done = acc.after(UOp.group(ug, uu).end(r_i, s))
 
   def _red_sub(v:UOp) -> UOp:
-    if lanes_k > 16: v = v + _lane_xor(v, 16, dpp=dpp)
-    if lanes_k > 8: v = v + _lane_xor(v, 8, dpp=dpp)
-    return warp_reduce(v, masks=(4, 2, 1), dpp=dpp)
+    if lanes_k > 16: v = v + _lane_xor(v, 16, dpp=True)
+    if lanes_k > 8: v = v + _lane_xor(v, 8, dpp=True)
+    return warp_reduce(v, masks=(4, 2, 1), dpp=True)
 
   def _store_pair(row_u:UOp, ok:UOp, g:UOp, u:UOp) -> UOp:
-    if do_swiglu:
-      sw_v = g * (UOp.const(1.0, dtypes.float32) + (-g * log2e).exp2()).reciprocal() * u
-      return out0[0, 0, row_u.valid(ok)].store(sw_v)
+    if do_swiglu: return out0[0, 0, row_u.valid(ok)].store(g * (UOp.const(1.0, dtypes.float32) + (-g * log2e).exp2()).reciprocal() * u)
     assert out1 is not None
     return UOp.group(out0[0, 0, row_u.valid(ok)].store(g), out1[0, 0, row_u.valid(ok)].store(u))
 
@@ -179,15 +172,13 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, *,
-                    use_rope:bool, ring:bool, eps:float, in_dt:DType, w_dt:DType, dpp:bool=True) -> UOp:
+                    use_rope:bool, ring:bool, eps:float, in_dt:DType, w_dt:DType) -> UOp:
   assert D_h % 64 == 0, f"qk_norm_rope_kv requires head_dim % 64 == 0, got {D_h}"
   q_f16, cache_kv = _p(0, (1, H, T_pad, D_h), dtypes.half), _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.half)
   q_in, k_in, v_in = _p(2, (1, T_pad, H * D_h), in_dt), _p(3, (1, T_pad, H_kv * D_h), in_dt), _p(4, (1, T_pad, H_kv * D_h), in_dt)
   w_q, w_k, freqs = _p(5, (D_h,), w_dt), _p(6, (D_h,), w_dt), _p(7, (F_len, D_h), dtypes.float32)
-  sp = _unbind(_v(8, "start_pos"))
-  vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(9, "valid_tokens")).minimum(T_pad).maximum(1)
-  pairs, half_d = D_h // 64, D_h // 2
-  tok, ha = UOp.range(vtok, 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
+  sp, pairs, half_d = _unbind(_v(8, "start_pos")), D_h // 64, D_h // 2
+  tok, ha = UOp.range(_vtok(T_pad, 9), 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
   is_q, h_q, kh = ha < H, ha.minimum(H - 1), (ha - H).maximum(0).minimum(H_kv - 1)
   pos = sp + tok
@@ -199,7 +190,7 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, 
   od1 = is_q.where(q_in[0, tok, h_q * D_h + d_od1].load().float(), k_in[0, tok, kh * D_h + d_od1].load().float())
   ld = UOp.group(p_reg[p1, 0].store(ev1), p_reg[p1, 1].store(od1),
                  ss[0].store(ss.after(p1)[0].load() + ev1 * ev1 + od1 * od1)).end(p1)
-  inv = (warp_reduce(ss.after(ld)[0].load(), full_wave=True, dpp=dpp) * UOp.const(1.0 / D_h, dtypes.float32) +
+  inv = (warp_reduce(ss.after(ld)[0].load(), full_wave=True, dpp=True) * UOp.const(1.0 / D_h, dtypes.float32) +
          UOp.const(eps, dtypes.float32)).rsqrt()
   p_r, p2 = p_reg.after(ld), UOp.range(pairs, 3)
   pair2 = p2 * 32 + lane
@@ -212,8 +203,7 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, 
     e_f, o_f = e_n * c_v - o_n * s_v, o_n * c_v + e_n * s_v
   else:
     e_f, o_f = e_n, o_n
-  kv_slot = (pos % N_phys) if ring else pos.minimum(N_phys - 1)
-  is_kv = is_q.logical_not()
+  kv_slot, is_kv = (pos % N_phys) if ring else pos.minimum(N_phys - 1), is_q.logical_not()
   st = UOp.group(
     q_f16[0, h_q.valid(is_q), tok, d_ev2].store(e_f.cast(dtypes.half)),
     q_f16[0, h_q.valid(is_q), tok, d_od2].store(o_f.cast(dtypes.half)),
@@ -228,11 +218,10 @@ def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt
   assert D_h % 4 == 0, f"attn_gate requires head_dim % 4 == 0, got {D_h}"
   out = _p(0, (1, T_pad, H * D_h), out_dt)
   attn, gate = _p(1, (1, H, T_pad, D_h), attn_dt), _p(2, (1, T_pad, H * D_h), gate_dt)
-  vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(3, "valid_tokens")).minimum(T_pad).maximum(1)
   total4 = (H * D_h) // 4
   waves = min(8, max(1, (total4 + 31) // 32))
   threads = waves * 32
-  tok, blk = UOp.range(vtok, 0, AxisType.GLOBAL), UOp.range((total4 + threads - 1) // threads, 1, AxisType.GLOBAL)
+  tok, blk = UOp.range(_vtok(T_pad, 3), 0, AxisType.GLOBAL), UOp.range((total4 + threads - 1) // threads, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   i4 = blk * threads + wave * 32 + lane
   ok, d0 = i4 < total4, i4.minimum(total4 - 1) * 4
@@ -244,28 +233,24 @@ def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt
   return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="muse_attn_gate", opts_to_apply=()))
 
 @functools.cache
-def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_only:bool,
-                  sub_dt:DType, w_dt:DType, h_dt:DType, dpp:bool=True) -> UOp:
+def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_only:bool, sub_dt:DType, w_dt:DType, h_dt:DType) -> UOp:
   assert dim % 4 == 0, f"post_res_norm requires dim % 4 == 0, got {dim}"
-  if last_only:
-    h_out = _p(0, (1, 1, dim), h_dt)
-    x_in, sub_out, w_post, w_next = _p(1, (1, T_pad, dim), dtypes.float32), _p(2, (1, T_pad, dim), sub_dt), _p(3, (dim,), w_dt), _p(4, (dim,), w_dt)
-    vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(5, "valid_tokens")).minimum(T_pad).maximum(1)
-    tok_r, tok, h_row = UOp.range(1, 0, AxisType.GLOBAL), vtok - 1, UOp.const(0, dtypes.weakint)
-  else:
-    x_out, h_out = _p(0, (1, T_pad, dim), dtypes.float32), _p(1, (1, T_pad, dim), h_dt)
-    x_in, sub_out, w_post, w_next = _p(2, (1, T_pad, dim), dtypes.float32), _p(3, (1, T_pad, dim), sub_dt), _p(4, (dim,), w_dt), _p(5, (dim,), w_dt)
-    vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(6, "valid_tokens")).minimum(T_pad).maximum(1)
-    tok_r = tok = h_row = UOp.range(vtok, 0, AxisType.GLOBAL)
+  s0 = 1 if last_only else 2
+  x_out = None if last_only else _p(0, (1, T_pad, dim), dtypes.float32)
+  h_out = _p(0 if last_only else 1, (1, 1 if last_only else T_pad, dim), h_dt)
+  x_in, sub_out = _p(s0, (1, T_pad, dim), dtypes.float32), _p(s0 + 1, (1, T_pad, dim), sub_dt)
+  w_post, w_next = _p(s0 + 2, (dim,), w_dt), _p(s0 + 3, (dim,), w_dt)
+  vtok = _vtok(T_pad, s0 + 4)
+  if last_only: tok_r, tok, h_row = UOp.range(1, 0, AxisType.GLOBAL), vtok - 1, UOp.const(0, dtypes.weakint)
+  else: tok_r = tok = h_row = UOp.range(vtok, 0, AxisType.GLOBAL)
   n4 = dim // 4
   waves = min(16, max(1, (n4 + 31) // 32))
   threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid, z, inv_dim = wave * 32 + lane, UOp.const(0.0, dtypes.float32), UOp.const(1.0 / dim, dtypes.float32)
   buf = UOp.alloc((steps, 4), dtypes.float32, addrspace=AddrSpace.REG)
-  lds = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) if waves > 1 else None
+  lds1, lds2 = (UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) for _ in range(2)) if waves > 1 else (None, None)
 
-  # Pass 1: load sub_out once into registers & compute post-norm inv_rms
   ss1, s1 = _reg((1,), 0.0), UOp.range(steps, 2)
   i1 = tid + s1 * threads
   ok1, d1 = i1 < n4, i1.minimum(n4 - 1) * 4
@@ -274,17 +259,9 @@ def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_on
   p1 = UOp.group(*(buf[s1, j].store(svf[j]) for j in range(4)),
                  ss1[0].store(ss1.after(s1)[0].load() + ok1.where(
                    svf[0]*svf[0] + svf[1]*svf[1] + svf[2]*svf[2] + svf[3]*svf[3], z))).end(s1)
-  wsum1 = warp_reduce(ss1.after(p1)[0].load(), full_wave=True, dpp=dpp)
-  dep1: tuple[UOp, ...]
-  if lds is not None:
-    b1 = lds[wave.valid(lane.eq(0))].store(wsum1).barrier()
-    wi1 = UOp.range(waves, 3)
-    tot1, dep1 = lds.after(b1)[wi1].load().reduce(wi1, arg=(Ops.ADD, 0)), (p1, b1)
-  else:
-    tot1, dep1 = wsum1, (p1,)
+  tot1, dep1 = _block_sum(ss1.after(p1)[0].load(), wave, lane, waves, lds1, 3, p1)
   inv_post = (tot1 * inv_dim + UOp.const(post_eps, dtypes.float32)).rsqrt()
 
-  # Pass 2: residual + post_norm in registers, write x_out (when not last_only), accumulate next-norm inv_rms
   buf1, ss2, s2 = buf.after(*dep1), _reg((1,), 0.0, *dep1), UOp.range(steps, 4)
   i2 = tid + s2 * threads
   ok2, d2 = i2 < n4, i2.minimum(n4 - 1) * 4
@@ -293,19 +270,11 @@ def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_on
   p2_ops = [*(buf[s2, j].store(xn[j]) for j in range(4)),
             ss2[0].store(ss2.after(s2)[0].load() + ok2.where(
               xn[0]*xn[0] + xn[1]*xn[1] + xn[2]*xn[2] + xn[3]*xn[3], z))]
-  if not last_only: p2_ops = [*(x_out[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)), *p2_ops]
+  if x_out is not None: p2_ops = [*(x_out[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)), *p2_ops]
   p2 = UOp.group(*p2_ops).end(s2)
-  wsum2 = warp_reduce(ss2.after(p2)[0].load(), full_wave=True, dpp=dpp)
-  dep2: tuple[UOp, ...]
-  if lds is not None:
-    b2 = lds.after(b1)[wave.valid(lane.eq(0))].store(wsum2).barrier()
-    wi2 = UOp.range(waves, 5)
-    tot2, dep2 = lds.after(b2)[wi2].load().reduce(wi2, arg=(Ops.ADD, 0)), (p2, b2)
-  else:
-    tot2, dep2 = wsum2, (p2,)
+  tot2, dep2 = _block_sum(ss2.after(p2)[0].load(), wave, lane, waves, lds2, 5, p2)
   inv_next = (tot2 * inv_dim + UOp.const(next_eps, dtypes.float32)).rsqrt()
 
-  # Pass 3: write h_out directly from registers + w_next
   buf2, s3 = buf.after(*dep2), UOp.range(steps, 6)
   i3 = tid + s3 * threads
   ok3, d3 = i3 < n4, i3.minimum(n4 - 1) * 4
@@ -318,11 +287,10 @@ def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_on
 def swiglu(H_ffn:int, T_pad:int, *, in_dt:DType, out_dt:DType) -> UOp:
   assert H_ffn % 4 == 0, f"swiglu requires hidden_dim % 4 == 0, got {H_ffn}"
   out, gate, up = _p(0, (1, T_pad, H_ffn), out_dt), _p(1, (1, T_pad, H_ffn), in_dt), _p(2, (1, T_pad, H_ffn), in_dt)
-  vtok = UOp.const(1, dtypes.weakint) if T_pad == 1 else _unbind(_v(3, "valid_tokens")).minimum(T_pad).maximum(1)
   n4 = H_ffn // 4
   waves = min(8, max(1, (n4 + 31) // 32))
   threads = waves * 32
-  tok, blk = UOp.range(vtok, 0, AxisType.GLOBAL), UOp.range((n4 + threads - 1) // threads, 1, AxisType.GLOBAL)
+  tok, blk = UOp.range(_vtok(T_pad, 3), 0, AxisType.GLOBAL), UOp.range((n4 + threads - 1) // threads, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   i4 = blk * threads + wave * 32 + lane
   ok, d0 = i4 < n4, i4.minimum(n4 - 1) * 4
@@ -342,7 +310,7 @@ def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float, softc
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid, it = wave * 32 + lane, UOp.range((vocab_size + chunks * nt - 1) // (chunks * nt), 2)
   bv, bi = _reg((1,), -math.inf), (bi0 := UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)).after(bi0[0].store(inf_i))
-  tv, sd = temp[0].load(), seed[0].load() ^ seed[1].load() ^ cnt[0].load()
+  tv, sd = temp[0].load(), seed[0].load() ^ seed[1].load() ^ cnt[0].load() ^ cnt[1].load()
   use_temp = tv > UOp.const(0.0, dtypes.float32)
   ok, cv, ci = (idx := (it * chunks + c) * nt + tid) < vocab_size, bv.after(it)[0].load(), bi.after(it)[0].load()
   s0 = logits[0, idx.minimum(vocab_size - 1)].load() * UOp.const(scale, dtypes.float32)
@@ -364,7 +332,7 @@ def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float, softc
   upd = UOp.group(bv[0].store(t.where(xv, cv)), bi[0].store(t.where(xi, ci))).end(it)
   def _red(v:UOp, i:UOp, ms:tuple[int, ...]) -> tuple[UOp, UOp]:
     for m in ms:
-      ov, oi = _lane_xor(v, m), _lane_xor(i, m)
+      ov, oi = _lane_xor(v, m, dpp=True), _lane_xor(i, m, dpp=True)
       v, i = (tk := (ov > v) | (ov.eq(v) & (oi < i))).where(ov, v), tk.where(oi, i)
     return v, i
   wv, wi = _red(bv.after(upd)[0].load(), bi.after(upd)[0].load(), masks)

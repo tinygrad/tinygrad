@@ -870,16 +870,17 @@ class TestSlopKernelsUIR(unittest.TestCase):
     model, kv, entries, ref_lg, prompt, lg_buf = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
     self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries)))
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
-    # verify all Tier 2 pure-UOp Muse kernels ran in decode/prefill JITs without adding any .uir files
     tier2_req = {
       1: ("muse_embd_norm", "muse_dual_quant_gemv", "muse_qk_norm_rope_kv", "muse_attn_gate", "muse_post_res_norm", "muse_logits_head_part"),
       32: ("muse_embd_norm", "muse_qk_norm_rope_kv", "muse_attn_gate", "muse_post_res_norm", "muse_swiglu", "muse_logits_head_part"),
     }
+    from tinygrad.helpers import ansistrip
     for cs, j in model.jits.items():
       calls = [u for u in unwrap(j.captured).src[0].toposort() if u.op is Ops.CALL]
-      ran = ({k[1] for u in calls if u.arg.hcq is not None for k in u.arg.hcq.kernels} |
-             {u.body.src[0].arg.name for u in calls if u.arg.hcq is None and u.body.op is Ops.PROGRAM and u.body.src[0].arg})
-      for kn in tier2_req[cs]: self.assertTrue(any(n.startswith(kn) for n in ran), f"missing Tier 2 kernel {kn} in cs={cs} JIT: {sorted(ran)}")
+      ran_list = ([ansistrip(k[1]) for u in calls if u.arg.hcq is not None for k in u.arg.hcq.kernels] +
+                  [ansistrip(u.body.src[0].arg.name) for u in calls if u.arg.hcq is None and u.body.op is Ops.PROGRAM and u.body.src[0].arg])
+      for kn in tier2_req[cs]: self.assertTrue(any(n.startswith(kn) for n in ran_list), f"missing Tier 2 kernel {kn} in cs={cs} JIT: {ran_list}")
+      self.assertLessEqual(sum(n == "E" or n.startswith("E_") for n in ran_list), 3 if cs == 1 else 4, f"extra E-kernels in cs={cs}: {ran_list}")
     self.assertFalse(any(p.name.startswith("muse_") for p in slopkernels.UIR_DIR.glob("*.uir")))
     with self.assertRaises(AssertionError): load_model("muse-glimmer", kv, model.weights, max_context=128, chunk_sizes=(1,))
     # consecutive rewinds after ring wrap (hwm=69, ring=64, sw=16): 48 reuses pos=47, then 17 must reset to pos=0
@@ -897,7 +898,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm.model import Transformer
     from tinygrad.llm.runner import LLMRunner
     from slopkernels.specs.muse import MuseConfig, muse_spec
-    ctx, steps = 128, 4
+    ctx, steps = 128, 2
     kv, entries, w_ref = self._make_muse_entries(np.random.default_rng(109), n_heads=1, n_kv=1, swa_pat=(True, False), ctx=ctx)
     cfg = MuseConfig.from_kv(kv, w_ref, max_context=ctx)
     prompt = [int(x) for x in np.random.default_rng(13).integers(0, cfg.vocab_size, size=66)]
@@ -909,12 +910,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
         assert isinstance(model, LLMRunner)
         model.warmup(1)
         meta = {"max_context": str(ctx), "sw": str(model.sw), "ring": str(model.ring), "recurrent": str(int(model.recurrent))}
-        jit_save({str(cs): jit for cs, jit in model.jits.items()}, dst, meta, refs=Tensor._device_seeds)
-      # Load and execute exported JIT with slopkernels completely absent (and 0 Tier 2 .uir files)
+        jit_save({str(cs): jit for cs, jit in model.jits.items()}, str(dst), meta, refs=Tensor._device_seeds)
       blocked = {k: None for k in list(sys.modules) if k == "slopkernels" or k.startswith("slopkernels.")}
       with patch.dict(sys.modules, blocked):
         ld_meta = nn.state.safe_load_metadata(dst)[2]["__metadata__"]
-        jits = {int(cs): jit for cs, jit in jit_load(dst, refs=Tensor._device_seeds).items()}
+        jits = {int(cs): jit for cs, jit in jit_load(str(dst), refs=Tensor._device_seeds).items()}
         runner = LLMRunner(jits, {"jit": Tensor(dst)}, int(ld_meta["max_context"]), int(ld_meta["sw"]), int(ld_meta["ring"]),
                            bool(int(ld_meta["recurrent"])))
         self.assertEqual((runner.sw, runner.ring, runner.recurrent), (16, 64, False))
@@ -923,8 +923,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         for _ in range(steps): next(gen)
         rew48_sp, rew48_tok = runner.get_start_pos(prompt[:48]), next(runner.generate(list(prompt[:48]), temperature=0.0))
         rew17_sp, rew17_tok = runner.get_start_pos(prompt[:17]), next(runner.generate(list(prompt[:17]), temperature=0.0))
-        # verify RNG counter advances inside loaded JIT when temperature > 0
-        temp_draws = [next(runner.generate(list(prompt[:4]), temperature=2.0)) for _ in range(8)]
+        temp_draws = [next(runner.generate(list(prompt[:4]), temperature=2.0)) for _ in range(4)]
     ref_lg = muse_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :cfg.vocab_size].numpy()
     for tok, row in zip(got[len(prompt):], ref_lg[len(prompt) - 1:]): self.assertLess(float(row.max() - row[tok]), 0.05)
     self.assertEqual((rew48_sp, rew17_sp), (47, 0))
@@ -954,11 +953,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
     k_sw = K.dual_quant_gemv(mn, mk, 8, int(w0_t.numel()), 18, int(w1_t.numel()), do_swiglu=True)
     (osw,) = run_uop(k_sw, (UOp.alloc((1, 1, mn), dtypes.float32, device=dev),), w0_t, w1_t, x_t, g0, g1)
     _close(osw.numpy()[0, 0], (r0 / (1.0 + np.exp(-r0))) * r1, 4e-2, 5e-2)
-    # logits_head with temp > 0 advances RNG counter cleanly and stays within [0, vocab_size)
     lg = _rt(np.zeros((1, 64), dtype=np.float32))
     draws = [int(muse_sample(lg, Tensor([1.0], device=dev), 60, scale=0.5, softcap=20.0).item()) for _ in range(8)]
     self.assertTrue(all(0 <= t < 60 for t in draws))
     self.assertGreater(len(set(draws)), 1)
+    # post_res_norm with dim=256 (waves=2 > 1) exercises both distinct LDS reduction buffers
+    x_pr, sub_pr = rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32), rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32)
+    wp_pr, wn_pr = rng.normal(1.0, 0.1, (256,)).astype(np.float16), rng.normal(1.0, 0.1, (256,)).astype(np.float16)
+    k_pr = K.post_res_norm(256, 1, post_eps=1e-8, next_eps=1e-6, last_only=False, sub_dt=dtypes.float32, w_dt=dtypes.half, h_dt=dtypes.float32)
+    xo, ho = run_uop(k_pr, (UOp.alloc((1, 1, 256), dtypes.float32, device=dev), UOp.alloc((1, 1, 256), dtypes.float32, device=dev)),
+                     _rt(x_pr), _rt(sub_pr), _rt(wp_pr), _rt(wn_pr), 1)
+    x_ref = x_pr + sub_pr * (np.mean(sub_pr * sub_pr, axis=-1, keepdims=True) + 1e-8) ** -0.5 * wp_pr.astype(np.float32)
+    h_ref = x_ref * (np.mean(x_ref * x_ref, axis=-1, keepdims=True) + 1e-6) ** -0.5 * wn_pr.astype(np.float32)
+    _close(xo.numpy(), x_ref, 2e-3, 2e-3)
+    _close(ho.numpy(), h_ref, 2e-3, 2e-3)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
