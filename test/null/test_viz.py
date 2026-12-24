@@ -487,7 +487,7 @@ class TestVizIntegration(unittest.TestCase):
     lst = viz.list_items()
     codegen_idx = len(lst)-1
     steps = lst[codegen_idx]["steps"]
-    lin_idx = next((i for i,s in enumerate(steps) if s["name"] == "View UOp List"), None)
+    lin_idx = next((i for i,s in enumerate(steps) if s["name"] == "View Linear"), None)
     src_idx = next((i for i,s in enumerate(steps) if s["name"] == "View Source"), None)
     bin_idx = next((i for i,s in enumerate(steps) if s["name"] == "View Disassembly"), None)
     assert all(i is not None for i in [lin_idx, src_idx, bin_idx]), f"linear, source and disasm must be visible in {steps}"
@@ -495,6 +495,7 @@ class TestVizIntegration(unittest.TestCase):
     lin_render = ansistrip(get_render(viz.data, steps[lin_idx]["query"])["src"])
     self.assertIn("sink", lin_render)
     self.assertIn("native", lin_render)
+    self.assertIn("linear", lin_render)
     # Ops.SOURCE renders
     src_render = get_render(viz.data, steps[src_idx]["query"])["src"]
     self.assertIn("undeclared_name", src_render)
@@ -1232,7 +1233,7 @@ class TestCLI(unittest.TestCase):
       programs = [s["name"] for s in run_cli(*files, "-s", "TINY") if s.get("name", "").startswith("do_to_program for ")]
       rewrites = run_cli(*files, "-s", "TINY", "do_to_program for nested_calls", "--ls", json_fmt=False)[0]["out"].split("\n")
       with Context(NO_COLOR=1):
-        uops = run_cli(*files, "-s", "TINY", "do_to_program for nested_calls", "View UOp List", json_fmt=False)[0]["out"]
+        uops = run_cli(*files, "-s", "TINY", "do_to_program for nested_calls", "View Linear", json_fmt=False)[0]["out"]
       source = run_cli(*files, "-s", "TINY", "do_to_program for nested_calls", "View Source")[1]["value"]
     codegen_count = [s for s in rewrites if "View Output AST" in s]
     self.assertCountEqual(programs, [f"do_to_program for {name}" for name in ("inner", "outer", "nested_calls")])
