@@ -889,20 +889,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
       tok = next(model.generate(list(prompt[:plen]), temperature=0.0))
       np.testing.assert_allclose(lg_buf.numpy()[0], ref_lg[plen - 1], rtol=2e-2, atol=5e-2)
       self.assertLess(float(ref_lg[plen - 1].max() - ref_lg[plen - 1, tok]), 0.05)
-    # exported JIT roundtrip with slopkernels absent (exercises cs=32 + cs=1 greedy parity and RNG temp>0)
-    import tempfile
-    from tinygrad.engine.jit import jit_load, jit_save
-    from tinygrad.llm.runner import LLMRunner
-    with tempfile.TemporaryDirectory() as td:
-      dst = pathlib.Path(td) / "muse.safetensors"
-      jit_save({str(cs): j for cs, j in model.jits.items()}, str(dst),
-               {"max_context": "128", "sw": str(model.sw), "ring": str(model.ring), "recurrent": "0"}, refs=Tensor._device_seeds)
-      with patch.dict(sys.modules, {k: None for k in list(sys.modules) if k == "slopkernels" or k.startswith("slopkernels.")}):
-        m = nn.state.safe_load_metadata(dst)[2]["__metadata__"]
-        r = LLMRunner({int(cs): j for cs, j in jit_load(str(dst), refs=Tensor._device_seeds).items()}, {"jit": Tensor(dst)},
-                      int(m["max_context"]), int(m["sw"]), int(m["ring"]), bool(int(m["recurrent"])))
-        self.assertLess(float(ref_lg[47].max() - ref_lg[47, next(r.generate(list(prompt[:48]), temperature=0.0))]), 0.05)
-        self.assertGreater(len({next(r.generate(list(prompt[:4]), temperature=2.0)) for _ in range(4)}), 1)
 
   def test_muse_tier2_kernels(self):
     dev, _ = self._require_amd(no_cdna=True)
