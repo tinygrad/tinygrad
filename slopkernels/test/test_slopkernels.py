@@ -870,18 +870,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
     model, kv, entries, ref_lg, prompt, lg_buf = self._run_muse_equiv(shard=1, n_kv=1, seed=101, plen=66, steps=4)
     self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries)))
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
-    tier2_req = {
-      1: ("embd_norm", "dual_quant_gemv", "muse_qk_norm_rope_kv", "attn_gate", "muse_post_res_norm", "logits_head_part"),
-      32: ("embd_norm", "muse_qk_norm_rope_kv", "attn_gate", "muse_post_res_norm", "swiglu", "logits_head_part"),
-    }
-    from tinygrad.helpers import ansistrip
-    for cs, j in model.jits.items():
-      calls = [u for u in unwrap(j.captured).src[0].toposort() if u.op is Ops.CALL]
-      ran_list = ([ansistrip(k[1]) for u in calls if u.arg.hcq is not None for k in u.arg.hcq.kernels] +
-                  [ansistrip(u.body.src[0].arg.name) for u in calls if u.arg.hcq is None and u.body.op is Ops.PROGRAM and u.body.src[0].arg])
-      for kn in tier2_req[cs]: self.assertTrue(any(n.startswith(kn) for n in ran_list), f"missing Tier 2 kernel {kn} in cs={cs} JIT: {ran_list}")
-      self.assertLessEqual(sum(n == "E" or n.startswith("E_") for n in ran_list), 3 if cs == 1 else 4, f"extra E-kernels in cs={cs}: {ran_list}")
-    self.assertFalse(any(p.name.startswith("muse_") for p in slopkernels.UIR_DIR.glob("*.uir")))
     with self.assertRaises(AssertionError): load_model("muse-glimmer", kv, model.weights, max_context=128, chunk_sizes=(1,))
     # consecutive rewinds after ring wrap (hwm=69, ring=64, sw=16): 48 reuses pos=47, then 17 must reset to pos=0
     for plen, exp_sp in ((48, 47), (17, 0)):

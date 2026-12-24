@@ -96,11 +96,9 @@ def main():
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     if args.jit:
-      meta = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
-      args.max_context = int(meta["max_context"])
+      args.max_context = int(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["max_context"])
       jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs=Tensor._device_seeds).items()}
-    model, kv = ((LLMRunner(jits, {"jit":Tensor(args.jit)}, args.max_context, int(meta.get("sw", 0)), int(meta.get("ring", 0)),
-                            bool(int(meta.get("recurrent", 1)))), gguf_parse(path)[0]) if args.jit else
+    model, kv = ((LLMRunner(jits, {"jit":Tensor(args.jit)}, args.max_context, recurrent=True), gguf_parse(path)[0]) if args.jit else
                  Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
                  Transformer.from_gguf(path, args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
@@ -137,9 +135,7 @@ def main():
     assert isinstance(model, LLMRunner) or not (model.config.ple or model.config.dflash), "can't export per-layer embeddings or a draft model"
     jits = model.jits if isinstance(model, LLMRunner) else \
       {_default_chunk_size(model.config, model.token_embd.weight.device):model.prefill_jit, 1:model.rollout_jit}
-    meta = {"max_context": str(model.max_context)}
-    if isinstance(model, LLMRunner): meta |= {"sw": str(model.sw), "ring": str(model.ring), "recurrent": str(int(model.recurrent))}
-    return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, meta, refs=Tensor._device_seeds)
+    return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, {"max_context":str(args.max_context)}, refs=Tensor._device_seeds)
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
