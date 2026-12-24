@@ -81,8 +81,8 @@ def main():
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
   parser.add_argument("--no_chat_template", action="store_true", help="Don't use the model's chat template, always use the fallback template")
-  parser.add_argument("--export", metavar="FILE", help="Save the compiled model with its weights to FILE and exit")
-  parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, --model gives the tokenizer")
+  parser.add_argument("--export", metavar="FILE", help="Save the compiled model to FILE and exit, it links to the weights in --model")
+  parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, with the same --model")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
@@ -95,12 +95,20 @@ def main():
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
+    refs = dict(Tensor._device_seeds)
+    if args.export or args.jit:
+      kv, entries = gguf_parse(path)
+      layout = str([(name, data.uop.buffer_view[1], shape, typ) for name, (data, shape, typ) in entries.items()])
+      # the weights of a sharded or multi-part model are saved in the file
+      if args.shard == 1 and kv.get('split.count', 1) == 1: refs["gguf"] = Tensor(path).to(None).realize()
     if args.jit:
-      args.max_context = int(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["max_context"])
-      jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs=Tensor._device_seeds).items()}
-    model, kv = ((LLMRunner(jits, {"jit":Tensor(args.jit)}, args.max_context, recurrent=True), gguf_parse(path)[0]) if args.jit else
+      metadata = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
+      if metadata.get("layout") != layout: raise ValueError(f"{args.jit} was not exported from {path}")
+      args.max_context = int(metadata["max_context"])
+      jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs=refs).items()}
+    model, kv = ((LLMRunner(jits, {"weights":refs.get("gguf", Tensor(args.jit))}, args.max_context, recurrent=True), kv) if args.jit else
                  Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
-                 Transformer.from_gguf(path, args.max_context, shard=args.shard,
+                 Transformer.from_gguf(refs.get("gguf", path), args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
@@ -135,7 +143,7 @@ def main():
     assert isinstance(model, LLMRunner) or not (model.config.ple or model.config.dflash), "can't export per-layer embeddings or a draft model"
     jits = model.jits if isinstance(model, LLMRunner) else \
       {_default_chunk_size(model.config, model.token_embd.weight.device):model.prefill_jit, 1:model.rollout_jit}
-    return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, {"max_context":str(args.max_context)}, refs=Tensor._device_seeds)
+    return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, {"max_context":str(args.max_context), "layout":layout}, refs=refs)
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
