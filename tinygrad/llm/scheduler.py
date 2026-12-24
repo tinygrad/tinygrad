@@ -1,5 +1,5 @@
 from __future__ import annotations
-import itertools, queue
+import queue
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -9,23 +9,18 @@ class StepResult:
   n: int  # absolute committed position in req.ids + req.generated after this step
 
 class Request:
-  _ids = itertools.count()
-
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
-               temperature:float=0.0, log_prefix:str=""):
+               temperature:float=0.0):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
-    self.rid = next(self._ids)
-    self.disconnected, self.max_tokens, self.temperature, self.log_prefix = disconnected, max_tokens, temperature, log_prefix
+    self.disconnected, self.max_tokens, self.temperature = disconnected, max_tokens, temperature
     self.generated: list[int] = []
     self.n = 0
     self.state: Any = None  # opaque adapter-owned execution/cache state
     self.finish_reason = "stop"
-    self.cached_tokens = 0
     self.error: Exception|None = None
     self.out: queue.Queue[int|None] = queue.Queue()
     self.done = False
-    self._attached = False
     self._owned = False  # set immediately after every successful attach; never inferred from opaque state
 
   @property
@@ -43,11 +38,10 @@ class ModelAdapter(Protocol):
   def release(self, req:Request, *, keep:bool) -> None: ...  # exactly once per attach; finalizes to emitted tokens
 
 class Scheduler:
-  """Single-owner request scheduler. The adapter executes; this class never interprets req.state."""
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     self.adapter, self.prefill_chunk, self.is_end = adapter, prefill_chunk, is_end or (lambda _: False)
-    self.waiting: queue.Queue[Request] = queue.Queue()  # submit() is safe from HTTP threads
+    self.waiting: queue.Queue[Request] = queue.Queue()
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
@@ -107,8 +101,6 @@ class Scheduler:
       if req.state is None or not 0 <= req.n <= target or (not req.generated and req.n == target):
         self._finish(req, keep=False, error=RuntimeError("adapter returned an invalid initial cache frontier"))
       else:
-        if not req._attached:
-          req.cached_tokens, req._attached = req.n, True
         # A fully restored resumed request can go straight to decode; an initial prompt must produce its first token in prefill.
         (self.decoding if req.n == target else self.filling).append(req)
       admitted = True
@@ -133,13 +125,12 @@ class Scheduler:
         return
 
   def step(self) -> bool:
-    """Admit work, run at most one prefill chunk, then one decode round. Returns whether anything changed."""
     while True:
       try: req = self.waiting.get_nowait()
       except queue.Empty: break
       if not req.done: self.pending.append(req)
     changed = self._cancel_disconnected()
-    decode_before = {req.rid for req in self.decoding}  # newly admitted/prefilled requests join decode next step
+    decode_rows = list(self.decoding)  # newly admitted/prefilled requests join decode next step
     changed |= self._admit()
 
     self.filling = [r for r in self.filling if not r.done]
@@ -163,7 +154,7 @@ class Scheduler:
 
     changed |= self._cancel_disconnected()
     self.decoding = [r for r in self.decoding if not r.done]
-    rows = [r for r in self.decoding if not r.done and r.rid in decode_before]
+    rows = [r for r in decode_rows if not r.done]
     if rows:
       try: results = self.adapter.decode(rows)
       except Exception as e:
@@ -185,9 +176,3 @@ class Scheduler:
     self.filling = [r for r in self.filling if not r.done]
     self.decoding = [r for r in self.decoding if not r.done]
     return changed
-
-  def run_until_idle(self, max_steps:int=100000) -> None:
-    for _ in range(max_steps):
-      if self.idle: return
-      if not self.step() and not self.idle: raise RuntimeError("scheduler is stalled")
-    if not self.idle: raise RuntimeError("scheduler did not become idle")

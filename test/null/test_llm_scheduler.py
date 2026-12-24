@@ -8,17 +8,13 @@ from dataclasses import dataclass
 
 from tinygrad.llm.scheduler import Request, Scheduler, StepResult
 
-
 def default_token(ids:list[int], generated:list[int]) -> int:
   history = ids + generated
-  # Deterministic, but sensitive to both prompt contents and absolute position.
   return 1 + (17 * history[-1] + 31 * len(history) + 7 * sum(history)) % 89
-
 
 def next_token(ids:list[int], generated:list[int], scripts:dict[tuple[int, ...], list[int]]) -> int:
   script = scripts.get(tuple(ids), [])
   return script[len(generated)] if len(generated) < len(script) else default_token(ids, generated)
-
 
 def reference(ids:list[int], max_tokens:int|None, max_context:int, is_end,
               scripts:dict[tuple[int, ...], list[int]], initial:list[int]|None=None) -> tuple[list[int], str]:
@@ -32,13 +28,10 @@ def reference(ids:list[int], max_tokens:int|None, max_context:int, is_end,
     if len(ids) + len(generated) >= max_context: return generated, "length"
   return generated, "length"
 
-
 def model_history(req:Request) -> list[int]: return req.ids + req.generated
 
 def prefill_target(req:Request) -> int:
-  # A resume replays only committed tokens. Its last emitted token is consumed by decode.
   return len(req.ids) if not req.generated else len(model_history(req)) - 1
-
 
 @dataclass
 class FakeState:
@@ -46,15 +39,7 @@ class FakeState:
   slot: int
   restored: bool = False
 
-
-class FixedSlotAdapter:
-  """Small deterministic model with real ownership, prefix cache, and resume semantics.
-
-  A state at n represents exactly history[:n]. Initial prefill produces the first token;
-  decode consumes the previous emitted token at history[n] before producing another one.
-  Cached states are offloaded immutable snapshots. KV snapshots can be truncated to a
-  matching prefix; recurrent snapshots can only be restored at their exact frontier.
-  """
+class FakeFixedSlotAdapter:
   def __init__(self, slots:int=2, max_context:int=64, cache_entries:int=8, recurrent:bool=False,
                scripts:dict[tuple[int, ...], list[int]]|None=None):
     self.slots, self.max_context, self.cache_entries, self.recurrent = slots, max_context, cache_entries, recurrent
@@ -177,9 +162,7 @@ class FixedSlotAdapter:
     self.free_slots.sort()
     req.state = None
 
-
 def collect(req:Request) -> list[int]:
-  """Consume through the sole sentinel and fail on missing/duplicate termination."""
   out, terminated = [], False
   while True:
     try: item = req.out.get_nowait()
@@ -193,17 +176,20 @@ def collect(req:Request) -> list[int]:
   if not terminated: raise AssertionError("request did not emit None")
   return out
 
-
 def run_until(sched:Scheduler, reqs:list[Request], max_steps:int=2000) -> None:
   for _ in range(max_steps):
     if all(req.done for req in reqs): return
     if not sched.step() and not all(req.done for req in reqs): raise AssertionError("scheduler stalled")
   raise AssertionError("requests did not finish")
 
+def run_until_idle(sched:Scheduler, max_steps:int=100000) -> None:
+  for _ in range(max_steps):
+    if sched.idle: return
+    if not sched.step() and not sched.idle: raise AssertionError("scheduler stalled")
+  if not sched.idle: raise AssertionError("scheduler did not become idle")
 
-def releases_for(adapter:FixedSlotAdapter, req:Request) -> list[tuple[Request, bool, int]]:
+def releases_for(adapter:FakeFixedSlotAdapter, req:Request) -> list[tuple[Request, bool, int]]:
   return [row for row in adapter.release_calls if row[0] is req]
-
 
 class SchedulerRequestTest(unittest.TestCase):
   def test_request_copies_prompt_and_initializes_public_state(self):
@@ -214,17 +200,15 @@ class SchedulerRequestTest(unittest.TestCase):
     self.assertIsNot(req.ids, ids)
     self.assertEqual(req.generated, [])
     self.assertEqual(req.n, 0)
-    self.assertEqual(req.cached_tokens, 0)
     self.assertIsNone(req.error)
     self.assertEqual(req.finish_reason, "stop")
     self.assertFalse(req.done)
     self.assertFalse(req.disconnected())
     self.assertIsNone(req.max_tokens)
     self.assertEqual(req.temperature, 0.0)
-    self.assertEqual(req.log_prefix, "")
 
   def test_immediate_limits_terminate_once_without_adapter_ownership(self):
-    adapter = FixedSlotAdapter(max_context=4)
+    adapter = FakeFixedSlotAdapter(max_context=4)
     sched = Scheduler(adapter, is_end=lambda t:t == 999)
     for req in [Request([], max_tokens=2), Request([1, 2, 3, 4]), Request([1], max_tokens=0)]:
       sched.submit(req)
@@ -236,11 +220,10 @@ class SchedulerRequestTest(unittest.TestCase):
     self.assertEqual(adapter.attach_calls, [])
     self.assertEqual(adapter.release_calls, [])
 
-
 class SchedulerExecutionTest(unittest.TestCase):
   def make(self, **kwargs):
     adapter_kwargs = {k:kwargs.pop(k) for k in list(kwargs) if k in {"slots", "max_context", "cache_entries", "recurrent", "scripts"}}
-    adapter = FixedSlotAdapter(**adapter_kwargs)
+    adapter = FakeFixedSlotAdapter(**adapter_kwargs)
     return adapter, Scheduler(adapter, prefill_chunk=kwargs.pop("prefill_chunk", 2), is_end=kwargs.pop("is_end", lambda t:t == 999))
 
   def assert_completed(self, adapter, sched, req, expected, reason):
@@ -332,20 +315,16 @@ class SchedulerExecutionTest(unittest.TestCase):
 
     a, a_out = run([1, 2, 3, 4])
     b, _ = run([9, 8, 7, 6])
-    self.assertEqual(a.cached_tokens, 0)
-    self.assertEqual(b.cached_tokens, 0)
 
     # Reusing A touches it. KV can discard the final cached prompt position.
     a2, a2_out = run([1, 2, 3, 4])
-    self.assertEqual(a2.cached_tokens, 3)
     self.assertEqual(a2_out, a_out)
     self.assertEqual([(start, end) for r, start, end, _ in adapter.prefill_calls if r is a2], [(3, 4)])
     run([5, 6, 7, 8])  # C evicts B, not the more recently used A.
 
     a3, _ = run([1, 2, 3, 4])
-    self.assertEqual(a3.cached_tokens, 3)
     b2, _ = run([9, 8, 7, 6])
-    self.assertEqual(b2.cached_tokens, 0)
+    self.assertEqual(adapter.restores[-1], (a3, 3))
 
   def test_recurrent_does_not_truncate_an_offloaded_state(self):
     adapter, sched = self.make(slots=1, cache_entries=2, recurrent=True)
@@ -356,7 +335,6 @@ class SchedulerExecutionTest(unittest.TestCase):
     second = Request([1, 2, 3, 4], max_tokens=1)
     sched.submit(second)
     run_until(sched, [second])
-    self.assertEqual(second.cached_tokens, 0)
     self.assertEqual(collect(second), first_out)
     self.assertEqual([(start, end) for r, start, end, _ in adapter.prefill_calls if r is second], [(0, 2), (2, 4)])
 
@@ -533,10 +511,10 @@ class SchedulerExecutionTest(unittest.TestCase):
 
   def test_run_until_idle_checks_budget_boundaries(self):
     adapter, sched = self.make(slots=1, prefill_chunk=4)
-    sched.run_until_idle(max_steps=0)  # An already-idle scheduler needs no steps.
+    run_until_idle(sched, max_steps=0)  # An already-idle scheduler needs no steps.
     req = Request([1], max_tokens=1)
     sched.submit(req)
-    sched.run_until_idle(max_steps=1)  # The completion caused by the final allowed step counts.
+    run_until_idle(sched, max_steps=1)  # The completion caused by the final allowed step counts.
     self.assertTrue(req.done)
     self.assertTrue(sched.idle)
     expected, _ = reference(req.ids, req.max_tokens, adapter.max_context, sched.is_end, adapter.scripts)
@@ -544,7 +522,7 @@ class SchedulerExecutionTest(unittest.TestCase):
 
   def test_speculative_bundles_truncate_without_stopping_batch_peer(self):
     scripts = {(1,):[10, 11], (2,):[20, 21, 22], (3,):[30, 31, 32, 999]}
-    adapter = FixedSlotAdapter(slots=3, cache_entries=0, scripts=scripts)
+    adapter = FakeFixedSlotAdapter(slots=3, cache_entries=0, scripts=scripts)
     sched = Scheduler(adapter, prefill_chunk=4, is_end=lambda t:t == 999)
     eos, limited, peer = Request([1]), Request([2], max_tokens=2), Request([3], max_tokens=4)
     eos.generated, limited.generated, peer.generated = [10], [20], [30]
@@ -604,13 +582,12 @@ class SchedulerExecutionTest(unittest.TestCase):
       self.assertEqual(len(releases_for(adapter, req)), 1)
     self.assertLessEqual(adapter.max_active, 2)
 
-
 class SchedulerResumeTest(unittest.TestCase):
   def test_offloaded_restore_and_recompute_do_not_duplicate_output(self):
     for recurrent in [False, True]:
       for restore in [True, False]:
         with self.subTest(recurrent=recurrent, restore=restore):
-          adapter = FixedSlotAdapter(slots=1, cache_entries=1 if restore else 0, recurrent=recurrent)
+          adapter = FakeFixedSlotAdapter(slots=1, cache_entries=1 if restore else 0, recurrent=recurrent)
           sched = Scheduler(adapter, prefill_chunk=2, is_end=lambda t:t == 999)
           original = Request([2, 3, 4], max_tokens=2)
           sched.submit(original)
@@ -630,18 +607,16 @@ class SchedulerResumeTest(unittest.TestCase):
           self.assertEqual(len(new_out), 1)
           replay_calls = [row for row in adapter.prefill_calls if row[0] is resumed]
           if restore:
-            self.assertEqual(resumed.cached_tokens, 4)
             self.assertEqual(replay_calls, [])
             self.assertEqual(adapter.restores[-1], (resumed, 4))
           else:
-            self.assertEqual(resumed.cached_tokens, 0)
             self.assertEqual([(start, end, replay) for _, start, end, replay in replay_calls], [(0, 2, True), (2, 4, True)])
           self.assertEqual(releases_for(adapter, resumed)[0][1], True)
 
   def test_resumed_requests_already_at_limits_finish_without_attach(self):
     for mode in ["max_tokens", "context"]:
       with self.subTest(mode=mode):
-        adapter = FixedSlotAdapter(slots=1, max_context=4 if mode == "context" else 16)
+        adapter = FakeFixedSlotAdapter(slots=1, max_context=4 if mode == "context" else 16)
         sched = Scheduler(adapter, is_end=lambda t:t == 999)
         req = Request([1, 2, 3] if mode == "context" else [1, 2], max_tokens=5 if mode == "context" else 2)
         req.generated = [10] if mode == "context" else [10, 11]
@@ -660,7 +635,7 @@ class SchedulerResumeTest(unittest.TestCase):
 class SchedulerRandomizedOwnershipTest(unittest.TestCase):
   def test_randomized_batches_cancellation_and_ownership(self):
     rng = random.Random(7321)
-    adapter = FixedSlotAdapter(slots=3, max_context=48, cache_entries=4)
+    adapter = FakeFixedSlotAdapter(slots=3, max_context=48, cache_entries=4)
     sched = Scheduler(adapter, prefill_chunk=3, is_end=lambda t:t == 999)
     flags = [[False] for _ in range(24)]
     reqs = [Request([rng.randrange(1, 20) for _ in range(rng.randrange(1, 7))],
@@ -705,5 +680,5 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     self.assertEqual(len(adapter.active), 0)
     self.assertEqual(sorted(adapter.free_slots), [0, 1, 2])
 
-
-if __name__ == "__main__": unittest.main()
+if __name__ == "__main__":
+  unittest.main()
