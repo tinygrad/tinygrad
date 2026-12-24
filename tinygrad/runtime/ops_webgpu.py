@@ -78,14 +78,13 @@ class WebGPUProgram(Program['WebGpuDevice']):
       bgl_entry(0, 'Uniform'), *(bgl_entry(i+1, 'Uniform' if a is AddrSpace.ALU else 'Storage') for i,(_,a,_,_) in enumerate(self.signature)))
 
     webgpu.wgpuDevicePushErrorScope(self.dev.device_res, webgpu.WGPUErrorFilter_Validation)
-    self.bind_layout = webgpu.wgpuDeviceCreateBindGroupLayout(
-      self.dev.device_res, webgpu.WGPUBindGroupLayoutDescriptor(entryCount=len(bind_entries), entries=bind_entries))
+    bind_layout = webgpu.wgpuDeviceCreateBindGroupLayout(self.dev.device_res,
+                                                         webgpu.WGPUBindGroupLayoutDescriptor(entryCount=len(bind_entries), entries=bind_entries))
 
     if err := self.dev.pop_error(): raise RuntimeError(f"Error creating bind group layout: {err}")
 
     # Creating pipeline layout
-    pipeline_layout_desc = webgpu.WGPUPipelineLayoutDescriptor(bindGroupLayoutCount=1,
-                                                               bindGroupLayouts=(webgpu.WGPUBindGroupLayout*1)(self.bind_layout))
+    pipeline_layout_desc = webgpu.WGPUPipelineLayoutDescriptor(bindGroupLayoutCount=1, bindGroupLayouts=(webgpu.WGPUBindGroupLayout*1)(bind_layout))
 
     webgpu.wgpuDevicePushErrorScope(self.dev.device_res, webgpu.WGPUErrorFilter_Validation)
     pipeline_layout = webgpu.wgpuDeviceCreatePipelineLayout(self.dev.device_res, pipeline_layout_desc)
@@ -94,13 +93,14 @@ class WebGPUProgram(Program['WebGpuDevice']):
     # Creating compute pipeline
     compute_desc = webgpu.WGPUComputePipelineDescriptor(layout=pipeline_layout,
                                                         compute=webgpu.WGPUComputeState(module=self.prg, entryPoint=self.name))
-    self.pipeline = DeviceCreateComputePipeline(self.dev.device_res, compute_desc)
+    self.bind_layout, self.pipeline = bind_layout, DeviceCreateComputePipeline(self.dev.device_res, compute_desc)
     webgpu.wgpuPipelineLayoutRelease(pipeline_layout)
 
   @suppress_finalizing
   def __del__(self):
-    if hasattr(self, 'pipeline'): webgpu.wgpuComputePipelineRelease(self.pipeline)  # missing if __init__ failed
-    webgpu.wgpuBindGroupLayoutRelease(self.bind_layout)
+    if hasattr(self, 'pipeline'):  # missing if __init__ failed
+      webgpu.wgpuComputePipelineRelease(self.pipeline)
+      webgpu.wgpuBindGroupLayoutRelease(self.bind_layout)
     webgpu.wgpuShaderModuleRelease(self.prg)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw) -> float|None:
