@@ -6,7 +6,6 @@ from tinygrad.uop.ops import UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.device import Compiled
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.runtime.autogen import hip
-from tinygrad.codegen.hcq2 import ccall
 from tinygrad.runtime.support.c import init_c_var
 from tinygrad.runtime.ops_cuda import cuda_submit, CUDADevice, check
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
@@ -26,7 +25,7 @@ def hipify(cufn:Any, *cuargs:UOp):
   args = list(cuargs)
   if fn is hip.hipMemcpyAsync: args.insert(3, UOp.const(hip.hipMemcpyDefault, dtypes.int))
   if fn is hip.hipStreamWaitValue32: args.append(UOp.const((1<<32)-1, dtypes.uint32))
-  return ccall(fn, *args)
+  return UOp.ccall(fn, *args)
 
 def hip_submit(s:UOp)->UOp: return cuda_submit(s, hipify)
 

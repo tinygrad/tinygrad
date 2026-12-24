@@ -1233,6 +1233,13 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
+  @staticmethod
+  def ccall(fn:Any, *args:UOp|int) -> UOp:
+    ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
+    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
+
+  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer, to load or store
+    return self.bitcast({d.itemsize: d for d in dtypes.uints}[field.size]).index(field.offset // field.size)
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
@@ -1408,7 +1415,7 @@ def safe_pow(x, y):
   if isinstance(x, int) and isinstance(y, int) and y < 0: return x**(y%2) if abs(x) == 1 else 0
   try: return math.nan if isinstance(p:=pow(x, y), complex) else p
   except ZeroDivisionError: return math.inf
-  except ValueError: return math.inf if x > 0 else -math.inf
+  except OverflowError: return safe_pow(math.copysign(1, x), y) * math.inf  # sign or nan comes from (+-1)**y
 
 python_alu: dict[Ops, Callable]  = {
   Ops.LOG2: lambda x: math.log2(x) if x > 0 else -math.inf if x == 0 else math.nan, Ops.EXP2: safe_exp2,
@@ -1559,7 +1566,6 @@ def deconstruct_function(fxn:Callable) -> tuple:
   ret = fxn.__code__, new_globals, fxn.__name__, fxn.__defaults__
   return pickle.loads(pickle.dumps(ret)) if getenv("TEST_PICKLE") else ret
 
-@functools.cache
 def upat_interpret(p:UPat, fxn:Callable) -> Callable:
   if 'ctx' in inspect.signature(fxn).parameters:
     def universal_match(uop, ctx):

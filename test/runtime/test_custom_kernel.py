@@ -198,9 +198,17 @@ class TestCustomKernel(unittest.TestCase):
       return C[0].store(A[1].reduce(UOp.range(1, 0), arg=Ops.ADD)).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(1, dtype=dtypes.int), Tensor([2, 3]).contiguous(), fxn=kernel)[0].item(), 3)
 
+  def test_reduce_axis_mul(self):
+    def kernel(C:UOp, A:UOp) -> UOp: return C.store((A*A).sum()).sink(arg=KernelInfo())
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(Tensor([1, 2]), fxn=kernel)[0].tolist(), [5, 5])
+
   def test_reduce_axis_and_range(self):
     def kernel(C:UOp, A:UOp) -> UOp: return C[0].store(A.reduce(UOp.range(3, 0), arg=(Ops.ADD, 1))).sink()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(1, dtype=dtypes.int), Tensor([2, 3]), fxn=kernel)[0].item(), 15)
+
+  def test_reduce_axis_and_unparented_range(self):
+    def kernel(C:UOp, A:UOp) -> UOp: return C.store(A.reduce(UOp.range(3, 0), arg=(Ops.ADD, 1))).sink(arg=KernelInfo())
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(Tensor([1, 2]), fxn=kernel)[0].tolist(), [9, 9])
 
   def test_reduce_singleton_axis_and_range(self):
     assert Tensor(Tensor([[2], [3]]).uop.reduce(UOp.range(3, 0), arg=(Ops.ADD, 2))).item() == 15
@@ -403,7 +411,6 @@ class TestCustomKernel(unittest.TestCase):
     assert all(i == 3. for i in c.flatten().tolist()), f"all 3 {c.tolist()}"
     assert_kernel_count(2)
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "kernel timing not supported")
   def test_invalids_into_custom_kernel_with_beam(self):
     a = Tensor.full((4, 4), 3.).contiguous()
     b = Tensor.full((4, 4), 2.).contiguous()

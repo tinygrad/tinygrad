@@ -1,10 +1,11 @@
 import unittest, math
 import numpy as np
 from tinygrad import Tensor, Device, dtypes
-from tinygrad.helpers import Context
-from tinygrad.uop.ops import UOp
+from tinygrad.helpers import Context, Target
+from tinygrad.uop.ops import UOp, Ops
 from tinygrad.codegen.decomp.transcendental import payne_hanek_reduction, cody_waite_reduction, frexp, rintk, pow2if
-from test.helpers import check_schedule, eval_uop
+from tinygrad.runtime.ops_python import PythonRenderer
+from test.helpers import check_schedule, eval_uop, get_uops
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
 
 class TestTranscendentalSchedule(unittest.TestCase):
@@ -32,6 +33,12 @@ class TestTranscendentalSchedule(unittest.TestCase):
       c = a.exp2() + b.exp2()
       c = c.exp2()
       check_schedule(c, 1)
+
+class TestPowFolding(unittest.TestCase):
+  def test_negative_const_base_folds_log2(self):
+    sink = ((-2.0) ** Tensor.empty(4)).schedule_linear().src[0].src[0]
+    # PythonRenderer has a native LOG2, so one that didn't fold is still visible
+    self.assertNotIn(Ops.LOG2, [u.op for u in get_uops(sink, PythonRenderer(Target()))])
 
 class TestTranscendentalFunctions(unittest.TestCase):
   def test_payne_hanek_reduction(self):

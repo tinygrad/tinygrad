@@ -302,7 +302,8 @@ class Tensor(Mixin):
 
     # TODO: this is a hack for writing to DISK. remove with working assign
     if is_disk:
-      (b:=self._buffer()).copy_from(Buffer("PYTHON", b.nbytes, opaque=x._data()))
+      b = cast(Buffer, self.uop.buffer).ensure_allocated() if self.uop.storage_base.op is Ops.BUFFER else self._buffer()
+      b.copy_from(Buffer("PYTHON", b.nbytes, opaque=x._data()))
       return self
     if isinstance(self.device, str) or x.uop.on_disk(): x = Tensor(x.uop, device=self.device)
     assigned_to = self.uop.storage_base

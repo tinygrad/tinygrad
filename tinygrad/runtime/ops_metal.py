@@ -8,7 +8,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.cstyle import MetalRenderer
 from tinygrad.runtime.autogen import metal
 from tinygrad.runtime.support.c import DLL
-from tinygrad.codegen.hcq2 import ccall, patch, layout_args, to_name, get_call_kernel_args
+from tinygrad.codegen.hcq2 import patch, layout_args, to_name, get_call_kernel_args
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 
 # 13 is requestType that metal uses to compile source code into MTLB, there aren't any docs or symbols.
@@ -19,7 +19,6 @@ DLL("CoreGraphics", "CoreGraphics")
 
 # FIXME: these need autogen to support objc categories
 # https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/ObjectiveC/Chapters/ocCategories.html
-@functools.cache
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
@@ -91,7 +90,7 @@ def mtl_handle(d, name:str) -> UOp:
 
 @uopfunc
 def mtl_send(obj:UOp, sel:UOp, a:UOp, b:UOp, c:UOp, out:UOp|None=None) -> UOp: # objc_msgSend by the selector's name, the result to out
-  c = ccall(MSGSEND, obj, ccall(SELNAME, sel), a, b, c)
+  c = UOp.ccall(MSGSEND, obj, UOp.ccall(SELNAME, sel), a, b, c)
   return (out.index(0).store(c) if out is not None else c).sink()
 
 def mtl_msg(obj:UOp, sel:str, *args:UOp|int, out:UOp|None=None) -> UOp:
@@ -272,6 +271,7 @@ class MetalDevice(Compiled):
     if sys.is_finalizing(): return # the event doesn't wake at exit
     wait = objc.msg("waitUntilSignaledValue:timeoutMS:", ctypes.c_bool, [ctypes.c_uint64, ctypes.c_uint64])
     if not wait(self.event, value, int(self.wait_timeout_ms)): raise RuntimeError(f"{self.device} signal wait timed out")
+    sig[0] = max(sig[0], value)
 
   def _read_cb_times(self):
     for slots, start in [(buf.host.view(fmt='Q'), start) for buf, start in self.prof_ents]:

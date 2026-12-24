@@ -557,9 +557,9 @@ class HIPRenderer(CStyleLanguage):
   type_map = {**CStyleLanguage.type_map, **{d: ("hip_fp8", "hip_bf8")[fp8_index(d)] for d in dtypes.fp8s}}
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16, *dtypes.fp8s))
 
-  def asm(self, prg:UOp, lin:UOp) -> bytes:
+  def asm(self, prg:UOp) -> bytes:
     from tinygrad.renderer.amd.elf import assemble_linear
-    return assemble_linear(prg, lin, self.target.arch)
+    return assemble_linear(prg, self.target.arch)
 
   def render_vector_prefix(self, dtype:DType, count:int) -> str:
     vec, scal = self._render_dtype(dtype, count, AddrSpace.REG), self.render_dtype(dtype)
@@ -631,8 +631,3 @@ class QCOMCLRenderer(OpenCLRenderer):
     unsupported = {*dtypes.fp8s, dtypes.bfloat16, dtypes.double, dtypes.long, dtypes.ulong}
     if not (IMAGE and FLOAT16): unsupported.add(dtypes.half)
     return Renderer.supported_dtypes(self) - unsupported
-
-  # QCOM's load vectorizer emits invalid IR for vectorized bool loads ("Range types must match load type"), type bool buffers as uchar
-  def _render_dtype(self, dtype:DType, sz:int=1, addrspace=AddrSpace.ALU, mutable=True, override_ptr=False, shape=None):
-    if dtype == dtypes.bool and addrspace == AddrSpace.GLOBAL: dtype = dtypes.uint8
-    return super()._render_dtype(dtype, sz, addrspace, mutable, override_ptr, shape)

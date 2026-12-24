@@ -1,7 +1,7 @@
 import unittest
 from examples.audio_helpers import mel
 import examples.mlperf.metrics as metrics
-from tinygrad import Tensor, Device, dtypes
+from tinygrad import Tensor, dtypes
 import numpy as np
 
 TRANSCRIPTION_3 = """Just lie back and relax.
@@ -38,8 +38,6 @@ def wer_helper(result: str, reference: str)->float:
   wer, _, _ = metrics.word_error_rate([result], [reference])
   return wer
 
-# TODO: WEBGPU GPU dispatch dimensions limit
-@unittest.skipIf(Device.DEFAULT == "WEBGPU", "WEBGPU GPU dispatch dimensions limit")
 class TestWhisper(unittest.TestCase):
   def assertWER(self, actual: str, expected: str, threshold: float):
     __tracebackhide__ = True  # Hide traceback for py.test

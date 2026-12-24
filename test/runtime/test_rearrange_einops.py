@@ -63,6 +63,7 @@ class test_rearrange_ops(unittest.TestCase):
 
     equivalent_rearrange_patterns = [
       ("a b c d e -> (a b) c d e", "a b ... -> (a b) ... "),
+      ("a b c d e -> (a b) c d e", "... a b c d e -> ... (a b) c d e"),
       ("a b c d e -> a b (c d) e", "... c d e -> ... (c d) e"),
       ("a b c d e -> a b c d e", "... -> ... "),
       ("a b c d e -> (a b c d e)", "... ->  (...)"),

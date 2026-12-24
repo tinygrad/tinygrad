@@ -46,6 +46,7 @@ if any(t.interface == "MOCKUSB" for t in DEV.value):
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
   for d in drivers: d.progress()
+  if (mock_cuda:=sys.modules.get("test.mockgpu.cuda.cuda")) is not None: mock_cuda.run_streams()
 setattr(libc.dll, "mockgpu_progress", mockgpu_progress)
 
 def kick_gpus(body:UOp, loop:UOp, cond:UOp) -> UOp|None: # each iteration of a spin loop runs the gpus

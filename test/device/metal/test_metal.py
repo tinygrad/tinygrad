@@ -96,3 +96,17 @@ kernel void r_5(device int* data0, const device int* data1, uint3 gid [[threadgr
     self.assertEqual(curr:=device.sysdevice.currentAllocatedSize(), before+size, msg=f"{curr=} - {before=}")
     device.allocator.free(buf, size, BufferSpec(nolru=True))
     self.assertEqual(curr:=device.sysdevice.currentAllocatedSize(), before, msg=f"{curr=} - {before=}")
+
+  def test_lru_reuse_after_synchronize(self):
+    device = Device['METAL']
+    Tensor.ones(1024, device="METAL").realize() # submit a batch so timeline[1] > 0
+    device.synchronize()
+    device.allocator.free_cache() # start from empty cache
+    tl = device.timeline.host.view(fmt='Q')
+    self.assertGreaterEqual(tl[0], tl[1])
+    with Context(LRU=1):
+      buf = device.allocator.alloc(4096)
+      device.allocator.free(buf, 4096)
+      reused = device.allocator.alloc(4096)
+      self.assertIs(reused, buf)
+      device.allocator.free(reused, 4096)

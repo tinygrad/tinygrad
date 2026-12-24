@@ -13,10 +13,10 @@ class NullRenderer(CStyleLanguage):
   barrier = {**CStyleLanguage.barrier, None: "// BARRIER"}
   type_map = {**CStyleLanguage.type_map, **{dt:dt.name for dt in dtypes.fp8s}}
   code_for_op = {**CStyleLanguage.code_for_op, Ops.THREEFRY: lambda a,b,dtype: f"threefry({a},{b})", Ops.MAX: lambda a,b,dtype: f"max({a},{b})"}
-  def asm(self, prg: UOp, lin: UOp) -> bytes:
+  def asm(self, prg: UOp) -> bytes:
     assert self.target.arch.startswith("gfx"), "only amd supports assembly"
     from tinygrad.renderer.amd.elf import assemble_linear
-    return assemble_linear(prg, lin, self.target.arch)
+    return assemble_linear(prg, self.target.arch)
 
 EXEC, COPY, WAIT, STORE, TIMESTAMP = range(5)
 null_events:dict[tuple[str, str, bytes|None], int] = {}

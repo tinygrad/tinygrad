@@ -78,6 +78,15 @@ class TestContextVars(unittest.TestCase):
       ...
     assert D.value == 2, f"Expected D to be 2, but was {D.value}. Indicates that Context.__exit__ did not restore to the correct value."
 
+  def test_prof_context_vars_zero_env(self):
+    import os, subprocess, sys
+    out = subprocess.check_output(
+      [sys.executable, "-c",
+       "import os, sys; from tinygrad.runtime.ops_amd import SQTT, PMC; from tinygrad.runtime.ops_nv import PMA; "
+       "vs = (SQTT.value, PMC.value, PMA.value); print([type(v).__name__ for v in vs], vs); sys.stdout.flush(); os._exit(0)"],
+      env={**os.environ, "VIZ": "-2", "SQTT": "0", "PMC": "0", "PMA": "0"}, text=True).strip()
+    self.assertEqual(out, "['int', 'int', 'int'] (0, 0, 0)")
+
 class TestAllSame(unittest.TestCase):
   def test_empty(self): self.assertTrue(all_same([]))
   def test_single(self): self.assertTrue(all_same([1]))

@@ -11,7 +11,7 @@ from tinygrad.runtime.support import memory
 from tinygrad.runtime.support.amd import import_module
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
+from tinygrad.codegen.hcq2 import get_time_ms, patch
 
 AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
@@ -56,15 +56,15 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
   n = len(data:=data.ljust(round_up(len(data), 4), b'\0'))
   src = patch(UOp.alloc((n,), dtypes.uint8, device=mem.device, name="am_data"), rows, data).index(0)
   dst = UOp.const(off, dtypes.int64)
-  return UOp.cond(am_ok(st), lambda st: ccall(libc.memcpy, mem.after(st).index(dst), src, UOp.const(n, dtypes.uint64)), st)
+  return UOp.cond(am_ok(st), lambda st: UOp.ccall(libc.memcpy, mem.after(st).index(dst), src, UOp.const(n, dtypes.uint64)), st)
 
-def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
+def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: UOp.ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
 def RCFG(st:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   st = st.after(word.after(st).index(0).store(UOp.const(val, dtypes.uint32)))
   fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.index(CFG_BASE).load().cast(dtypes.int64)
-  st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
+  st = UOp.cond(am_ok(st), lambda st: UOp.ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
   return st, word.after(st).index(0).load()
 
 def WCFG(st:UOp, off:int, val:UOp|int, size:int) -> UOp: return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0] # read back to flush

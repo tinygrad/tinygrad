@@ -262,9 +262,9 @@ class AMDLLVMRenderer(LLVMRenderer):
       f"  {ctx[x]}_i32 = zext i8 {ctx[x.src[0]]} to i32\n"
       f"  {ctx[x]} = call float @llvm.amdgcn.cvt.f32.{('fp8', 'bf8')[fp8_index(y.dtype)]}(i32 {ctx[x]}_i32, i32 0)"),
   ]) + base_rewrite
-  def asm(self, prg: UOp, lin: UOp) -> bytes:
+  def asm(self, prg: UOp) -> bytes:
     from tinygrad.renderer.amd.elf import assemble_linear
-    return assemble_linear(prg, lin, self.target.arch)
+    return assemble_linear(prg, self.target.arch)
   def render(self, uops: list[UOp]) -> str:
     fp8_max = amd_fp8s(self.target.arch)[0].max if (has_fp8:=any(u.dtype in dtypes.fp8s for u in uops)) else None
     prefix = [f"""define i8 @f32_to_fp8(float %val, i1 %is_bf8) {{

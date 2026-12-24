@@ -22,7 +22,7 @@ OTF_FP8_QUANTS = {Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3
 _RPW2_QUANTS = {IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ3_S}
 _LDS_GRID_QUANTS = {IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS}
 _WMMA_TBL_QUANTS = {IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS, IQ3_S}
-_R3_FAST_B_QUANTS = {Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ3_S, IQ2_S, IQ1_S}
+_R3_FAST_B_QUANTS = (Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ3_S, IQ2_S, IQ1_S)
 IQ4NL_LUT = (0xbfad9881, 0xf6eaddcf, 0x26190d01, 0x71594535)
 IQ4NL_U8_LUT = tuple(x ^ 0x80808080 for x in IQ4NL_LUT)
 _IQ4NL_VALS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
@@ -1869,14 +1869,12 @@ def _fp8_dequant_b128(q:int, get_u:Callable[[int|UOp], UOp], grid:UOp, bg:UOp, g
                (grid[(((q0 >> _sh(8 * p)) & 255) | (((qh_2 >> _sh(2 * p)) & 3) << 8)) * 2 + k].load() >> 4) & 0x03030303) ^
                _iq_sgn(s0 >> _sh(8 * p + 4 * k)))[2], meta)
 
-_R3_MOE_QUANTS = (Q4_K, Q5_K, Q6_K, Q8_0, Q2_K, MXFP4, NVFP4, IQ4_XS)
-
 @functools.cache
 def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
                            out_features:UOp, in_features:UOp, ggml_type:int|UOp, num_experts:UOp, x_share:int|UOp=1,
                            tm:int|UOp=1, wm:int|UOp=1, wn:int|UOp=4, tn:int|UOp=1, bk:int|UOp=64) -> UOp:
   # RDNA3 routed MoE prefill FP16 WMMA (single-buffered swizzled B_lds + cooperative A_lds, 1-stage b_reg prefetch).
-  qts = (ggml_type,) if isinstance(ggml_type, int) else _R3_MOE_QUANTS
+  qts = (ggml_type,) if isinstance(ggml_type, int) else _R3_FAST_B_QUANTS
   bm, bn, waves = wm * tm * 16, wn * tn * 16, wm * wn
   threads = waves * 32
   tok_tot, m_tiles_tot, x_rows = out.shape[0], tile_exp.shape[0], x.shape[0]
@@ -1911,6 +1909,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
           ).maximum(0).minimum(x_rows - 1)
   sl_done = src_lds.after(guard, r_sl)[tid_m.valid(tid < bm)].store(sr_t).end(r_sl).barrier()
   src_r, gdep = src_lds.after(sl_done), (guard, sl_done)
+  grid_g = grid.after(guard)
+  grid_lds = _load_grid_lds(grid_g, ggml_type, tid, threads, expand_iq3s=True)
   B_lds = UOp.alloc((1, bn, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
   B_h2 = B_lds.reshape(1, bn, k8_cnt, 4, 2)
   A_lds = UOp.alloc((1, bm, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
@@ -1940,9 +1940,10 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
     tmp_h2 = UOp.alloc((2, 4, 2, 2), dtypes.half, addrspace=AddrSpace.REG)
     td = tmp_h2.after(*dep, bi)
     tr = tmp_h2.after(_qswitch(ggml_type, [
-      (q, _r3_dequant_b_q(q, _qraw(raw_g, q), b_reg_m[q].after(b_dep), bi, gn, gbg, in_features, td, rid, fast_h2=True))
+      (q, _r3_dequant_b_q(q, _qraw(raw_g, q), b_reg_m[q].after(b_dep), bi, gn, gbg, in_features, td, rid,
+                          grid=grid_lds if q in (IQ3_XXS, IQ3_S) else grid_g, exact_q=UOp.const(False, dtypes.bool), fast_h2=True))
       for q in qts]))
-    ki_r, ji_r = UOp.range(2, rid + 3), UOp.range(4, rid + 4)
+    ki_r, ji_r = UOp.range(2, rid + 4), UOp.range(4, rid + 5)
     is_q4 = (ggml_type in (Q4_K, Q5_K)) if isinstance(ggml_type, int) else (ggml_type.eq(Q4_K) | ggml_type.eq(Q5_K))
     bk_v = ((bg // 2) * 4 + ki_r * 2 + (bg % 2)) if is_q4 is True else ((bg * 2 + ki_r) if is_q4 is False else
             is_q4.where((bg // 2) * 4 + ki_r * 2 + (bg % 2), bg * 2 + ki_r))

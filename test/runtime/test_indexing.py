@@ -3,7 +3,7 @@
 import unittest, random
 import numpy as np
 
-from tinygrad import Tensor, dtypes, Device, Variable, GlobalCounters
+from tinygrad import Tensor, dtypes, Variable, GlobalCounters
 from tinygrad.helpers import prod
 
 random.seed(42)
@@ -198,7 +198,6 @@ class TestIndexing(unittest.TestCase):
       index_put_(input, [], np.array([1.0]), True)
   '''
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WEBGPU doesn't support long indexing: #13624")
   def test_index_ind_dtype(self):
     x = Tensor.randn(4, 4)
     # ind_long = torch.randint(4, (4,), dtype=torch.long)

@@ -25,7 +25,7 @@ if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: d
 
 nv_gpu = nv_570 # default to 570
 
-PMA = ContextVar("PMA", abs(VIZ.value)>=2)
+PMA = ContextVar("PMA", int(abs(VIZ.value)>=2))
 
 GPFIFO_ENTRIES = 0x10000
 SHARED_MEM_WINDOW, LOCAL_MEM_WINDOW = 0x729400000000, 0x729300000000 # set windows addresses to not collide with other allocated buffers

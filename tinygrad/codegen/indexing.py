@@ -28,7 +28,6 @@ def _apply_reshape(in_shape:tuple[sint, ...], out_shape:tuple[sint, ...], urngs:
   return UOp.sink(*(drop_and_clauses(a, sz) for a,sz in zip(axes, in_shape)))
 
 # this is the definition of the movement ops
-@functools.cache
 def apply_movement_op(op:Ops, in_shape:tuple[sint, ...], arg:tuple, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
   match op:
     case Ops.PERMUTE: return tuple(rngs[p] for p in argsort(arg))

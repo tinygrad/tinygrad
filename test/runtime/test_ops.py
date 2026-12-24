@@ -693,19 +693,28 @@ class TestOps(TensorTestCase):
     for x in [-math.inf, 0, 1, math.inf]:
       for c in [-1, 0, 0.3, 1, 2]:
         torch_out = get_torch_gradient(x, c)
-        # the pow backward routes through exp2/log2, whose 0/inf behavior is undefined on WEBGPU
-        if Device.DEFAULT == "WEBGPU" and not math.isfinite(torch_out): continue
         tiny_out = get_tiny_gradient(x, c)
         if math.isnan(tiny_out):
           assert math.isnan(torch_out)
         else:
           self.assertAlmostEqual(tiny_out, torch_out, msg=f"{x}, {c}")
 
+  @unittest.skipIf(COMPILE_ONLY, "test requires runtime")
+  def test_pow_special_values(self):
+    for e in (math.inf, -math.inf, math.nan):
+      self.assertEqual((Tensor([1.])**e).item(), 1.)
+    self.assertEqual((Tensor([-1., -1., 1., 1.])**Tensor([2.**31, math.inf, -math.inf, math.nan])).tolist(), [1.]*4)
+    self.assertEqual((math.inf**Tensor([0.])).item(), 1.)
+    self.assertEqual((Tensor(10.)**Tensor(401.)).item(), math.inf)
+    self.assertEqual((Tensor(-10.)**Tensor(400.)).item(), math.inf)
+    self.assertEqual((Tensor(-10.)**Tensor(401.)).item(), -math.inf)
+    self.assertTrue(math.isnan((Tensor(-10.)**Tensor(400.5)).item()))
+
   def test_pow_neg_inf_frac_exponent(self):
     # pow(-inf, 0.3) is +inf, so the gradient 0.3*pow(-inf, -0.7) is 0, never nan
     helper_test_op(None, lambda x: x**0.3, vals=[[-math.inf]])
-    # is_odd truncates, so it calls 3.3 odd: only the non_int guard keeps pow(-inf, 3.3) from negating to -inf
     helper_test_op(None, lambda x: x**3.3, vals=[[-math.inf]])
+    helper_test_op(None, lambda x,y: x**y, vals=[[-math.inf], [3.3]])
 
   def test_pow_zero_exponent(self):
     # x ** 0 is the constant 1 for every x, so the gradient with respect to the base is 0, never nan
@@ -722,7 +731,6 @@ class TestOps(TensorTestCase):
   def test_exp2_log2_zero_times_negative(self):
     # gallivm's exp2/log2 have "undefined behavior with infs, 0s and nans", so exp2(log2(0)*y) returns 0 instead of inf
     helper_test_op(None, lambda x,y: (x.log2()*y).exp2(), lambda x,y: (x.log2()*y).exp2(), vals=[[0.0], [-0.7]], forward_only=True)
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "pow at 0 routes through exp2/log2, whose 0/inf behavior is undefined on WEBGPU")
   def test_pow_zero_const(self):
     helper_test_op(None, lambda x: x**0.3, vals=[[0.0]])
     helper_test_op(None, lambda x: x**0.0, vals=[[0.0]])
@@ -880,31 +888,28 @@ class TestOps(TensorTestCase):
   @Context(TRANSCENDENTAL=2)
   def test_log_transcendental(self): self.test_log()
 
-  @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
   def test_sin(self):
     helper_test_op([(5,7)], lambda x: x.sin())
     helper_test_op([()], lambda x: x.sin())
     # works on real CUDA but not CI
-    if not ((DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV") or Device.DEFAULT == "WEBGPU"):
+    if not (DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV"):
       helper_test_op(None, lambda x: x.sin(), vals=[[math.nan, math.inf, -math.inf, 0.0]])
       helper_test_op(None, lambda x: x.sin(), vals=[[1e1, 1e2, 1e3, 1e4, 1e5, 1e6, -1e1, -1e2, -1e3, -1e4, -1e5, -1e6]],
                     atol=3e-3, rtol=3e-3, grad_atol=3e-3, grad_rtol=3e-3)
-  @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
   def test_cos(self):
     helper_test_op([(5,7)], lambda x: x.cos())
     helper_test_op([], lambda: torch.tensor(2.0).cos(), lambda: Tensor(2).cos(), forward_only=True)
     helper_test_op([()], lambda x: x.cos())
-    if not ((DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV") or Device.DEFAULT == "WEBGPU"):
+    if not (DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV"):
       helper_test_op(None, lambda x: x.cos(), vals=[[math.nan, math.inf, -math.inf, 0.0]])
       helper_test_op(None, lambda x: x.cos(), vals=[[1e1, 1e2, 1e3, 1e4, 1e5, 1e6, -1e1, -1e2, -1e3, -1e4, -1e5, -1e6]],
                     atol=3e-3, rtol=3e-3, grad_atol=3e-3, grad_rtol=3e-3)
-  @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
   def test_tan(self):
     # NOTE: backward has much higher diff with input close to pi/2 and -pi/2
     helper_test_op([(5,7)], lambda x: x.tan(), low=-1.5, high=1.5)
     helper_test_op([(5,7)], lambda x: x.tan(), low=-5, high=5)
     helper_test_op([()], lambda x: x.tan())
-    if not ((DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV") or Device.DEFAULT == "WEBGPU"):
+    if not (DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV"):
       helper_test_op(None, lambda x: x.tan(), vals=[[math.nan, math.inf, -math.inf, 0.0]])
       helper_test_op(None, lambda x: x.tan(), vals=[[1e1, 1e2, 1e3, 1e4, 1e5, 1e6, -1e1, -1e2, -1e3, -1e4, -1e5, -1e6]],
                     atol=3e-3, rtol=3e-3, grad_atol=3e-3, grad_rtol=3e-3)
@@ -997,7 +1002,6 @@ class TestOps(TensorTestCase):
     helper_test_op([(45,1), (1,65)], torch.copysign, Tensor.copysign)
     helper_test_op([(), ()], torch.copysign, Tensor.copysign)
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "fails locally")
   def test_copysign_exact(self):
     # NOTE: -nan (negative nan) is not tested because we can't detect its sign bit without bitcast
     v = [-1., -0., 0., 1., math.inf, -math.inf, math.nan]
@@ -1582,6 +1586,8 @@ class TestOps(TensorTestCase):
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=3, dim=0), lambda x: x.normalize(p=3, dim=0), atol=1e-7, grad_atol=1e-7)
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=0), lambda x: x.normalize(p=0), atol=1e-7, grad_atol=1e-7)
     helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=-1), lambda x: x.normalize(p=-1), atol=1e-7, grad_atol=1e-7)
+    for p in (math.inf, -math.inf):
+      helper_test_op([(5,7)], lambda x: torch.nn.functional.normalize(x, p=p), lambda x: x.normalize(p=p), atol=1e-7, grad_atol=1e-7)
   def test_rmsnorm(self):
     helper_test_op([(5,7)], lambda x: torch.nn.functional.rms_norm(x, (7,), eps=1e-6), lambda x: x.rmsnorm(), atol=1e-6, grad_atol=1e-6)
     helper_test_op([(3,4,5)], lambda x: torch.nn.functional.rms_norm(x, (4,5), eps=1e-3), lambda x: x.rmsnorm((1,2), eps=1e-3),
@@ -1749,7 +1755,6 @@ class TestOps(TensorTestCase):
     helper_test_op([(4,4)], lambda x: x[:, 1:2][0:1])
     helper_test_op([(4,4)], lambda x: x[:, 1:2][:, 0:1])
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WGSL lets implementations ignore the sign of a zero")
   def test_pad_negative_zero(self):
     helper_test_op([(3,3)], lambda x: 1/torch.nn.functional.pad(x, (1,2,3,4), value=-0.0), lambda x: 1/x.pad(padding=(1,2,3,4),value=-0.0))
 
@@ -2549,11 +2554,9 @@ class TestOps(TensorTestCase):
     helper_test_op([(4,5,6)], lambda x: x.scatter(dim=1, index=b, value=float("inf"), reduce="add"),
       lambda x: x.scatter(dim=1, index=a, src=float("inf"), reduce="add"), forward_only=True)
 
-    # TODO: fails for webgpu
-    if Device.DEFAULT != "WEBGPU":
-      helper_test_op([(4,5,6)],
-        lambda x: x.scatter(1, b, float("nan"), reduce="add"),
-        lambda x: x.scatter(1, a, float("nan"), reduce="add"), forward_only=True)
+    helper_test_op([(4,5,6)],
+      lambda x: x.scatter(1, b, float("nan"), reduce="add"),
+      lambda x: x.scatter(1, a, float("nan"), reduce="add"), forward_only=True)
 
   def test_scatter_mul(self):
     b = torch.randint(3, size=[3,4,5], dtype=torch.int64, requires_grad=False)
@@ -2561,11 +2564,13 @@ class TestOps(TensorTestCase):
     helper_test_op([(4,5,6)], lambda x: x.scatter(dim=1, index=b, value=float("inf"), reduce="multiply"),
       lambda x: x.scatter(dim=1, index=a, src=float("inf"), reduce="multiply"), forward_only=True)
 
-    # TODO: fails for webgpu
-    if Device.DEFAULT != "WEBGPU":
-      helper_test_op([(4,5,6)],
-        lambda x: x.scatter(1, b, float("nan"), reduce="multiply"),
-        lambda x: x.scatter(1, a, float("nan"), reduce="multiply"), forward_only=True)
+    helper_test_op([(4,5,6)],
+      lambda x: x.scatter(1, b, float("nan"), reduce="multiply"),
+      lambda x: x.scatter(1, a, float("nan"), reduce="multiply"), forward_only=True)
+
+  def test_scatter_tensor_src_with_reduce_raises(self):
+    x, idx, src = Tensor.ones(3, 4), Tensor([[0, 1]], dtype=dtypes.int32), Tensor.ones(1, 2)
+    with self.assertRaises(TypeError): x.scatter(1, idx, src, reduce="add")
 
   @slow_test
   def test_scatter_reduce(self):
@@ -2712,12 +2717,14 @@ class TestOps(TensorTestCase):
     helper_test_op([(32,10)], lambda x: x.masked_fill((x<0.1).detach(), -math.inf))
 
   @unittest.skipIf((DEV.interface.startswith("MOCK") or Device.DEFAULT == "PYTHON"), "very slow on MOCKGPU because reduce does not fold")
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "webgpu runtime issue")
   @unittest.skipIf(Device.DEFAULT == "QCOM", "QCOM fails with: Resource deadlock avoided")
   @unittest.skipIf(Device.DEFAULT == "CPU" and DEV.renderer == "LVP", "extremely slow with LVP")
   def test_masked_select(self):
     helper_test_op([(4, 5)], lambda x: x.masked_select(x>0.5), lambda x: x.masked_select(x>0.5), forward_only=True)
     helper_test_op([(4, 5)], lambda x: x.masked_select(torch.tensor(True)), lambda x: x.masked_select(Tensor(True)), forward_only=True)
+
+  def test_masked_select_float_fill(self):
+    helper_test_op(None, lambda x: x.masked_select(x>0), lambda x: x.masked_select(x>0, size=1, fill_value=0.), vals=[[2**25+1]], forward_only=True)
 
   @unittest.skipIf(COMPILE_ONLY, "test requires runtime")
   def test_masked_select_size(self):

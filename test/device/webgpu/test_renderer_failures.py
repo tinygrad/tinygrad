@@ -17,6 +17,11 @@ class TestWGSLFailures(unittest.TestCase):
     x = Tensor([0xffffffff], dtype=dtypes.uint32).contiguous().realize()
     self.assertEqual((x - 0x80000001).tolist(), [0x7ffffffe])
 
+  def test_strict_math(self):
+    # fast math folds x/x to 1
+    x = Tensor([0.0, float("inf")]).realize()
+    np.testing.assert_equal((x/x).numpy(), [float("nan")]*2)
+
   # WGSL has a specific select(alt, val, gate) ternary operator instead of gate?val:alt
   def test_gated_load(self):
     a = UOp.param(0, dtypes.int, 4)

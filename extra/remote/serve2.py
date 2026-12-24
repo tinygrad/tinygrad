@@ -8,7 +8,7 @@ from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_and_compile, lower_call
-from tinygrad.codegen.hcq2 import HCQInfo, ccall
+from tinygrad.codegen.hcq2 import HCQInfo
 
 # *** the link: the argument of every program, sent to the user on connect and after each program
 
@@ -28,19 +28,19 @@ def when(link:UOp, cond:UOp, effect:Callable[..., UOp], *args) -> UOp:
 LIBC_DLSYM, SYS_BIND = libc.dll.bind(ctypes.c_void_p)(libc.dll.dlsym), {"x86_64": 49, "aarch64": 200}[platform.machine()]
 
 def c_listen(port:int) -> UOp:
-  fd = ccall(libc.dll.socket, socket.AF_INET, socket.SOCK_STREAM, 0)
+  fd = UOp.ccall(libc.dll.socket, socket.AF_INET, socket.SOCK_STREAM, 0)
   for level, opt in ((socket.SOL_SOCKET, socket.SO_REUSEADDR), (socket.IPPROTO_TCP, socket.TCP_NODELAY)):
-    fd = fd.after(ccall(libc.dll.setsockopt, fd, level, opt, blob(struct.pack("<i", 1)), 4))
+    fd = fd.after(UOp.ccall(libc.dll.setsockopt, fd, level, opt, blob(struct.pack("<i", 1)), 4))
   address = struct.pack("<H", socket.AF_INET) + struct.pack(">H12x", port)
-  bound = ccall(libc.syscall, SYS_BIND, fd, blob(address), len(address))
-  return (bound | ccall(libc.dll.listen, fd.after(bound), 1)).eq(0).where(fd, -1)
-def c_accept(listener:UOp) -> UOp: return ccall(libc.dll.accept, listener, 0, 0).cast(dtypes.uint64)
-def c_recv(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return ccall(libc.dll.recv, conn.cast(dtypes.int), buf, size, socket.MSG_WAITALL)
-def c_send(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return ccall(libc.dll.send, conn.cast(dtypes.int), buf, size, socket.MSG_NOSIGNAL)
-def c_close(conn:UOp) -> UOp: return ccall(libc.close, conn.cast(dtypes.int))
+  bound = UOp.ccall(libc.syscall, SYS_BIND, fd, blob(address), len(address))
+  return (bound | UOp.ccall(libc.dll.listen, fd.after(bound), 1)).eq(0).where(fd, -1)
+def c_accept(listener:UOp) -> UOp: return UOp.ccall(libc.dll.accept, listener, 0, 0).cast(dtypes.uint64)
+def c_recv(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return UOp.ccall(libc.dll.recv, conn.cast(dtypes.int), buf, size, socket.MSG_WAITALL)
+def c_send(conn:UOp, buf:UOp, size:UOp|int) -> UOp: return UOp.ccall(libc.dll.send, conn.cast(dtypes.int), buf, size, socket.MSG_NOSIGNAL)
+def c_close(conn:UOp) -> UOp: return UOp.ccall(libc.close, conn.cast(dtypes.int))
 def c_code(size:int) -> UOp:
-  return ccall(libc.mmap, 0, size, mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
-def c_dlsym() -> UOp: return ccall(LIBC_DLSYM, 0, blob(b"dlsym\0"))
+  return UOp.ccall(libc.mmap, 0, size, mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+def c_dlsym() -> UOp: return UOp.ccall(LIBC_DLSYM, 0, blob(b"dlsym\0"))
 
 @dataclasses.dataclass(frozen=True)
 class Node:

@@ -20,7 +20,8 @@ def broadcast_ranges(x:UOp, s:UOp, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
 
 pm_add_ranges = PatternMatcher([
   (UPat.var("dst").store(UPat.var("src")), lambda dst, src: dst.index(*(r:=new_ranges(dst.shape))).store(src.index(*r)).end(*r)),
-  (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x: x.reduce(*new_ranges(x.shape[:r.arg[1]]), *r.src[1:], arg=r.arg)),
+  (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x:
+   x.index(*(rr:=new_ranges(x.shape[:r.arg[1]]))).reduce(*rr, *r.src[1:], arg=(r.arg[0], 0)) if r.arg[1] else None),
   (UPat.var("x").stage(name="st", allow_any_len=True),
   lambda st, x: x.index(*(r:=new_ranges(x.shape))).stage(*st.src[1:], *r, arg=st.arg).view_as(st.shape)),
 ])
@@ -57,7 +58,7 @@ pm_push_ranges = PatternMatcher([
   (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
   lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
   (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, r, x: x.index(*(rr:=r.src[1:])[:r.arg[1]], *ind.src[1:]).reduce(*rr, arg=(r.arg[0], 0))),
+  lambda ind, r, x: x.index(*ind.src[1:]).reduce(*r.src[1:], arg=r.arg)),
   (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
   lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])

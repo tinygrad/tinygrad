@@ -1019,7 +1019,7 @@ class TestTensorOps(unittest.TestCase):
   def test_bitcast(self):
     helper_test_shard_op([(256,)], lambda x: x.bitcast(dtypes.int))
 
-  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "no views")
+  @unittest.skipIf(Device.DEFAULT == "CL", "no views")
   def test_bitcast_assign(self):
     t = Tensor([0, 0, 0, 0], dtype=dtypes.int32).shard(devices_2, axis=0).contiguous().realize()
     t.bitcast(dtypes.uint32).assign(Tensor([1, 2, 3, 4], dtype=dtypes.uint32).shard(devices_2, axis=0))

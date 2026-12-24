@@ -130,6 +130,8 @@ class TestFloatUOps(TestUOps):
     for a, expected in [(-math.inf, math.nan), (-1., math.nan), (0., 0.), (4., 2.), (math.inf, math.inf), (math.nan, math.nan)]:
       with self.subTest(a=a):
         np.testing.assert_equal(_test_single_value([a], Ops.SQRT, (dtypes.float32,)), expected)
+  @Context(TRANSCENDENTAL=2)
+  def test_sqrt_edgecases_transcendental(self): self.test_sqrt_edgecases()
 
   def test_add(self): self._test_bop_fxn(Ops.ADD, lambda a,b: a+b)
   def test_mul(self): self._test_bop_fxn(Ops.MUL, lambda a,b: a*b)

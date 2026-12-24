@@ -143,12 +143,12 @@ class TestHCQ2FFI(unittest.TestCase):
   def test_ffi_ccall(self):
     with Context(DEV="CPU"):
       out = cpu_buf(dtype=dtypes.int32, slot=1, name="ffi_result")
-      bufs = self._run(out.index(0).store(hcq2.ccall(libc.dll.ffs, 0x10)))
+      bufs = self._run(out.index(0).store(UOp.ccall(libc.dll.ffs, 0x10)))
     self.assertEqual(next(b for b in bufs if b.dtype is dtypes.int).buffer.host.view(fmt='i')[0], 5)
 
   def test_nested_ffi_call(self, host="CPU"): # a function calls a C function: no pointer to pass, the symbol links
     @uopfunc
-    def copy(dst:UOp, src:UOp): return hcq2.ccall(libc.memcpy, dst.index(0), src.index(0), 4).sink()
+    def copy(dst:UOp, src:UOp): return UOp.ccall(libc.memcpy, dst.index(0), src.index(0), 4).sink()
     @uopfunc
     def copy_pair(dst:UOp, src:UOp): return copy(dst.after(copy(dst, src)).index(1), src).sink()
 
@@ -174,7 +174,7 @@ class TestHCQ2FFI(unittest.TestCase):
       inner = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4))), value=42)
       outer = hcq2.cstruct(init_c_struct_t(8, (("ptr", ctypes.c_uint64, 0),)), ptr=inner[4:8].getaddr("CPU"))
       out = cpu_buf(dtype=dtypes.uint32, name="result")
-      copied = hcq2.ccall(libc.memcpy, out.index(0), outer.bitcast(dtypes.uint64).index(0).load(), 4)
+      copied = UOp.ccall(libc.memcpy, out.index(0), outer.bitcast(dtypes.uint64).index(0).load(), 4)
       bufs = self._run(out.after(copied).index(0).load())
     self.assertEqual(next(b for b in bufs if b.dtype is dtypes.uint32).buffer.host.view(fmt='I')[0], 42)
 

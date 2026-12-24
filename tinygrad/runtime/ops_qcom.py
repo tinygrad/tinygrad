@@ -3,7 +3,7 @@ import os, ctypes, functools, mmap, struct, array, math, select, contextlib, tim
 from typing import Any
 from tinygrad.device import Compiled, BufferStorage, BufferSpec, Buffer, Device, Allocator
 from tinygrad.renderer import TinyELF
-from tinygrad.codegen.hcq2 import QueueRenderer, assemble, host_of, ccall, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
+from tinygrad.codegen.hcq2 import QueueRenderer, assemble, host_of, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, System
 from tinygrad.runtime.autogen import kgsl, msm_drm, mesa, libc
@@ -52,7 +52,7 @@ def _read_lib(lib, off) -> int: return struct.unpack("I", lib[off:off+4])[0]
 def qcom_submit(req:UOp, ret:UOp, fd:UOp, ioctl:functools.partial) -> UOp: # the kernel driver takes the command buffer
   idir, base, nr, struct_t = ioctl.args
   ioctl_cmd = (idir << 30) | (ctypes.sizeof(struct_t) << 16) | (base << 8) | nr
-  return ret.index(0).store(ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.index(0))).sink()
+  return ret.index(0).store(UOp.ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd, dtypes.uint32), req.index(0))).sink()
 
 def pkt7(op:int, *vals) -> list[sint]: return [pkt7_hdr(op, sum(x.dtype.itemsize // 4 if isinstance(x, UOp) else 1 for x in vals)), *vals]
 
