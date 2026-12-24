@@ -37,16 +37,22 @@ def _load_kernel(name:str) -> UOp|None:
 def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
+def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tuple[Tensor, ...]:
+  if kern.op is Ops.SINK and kern.arg is None:
+    dev = outs[0].device
+    kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(dev), arg=replace(b.arg, device=dev))
+                            for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
+  used = {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  out_uops = tuple(o.uop if isinstance(o, Tensor) else o for o in outs)
+  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
+               for i, a in enumerate(args, len(out_uops)))
+  c = kern.call(*out_uops, *call_args)
+  return tuple(Tensor(o.after(c)) for o in out_uops)
+
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
                 *args:Tensor|UOp|int, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
-  if kern.op is Ops.SINK and kern.arg is None:
-    kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
-                            for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
-               for i, a in enumerate(args, 1))
-  return Tensor(out.after(kern.call(out, *call_args)))
+  return run_uop(kern, (UOp.alloc(out_shape, dtype, device=device, axis=axis),), *args)[0]
 
 @functools.cache
 def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:

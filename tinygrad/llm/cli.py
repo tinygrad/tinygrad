@@ -137,9 +137,8 @@ def main():
     assert isinstance(model, LLMRunner) or not (model.config.ple or model.config.dflash), "can't export per-layer embeddings or a draft model"
     jits = model.jits if isinstance(model, LLMRunner) else \
       {_default_chunk_size(model.config, model.token_embd.weight.device):model.prefill_jit, 1:model.rollout_jit}
-    meta = {"max_context": str(model.max_context), "sw": str(model.sw if isinstance(model, LLMRunner) else model.config.sliding_window),
-            "ring": str(model.ring if isinstance(model, LLMRunner) else max((getattr(b, "ring", 0) for b in model.blk), default=0)),
-            "recurrent": str(int(model.recurrent if isinstance(model, LLMRunner) else model.has_recurrent_block))}
+    meta = {"max_context": str(model.max_context)}
+    if isinstance(model, LLMRunner): meta |= {"sw": str(model.sw), "ring": str(model.ring), "recurrent": str(int(model.recurrent))}
     return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, meta, refs=Tensor._device_seeds)
 
   # start server

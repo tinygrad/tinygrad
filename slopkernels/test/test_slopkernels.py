@@ -934,8 +934,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_muse_tier2_mixed_dual_and_sampling(self):
     dev, _ = self._require_amd(no_cdna=True)
+    from tinygrad.llm.ops import run_uop
     from slopkernels.bench import _dequant_rows_np, _iq_lut
-    from slopkernels.models.helpers import run_uop
     from slopkernels.models.muse import kernels as K, sample as muse_sample
     rng, mn, mk = np.random.default_rng(77), 64, 256
     w0_t, w0_ref = _make_q8_0(rng, mn, mk)

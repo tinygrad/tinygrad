@@ -1,24 +1,10 @@
 from __future__ import annotations
-from dataclasses import replace
 from typing import Callable
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
-from tinygrad.uop.ops import Ops
 from slopkernels.specs.ops import finalize_logits, linear
-
-def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tuple[Tensor, ...]:
-  if kern.op is Ops.SINK and kern.arg is None:
-    dev = outs[0].device
-    kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(dev), arg=replace(b.arg, device=dev))
-                            for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  used = {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
-  out_uops = tuple(o.uop if isinstance(o, Tensor) else o for o in outs)
-  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
-               for i, a in enumerate(args, len(out_uops)))
-  c = kern.call(*out_uops, *call_args)
-  return tuple(Tensor(o.after(c)) for o in out_uops)
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
   default_cs: tuple[int, ...] = ((64, 256) if max_context >= 512 else (32,) if max_context >= 32 else ())
