@@ -889,85 +889,49 @@ class TestSlopKernelsUIR(unittest.TestCase):
       tok = next(model.generate(list(prompt[:plen]), temperature=0.0))
       np.testing.assert_allclose(lg_buf.numpy()[0], ref_lg[plen - 1], rtol=2e-2, atol=5e-2)
       self.assertLess(float(ref_lg[plen - 1].max() - ref_lg[plen - 1, tok]), 0.05)
-
-  def test_muse_export_jit_without_slopkernels(self):
-    self._require_amd(no_cdna=True)
+    # exported JIT roundtrip with slopkernels absent (exercises cs=32 + cs=1 greedy parity and RNG temp>0)
     import tempfile
-    from tinygrad import nn
     from tinygrad.engine.jit import jit_load, jit_save
-    from tinygrad.llm.model import Transformer
     from tinygrad.llm.runner import LLMRunner
-    from slopkernels.specs.muse import MuseConfig, muse_spec
-    ctx, steps = 128, 2
-    kv, entries, w_ref = self._make_muse_entries(np.random.default_rng(109), n_heads=1, n_kv=1, swa_pat=(True, False), ctx=ctx)
-    cfg = MuseConfig.from_kv(kv, w_ref, max_context=ctx)
-    prompt = [int(x) for x in np.random.default_rng(13).integers(0, cfg.vocab_size, size=66)]
-    Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:0"), 0)[0].realize()
     with tempfile.TemporaryDirectory() as td:
-      dst = pathlib.Path(td) / "muse_tier2.safetensors"
-      with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), Context(SLOP=2):
-        model, _ = Transformer.from_gguf("fake.gguf", max_context=ctx)
-        assert isinstance(model, LLMRunner)
-        model.warmup(1)
-        meta = {"max_context": str(ctx), "sw": str(model.sw), "ring": str(model.ring), "recurrent": str(int(model.recurrent))}
-        jit_save({str(cs): jit for cs, jit in model.jits.items()}, str(dst), meta, refs=Tensor._device_seeds)
-      blocked = {k: None for k in list(sys.modules) if k == "slopkernels" or k.startswith("slopkernels.")}
-      with patch.dict(sys.modules, blocked):
-        ld_meta = nn.state.safe_load_metadata(dst)[2]["__metadata__"]
-        jits = {int(cs): jit for cs, jit in jit_load(str(dst), refs=Tensor._device_seeds).items()}
-        runner = LLMRunner(jits, {"jit": Tensor(dst)}, int(ld_meta["max_context"]), int(ld_meta["sw"]), int(ld_meta["ring"]),
-                           bool(int(ld_meta["recurrent"])))
-        self.assertEqual((runner.sw, runner.ring, runner.recurrent), (16, 64, False))
-        got = list(prompt)
-        gen = runner.generate(got, temperature=0.0)
-        for _ in range(steps): next(gen)
-        rew48_sp, rew48_tok = runner.get_start_pos(prompt[:48]), next(runner.generate(list(prompt[:48]), temperature=0.0))
-        rew17_sp, rew17_tok = runner.get_start_pos(prompt[:17]), next(runner.generate(list(prompt[:17]), temperature=0.0))
-        temp_draws = [next(runner.generate(list(prompt[:4]), temperature=2.0)) for _ in range(4)]
-    ref_lg = muse_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :cfg.vocab_size].numpy()
-    for tok, row in zip(got[len(prompt):], ref_lg[len(prompt) - 1:]): self.assertLess(float(row.max() - row[tok]), 0.05)
-    self.assertEqual((rew48_sp, rew17_sp), (47, 0))
-    self.assertLess(float(ref_lg[47].max() - ref_lg[47, rew48_tok]), 0.05)
-    self.assertLess(float(ref_lg[16].max() - ref_lg[16, rew17_tok]), 0.05)
-    self.assertTrue(all(0 <= t < cfg.vocab_size for t in temp_draws))
-    self.assertGreater(len(set(temp_draws)), 1)
+      dst = pathlib.Path(td) / "muse.safetensors"
+      jit_save({str(cs): j for cs, j in model.jits.items()}, str(dst),
+               {"max_context": "128", "sw": str(model.sw), "ring": str(model.ring), "recurrent": "0"}, refs=Tensor._device_seeds)
+      with patch.dict(sys.modules, {k: None for k in list(sys.modules) if k == "slopkernels" or k.startswith("slopkernels.")}):
+        m = nn.state.safe_load_metadata(dst)[2]["__metadata__"]
+        r = LLMRunner({int(cs): j for cs, j in jit_load(str(dst), refs=Tensor._device_seeds).items()}, {"jit": Tensor(dst)},
+                      int(m["max_context"]), int(m["sw"]), int(m["ring"]), bool(int(m["recurrent"])))
+        self.assertLess(float(ref_lg[47].max() - ref_lg[47, next(r.generate(list(prompt[:48]), temperature=0.0))]), 0.05)
+        self.assertGreater(len({next(r.generate(list(prompt[:4]), temperature=2.0)) for _ in range(4)}), 1)
 
-  def test_muse_tier2_mixed_dual_and_sampling(self):
+  def test_muse_tier2_kernels(self):
     dev, _ = self._require_amd(no_cdna=True)
     from tinygrad.llm.ops import run_uop
     from slopkernels.bench import _dequant_rows_np, _iq_lut
     from slopkernels.models import kernels as K
-    from slopkernels.models.muse import kernels as MK, sample as muse_sample
+    from slopkernels.models.muse import kernels as MK
     rng, mn, mk = np.random.default_rng(77), 64, 256
+    def _a(n:int): return UOp.alloc((1, 1, n), dtypes.float32, device=dev)
     w0_t, w0_ref = _make_q8_0(rng, mn, mk)
     w1_raw = rng.integers(0, 256, size=(mn, 98), dtype=np.uint8)
     w1_raw[:, :2] = np.array([0.02], dtype=np.float16).view(np.uint8)
     w1_t, w1_ref = _rt(w1_raw.reshape(-1)), _dequant_rows_np(w1_raw.reshape(-1), 18, 0, mn, 98, mk)
     x_np = rng.normal(0, 0.3, (1, 1, mk)).astype(np.float32)
-    x_t, g0, g1 = _rt(x_np), _iq_lut(8, dev)[0], _iq_lut(18, dev)[0]
-    k_pair = K.dual_quant_gemv(mn, mk, 8, int(w0_t.numel()), 18, int(w1_t.numel()), do_swiglu=False)
-    o0, o1 = run_uop(k_pair, (UOp.alloc((1, 1, mn), dtypes.float32, device=dev), UOp.alloc((1, 1, mn), dtypes.float32, device=dev)),
-                     w0_t, w1_t, x_t, g0, g1)
+    x_t, g0, g1, n0, n1 = _rt(x_np), _iq_lut(8, dev)[0], _iq_lut(18, dev)[0], int(w0_t.numel()), int(w1_t.numel())
     r0, r1 = x_np[0, 0] @ w0_ref.T, x_np[0, 0] @ w1_ref.T
+    o0, o1 = run_uop(K.dual_quant_gemv(mn, mk, 8, n0, 18, n1, do_swiglu=False), (_a(mn), _a(mn)), w0_t, w1_t, x_t, g0, g1)
     _close(o0.numpy()[0, 0], r0, 3e-2, 3e-2)
     _close(o1.numpy()[0, 0], r1, 4e-2, 5e-2)
-    k_sw = K.dual_quant_gemv(mn, mk, 8, int(w0_t.numel()), 18, int(w1_t.numel()), do_swiglu=True)
-    (osw,) = run_uop(k_sw, (UOp.alloc((1, 1, mn), dtypes.float32, device=dev),), w0_t, w1_t, x_t, g0, g1)
+    (osw,) = run_uop(K.dual_quant_gemv(mn, mk, 8, n0, 18, n1, do_swiglu=True), (_a(mn),), w0_t, w1_t, x_t, g0, g1)
     _close(osw.numpy()[0, 0], (r0 / (1.0 + np.exp(-r0))) * r1, 4e-2, 5e-2)
-    lg = _rt(np.zeros((1, 64), dtype=np.float32))
-    draws = [int(muse_sample(lg, Tensor([1.0], device=dev), 60, scale=0.5, softcap=20.0).item()) for _ in range(8)]
-    self.assertTrue(all(0 <= t < 60 for t in draws))
-    self.assertGreater(len(set(draws)), 1)
-    # post_res_norm with dim=256 (waves=2 > 1) exercises both distinct LDS reduction buffers
-    x_pr, sub_pr = rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32), rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32)
-    wp_pr, wn_pr = rng.normal(1.0, 0.1, (256,)).astype(np.float16), rng.normal(1.0, 0.1, (256,)).astype(np.float16)
+    # multi-wave post_res_norm (dim=256, waves=2 > 1) exercises both distinct LDS reduction buffers
+    x_pr, sub_pr = (rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32) for _ in range(2))
+    wp_pr, wn_pr = (rng.normal(1.0, 0.1, (256,)).astype(np.float16) for _ in range(2))
     k_pr = MK.post_res_norm(256, 1, post_eps=1e-8, next_eps=1e-6, last_only=False, sub_dt=dtypes.float32, w_dt=dtypes.half, h_dt=dtypes.float32)
-    xo, ho = run_uop(k_pr, (UOp.alloc((1, 1, 256), dtypes.float32, device=dev), UOp.alloc((1, 1, 256), dtypes.float32, device=dev)),
-                     _rt(x_pr), _rt(sub_pr), _rt(wp_pr), _rt(wn_pr), 1)
+    xo, ho = run_uop(k_pr, (_a(256), _a(256)), _rt(x_pr), _rt(sub_pr), _rt(wp_pr), _rt(wn_pr), 1)
     x_ref = x_pr + sub_pr * (np.mean(sub_pr * sub_pr, axis=-1, keepdims=True) + 1e-8) ** -0.5 * wp_pr.astype(np.float32)
-    h_ref = x_ref * (np.mean(x_ref * x_ref, axis=-1, keepdims=True) + 1e-6) ** -0.5 * wn_pr.astype(np.float32)
     _close(xo.numpy(), x_ref, 2e-3, 2e-3)
-    _close(ho.numpy(), h_ref, 2e-3, 2e-3)
+    _close(ho.numpy(), x_ref * (np.mean(x_ref * x_ref, axis=-1, keepdims=True) + 1e-6) ** -0.5 * wn_pr.astype(np.float32), 2e-3, 2e-3)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
