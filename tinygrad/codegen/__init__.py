@@ -282,7 +282,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
 
-  # resolve UNSHARDs (multi-device UNSHARDs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
+  # resolve MAPs (multi-device MAPs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
   sink = graph_rewrite(ast, multi_pm, name="multi_pm")
 
   # preprocess
@@ -701,9 +701,9 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
   if ctx is not None and c.op is not Ops.STORE and src.storage_base in ctx[1]: return None
   buf = src.base
   while buf.op is Ops.BITCAST: buf = buf.src[0].base
-  if buf.op is Ops.UNSHARD:
+  if buf.op is Ops.MAP:
     if isinstance(c.device, str): return None
-    if (unshard := graph_rewrite(src, multi_pm, name="multi_buffer_view")).op is not Ops.UNSHARD: return None
+    if (unshard := graph_rewrite(src, multi_pm, name="multi_buffer_view")).op is not Ops.MAP: return None
     if (view := contiguous_mops_to_view(ctx, unshard.src[0], unshard.src[0])) is None: return None
     view = view.unshard(unshard.arg, unshard.src[1:])
   elif buf.op in {Ops.BUFFER, Ops.EXTERN} and (cv := src.contiguous_view()) is not None and cv[0].op in {Ops.BUFFER, Ops.EXTERN}:

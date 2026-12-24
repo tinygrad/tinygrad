@@ -13,9 +13,9 @@ def reduce_scatter_devaxis(out:Tensor, shard_axis:int=0) -> Tensor:
   u = out.uop
   devs, rest = u.device, u.shape[1:]
   assert rest[shard_axis] % len(devs) == 0, f"reduce_scatter needs even shards: {rest[shard_axis]} % {len(devs)}"
-  # reach the raw per-device buffer below the UNSHARD, keeping the AFTERs so reads stay ordered after the kernel writes
+  # reach the raw per-device buffer below the MAP, keeping the AFTERs so reads stay ordered after the kernel writes
   node, barriers = u, []
-  while node.op is not Ops.UNSHARD:
+  while node.op is not Ops.MAP:
     if node.op is Ops.AFTER: barriers += node.src[1:]
     node = node.src[0]
   mbuf = node.src[0].after(*barriers) if barriers else node.src[0]
