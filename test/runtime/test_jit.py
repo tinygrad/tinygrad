@@ -464,7 +464,7 @@ class TestJitFree(unittest.TestCase):
       out = fxn(inp:=Tensor([i,1,2,3,4]))
       self.assertEqual(out.item(), 114+2*i)
     pre_free = GlobalCounters.mem_used
-    fxn.captured.free_intermediates()
+    fxn.free_intermediates()
     savings_after_free = pre_free - GlobalCounters.mem_used
 
     expected_savings = (len(inp) * inp.dtype.itemsize * 2) + dtypes.float32.itemsize # (t1 and t2) + out
@@ -475,8 +475,8 @@ class TestJitFree(unittest.TestCase):
 
     # Try one more time...
     pre_free = GlobalCounters.mem_used
-    fxn.captured.free_intermediates()
-    fxn.captured.free_intermediates() # 2nd time to validate
+    fxn.free_intermediates()
+    fxn.free_intermediates() # 2nd time to validate
     savings_after_free = pre_free - GlobalCounters.mem_used
 
     self.assertGreaterEqual(savings_after_free, expected_savings)
@@ -492,7 +492,7 @@ class TestJitFree(unittest.TestCase):
       return x
     for _ in range(5): fxn(Tensor([1]))
     self.assertEqual(x.item(), 6)
-    fxn.captured.free_intermediates()
+    fxn.free_intermediates()
     self.assertTrue(x.uop.base.buffer.is_allocated())
     fxn(Tensor([2]))
     self.assertEqual(x.item(), 8)

@@ -201,6 +201,13 @@ class TestIndexing(unittest.TestCase):
     np.testing.assert_allclose(emb.weight.grad.numpy(), expected_grad, rtol=1e-5, atol=1e-5)
 
   @needs_devices(2)
+  @Context(USE_ATOMICS=1, SPEC=1)
+  def test_embedding_idx_on_other_device(self):
+    emb = nn.Embedding(4, 2)
+    emb.weight = Tensor([[0.,1.],[2.,3.],[4.,5.],[6.,7.]], device=f"{Device.DEFAULT}:0")
+    self.assertEqual(emb(Tensor([1, 2], device=f"{Device.DEFAULT}:1")).tolist(), [[2.,3.],[4.,5.]])
+
+  @needs_devices(2)
   @unittest.skipIf(Device.DEFAULT not in ("CPU", "AMD"), "atomics only on AMD/CPU")
   @Context(USE_ATOMICS=1, SPEC=1)
   def test_embedding_backward_vocab_sharded(self):

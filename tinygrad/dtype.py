@@ -204,7 +204,6 @@ def least_upper_float(dt:DType) -> DType:
 
 DTYPES_DICT = {k: v for k, v in DTypes.__dict__.items() if isinstance(v, DType) and not k.startswith(("void", "weak", "_"))}
 
-@functools.cache
 def can_lossless_cast(dt0:DType, dt1:DType) -> bool:
   # return if dt1 preserves value of dt0
   # similar to https://numpy.org/doc/stable/reference/generated/numpy.can_cast.html
@@ -315,13 +314,11 @@ def _from_np_dtype(npdtype:'np.dtype') -> DType:
   import numpy as np
   return DTYPES_DICT[np.dtype(npdtype).name]
 
-@functools.cache
 def _to_torch_dtype(dtype:DType) -> 'torch.dtype'|None:
   import numpy as np, torch
   dtype = strong_dtype(dtype)
   if dtype == dtypes.bfloat16: return torch.bfloat16
   if dtype in dtypes.fp8s: return torch.uint8
   return getattr(torch, np.dtype(dtype.fmt).name, None) if dtype.fmt is not None else None
-@functools.cache
 def _from_torch_dtype(torchdtype:'torch.dtype') -> DType:
   return DTYPES_DICT[str(torchdtype).split('.')[-1]]

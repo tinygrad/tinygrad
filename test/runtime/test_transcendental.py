@@ -1,7 +1,7 @@
 import unittest
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.tensor import _to_np_dtype
-from tinygrad.helpers import Context, getenv, DEV, OSX
+from tinygrad.helpers import Context, getenv, DEV
 from test.runtime.test_dtype_alu import ht, dtypes_float
 import numpy as np
 import math
@@ -49,8 +49,6 @@ class TestTranscendentalMath(unittest.TestCase):
         values = np.array([0.0, -0.0, math.inf, -math.inf, math.nan, -math.nan, 1.0, -1.0], dtype=np_dtype)
         np.testing.assert_allclose(Tensor(values).log2().numpy(), np.log2(values))
 
-  # TODO: WEBGPU produces incorrect values near infinity
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WEBGPU incorrect values near inf")
   @given(strat.sampled_from([(dtypes.float64, 709.5), (dtypes.float32, 88.7), (dtypes.float16, 11)]))
   def test_exp_near_inf(self, dtype_x):
     # reordering compute might return inf
@@ -162,8 +160,6 @@ class TestTranscendentalVectorized(unittest.TestCase):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.log2, np.log2, (0.001, 200), vec_size)
 
   @unittest.skipIf(Device.DEFAULT == "DSP", "requires int division")
-  @unittest.skipIf(DEV.renderer == "NAK", "MUFU.SIN is not accurate enough")
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU" and OSX, "WEBGPU Metal backend is not accurate enough")
   def test_sin_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sin, np.sin, (-100, 100), vec_size)
 
@@ -173,6 +169,9 @@ class TestTranscendentalVectorized(unittest.TestCase):
 
   def test_sqrt_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sqrt, np.sqrt, (0, 100), vec_size)
+
+  def test_trunc_vectorized(self):
+    for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.trunc, np.trunc, (-100, 100), vec_size)
 
 if __name__ == '__main__':
   unittest.main()

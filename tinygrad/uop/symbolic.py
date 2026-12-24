@@ -14,12 +14,14 @@ from tinygrad.codegen.decomp.transcendental import xpow, xpow_int
 # ******** phase 1 of symbolic used to live in ops, it's the most generic folding rules ********
 
 def simplify_pow(x:UOp, c:UOp) -> UOp|None:
+  if not math.isfinite(c.val): return None
   if c.val < 0 and dtypes.is_int(x.dtype): return None
   if c.val < 0: return x.reciprocal().pow(-c.val)
   if c.val == 0: return x.const_like(1)
   if (h := c.val-0.5) < c.val and int(h)+0.5 == c.val: return x.pow(h) * x.sqrt()
   if int(c.val) == c.val: return (y := x.pow(c.val//2)) * y * (x if c.val%2 == 1 else 1)
-  return None
+  # c is positive and fractional: log2 gives the nan for x < 0, except (-inf) ** c is inf
+  return (x.eq(-math.inf).where(x.const_like(math.inf), x).log2() * c).exp2()
 
 def fold_bitcast(root:UOp, c:UOp) -> UOp|None:
   # the value is mathematical and may not fit: reading it as bits is the emission that pins it to the stated width
@@ -75,14 +77,14 @@ def const_arg(u:UOp):
   return float(u.val) if isinstance(u.val, ConstFloat) else u.val
 
 def lift_reduce_gate(red:UOp, cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  # a REDUCE moves inside the gate clauses without its ranges: they invalidate every lane at once, so that gate lifts out
-  # the clauses with its ranges invalidate single lanes, an Invalid lane is the reduce's identity
+  # an Invalid lane is the reduce's identity, and the clauses without its ranges select it once outside the loop
   op, horizontal = red.arg
   if horizontal != 0: return None
   keep, lift = partition(cond.split_uop(Ops.AND), lambda c: any(rr in c.ranges for r in red.src[1:] for rr in r.ranges))
-  inner = UOp.uprod(*keep).where(x, x.const_like(identity_element(op, red.dtype))) if keep else x
+  identity = x.const_like(identity_element(op, red.dtype))
+  inner = UOp.uprod(*keep).where(x, identity) if keep else x
   ret = red.replace(src=(inner,)+red.src[1:])
-  return UOp.uprod(*lift).where(ret, i) if lift else ret
+  return UOp.uprod(*lift).where(ret, identity) if lift else ret
 
 pm_data_invalid = PatternMatcher([
   # an all-Invalid STACK is Invalid expanded: an Invalid index source has an Invalid base (spec)
@@ -93,7 +95,7 @@ pm_data_invalid = PatternMatcher([
   # binary ops move inside the gate, with Invalid in the false branch
   (UPat(GroupOp.Binary, src=(invalid_gate, UPat.var("y")), name="alu"), lambda cond,x,y,alu,i: cond.where(x.alu(alu.op,y), i)),
   (UPat(GroupOp.Binary, src=(UPat.var("y"), invalid_gate), name="alu"), lambda cond,x,y,alu,i: cond.where(y.alu(alu.op,x), i)),
-  (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
+  (UPat(GroupOp.Binary, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
   (invalid_pat.where(UPat(), UPat()), lambda i: i),
@@ -190,7 +192,7 @@ sym_simple = pm_data_invalid + PatternMatcher([
   (UPat.const(1).alu(Ops.POW, UPat.var()).named("p"), lambda p: p.const_like(1)),
   # positive const ** x
   (UPat.cvar("c").alu(Ops.POW, UPat.var("x")),
-   lambda c,x: (x*math.log2(c.val)).exp2() if c.val > 0 and dtypes.is_float(x.dtype) else None),
+   lambda c,x: (x*math.log2(c.val)).exp2() if 0 < c.val < math.inf and dtypes.is_float(x.dtype) else None),
   # unpack a uint64 packed from two uint32 (threefry)
   (((UPat.var(None, dtypes.uint64)<<32) | UPat.var('y', dtypes.uint32).cast(dtypes.uint64)).cast(dtypes.uint32), lambda y: y),
   (((UPat.var('x', dtypes.uint64)<<32) | UPat.var(None, dtypes.uint32).cast(dtypes.uint64))>>32,
@@ -328,11 +330,11 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   # if the intermediate cast doesnt narrow we can do it in one cast
   (UPat.var('x').cast(name="a").cast(name="b"), lambda x,a,b: x.cast(b.dtype) if can_lossless_cast(x.dtype, a.dtype) else None),
   (UPat.var('x', dtypes.wints).cast(dtypes.wints, name="a").cast(name="b"), lambda x,a,b: x.ccast(b.dtype) if not x.overflows(a.dtype) else None),
-  # try to do math in int instead of long, keep weak const weak=
+  # narrow long ops whose operands and result fit and whose operation is defined in int, weak consts stay weak
   (UPat(GroupOp.Binary, src=(UPat(dtype=(dtypes.long, dtypes.weakint)),)*2, name="u"), lambda u:
     UOp(u.op, src=tuple(UOp.const(s.val) if s.op is Ops.CONST else s.cast(dtypes.int) for s in u.src)).cast(u.dtype)
     if dtypes.long in (s.dtype for s in u.src) and not any(v.overflows(dtypes.int) for v in (u,*u.src))
-    and not (u.op is Ops.SHR and u.src[1].vmax >= 32)
+    and not (u.op in (Ops.SHL, Ops.SHR) and u.src[1].vmax >= dtypes.int.bitsize)
     and not (u.op in (Ops.MOD, Ops.TRUNCMOD) and u.src[0].vmin <= dtypes.int.min and u.src[1].vmin <= -1 <= u.src[1].vmax) else None),
   ((UPat.var("x", dtypes.weakint) + UPat.cvar("c")).cast(dtypes.sints, name="cast"), lambda x,c,cast:x.cast(cast.dtype)+cast.const_like(c.val)),
   # an AFTER waits only on effects and the ops listed here, a REDUCE dep keeps its body ended by its ranges, any other dep is replaced by its srcs
@@ -412,7 +414,7 @@ def simplify_valid(valid:UOp) -> UOp|None:
 # ******** phase 3 is the complete symbolic ********
 
 def reduce_mul_chain(r:UOp) -> UOp|None:
-  if r.arg[0] not in {Ops.ADD, Ops.MAX}: return None
+  if r.arg not in {(Ops.ADD, 0), (Ops.MAX, 0)}: return None
   # max(x*m) = max(x)*m needs x*m monotone in x, and an unsigned multiply wraps
   if r.arg[0] is Ops.MAX and dtypes.is_unsigned(r.dtype): return None
   inside, outside = [], []
@@ -422,11 +424,6 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
     else: inside.append(m)
   if len(outside) == 0: return None
   return r.replace(src=(prod(inside) if len(inside) else r.src[0].const_like(1),)+r.src[1:])*prod(outside)
-
-def drop_and_clauses(cond:UOp, x:UOp, i:UOp) -> UOp|None:
-  keep, drop = partition(cond.split_uop(Ops.AND), lambda c: any(r in x.ranges for r in c.ranges))
-  return UOp.const(True).uprod(*keep).where(x, i) if drop else None
-pm_drop_and_clauses = PatternMatcher([(invalid_gate, drop_and_clauses)])
 
 # move conditions from where through CAST and MAX(0, x) to load's valid, drop clauses already in load
 def where_on_load(cond:UOp, x:UOp, zero:UOp) -> UOp|None:

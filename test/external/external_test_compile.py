@@ -2,11 +2,11 @@ import tempfile, unittest
 from dataclasses import replace
 from pathlib import Path
 import numpy as np
-from examples.openpilot.load_pickle import make_inputs
+from examples.openpilot.load_jit import make_inputs
 from tinygrad.helpers import Context, DEV, fetch, getenv
 from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.uop.ops import Ops
-from examples.openpilot.helpers import load_pickle, make_retargetable
+from examples.openpilot.helpers import load_artifact, make_retargetable
 
 
 class TestCompile(unittest.TestCase):
@@ -44,16 +44,16 @@ class TestCompile(unittest.TestCase):
     np.testing.assert_array_equal(yuv(input_frame=image, M_inv=Tensor(np.eye(3, dtype=np.float32), device='NPY')).numpy(), expected)
 
 
-@unittest.skipUnless(getenv("MODEL_PKL", ""), "requires an artifact from python examples/openpilot/compile_onnx.py")
+@unittest.skipUnless(getenv("MODEL_JIT", ""), "requires an artifact from python examples/openpilot/compile_onnx.py")
 class TestCompiledModel(unittest.TestCase):
   def setUp(self):
-    self.artifact = load_pickle(getenv("MODEL_PKL", ""), out_of_band=bool(getenv("PICKLE_OOB")))
+    self.artifact = load_artifact(getenv("MODEL_JIT", ""))
     self.model = self.artifact['run']
 
   def test_retarget(self):
     from tinygrad.runtime.autogen.libc import Elf64_Ehdr, EM_AARCH64
     make_retargetable(self.model)
-    with Context(DEV=replace(DEV.target("CPU"), arch="arm64,generic")): linear = lower_and_compile(self.model.captured._linear)
+    with Context(DEV=replace(DEV.target("CPU"), arch="arm64,generic")): linear = lower_and_compile(self.model.captured.src[0])
     for p in linear.toposort(enter_calls=True):
       if p.op is Ops.PROGRAM and p.arg.target.device == "CPU":
         self.assertEqual(Elf64_Ehdr.from_buffer_copy(p.src[-1].arg).e_machine, EM_AARCH64)

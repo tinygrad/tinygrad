@@ -5,8 +5,8 @@ from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
-from slopkernels.src.amd import (WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
-                                 _fast_fmax, _lane_xor, _nat, warp_reduce)
+from slopkernels.src.amd import (MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
+                                 _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
 
 GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
 Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 8, 10, 11, 12, 13, 14
@@ -22,7 +22,7 @@ OTF_FP8_QUANTS = {Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3
 _RPW2_QUANTS = {IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ3_S}
 _LDS_GRID_QUANTS = {IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS}
 _WMMA_TBL_QUANTS = {IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS, IQ3_S}
-_R3_FAST_B_QUANTS = {Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ1_S}
+_R3_FAST_B_QUANTS = (Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ3_S, IQ2_S, IQ1_S)
 IQ4NL_LUT = (0xbfad9881, 0xf6eaddcf, 0x26190d01, 0x71594535)
 IQ4NL_U8_LUT = tuple(x ^ 0x80808080 for x in IQ4NL_LUT)
 _IQ4NL_VALS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
@@ -141,18 +141,20 @@ def _iq4_scale(raw:UOp, base:UOp, sub:UOp, stream:bool|UOp=False) -> UOp:
 def _iq1_scale(raw:UOp, base:UOp, sub:UOp) -> tuple[UOp, UOp]:
   qh = raw[base + 17 + sub].cast(dtypes.uint32)
   return (((qh >> 12) & 7) * 2 + 1).float() * _half(raw[base]), (qh >> 15).eq(0).where(-0.125, 0.125)
-def _load_grid_lds(grid:UOp, qt:int|UOp, tid:UOp, threads:int|UOp, expand_iq3x:bool=True) -> UOp:
+def _load_grid_lds(grid:UOp, qt:int|UOp, tid:UOp, threads:int|UOp, expand_iq3x:bool=True, expand_iq3s:bool=False) -> UOp:
   g_len = grid.shape[0]
   if not expand_iq3x:
     g_lds, g_i = UOp.alloc((g_len,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range((g_len + threads - 1) // threads, 20)
     g_off = tid + g_i * threads
     return g_lds.after(g_lds[g_off.valid(g_off < g_len)].store(grid[g_off.valid(g_off < g_len)].load()).end(g_i).barrier())
-  is_iq3x = UOp.const(qt == IQ3_XXS, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_XXS)
-  g_lds_len = is_iq3x.where(512, g_len)
+  is_iq3s = (UOp.const(qt == IQ3_S, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_S)) if expand_iq3s else UOp.const(False, dtypes.bool)
+  is_iq3x = (UOp.const(qt == IQ3_XXS, dtypes.bool) if isinstance(qt, int) else qt.eq(IQ3_XXS)) | is_iq3s
+  g_lds_len = is_iq3x.where(g_len * 2, g_len)
   g_lds, g_i = UOp.alloc((g_lds_len,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range((g_len + threads - 1) // threads, 20)
   g_off = tid + g_i * threads
   gv = grid[g_off.valid(g_off < g_len)].load()
-  bf = [((gv >> (8 * i)) & 255).float() * UOp.const(1.0 / 64.0, dtypes.float32) for i in range(4)]
+  g_scale = is_iq3s.where(UOp.const(1.0, dtypes.float32), UOp.const(1.0 / 64.0, dtypes.float32))
+  bf = [((gv >> (8 * i)) & 255).float() * g_scale for i in range(4)]
   pk0 = _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {1}))", dtypes.uint32, bf[0], bf[1])
   pk1 = _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {1}))", dtypes.uint32, bf[2], bf[3])
   st_g = UOp.group(g_lds[is_iq3x.where(g_off * 2, g_off).valid(g_off < g_len)].store(is_iq3x.where(pk0, gv)),
@@ -959,7 +961,7 @@ def _quant_linear_f16_wmma_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UO
 
 # ******** RDNA3 Single-Buffered-B 2D FP16 WMMA (dense + MoE shared quant load/dequant) ********
 
-_R3_B_STRIDES = {Q4_K: 6, Q5_K: 10, Q6_K: 10, Q2_K: 10, IQ4_XS: 6, IQ4_NL: 5, Q8_0: 9, MXFP4: 5, NVFP4: 5, IQ3_XXS: 4, IQ1_S: 3}
+_R3_B_STRIDES = {Q4_K: 6, Q5_K: 10, Q6_K: 10, Q2_K: 10, IQ4_XS: 6, IQ4_NL: 5, Q8_0: 9, MXFP4: 5, NVFP4: 5, IQ3_XXS: 4, IQ3_S: 6, IQ2_S: 5, IQ1_S: 3}
 
 def _r3_load_b_q(q:int, rq:UOp, gn:UOp, gbg:UOp, in_features:UOp, e_off:int|UOp=0) -> list[UOp]:
   tw = QUANT_SIZES[q] // rq.dtype.itemsize
@@ -1004,6 +1006,18 @@ def _r3_load_b_q(q:int, rq:UOp, gn:UOp, gbg:UOp, in_features:UOp, e_off:int|UOp=
     sub, base = gbg % 8, e_off + gn * ow + (gbg // 8) * tw
     qs = _amd_load(rq[base + 1 + sub * 4], 4).bitcast(dtypes.uint32)
     return [qs[0], qs[1], _amd_load(rq[base + 33 + sub * 2], 2).bitcast(dtypes.uint32)[0], rq[base].load().cast(dtypes.uint32)]
+  if q == IQ3_S:
+    sub, base = gbg % 8, e_off + gn * ow + (gbg // 8) * tw
+    qs = _amd_load(rq[base + 1 + sub * 4], 4).bitcast(dtypes.uint32)
+    return [qs[0], qs[1], _amd_load(rq[base + 37 + sub * 2], 2).bitcast(dtypes.uint32)[0],
+            rq[base + 33 + sub // 2].load().cast(dtypes.uint32),
+            rq[base + 53 + sub // 4].load().cast(dtypes.uint32), rq[base].load().cast(dtypes.uint32)]
+  if q == IQ2_S:
+    sub, base = gbg % 8, e_off + gn * ow + (gbg // 8) * tw
+    return [_amd_load(rq[base + 1 + sub * 2], 2).bitcast(dtypes.uint32)[0],
+            _amd_load(rq[base + 17 + sub * 2], 2).bitcast(dtypes.uint32)[0],
+            rq[base + 33 + sub // 2].load().cast(dtypes.uint32),
+            rq[base + 37 + sub // 2].load().cast(dtypes.uint32), rq[base].load().cast(dtypes.uint32)]
   sub, base = gbg % 8, e_off + gn * ow + (gbg // 8) * tw  # IQ1_S
   return [_amd_load(rq[base + 1 + sub * 2], 2).bitcast(dtypes.uint32)[0],
           rq[base + 17 + sub].load().cast(dtypes.uint32), rq[base].load().cast(dtypes.uint32)]
@@ -1112,6 +1126,37 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
     e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
     return UOp.group(td[k_r, p_r * 2 + m_r, 0].store(exact_q.where(e0, h0 * sc2)),
                      td[k_r, p_r * 2 + m_r, 1].store(exact_q.where(e1, h1 * sc2))).end(m_r, p_r, k_r)
+  if q == IQ3_S:
+    sub, sg_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load(), reg[bi, 5].load()
+    qh = (qh_w >> _sh((sub & 1) * 8)) & 255
+    sc_f = _half(d_u) * (1 + 2 * ((sc_w >> _sh((sub & 3) * 4)) & 15)).float()
+    sc2, k_r, j_r = _splat_f_h2(sc_f), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    qw, j8 = reg[bi, k_r].load(), k_r * 4 + j_r
+    g_idx, s4 = ((qw >> _sh(j_r * 8)) & 255) | (((qh >> _sh(j8)) & 1) << 8), sg_w >> _sh(j8 * 4)
+    g0, g1 = grid[g_idx * 2].load() ^ _sign_h2(s4), grid[g_idx * 2 + 1].load() ^ _sign_h2(s4 >> 2)
+    h0, h1 = g0.reshape((1,)).bitcast(dtypes.half), g1.reshape((1,)).bitcast(dtypes.half)
+    e0 = UOp.stack((h0[0].float() * sc_f).cast(dtypes.half), (h0[1].float() * sc_f).cast(dtypes.half))
+    e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
+    return UOp.group(td[k_r, j_r, 0].store(exact_q.where(e0, h0 * sc2)),
+                     td[k_r, j_r, 1].store(exact_q.where(e1, h1 * sc2))).end(j_r, k_r)
+  if q == IQ2_S:
+    sub, q_w, s_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 0].load(), reg[bi, 1].load(), reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load()
+    qh, sc_b, d_b = (qh_w >> _sh((sub & 1) * 8)) & 255, (sc_w >> _sh((sub & 1) * 8)) & 255, _half(d_u) * 0.25
+    sf0, sf1 = ((sc_b & 15).float() + 0.5) * d_b, (((sc_b >> 4) & 15).float() + 0.5) * d_b
+    z32, sel01, sel23 = UOp.const(0, dtypes.uint32), UOp.const(0x05010400, dtypes.uint32), UOp.const(0x07030602, dtypes.uint32)
+    k_r, j_r = UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    j8 = k_r * 4 + j_r
+    p, k2, sc_f = j8 // 2, j8 % 2, k_r.eq(0).where(sf0, sf1)
+    sc2 = _splat_f_h2(sc_f)
+    gw = grid[(((q_w >> _sh(p * 8)) & 255) | (((qh >> _sh(2 * p)) & 3) << 8)) * 2 + k2].load()
+    s4, sel = ((s_w >> _sh(p * 8)) & 255) >> _sh(k2 * 4), (gw >> 4) & 0x03030303
+    hi_b, lo_b = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), sel), _amd_byte_perm(z32, UOp.const(0x00604000, dtypes.uint32), sel)
+    h0 = (_amd_byte_perm(hi_b, lo_b, sel01) ^ _sign_h2(s4)).reshape((1,)).bitcast(dtypes.half)
+    h1 = (_amd_byte_perm(hi_b, lo_b, sel23) ^ _sign_h2(s4 >> 2)).reshape((1,)).bitcast(dtypes.half)
+    e0 = UOp.stack((h0[0].float() * sc_f).cast(dtypes.half), (h0[1].float() * sc_f).cast(dtypes.half))
+    e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
+    return UOp.group(td[k_r, j_r, 0].store(exact_q.where(e0, h0 * sc2)),
+                     td[k_r, j_r, 1].store(exact_q.where(e1, h1 * sc2))).end(j_r, k_r)
   qs_w, qh_u, d_u = reg[bi, 0].load(), reg[bi, 1].load(), reg[bi, 2].load()  # IQ1_S
   sc_f = (((qh_u >> 12) & 7) * 2 + 1).float() * _half(d_u)
   sc2, is_p, z32 = _splat_f_h2(sc_f), (qh_u >> 15).eq(0), UOp.const(0, dtypes.uint32)
@@ -1147,7 +1192,7 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
   lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
   tid, col, lg, wave_k, wave_mn = wave * 32 + lane, lane % 16, lane // 16, wave % wk, wave // wk
   wave_m, wave_n = wave_mn // wn, wave_mn % wn
-  grid = _load_grid_lds(grids[0], ggml_type, tid, threads) if grids else None
+  grid = _load_grid_lds(grids[0], ggml_type, tid, threads, expand_iq3s=True) if grids else None
   b_elems = bn * k8_cnt * 8
   has_wk = wk > 1 if isinstance(wk, UOp) else UOp.const(wk > 1, dtypes.bool)
   red_f32_elems = has_wk.where(wm * wn * wk * tm * tn * 256, 0)
@@ -1506,7 +1551,7 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
 
 @functools.cache
 def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, sel:UOp, *,
-                          num_experts:UOp, ndev:UOp, bm:int|UOp=16) -> UOp:
+                          num_experts:UOp, ndev:UOp, bm:int|UOp=16, wave64:bool|UOp=False) -> UOp:
   m_tot, max_tiles = sel.shape[0], tile_exp.shape[0]
   assert isinstance(m_tot, UOp) and isinstance(max_tiles, UOp)
   bm_i = UOp.const(bm, dtypes.int32) if isinstance(bm, int) else bm.cast(dtypes.int32)
@@ -1530,9 +1575,10 @@ def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp,
   c_val = (tid < num_experts).where(cnt_lds.after(c1)[tid].load(), z)
   t_val = (c_val + bm_i - UOp.const(1, dtypes.int32)) // bm_i
   lc = lane.cast(dtypes.int32)
+  hw_off = (UOp.const(wave64, dtypes.bool) if isinstance(wave64, bool) else wave64).where((wave & 1).cast(dtypes.int32) * 32, z)
   def _wscan(v:UOp, steps:tuple[int, ...]) -> UOp:
     for d in steps:
-      p = _nat("__builtin_amdgcn_ds_bpermute({0}, {1})", dtypes.int32, (lc - d).maximum(0) << 2, v, inline=False)
+      p = _nat("__builtin_amdgcn_ds_bpermute({0}, {1})", dtypes.int32, (hw_off + (lc - d).maximum(0)) << 2, v, inline=False)
       v = (lc >= d).where(v + p, v)
     return v
   cs, ts = _wscan(c_val, (1, 2, 4, 8, 16)), _wscan(t_val, (1, 2, 4, 8, 16))
@@ -1823,14 +1869,12 @@ def _fp8_dequant_b128(q:int, get_u:Callable[[int|UOp], UOp], grid:UOp, bg:UOp, g
                (grid[(((q0 >> _sh(8 * p)) & 255) | (((qh_2 >> _sh(2 * p)) & 3) << 8)) * 2 + k].load() >> 4) & 0x03030303) ^
                _iq_sgn(s0 >> _sh(8 * p + 4 * k)))[2], meta)
 
-_R3_MOE_QUANTS = (Q4_K, Q5_K, Q6_K, Q8_0, Q2_K, MXFP4, NVFP4, IQ4_XS)
-
 @functools.cache
 def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
                            out_features:UOp, in_features:UOp, ggml_type:int|UOp, num_experts:UOp, x_share:int|UOp=1,
                            tm:int|UOp=1, wm:int|UOp=1, wn:int|UOp=4, tn:int|UOp=1, bk:int|UOp=64) -> UOp:
   # RDNA3 routed MoE prefill FP16 WMMA (single-buffered swizzled B_lds + cooperative A_lds, 1-stage b_reg prefetch).
-  qts = (ggml_type,) if isinstance(ggml_type, int) else _R3_MOE_QUANTS
+  qts = (ggml_type,) if isinstance(ggml_type, int) else _R3_FAST_B_QUANTS
   bm, bn, waves = wm * tm * 16, wn * tn * 16, wm * wn
   threads = waves * 32
   tok_tot, m_tiles_tot, x_rows = out.shape[0], tile_exp.shape[0], x.shape[0]
@@ -1865,6 +1909,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
           ).maximum(0).minimum(x_rows - 1)
   sl_done = src_lds.after(guard, r_sl)[tid_m.valid(tid < bm)].store(sr_t).end(r_sl).barrier()
   src_r, gdep = src_lds.after(sl_done), (guard, sl_done)
+  grid_g = grid.after(guard)
+  grid_lds = _load_grid_lds(grid_g, ggml_type, tid, threads, expand_iq3s=True)
   B_lds = UOp.alloc((1, bn, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
   B_h2 = B_lds.reshape(1, bn, k8_cnt, 4, 2)
   A_lds = UOp.alloc((1, bm, k8_cnt, 8), dtypes.half, addrspace=AddrSpace.LOCAL)
@@ -1894,9 +1940,10 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
     tmp_h2 = UOp.alloc((2, 4, 2, 2), dtypes.half, addrspace=AddrSpace.REG)
     td = tmp_h2.after(*dep, bi)
     tr = tmp_h2.after(_qswitch(ggml_type, [
-      (q, _r3_dequant_b_q(q, _qraw(raw_g, q), b_reg_m[q].after(b_dep), bi, gn, gbg, in_features, td, rid, fast_h2=True))
+      (q, _r3_dequant_b_q(q, _qraw(raw_g, q), b_reg_m[q].after(b_dep), bi, gn, gbg, in_features, td, rid,
+                          grid=grid_lds if q in (IQ3_XXS, IQ3_S) else grid_g, exact_q=UOp.const(False, dtypes.bool), fast_h2=True))
       for q in qts]))
-    ki_r, ji_r = UOp.range(2, rid + 3), UOp.range(4, rid + 4)
+    ki_r, ji_r = UOp.range(2, rid + 4), UOp.range(4, rid + 5)
     is_q4 = (ggml_type in (Q4_K, Q5_K)) if isinstance(ggml_type, int) else (ggml_type.eq(Q4_K) | ggml_type.eq(Q5_K))
     bk_v = ((bg // 2) * 4 + ki_r * 2 + (bg % 2)) if is_q4 is True else ((bg * 2 + ki_r) if is_q4 is False else
             is_q4.where((bg // 2) * 4 + ki_r * 2 + (bg % 2), bg * 2 + ki_r))
@@ -2759,3 +2806,116 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
     ep_group = UOp.group(ep_w1, ep_wk)
   kname = f"linear_{QUANT_NAMES[ggml_type]}_fp8_wmma" if isinstance(ggml_type, int) else "linear_quant_fp8_wmma"
   return ep_group.end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+
+# ******** CDNA MFMA 16x16x16 Routed MoE Prefill ********
+
+_CDNA_MOE_QUANTS = (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ1_S)
+
+def _ld_u32_a2(rq_u16:UOp, off:UOp) -> UOp:
+  return _nat("({{ unsigned int _v; __builtin_memcpy(&_v, (const void*)({0}), 4); _v; }})", dtypes.uint32, rq_u16[off], inline=False)
+
+def _cdna_dequant_sub32(q:int, raw:UOp, e_off:UOp, gn:UOp, grp:UOp, in_features:UOp, lg:UOp, grid:UOp) -> tuple[UOp, UOp]:
+  rq, c64, c4b, z32 = _qraw(raw, q), UOp.const(0x64006400, dtypes.uint32), UOp.const(0x4b000000, dtypes.uint32), UOp.const(0, dtypes.uint32)
+  slo, shi = UOp.const(0x05010500, dtypes.uint32), UOp.const(0x05030502, dtypes.uint32)
+  def _u4_to_h4(q4:UOp, off_u32:int, sc_h:UOp) -> UOp:
+    off = UOp.const(off_u32, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
+    f0 = _amd_byte_perm(c64, q4, slo).reshape((1,)).bitcast(dtypes.half) + off
+    f1 = _amd_byte_perm(c64, q4, shi).reshape((1,)).bitcast(dtypes.half) + off
+    return UOp.stack(f0[0] * sc_h, f0[1] * sc_h, f1[0] * sc_h, f1[1] * sc_h)
+  if q == Q8_0:
+    base = e_off + (gn * (in_features // 32) + grp) * 17
+    sc_h, c80 = rq[base].load().bitcast(dtypes.half), UOp.const(0x80808080, dtypes.uint32)
+    return (_u4_to_h4(_ld_u32_a2(rq, base + 1 + lg * 2) ^ c80, 0xe480e480, sc_h),
+            _u4_to_h4(_ld_u32_a2(rq, base + 1 + (4 + lg) * 2) ^ c80, 0xe480e480, sc_h))
+  base, sub = e_off + (gn * (in_features // 256) + grp // 8) * (QUANT_SIZES[q] // rq.dtype.itemsize), grp % 8
+  if q in (Q4_K, Q5_K):
+    sh, (d, dmin, sc_q, mn_q) = ((sub & 1) * 4).cast(dtypes.uint32), _q5_scales(rq, base, sub, stream=False)
+    ds, ndm, zf0, qs_off = d * sc_q, -(dmin * mn_q), UOp.const(-8388608.0, dtypes.float32), 4 if q == Q4_K else 12
+    def _q45_h4(j:UOp) -> UOp:
+      q4 = (rq[base + qs_off + (sub // 2) * 8 + j].load() >> sh) & 0x0f0f0f0f
+      if q == Q5_K: q4 = q4 | (((rq[base + 4 + j].load() >> sub.cast(dtypes.uint32)) & 0x01010101) << 4)
+      return UOp.stack(*(((_amd_byte_perm(c4b, q4, UOp.const(0x07060500 + b, dtypes.uint32)).bitcast(dtypes.float32) + zf0) * ds + ndm).cast(
+        dtypes.half) for b in range(4)))
+    return _q45_h4(lg), _q45_h4(4 + lg)
+  if q == Q6_K:
+    ql_b, qh_b = base + (sub // 4) * 32 + (sub % 2) * 16, base + 64 + (sub // 4) * 16
+    ql_sh, qh_sh = ((sub % 4 // 2) * 4).cast(dtypes.uint32), ((sub % 4) * 2).cast(dtypes.uint32)
+    sc_w, d_sc = rq[base + 96 + sub].load(), _half(rq[base + 104].load())
+    s0_h = ((sc_w & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float() * d_sc).cast(dtypes.half)
+    s1_h = (((sc_w >> 8) & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float() * d_sc).cast(dtypes.half)
+    def _q6_h4(j:UOp, s_h:UOp) -> UOp:
+      return _u4_to_h4(((_ld_u32_a2(rq, ql_b + j * 2) >> ql_sh) & 0x0f0f0f0f) |
+                       (((_ld_u32_a2(rq, qh_b + j * 2) >> qh_sh) & 0x03030303) << 4), 0xe420e420, s_h)
+    return _q6_h4(lg, s0_h), _q6_h4(4 + lg, s1_h)
+  if q == IQ1_S:
+    qh_u, qs_w = rq[base + 17 + sub].load().cast(dtypes.uint32), _ld_u32_a2(rq, base + 1 + sub * 2)
+    sc = (((qh_u >> 12) & 7) * 2 + 1).float() * _half(rq[base].load())
+    sc_h, d_sc_h = sc.cast(dtypes.half), ((qh_u >> 15).eq(0).where(0.125, -0.125) * sc).cast(dtypes.half)
+    sel01z, sel23z = UOp.const(0x05000400, dtypes.uint32), UOp.const(0x07000600, dtypes.uint32)
+    def _iq1_h4(h16:int) -> UOp:
+      p, k2 = h16 * 2 + (lg // 2), lg & 1
+      th = grid[(((qs_w >> _sh(p * 8)) & 255) | (((qh_u >> _sh(3 * p)) & 7) << 8)) * 2 + k2].load()
+      h0 = _amd_byte_perm(th, z32, sel01z).reshape((1,)).bitcast(dtypes.half)
+      h1 = _amd_byte_perm(th, z32, sel23z).reshape((1,)).bitcast(dtypes.half)
+      return UOp.stack(h0[0] * sc_h + d_sc_h, h0[1] * sc_h + d_sc_h, h1[0] * sc_h + d_sc_h, h1[1] * sc_h + d_sc_h)
+    return _iq1_h4(0), _iq1_h4(1)
+  qs_w, sg_w = _ld_u32_a2(rq, base + 1 + sub * 4), _ld_u32_a2(rq, base + 3 + sub * 4)
+  sc_h = (_half(rq[base].load()) * ((sg_w >> 28).float() + 0.5) * 0.25).cast(dtypes.half)
+  def _iq2_h4(h16:int) -> UOp:
+    p, k2 = h16 * 2 + (lg // 2), lg & 1
+    s4 = _iq_even_signs((sg_w >> _sh(7 * p)) & 127) >> _sh(k2 * 4)
+    w2 = _amd_load(grid[(((qs_w >> _sh(p * 8)) & 255) * 2 + k2) * 2], 2)
+    h0, h1 = (w2[0] ^ _sign_h2(s4)).reshape((1,)).bitcast(dtypes.half), (w2[1] ^ _sign_h2(s4 >> 2)).reshape((1,)).bitcast(dtypes.half)
+    return UOp.stack(h0[0] * sc_h, h0[1] * sc_h, h1[0] * sc_h, h1[1] * sc_h)
+  return _iq2_h4(0), _iq2_h4(1)
+
+@functools.cache
+def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
+                          out_features:UOp, in_features:UOp, ggml_type:UOp, x_share:UOp, tm:int|UOp=1) -> UOp:
+  tn, z32 = 4, UOp.const(0, dtypes.uint32)
+  bm, bn, bk, max_tiles = tm * 16, 64 * tn, 256 // tm, tile_exp.shape[0]
+  n_kb, n_sub, bk4, n_blks = in_features // bk, bk // 32, bk // 4, (out_features + bn - 1) // bn
+  gid, wave, lane = UOp.range(max_tiles * n_blks, 0, AxisType.GLOBAL), UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  tid, col, lg, tile_id, nb = wave * 64 + lane, lane % 16, lane // 16, gid // n_blks, gid % n_blks
+  early = _nat("({{ if (!({0})) return; 0; }})", dtypes.int32, tile_id.cast(dtypes.int32) < total_tiles[0].load(), inline=False)
+  raw, x, grid, tok_idx, out, tile_exp, tile_off, tile_cnt = (
+    u.after(early) for u in (raw, x, grid, tok_idx, out, tile_exp, tile_off, tile_cnt))
+  exp_i, t_off, t_cnt = (u[tile_id].load().cast(dtypes.weakint) for u in (tile_exp, tile_off, tile_cnt))
+  max_t = tok_idx.shape[0] - 1
+  idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  tok_in_tile = tok_idx[(t_off + tid).minimum(max_t)].load()
+  idx_r = idx_lds.after(idx_lds[tid.valid(tid < bm)].store((tid < t_cnt).where(tok_in_tile, UOp.const(0, dtypes.int32))).barrier())
+  g_lds1, gi1 = UOp.alloc((4096,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(16, 4)
+  g1_i = tid + gi1 * 256
+  grid_lds1 = g_lds1.after(g_lds1[g1_i].store(
+    _amd_byte_perm(z32, UOp.const(0xbc003c00, dtypes.uint32), grid[g1_i].load() & 0x03030303)).end(gi1).barrier())
+  g_lds2, gi2 = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(2, 5)
+  g2_i = tid + gi2 * 256
+  g2_sel = (grid[g2_i].load() >> 4) & 0x03030303
+  g2_hi, g2_lo = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), g2_sel), _amd_byte_perm(z32, UOp.const(0x00604000, dtypes.uint32), g2_sel)
+  grid_lds2 = g_lds2.after(UOp.group(
+    g_lds2[g2_i * 2].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x05010400, dtypes.uint32))),
+    g_lds2[g2_i * 2 + 1].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x07030602, dtypes.uint32)))).end(gi2).barrier())
+  a_lds, acc = UOp.alloc((bm, bk4 + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), _reg((tm, tn, 4), 0.0, idx_r)
+  kb, la, z_h = UOp.range(n_kb, 10), UOp.range((bm * bk4) // 256, 11), UOp.const(0.0, dtypes.half)
+  ar, ad4 = (tid + la * 256) // bk4, (tid + la * 256) % bk4
+  ti_r = idx_r[ar].load().cast(dtypes.weakint).maximum(0).minimum(max_t)
+  xv = _amd_load(x[(ti_r // x_share).minimum(x.shape[0] - 1), kb * bk + ad4 * 4], 4)
+  a_r = a_lds.after(UOp.group(*(a_lds.after(kb)[ar, ad4, j].store((ar < t_cnt).where(xv[j].cast(dtypes.half), z_h))
+                                for j in range(4))).end(la).barrier())
+  sub, nj, ti = UOp.range(n_sub, 12), UOp.range(tn, 13), UOp.range(tm, 14)
+  gn = (nb * bn + (wave * tn + nj) * 16 + col).minimum(out_features - 1)
+  a0 = UOp.stack(*(a_r[ti * 16 + col, sub * 8 + lg, j].load() for j in range(4)))
+  a1 = UOp.stack(*(a_r[ti * 16 + col, sub * 8 + 4 + lg, j].load() for j in range(4)))
+  def _run_q(q:int) -> UOp:
+    e_off = exp_i * (out_features * in_features * (QUANT_SIZES[q] // _qraw(raw, q).dtype.itemsize) // 256)
+    g_use = grid_lds1 if q == IQ1_S else (grid_lds2 if q == IQ2_XXS else grid)
+    b0, b1 = _cdna_dequant_sub32(q, raw, e_off, gn, kb * n_sub + sub, in_features, lg, g_use)
+    return acc[ti, nj].store(UOp.wmma(a1, b1, UOp.wmma(a0, b0, acc.after(kb, sub, nj, ti)[ti, nj], *MFMA_ARG), *MFMA_ARG)).end(ti, nj)
+  af = acc.after(_qswitch(ggml_type, [(q, _run_q(q)) for q in _CDNA_MOE_QUANTS]).end(sub).barrier().end(kb))
+  ti_o, nj_o = UOp.range(tm, 15), UOp.range(tn, 16)
+  gn_o = nb * bn + (wave * tn + nj_o) * 16 + col
+  st = UOp.group(*(out[idx_r[ti_o * 16 + lg * 4 + r].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((ti_o * 16 + lg * 4 + r) < t_cnt),
+                       gn_o.minimum(out_features - 1).valid(gn_o < out_features)].store(
+    af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
+  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=()))

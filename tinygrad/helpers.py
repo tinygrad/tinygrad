@@ -124,7 +124,6 @@ def pad_bytes(b:bytes, align:int) -> bytes: return b + b'\x00' * ((align - (len(
 # NOTE: you must create the exception inside the function where it's raised or you will get a GC cycle!
 def panic(e:type[Exception]|None=None, *arg): raise e(*arg) if e is not None else RuntimeError("PANIC!")
 
-@functools.cache
 def strides_for_shape(shape:tuple[T, ...]) -> tuple[T|int, ...]:
   strides = tuple(itertools.accumulate(reversed(shape[1:]), operator.mul, initial=1))[::-1]
   return tuple(0 if s == 1 else st for s, st in zip(shape, strides))
@@ -213,8 +212,7 @@ class Target:
       (iface, indices), s = ((iface_split[0], iface_split[1]) if len(iface_split:=split[0].rsplit(":", 1)) == 2 else (split[0], ""), split[1])
     elif len(split) > 2: raise RuntimeError(f"too many '+' in target string: {s!r}")
     else: iface, indices = "", ""
-    if len(parts:=s.split(':')) > 4: raise RuntimeError(f"too many ':' in target string: {s!r}")
-    dev, ren, arch, props = parts + [""]*(4-len(parts))
+    dev, ren, arch, props = (s.split(':', 3) + [""]*3)[:4]
     return Target(dev.upper(), ren.upper(), arch, iface, indices, props)
   def __repr__(self):
     fst, snd = ":".join([self.interface, self.indices]).rstrip(":"), ":".join([self.device, self.renderer, self.arch, self.props]).rstrip(":")
@@ -288,6 +286,8 @@ PROFILE = ContextVar("PROFILE", abs(VIZ.value))
 SPEC = ContextVar("SPEC", 1)
 # TODO: disable by default due to speed
 CHECK_OOB = ContextVar("CHECK_OOB", 0)
+# set to 1, this uses tuplize in the linearizer sort order
+TUPLE_ORDER = ContextVar("TUPLE_ORDER", 1)
 # set to 0 to disable the compiler cache
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs

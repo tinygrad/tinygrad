@@ -20,10 +20,10 @@ from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_so
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
-SQTT = ContextVar("SQTT", abs(VIZ.value)>=2)
+SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
   ContextVar("SQTT_ITRACE_SE_MASK", 0b11), ContextVar("SQTT_LIMIT_SE", 0), ContextVar("SQTT_SIMD_SEL", 0), ContextVar("SQTT_TOKEN_EXCLUDE", 0)
-PMC = ContextVar("PMC", abs(VIZ.value)>=2)
+PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 
 RING_SIZE = 16 << 20
 SDMA_MAX_COPY = 1 << 30
@@ -387,7 +387,6 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
     for xcc_id in range(xccs): # architected flat scratch: each xcc gets its ring of waves. xccs are gfx9, its wave size is in 1024 bytes
       pkts += pred_exec(xccs, 1 << xcc_id, wreg(gc.regCOMPUTE_DISPATCH_SCRATCH_BASE_LO, scratch_addr >> 8))
       scratch_addr += waves_for(dev).cast(dtypes.uint64) * (scratch_wavesize(dev, data.private_segment_size) * 1024)
-  pkts += acquire_mem(gc, gli=0, gl2=0)
   if pmc_on() or sqtt_on():
     slot = prof_slot(dev, next(ctx.nth))
     if sqtt_on(): pkts += sqtt_start(devs, slot) + sqtt_setup_exec(dev, xccs, prg.arg)
@@ -421,14 +420,15 @@ def mec_exec_barrier(ctx:MECCtx) -> list[sint]:
     dispatch_init = ctx.gc.regCOMPUTE_DISPATCH_INITIATOR.encode(force_start_at_000=1, compute_shader_en=1)
     pkts += pkt3(pm4.PACKET3_DISPATCH_DIRECT, ctx.xccs, 1, 1, dispatch_init)
     pkts += pkt3(pm4.PACKET3_EVENT_WRITE, pm4.EVENT_TYPE(import_soc(ctx.gc.version).CS_PARTIAL_FLUSH) | pm4.EVENT_INDEX(EVENT_INDEX_PARTIAL_FLUSH))
-  return pkts
+  # invalidate once nothing runs. invalidating while an earlier kernel still runs sometimes gives the next kernel wrong results
+  return pkts + acquire_mem(ctx.gc, gli=0, gl2=0)
 
 def mec_release(ctx:MECCtx, address:UOp, value, data_sel:int, int_sel:int, cache_flush=False) -> list[sint]:
   barrier = mec_exec_barrier(ctx) if ctx.xccs > 1 else []
   return barrier + pred_exec(ctx.xccs, 0b1, release_mem(ctx.gc, address, value, data_sel, int_sel, cache_flush))
 
 def mec_start(ctx:MECCtx) -> list[sint]:
-  pkts = list[sint]()
+  pkts = acquire_mem(ctx.gc, gli=0, gl2=0)
   if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch. kfd leaves that unset on a pm4 queue
     pkts += wreg(ctx.gc.regCOMPUTE_TG_CHUNK_SIZE, 1)
     xcc_id = AMDReg("regCOMPUTE_CURRENT_LOGIC_XCC_ID", 0xe25, 0, {}, ctx.gc.bases)
@@ -749,7 +749,7 @@ class PCIIface(PCIIfaceBase):
       doorbell_index = self.dev_impl.gfx.setup_ring(*(rcvr_params:=(ring._buf, ring.nbytes, gart._buf+rptr,
         gart._buf+wptr, eop_buffer._buf, eop_buffer.nbytes, idx)))
 
-    put_value = Buffer(host:=host_of(self.dev.device), 8, initial_value=bytes(8))
+    put_value = Buffer(host:=self.host or host_of(), 8, initial_value=bytes(8))
     doorbell = Buffer(host, 8, options=BufferSpec(external_ptr=self.dev_impl.doorbell64.addr + doorbell_index*8), preallocate=True)
     return AMDQueueDesc(ring=ring, doorbell=doorbell, read_ptr=gart.view(8, rptr).ensure_allocated(),
       write_ptr=gart.view(8, wptr).ensure_allocated(), put_value=put_value, eop_buffer=eop_buffer, params=rcvr_params)

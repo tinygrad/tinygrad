@@ -249,5 +249,9 @@ class TestSymbolicOps(unittest.TestCase):
     np.testing.assert_equal((vi < 5).where(t, 0).numpy(), [1., 2.])
     np.testing.assert_equal(vi.isclose(Tensor([3., 4.])).numpy(), [True, False])
 
+  def test_full_symbolic_fill(self):
+    t = Tensor.full((2, 3), Variable("x", 1, 10).bind(5))
+    self.assertEqual(t.shape, (2, 3))
+
 if __name__ == '__main__':
   unittest.main()

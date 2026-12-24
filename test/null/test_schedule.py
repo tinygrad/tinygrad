@@ -1,6 +1,6 @@
 # schedule tests that pass on NULL backend (no copyout needed)
-import unittest
-from typing import cast
+import unittest, gc, contextlib
+from typing import Callable, Iterator, cast
 from tinygrad import nn, dtypes, Device, Tensor, Variable, getenv
 from tinygrad.helpers import Context, all_same, GlobalCounters
 from tinygrad.uop.ops import UOp, Ops, GroupOp, UPat, KernelInfo
@@ -8,7 +8,14 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, full_rewrite_to_sink
 from tinygrad.codegen import pm_copy_from_store
-from test.helpers import check_schedule, KernelCountException, jit_cache_count, measure_mem, run_schedule
+from test.helpers import check_schedule, KernelCountException, jit_cache_count, run_schedule
+
+@contextlib.contextmanager
+def measure_mem() -> Iterator[Callable[[], int]]:
+  with Context(DEV="NULL"):
+    gc.collect()
+    base = GlobalCounters.mem_used
+    yield lambda: (gc.collect(), GlobalCounters.mem_used - base)[1]
 
 def _realize_weights(m):
   for p in nn.state.get_parameters(m): p.realize()

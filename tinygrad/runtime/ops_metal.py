@@ -19,7 +19,6 @@ DLL("CoreGraphics", "CoreGraphics")
 
 # FIXME: these need autogen to support objc categories
 # https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/ObjectiveC/Chapters/ocCategories.html
-@functools.cache
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
@@ -143,7 +142,7 @@ def metal_submit(s:UOp) -> UOp:
         nbytes = at + 48
       # a command is [lib, name, dims, off, barrier]
       consts = [UOp.const(1 if isinstance(d, UOp) else d, dtypes.uint64) for d in (*dims, off, barrier)]
-      cmds.append(UOp(Ops.LINEAR, src=(UOp(Ops.BINARY, arg=obj.lib), UOp(Ops.BINARY, arg=obj.name.encode()), *consts)))
+      cmds.append(UOp.sink(UOp(Ops.BINARY, arg=obj.lib), UOp(Ops.BINARY, arg=obj.name.encode()), *consts))
       barrier = False
     elif u.op is Ops.BARRIER and u.arg is None: barrier = True
     elif u.op is Ops.CALL and u.body is UOp.native("timestamp"): stamps.append(u.src[1])
@@ -272,6 +271,7 @@ class MetalDevice(Compiled):
     if sys.is_finalizing(): return # the event doesn't wake at exit
     wait = objc.msg("waitUntilSignaledValue:timeoutMS:", ctypes.c_bool, [ctypes.c_uint64, ctypes.c_uint64])
     if not wait(self.event, value, int(self.wait_timeout_ms)): raise RuntimeError(f"{self.device} signal wait timed out")
+    sig[0] = max(sig[0], value)
 
   def _read_cb_times(self):
     for slots, start in [(buf.host.view(fmt='Q'), start) for buf, start in self.prof_ents]:

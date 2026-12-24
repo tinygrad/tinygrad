@@ -1,13 +1,12 @@
 """Compile an ONNX model into a TinyJit artifact."""
-import argparse, pickle
+import argparse
 from pathlib import Path
 import numpy as np
 from tinygrad import Tensor, Device, TinyJit, Context, dtypes
 from tinygrad.dtype import _to_np_dtype
 from tinygrad.helpers import fetch, DEBUG
 from tinygrad.nn.onnx import OnnxPBParser, OnnxRunner
-from tinygrad.codegen.compile import lower_and_compile
-from examples.openpilot.helpers import allocate_inputs, dump_pickle, load_pickle, make_retargetable, benchmark
+from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, retarget, make_retargetable, benchmark
 
 def onnx_metadata(path):
   parser = OnnxPBParser(path, load_external_data=False)
@@ -31,7 +30,6 @@ if __name__ == '__main__':
   parser.add_argument('onnx')
   parser.add_argument('output')
   parser.add_argument('--benchmark-runs', type=int, default=20)
-  parser.add_argument('--out-of-band', action='store_true', help='stream protocol-5 buffers for large models')
   parser.add_argument('--retargetable', action='store_true', help='output retargetable jit (requires recompilation when loading)')
   args = parser.parse_args()
   path = fetch(args.onnx) if '://' in args.onnx else Path(args.onnx)
@@ -69,12 +67,9 @@ if __name__ == '__main__':
 
   if args.retargetable: make_retargetable(run)
 
-  artifact = {'metadata': metadata, 'run': run, 'input_specs': specs, 'output_specs': output_specs}
+  save_artifact(args.output, run, metadata=metadata, input_specs=specs, output_specs=output_specs)
 
-  if args.out_of_band: dump_pickle(artifact, args.output)
-  else: pickle.dump(artifact, open(args.output, 'wb'))
-
-  # test pickled jit
-  loaded = load_pickle(args.output, out_of_band=args.out_of_band)
-  if args.retargetable: loaded['run'].captured._linear = lower_and_compile(loaded['run'].captured._linear)
+  # test saved jit
+  loaded = load_artifact(args.output)
+  if args.retargetable: retarget(loaded['run'])
   np.testing.assert_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

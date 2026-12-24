@@ -1,3 +1,4 @@
+import contextlib
 from dataclasses import replace
 import math
 import unittest
@@ -182,7 +183,7 @@ class TestQ8Quantize(unittest.TestCase):
   def test_iq3_s_linear(self):
     self._test_split_k_and_wmma(21, basis=True)
     self._test_moe_decode(IQ3_S)
-    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
+    with self._assert_wmma_only():
       self._test_quant_linear(IQ3_S, QUANT_SIZES[IQ3_S], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
   def test_iq2_s_linear(self): self._test_split_k_and_wmma(22, basis=True)
   def test_mxfp4_linear(self): self._test_quant_linear(39, 136, in_features=1056, token_counts=(1, 3))
@@ -190,19 +191,28 @@ class TestQ8Quantize(unittest.TestCase):
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
 
-  @staticmethod
-  def _wmma_only(name:str):
-    if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
-    return slopkernels.get(name)
+  @contextlib.contextmanager
+  def _assert_wmma_only(self):
+    from tinygrad.llm import ops as llm_ops
+    names: list[str] = []
+    orig = llm_ops._get_kernel
+    def _check(name:str, **kw):
+      if "_gemv_" in name: raise AssertionError(f"expected WMMA, got {name}")
+      names.append(name)
+      res = orig(name, **kw)
+      self.assertIsNotNone(res, f"expected WMMA kernel {name} to load")
+      return res
+    with patch.object(llm_ops, "_get_kernel", side_effect=_check): yield
+    self.assertTrue(any("_gemm_" in n for n in names), f"expected WMMA, got {names}")
 
   def test_wmma_linear_symbolic(self):
-    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
+    with self._assert_wmma_only():
       # Symbolic padding is shared; cover the Q4/Q5 and IQ4 LUT WMMA kernel families (IQ3_S covered in test_iq3_s_linear).
       for typ in (Q4_K, IQ4_XS):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=256, out_features=16, token_counts=(17,), bias=True, symbolic=True)
 
   def test_mixed_quant_linear_wmma_tiles(self):
-    with patch("tinygrad.llm.model._load_kernel", side_effect=self._wmma_only):
+    with self._assert_wmma_only():
       # Token tiling is independent of the format. Q6 also covers odd super-block counts; the basis test covers every format.
       for typ, tokens, in_features in ((Q8_0, 64, 256), (Q6_K, 32, 768)):
         self._test_quant_linear(typ, QUANT_SIZES[typ], in_features=in_features, out_features=64, token_counts=(tokens,), bias=True)

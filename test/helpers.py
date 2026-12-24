@@ -1,6 +1,6 @@
-import sys, gc, struct, unittest, contextlib
+import sys, struct, unittest
 from dataclasses import replace
-from typing import Any, Callable, Iterator
+from typing import Any
 import numpy as np
 from tinygrad import Tensor, dtypes, Device
 from tinygrad.device import Buffer
@@ -70,13 +70,6 @@ def check_schedule(t:Tensor|list[Tensor]|UOp, allowed:int, to_prerealize:list[Te
     raise KernelCountException(allowed, kernel_cnt)
   return linear, externs
 
-@contextlib.contextmanager
-def measure_mem() -> Iterator[Callable[[], int]]:
-  Device.default.synchronize()
-  gc.collect()
-  base = GlobalCounters.mem_used
-  yield lambda: (gc.collect(), GlobalCounters.mem_used - base)[1]
-
 def assert_kernel_count(expected:int):
   got = GlobalCounters.kernel_count
   if got != expected: raise KernelCountException(expected, got)
@@ -89,7 +82,7 @@ def jit_cache_count(linear:UOp) -> int:
   return sum(len(c.arg.hcq.kernels) if (c:=call.without_after).arg.hcq is not None else 1 for call in linear.src)
 
 def assert_jit_cache_len(fxn, expected_len):
-  linear = fxn.captured._linear if fxn.captured is not None else None
+  linear = fxn.captured.src[0] if fxn.captured is not None else None
   if linear is None or not linear.src:
     if expected_len != 0: raise KernelCountException(expected_len, 0)
     return

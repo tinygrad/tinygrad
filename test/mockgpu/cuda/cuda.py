@@ -14,8 +14,7 @@ def out(p, value, t=ctypes.c_uint64) -> int:
   return cuda.CUDA_SUCCESS
 def handle(p) -> int: return ctypes.cast(p, ctypes.c_void_p).value or 0
 
-def enqueue(stream, work:Callable[[], Any]) -> int:
-  streams[handle(stream)].append(work)
+def run_streams():
   progress = True
   while progress: # run whatever can proceed, a stream waits at its head
     progress = False
@@ -23,6 +22,10 @@ def enqueue(stream, work:Callable[[], Any]) -> int:
       while q and q[0]():
         q.pop(0)
         progress = True
+
+def enqueue(stream, work:Callable[[], Any]) -> int:
+  streams[handle(stream)].append(work)
+  run_streams()
   return cuda.CUDA_SUCCESS
 
 def alloc(p, size:int) -> int:

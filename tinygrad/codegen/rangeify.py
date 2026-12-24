@@ -20,19 +20,10 @@ def broadcast_ranges(x:UOp, s:UOp, rngs:tuple[UOp, ...]) -> tuple[UOp, ...]:
 
 pm_add_ranges = PatternMatcher([
   (UPat.var("dst").store(UPat.var("src")), lambda dst, src: dst.index(*(r:=new_ranges(dst.shape))).store(src.index(*r)).end(*r)),
-  (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x: x.reduce(*new_ranges(x.shape[:r.arg[1]]), *r.src[1:], arg=r.arg)),
+  (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x:
+   x.index(*(rr:=new_ranges(x.shape[:r.arg[1]]))).reduce(*rr, *r.src[1:], arg=(r.arg[0], 0)) if r.arg[1] else None),
   (UPat.var("x").stage(name="st", allow_any_len=True),
   lambda st, x: x.index(*(r:=new_ranges(x.shape))).stage(*st.src[1:], *r, arg=st.arg).view_as(st.shape)),
-])
-
-pm_push_ranges = PatternMatcher([
-  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
-  (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
-  lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
-  (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, r, x: x.index(*(rr:=r.src[1:])[:r.arg[1]], *ind.src[1:]).reduce(*rr, arg=(r.arg[0], 0))),
-  (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
-  lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])
 
 def _stack_select(rcmp:UOp, srcs:list[UOp]) -> UOp:
@@ -41,15 +32,14 @@ def _stack_select(rcmp:UOp, srcs:list[UOp]) -> UOp:
   half = 1 << ((len(srcs)-1).bit_length()-1)
   return (rcmp % (2*half) < half).where(_stack_select(rcmp, srcs[:half]), _stack_select(rcmp, srcs[half:]))
 
-def convert_stack_to_where(ind:UOp, x:UOp) -> UOp: return _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])
-
 def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
-  # an invalid index reads 0
-  gates = [g for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
+  # an invalid index reads 0, a valid is false where it is Invalid
+  gates = [g.get_valid() & g.get_idx() for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
   return UOp.uprod(*gates).where(ret, ret.dtype.const(0)) if gates else ret
 
 def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
-  if x.op is not Ops.PAD: return gate_index(ind.src[1:], ind)
+  # the gates inside the index math are lifted out first
+  if x.op is not Ops.PAD: return gate_index(tuple(s.simplify() for s in ind.src[1:]), ind)
   return gate_index(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]), x.src[0].index(*axes))
 
 def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
@@ -58,11 +48,19 @@ def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
 
 pm_convert_index_to_where = PatternMatcher([(UPat.var("x").index(name="ind", allow_any_len=True), convert_index_to_where)])
 
-pm_convert_ranges = PatternMatcher([
-  (UPat(Ops.STACK, name="x").index(name="ind", allow_any_len=True), convert_stack_to_where),
+pm_push_ranges = PatternMatcher([
+  (UPat(Ops.STACK, name="x").index(name="ind", allow_any_len=True),
+  lambda ind, x: _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])),
   (UPat(Ops.PAD, name="x").index(name="ind", allow_any_len=True), convert_index_to_where),
   (UPat.var("x").after(UPat.var("x").index(name="ind", allow_any_len=True).store(invalid_pat).end(allow_any_len=True, name="e"))
-  .index(allow_any_len=True), fold_invalid_after)
+  .index(allow_any_len=True), fold_invalid_after),
+  (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
+  (UPat(GroupOp.Elementwise, name="x").index(name="ind", allow_any_len=True),
+  lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
+  (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
+  lambda ind, r, x: x.index(*ind.src[1:]).reduce(*r.src[1:], arg=r.arg)),
+  (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
+  lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])
 
 def kernel_boundary(x:UOp) -> bool:
@@ -161,17 +159,16 @@ def add_arg(ctx, x:UOp) -> UOp|None:
   ctx.args.append(a:=UOp.variable("_device_num", 0, x.vmax, x.dtype) if x.op is Ops.RANGE else x)
   return a.param_like(slot=len(ctx.args)-1)
 
-def add_range(ctx, r:UOp) -> UOp:
-  bound = r.src[0] if r.src[0].op is Ops.CONST else graph_rewrite(r.src[0], pm_kernel, ctx=ctx, walk=True, name="kernel range bound")
-  return r.replace(src=(bound,), arg=(r.arg[0], ctx.rids[r.arg]))
-
-pm_kernel = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg), (UPat(Ops.RANGE, name="r"), add_range)])
+pm_kernel_args = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg)])
+pm_kernel_ranges = PatternMatcher([
+  (UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg]))),
+])
 
 def split_kernel(s:UOp) -> UOp|None:
   # Codegen prefers that ranges are ordered and renumbered according to creation order.  Initial ID < 0 => a RANGE inserted by rangeify.
   rargs = [x.arg for x in s.toposort(gate=lambda x: not kernel_boundary(x)) if x.op is Ops.RANGE]
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
-  s = graph_rewrite(s, pm_kernel, ctx=(ctx:=SplitCtx(rids)), bottom_up=True, walk=True, name="kernel")
+  s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   return s.end(*sorted([r for r in s.ranges if r.axis_type is not AxisType.DEVICE], key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
 
 pm_split_kernels = PatternMatcher([
@@ -197,11 +194,11 @@ pm_simplify_graph = PatternMatcher([
 def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_insert_stages, ctx=count_uses(tsink), bottom_up=True, name="insert stages")
   tsink = graph_rewrite(tsink, pm_add_ranges+pm_convert_index_to_where, walk=True, name="add ranges")
-  tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
+  tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
-  tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
+  tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Kernel Graph")
