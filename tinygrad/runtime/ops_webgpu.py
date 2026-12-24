@@ -98,9 +98,8 @@ class WebGPUProgram(Program['WebGpuDevice']):
 
   @suppress_finalizing
   def __del__(self):
-    if hasattr(self, 'pipeline'):  # missing if __init__ failed
-      webgpu.wgpuComputePipelineRelease(self.pipeline)
-      webgpu.wgpuBindGroupLayoutRelease(self.bind_layout)
+    webgpu.wgpuComputePipelineRelease(self.pipeline)
+    webgpu.wgpuBindGroupLayoutRelease(self.bind_layout)
     webgpu.wgpuShaderModuleRelease(self.prg)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw) -> float|None:
