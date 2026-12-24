@@ -85,7 +85,7 @@ class TestTensorParallel(unittest.TestCase):
         value = rng.normal(1, .1, weight.shape) if name.endswith('norm.weight') else rng.normal(0, .2, weight.shape)
         writer.add_tensor(name, value.astype(np.float32))
       write_gguf(writer)
-      single, parallel = Transformer.from_gguf(path, 16, realize=True)[0], Transformer.from_gguf(path, 16, realize=True, shard=2)[0]
+      single, parallel = Transformer.from_gguf(path, 16, realize=True)[0].weights, Transformer.from_gguf(path, 16, realize=True, shard=2)[0].weights
       block = parallel.blk[0]
       self.assertEqual((block.ffn_gate_exps.weight.uop.axis, block.ffn_up_exps.weight.uop.axis, block.ffn_down_exps.weight.uop.axis), (1, 1, 2))
       x = Tensor(rng.normal(size=(1, 4, config.dim)).astype(np.float32)).realize()
@@ -115,7 +115,7 @@ class TestTensorParallel(unittest.TestCase):
           writer.add_tensor(name, value.astype(np.float32))
       write_gguf(writer)
       with Context(SLOP=0):
-        single, parallel = Transformer.from_gguf(path, 16)[0], Transformer.from_gguf(path, 16, shard=2)[0]
+        single, parallel = Transformer.from_gguf(path, 16)[0].weights, Transformer.from_gguf(path, 16, shard=2)[0].weights
         block = parallel.blk[0]
         self.assertEqual((block.ffn_gate_exps.weight.uop.axis, block.ffn_up_exps.weight.uop.axis, block.ffn_down_exps.weight.uop.axis),
                          (None, None, None))
@@ -126,7 +126,7 @@ class TestTensorParallel(unittest.TestCase):
       # Already-split axis-0 experts must also fall back cleanly if the provider rejects or errors on moe_linear.
       from unittest.mock import patch
       if amd_custom_kernels_supported(DEVICES[0]):
-        p_ep = Transformer.from_gguf(path, 16, shard=2)[0]
+        p_ep = Transformer.from_gguf(path, 16, shard=2)[0].weights
         self.assertEqual(p_ep.blk[0].ffn_gate_exps.weight.uop.axis, 0)
         with patch("tinygrad.llm.ops._get_kernel", return_value=None):
           np.testing.assert_allclose(p_ep.blk[0]._feed_forward(x.shard(DEVICES)).to(Device.DEFAULT).numpy(), ref, atol=2e-2, rtol=2e-2)
@@ -200,7 +200,7 @@ class TestTensorParallel(unittest.TestCase):
                 rng.normal(0, .5 if 'token_embd' in name else .05, weight.shape)
         writer.add_tensor(name.replace('ffn_norm', 'post_attention_norm'), value.astype(np.float16))
       write_gguf(writer)
-      parallel = Transformer.from_gguf(path, 4, realize=True, shard=2)[0]
+      parallel = Transformer.from_gguf(path, 4, realize=True, shard=2)[0].weights
       # Greedy outputs from the unsharded model with these seeded weights. Check initial and cached decode;
       # generation/JIT replay have separate tests, and need not compile a second model here.
       temperature = Tensor([0.0]).realize()

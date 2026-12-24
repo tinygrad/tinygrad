@@ -507,12 +507,12 @@ class TestLLMToolCalls(unittest.TestCase):
 
 class TestTransformerGenerate(unittest.TestCase):
   def test_warmup(self):
-    model, calls = Transformer(TEST_CONFIG), []
+    model, calls = Transformer(TEST_CONFIG).runner(), []
     def generate(tokens, **kwargs):
       calls.append(tokens)
       yield from (1, 2)
     with patch.object(model, "generate", generate): model.warmup()
-    self.assertEqual(calls, [[0], [0]])
+    self.assertEqual(calls, [[0]*30, [1]*30])
 
   def test_template_starts_reasoning(self):
     router = StreamRouter({}, reasoning=True)

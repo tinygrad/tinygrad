@@ -765,7 +765,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     j1, j4, j8, w = mk(), mk(), mk(), {"w": Tensor.zeros(4, 4, device="CPU").realize()}
     m = LLMRunner({1: j1, 8: j8, 4: j4}, w, max_context=32, sw=4, ring=8)
     self.assertEqual(len(nn.state.get_parameters(m)), 1)
-    for pf, exp in ((0, (2, 0, 0)), (3, (4, 2, 0)), (1, (6, 4, 2))):
+    for pf, exp in ((0, (2, 2, 0)), (3, (4, 4, 0)), (1, (8, 6, 2))):
       m.warmup(pf)
       self.assertEqual((j1.cnt, j4.cnt, j8.cnt), exp)
     toks = list(range(10))
@@ -782,7 +782,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # decode-only runner & mid-prefill abort truncation
     m_only = LLMRunner({1: (j_only := mk())}, w, max_context=32)
     m_only.warmup()
-    self.assertEqual((j_only.cnt, next(m_only.generate([10, 11, 12]))), (2, 13))
+    self.assertEqual((j_only.cnt, next(m_only.generate([10, 11, 12]))), (4, 13))
     def boom(*_): raise RuntimeError("abort")
     m_err = LLMRunner({1: boom, 4: boom}, w, max_context=32)
     m_err._cached_tokens = [1, 2, 3, 4, 5]

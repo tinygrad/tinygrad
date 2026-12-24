@@ -137,9 +137,9 @@ def main():
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark and not args.export else 1)
 
   if args.export:
-    assert isinstance(model, LLMRunner) or not (model.config.ple or model.config.dflash), "can't export per-layer embeddings or a draft model"
+    assert not model.ple_writes and model.spec_jit is None, "can't export per-layer embeddings or a draft model"
     caches = [Tensor(u.storage_base) for u in model.caches]
-    metadata = {"llm":str((args.max_context, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+    metadata = {"llm":str((model.max_context, [(t.shape, t.dtype.name, t.device) for t in caches]))}
     return jit_save({str(cs):jit for cs, jit in model.jits.items()}, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
