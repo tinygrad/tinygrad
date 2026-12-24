@@ -13,6 +13,10 @@ from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.renderer.tc import TensorCore, amd_cdna_1616128
 from tinygrad.renderer.llvmir import LLVMRenderer, AMDLLVMRenderer
+from tinygrad.renderer.isa import ISARenderer
+from tinygrad.renderer.amd.rdna3 import RDNA3Renderer
+
+def _is_wmma(u:UOp) -> bool: return u.op is Ops.WMMA or (u.op is Ops.CALL and "v_wmma_" in str(u.body.arg.code).lower())
 
 # TODO: write a clean version of this
 from test.runtime.test_linearizer import helper_realized_ast, helper_linearizer_opt
@@ -50,7 +54,7 @@ def helper_tc_ensure_uops_and_opts_count(N: int, M:int, K:int, dtype_in:DType, d
 
   if ensure_triggered:
     program = to_program(replace_opts(realized_ast, opts_to_apply), Device[Device.DEFAULT].renderer)
-    wmmas = len([uop for uop in tuple(program.src[1].src) if uop.op is Ops.WMMA])
+    wmmas = len([uop for uop in tuple(program.src[1].src) if _is_wmma(uop)])
     tcs = len([x for x in program.src[0].arg.applied_opts if x.op is OptOps.TC])
     assert wmmas > 0, "tensor core not triggered"
     assert tcs == 1, "tensor core opt not included"
@@ -71,7 +75,7 @@ def helper_tc_allclose(N:int, M:int, K:int, dtype_in:DType, dtype_out:DType, axi
   opts = [Opt(op=OptOps.TC, axis=axis, arg=(tc_select, tc_opt, use_tensor_cores))] + extra_opts
   ast = replace_opts(realized_ast, opts)
   pu = to_program(ast, Device[Device.DEFAULT].renderer)
-  if use_tensor_cores == 1: assert len([uop for uop in pu.src[1].src if uop.op is Ops.WMMA]) > 0, "wmma not triggered"
+  if use_tensor_cores == 1: assert len([uop for uop in pu.src[1].src if _is_wmma(uop)]) > 0, "wmma not triggered"
   assert len([x for x in pu.src[0].arg.applied_opts if x.op is OptOps.TC]) == 1, "tensor core opt not included"
   run_program(ast, bufs)
   if dtype_in == dtypes.half: tc_atol, tc_rtol = 1e-2, 1e-3
@@ -136,7 +140,13 @@ class TestTensorCores(unittest.TestCase):
           a = Tensor.empty(tc.dims[1]*8, tc.dims[2]*8, dtype=tc.dtype_in)
           b = Tensor.empty(tc.dims[2]*8, tc.dims[0]*8, dtype=tc.dtype_in)
           ast = a.matmul(b, dtype=tc.dtype_out).schedule_linear().src[-1].src[0]
-          wmmas = [u for u in to_program(ast, Device[Device.DEFAULT].renderer).src[1].src if u.op is Ops.WMMA]
+          ren = Device[Device.DEFAULT].renderer
+          prg_uops = to_program(ast, ren).src[1].src
+          self.assertGreater(len([u for u in prg_uops if _is_wmma(u)]), 0)
+          if isinstance(ren, ISARenderer):
+            from tinygrad.codegen import full_rewrite_to_sink, linearize
+            wmmas = [u for u in linearize(full_rewrite_to_sink(ast, ren)) if u.op is Ops.WMMA]
+          else: wmmas = [u for u in prg_uops if u.op is Ops.WMMA]
         self.assertGreater(len(wmmas), 0)
         for u in wmmas: self.assertTrue(any(x.op is Ops.LOAD for x in u.src[2].toposort()), f"accumulator is {u.src[2]}")
 
@@ -217,6 +227,8 @@ class TestTensorCores(unittest.TestCase):
         assert ("@llvm.amdgcn.wmma" in prg.src[2].arg) or ("@llvm.amdgcn.mfma" in prg.src[2].arg)
       elif isinstance(Device[Device.DEFAULT].renderer, LLVMRenderer):
         assert "0x201000" in prg.src[2].arg
+      elif isinstance(Device[Device.DEFAULT].renderer, RDNA3Renderer):
+        assert "v_wmma_" in prg.src[2].arg.lower()
       elif Device[Device.DEFAULT].renderer.suffix == "PTX":
         assert "mma.sync.aligned" in prg.src[2].arg
       else:
@@ -292,7 +304,7 @@ class TestTensorCores(unittest.TestCase):
 
       ast = replace_opts(realized_ast, [Opt(OptOps.TC, axis, (-1, 2, 1))])
       program = to_program(ast, Device[Device.DEFAULT].renderer)
-      assert len([uop for uop in tuple(program.src[1].src) if uop.op is Ops.WMMA]) > 0, "tensor core not triggered"
+      assert len([uop for uop in tuple(program.src[1].src) if _is_wmma(uop)]) > 0, "tensor core not triggered"
       assert len([x for x in program.src[0].arg.applied_opts if x.op is OptOps.TC]) == 1, "tensor core opt not included"
 
       # Zero to check that all values are filled
@@ -315,7 +327,13 @@ class TestTensorCores(unittest.TestCase):
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out)), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out)
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
-    wmmas = [u for u in tuple(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer).src[1].src) if u.op is Ops.WMMA]
+    ren = Device[Device.DEFAULT].renderer
+    prg_uops = tuple(to_program(replace_opts(ast, opts), ren).src[1].src)
+    self.assertGreater(len([u for u in prg_uops if _is_wmma(u)]), 0)
+    if isinstance(ren, ISARenderer):
+      from tinygrad.codegen import full_rewrite_to_sink, linearize
+      wmmas = [u for u in linearize(full_rewrite_to_sink(replace_opts(ast, opts), ren)) if u.op is Ops.WMMA]
+    else: wmmas = [u for u in prg_uops if u.op is Ops.WMMA]
     self.assertGreater(len(wmmas), 0)
     for u in wmmas: assert u.src[-1].src[0].op != Ops.STORE
 
@@ -330,7 +348,13 @@ class TestTensorCores(unittest.TestCase):
     opts = [Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, tc_reduce_axis(x.matmul(y, dtype=tc.dtype_out).relu()), (2, AxisType.UPCAST))]
     r = x.matmul(y, dtype=tc.dtype_out).relu()
     ast = helper_linearizer_opt(r, [opts[1:]], apply_tc=True, atol=3e-2, rtol=1e-3, check_default_opt=False)
-    wmmas = [u for u in tuple(to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer).src[1].src) if u.op is Ops.WMMA]
+    ren = Device[Device.DEFAULT].renderer
+    prg_uops = tuple(to_program(replace_opts(ast, opts), ren).src[1].src)
+    self.assertGreater(len([u for u in prg_uops if _is_wmma(u)]), 0)
+    if isinstance(ren, ISARenderer):
+      from tinygrad.codegen import full_rewrite_to_sink, linearize
+      wmmas = [u for u in linearize(full_rewrite_to_sink(replace_opts(ast, opts), ren)) if u.op is Ops.WMMA]
+    else: wmmas = [u for u in prg_uops if u.op is Ops.WMMA]
     self.assertGreater(len(wmmas), 0)
     for u in wmmas: assert u.src[-1].src[0].op != Ops.STORE
 
