@@ -1238,6 +1238,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
     return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
+  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer, to load or store
+    return self.bitcast({d.itemsize: d for d in dtypes.uints}[field.size]).index(field.offset // field.size)
+
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
     """call a body with the given args: a plain CallInfo CALL. all inputs must be ready (buffers/params), this never
