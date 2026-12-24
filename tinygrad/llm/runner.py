@@ -56,7 +56,9 @@ class LLMRunner:
         start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
       else:
         n_toks = min(chunk_size, len(tokens) - start_pos)
-        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if start_pos < prompt_len and chunk_size > 1 else 1
+        # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
+        prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
         for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
         if out is None or start_pos < prompt_len:
           inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
