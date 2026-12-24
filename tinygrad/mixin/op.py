@@ -1867,13 +1867,12 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     U = R[..., :num, :num].contiguous()
     V = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num)).contiguous()
     #prepare round robin pairing: identity on first half, reversed on second half
-    permute = self.arange(num//2, dtype=dtypes.int).cat(
-                self.arange(num//2, num, dtype=dtypes.int).flip(0))
+    permute = list(range(num//2)) + list(range(num//2, num))[::-1]
     cols, h = self.arange(num, dtype=dtypes.int), num // 2
     eye_num = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num))
     def one_round_jacobi(U, V, permute):
       # permutation matrix P with P[a,b] = (a == permute[b]); first 2h columns are paired-column selectors
-      P = cols.unsqueeze(1).eq(permute.unsqueeze(0)).cast(U.dtype)
+      P = cols.unsqueeze(1).eq(self.const(tuple(permute), dtypes.int)).cast(U.dtype)
       P_pair = P[..., :2*h]  # drops the runoff column for odd num
       # extract paired columns to compute Jacobi rotation params
       U_pair = U @ P_pair
@@ -1894,8 +1893,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       R = eye_num + (cc * (Mi_a * Mi_b + Mj_a * Mj_b) + ss * (Mi_a * Mj_b - Mj_a * Mi_b)).sum(-3)
       U, V = U @ R, V @ R
       #prepare the next round robin pairings
-      if num % 2 == 1: permute = (permute - 1) % num
-      else: permute = permute[0].reshape(1).cat(((permute[1:num] - 2) % (num - 1)) + 1)
+      if num % 2 == 1: permute = [(p - 1) % num for p in permute]
+      else: permute = permute[:1] + [(p - 2) % (num - 1) + 1 for p in permute[1:]]
       return U, V, permute
     # classical Jacobi converges in ~4 sweeps; one full sweep is (num-1) rounds for even num
     for _ in range(4 * num): U, V, permute = one_round_jacobi(U, V, permute)
