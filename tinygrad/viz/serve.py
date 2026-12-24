@@ -634,12 +634,11 @@ def tokenize_asm(pc_table:dict[int, Inst]) -> dict:
 def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
   url = urlparse(query)
   i, j, fmt = get_int(qs:=parse_qs(url.query), "ctx"), get_int(qs, "step"), url.path.lstrip("/")
-  data = viz_data.ctxs[i]["steps"][j]["_data"]
+  data, ret = viz_data.ctxs[i]["steps"][j]["_data"], {}
   if fmt == "graph-rewrites": return {"value":get_full_rewrite(viz_data, viz_data.trace.rewrites[i][j], **kwargs), "content_type":"text/event-stream"}
   if fmt == "uops":
     if (sink:=get_sink_at(("do_linearize",), viz_data, i, data, src=1, alt="View Program")) is None: return {"src":"No linear found"}
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
-    ret:dict = {}
     with soft_err(lambda err: ret.update(err)): ret["src"] = render_uir(sink)
     return ret
   if fmt == "code":
@@ -649,7 +648,6 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     extern_srcs = [u.arg for u in ast.toposort(lambda u: u.op is not Ops.LINEAR, enter_calls=True) if u.op is Ops.SOURCE]
     return {"src":"\n".join([sink.arg, *reversed(extern_srcs)]), "lang":"cpp"}
   if fmt == "asm":
-    ret = {}
     renderer, idx = data
     if (sink:=get_sink_at(("do_compile","do_assemble"), viz_data, i, idx, src=3, alt="View Program")) is None: return {"src":"No binary found"}
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
@@ -677,7 +675,6 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     return ret
   if fmt == "prg-pmc": return unpack_pmc(data)
   if fmt.startswith("sqtt"):
-    ret = {}
     with soft_err(lambda err:ret.update(err)):
       if (events:=get_profile(viz_data, list(itertools.islice(sqtt_timeline(*data), None if (max_pkts:=getenv("MAX_SQTT_PKTS", 50_000)) == -1
                                                               else max_pkts)), sort_fn=row_tuple)):
@@ -685,7 +682,6 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
       else: ret = {"src":"No SQTT trace on this SE."}
     return ret
   if fmt == "prg-pma-pkts":
-    ret = {}
     with soft_err(lambda err:ret.update(err)):
       if (events:=get_profile(viz_data, pma_timeline(*data), sort_fn=row_tuple)): ret = {"value":events, "content_type":"application/octet-stream"}
       else: ret = {"src":"No PMA samples found."}
