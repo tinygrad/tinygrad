@@ -50,7 +50,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
     w_a0 = weights["blk.0.attn_norm.weight"]
     if (pe := packed.get("token_embd.weight")) is not None and pe[4] is None:
-      k_emb = K.embd_norm(dim, T_pad, pe[0], int(pe[1].numel()), eps=c.norm_eps, w_dt=w_a0.dtype, h_dt=h_dt)
+      k_emb = K.embd_norm(dim, T_pad, pe[0], int(pe[1].numel()), pe[3], eps=c.norm_eps, w_dt=w_a0.dtype, h_dt=h_dt)
       x, h = ops.run_uop(k_emb, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), pe[1], luts[pe[0]], t_in.contiguous(), w_a0, T)
     else:
       x = rmsnorm(embed(weights["token_embd.weight"], t_in), None, c.norm_eps).contiguous()
@@ -63,8 +63,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if T_pad == 1 and (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False)) is not None: k, v = kv
       else: k, v = _lin(p+"attn_k.weight", h, T), _lin(p+"attn_v.weight", h, T)
       w_q, w_k = weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"]
-      k_qk = MK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, T_pad, int(kvs[i].shape[3]), flen,
-                                use_rope=c.rope_layers[i], ring=bool(ring_i), eps=c.norm_eps, in_dt=q.dtype, w_dt=w_q.dtype)
+      k_qk = MK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, T_pad, int(kvs[i].shape[3]), flen, use_rope=c.rope_layers[i],
+                                ring=bool(ring_i), eps=c.norm_eps, q_dt=q.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype)
       q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1), kvs[i]),
                                    q, k, v, w_q, w_k, frq_t, start_pos, T)
       attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (start_pos,), sw=sw_i, causal=True, ring=ring_i, q_len=T))
@@ -73,16 +73,17 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       sub = _lin(p+"attn_output.weight", ag, T)
       w_pa, w_fn = weights[p+"post_attention_norm.weight"], weights[p+"ffn_norm.weight"]
       k_pr1 = MK.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=False,
-                               sub_dt=sub.dtype, w_dt=w_pa.dtype, h_dt=h_dt)
+                               sub_dt=sub.dtype, wp_dt=w_pa.dtype, wn_dt=w_fn.dtype, h_dt=h_dt)
       x, h = ops.run_uop(k_pr1, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), x, sub, w_pa, w_fn, T)
       if T_pad == 1 and (sw_out := _dual_dec(p+"ffn_gate.weight", p+"ffn_up.weight", h, ffn_loc, True)) is not None: (act,) = sw_out
       else:
         fg, fu = _lin(p+"ffn_gate.weight", h, T), _lin(p+"ffn_up.weight", h, T)
-        (act,) = ops.run_uop(K.swiglu(ffn_loc, T_pad, in_dt=fg.dtype, out_dt=h_dt), (_alloc((1, T_pad, ffn_loc), h_dt, ax=2),), fg, fu, T)
+        (act,) = ops.run_uop(K.swiglu(ffn_loc, T_pad, gate_dt=fg.dtype, up_dt=fu.dtype, out_dt=h_dt),
+                             (_alloc((1, T_pad, ffn_loc), h_dt, ax=2),), fg, fu, T)
       ff = _lin(p+"ffn_down.weight", act, T)
       w_pf, w_nx = weights[p+"post_ffw_norm.weight"], weights["output_norm.weight" if last else f"blk.{i+1}.attn_norm.weight"]
       k_pr2 = MK.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=last,
-                               sub_dt=ff.dtype, w_dt=w_pf.dtype, h_dt=dtypes.float32 if last else h_dt)
+                               sub_dt=ff.dtype, wp_dt=w_pf.dtype, wn_dt=w_nx.dtype, h_dt=dtypes.float32 if last else h_dt)
       if last: (h,) = ops.run_uop(k_pr2, (_alloc((1, 1, dim)),), x, ff, w_pf, w_nx, T)
       else: x, h = ops.run_uop(k_pr2, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), x, ff, w_pf, w_nx, T)
 

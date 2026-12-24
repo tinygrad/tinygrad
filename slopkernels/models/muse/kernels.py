@@ -8,11 +8,11 @@ from slopkernels.src.amd import WARP_SIZE, _amd_load, _reg, _unbind, warp_reduce
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, *,
-                    use_rope:bool, ring:bool, eps:float, in_dt:DType, w_dt:DType) -> UOp:
+                    use_rope:bool, ring:bool, eps:float, q_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType) -> UOp:
   assert D_h % 64 == 0, f"qk_norm_rope_kv requires head_dim % 64 == 0, got {D_h}"
   q_f16, cache_kv = _p(0, (1, H, T_pad, D_h), dtypes.half), _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.half)
-  q_in, k_in, v_in = _p(2, (1, T_pad, H * D_h), in_dt), _p(3, (1, T_pad, H_kv * D_h), in_dt), _p(4, (1, T_pad, H_kv * D_h), in_dt)
-  w_q, w_k, freqs = _p(5, (D_h,), w_dt), _p(6, (D_h,), w_dt), _p(7, (F_len, D_h), dtypes.float32)
+  q_in, k_in, v_in = _p(2, (1, T_pad, H * D_h), q_dt), _p(3, (1, T_pad, H_kv * D_h), k_dt), _p(4, (1, T_pad, H_kv * D_h), v_dt)
+  w_q, w_k, freqs = _p(5, (D_h,), wq_dt), _p(6, (D_h,), wk_dt), _p(7, (F_len, D_h), dtypes.float32)
   sp, pairs, half_d = _unbind(_v(8, "start_pos")), D_h // 64, D_h // 2
   tok, ha = UOp.range(_vtok(T_pad, 9), 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -50,13 +50,13 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, 
   return st.end(lane, ha, tok).sink(arg=KernelInfo(name="muse_qk_norm_rope_kv", opts_to_apply=()))
 
 @functools.cache
-def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_only:bool, sub_dt:DType, w_dt:DType, h_dt:DType) -> UOp:
+def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_only:bool, sub_dt:DType, wp_dt:DType, wn_dt:DType, h_dt:DType) -> UOp:
   assert dim % 4 == 0, f"post_res_norm requires dim % 4 == 0, got {dim}"
   s0 = 1 if last_only else 2
   x_out = None if last_only else _p(0, (1, T_pad, dim), dtypes.float32)
   h_out = _p(0 if last_only else 1, (1, 1 if last_only else T_pad, dim), h_dt)
   x_in, sub_out = _p(s0, (1, T_pad, dim), dtypes.float32), _p(s0 + 1, (1, T_pad, dim), sub_dt)
-  w_post, w_next = _p(s0 + 2, (dim,), w_dt), _p(s0 + 3, (dim,), w_dt)
+  w_post, w_next = _p(s0 + 2, (dim,), wp_dt), _p(s0 + 3, (dim,), wn_dt)
   vtok = _vtok(T_pad, s0 + 4)
   if last_only: tok_r, tok, h_row = UOp.range(1, 0, AxisType.GLOBAL), vtok - 1, UOp.const(0, dtypes.weakint)
   else: tok_r = tok = h_row = UOp.range(vtok, 0, AxisType.GLOBAL)

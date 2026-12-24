@@ -24,7 +24,7 @@ def _block_sum(val:UOp, wave:UOp, lane:UOp, waves:int, lds:UOp|None, rid:int, de
   return lds.after(b)[wi].load().reduce(wi, arg=(Ops.ADD, 0)), (dep, b)
 
 @functools.cache
-def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DType, h_dt:DType) -> UOp:
+def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, vocab_size:int, *, eps:float, w_dt:DType, h_dt:DType) -> UOp:
   assert dim % 32 == 0, f"embd_norm requires dim % 32 == 0, got {dim}"
   x_out, h_out = _p(0, (1, T_pad, dim), dtypes.float32), _p(1, (1, T_pad, dim), h_dt)
   raw, grid = _p(2, (raw_bytes,), dtypes.uint8), _p(3, (_GRID_LEN.get(qt, 1),), dtypes.uint32)
@@ -34,7 +34,8 @@ def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DTyp
   threads, steps = waves * 32, (groups + waves * 32 - 1) // (waves * 32)
   tok = UOp.range(_vtok(T_pad, 6), 0, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
-  tid, tok_id = wave * 32 + lane, tokens[0, tok].load().cast(dtypes.weakint)
+  tid, tok_raw = wave * 32 + lane, tokens[0, tok].load().cast(dtypes.weakint)
+  tok_ok, tok_id = (tok_raw >= 0) & (tok_raw < vocab_size), tok_raw.maximum(0).minimum(vocab_size - 1)
   grid_use = _load_grid_lds(grid, qt, tid, threads) if qt == IQ3_XXS else grid
   ss1, c1024 = _reg((1,), 0.0), UOp.const(1024.0, dtypes.float32)
 
@@ -74,7 +75,7 @@ def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, *, eps:float, w_dt:DTyp
   ok2, g2 = g2_raw < groups, g2_raw.minimum(groups - 1)
   d2 = g2 * 32 + k2 * 4
   xv2, wa2 = _amd_load(x_r1[0, tok, d2], 4), _amd_load(w_attn[d2], 4)
-  xn = [xv2[j] * inv1 for j in range(4)]
+  xn = [tok_ok.where(xv2[j] * inv1, UOp.const(0.0, dtypes.float32)) for j in range(4)]
   p2 = UOp.group(*(x_r1[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
                  *(h_out[0, tok, (d2 + j).valid(ok2)].store((xn[j] * inv2 * wa2[j].float()).cast(h_dt)) for j in range(4))).end(k2, s2)
   return p2.end(lane, wave, tok).sink(arg=KernelInfo(name="embd_norm", opts_to_apply=()))
@@ -190,9 +191,9 @@ def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt
   return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="attn_gate", opts_to_apply=()))
 
 @functools.cache
-def swiglu(H_ffn:int, T_pad:int, *, in_dt:DType, out_dt:DType) -> UOp:
+def swiglu(H_ffn:int, T_pad:int, *, gate_dt:DType, up_dt:DType, out_dt:DType) -> UOp:
   assert H_ffn % 4 == 0, f"swiglu requires hidden_dim % 4 == 0, got {H_ffn}"
-  out, gate, up = _p(0, (1, T_pad, H_ffn), out_dt), _p(1, (1, T_pad, H_ffn), in_dt), _p(2, (1, T_pad, H_ffn), in_dt)
+  out, gate, up = _p(0, (1, T_pad, H_ffn), out_dt), _p(1, (1, T_pad, H_ffn), gate_dt), _p(2, (1, T_pad, H_ffn), up_dt)
   n4 = H_ffn // 4
   waves = min(8, max(1, (n4 + 31) // 32))
   threads = waves * 32
@@ -231,7 +232,7 @@ def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float=1.0, s
        + UOp.const(2891336453, dtypes.uint32))
   h = ((h >> ((h >> 28) + UOp.const(4, dtypes.uint32))) ^ h) * UOp.const(277803737, dtypes.uint32)
   h = (h >> 22) ^ h
-  u_rand = (((h >> 8).cast(dtypes.float32) + UOp.const(0.5, dtypes.float32)) * inv24).maximum(eps_u)
+  u_rand = ((h >> 8).cast(dtypes.float32) * inv24).maximum(eps_u)
   gumbel = -((-u_rand.log2() * ln2).maximum(eps_u).log2() * ln2)
   xv = use_temp.where(s1 * tv.maximum(eps_u).reciprocal() + gumbel, s1)
   xi = idx.cast(dtypes.int32)
