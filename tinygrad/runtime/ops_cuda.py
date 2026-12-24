@@ -10,7 +10,7 @@ from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.runtime.autogen import cuda
 from tinygrad.runtime.support.compiler_cuda import pretty_ptx
 from tinygrad.runtime.support.c import init_c_var
-from tinygrad.codegen.hcq2 import ccall, layout_args, patch, make_program, get_call_kernel_args
+from tinygrad.codegen.hcq2 import layout_args, patch, make_program, get_call_kernel_args
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl  # noqa: F401  # pylint: disable=unused-import
 if DEV.target("CUDA").interface == "MOCK": import test.mockgpu.cuda.cuda  # noqa: F401  # pylint: disable=unused-import
 
@@ -43,7 +43,7 @@ pm_cuda = PatternMatcher([ # None is the stream
                      sig[1:2].getaddr(ctx))),
 ])
 
-def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp:
+def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=UOp.ccall) -> UOp:
   (call, *deps), q = s.src, s.src[0].src[1]
   rt_vars = UOp.param(0, dtypes.uint64, 3, q.device, name="rt_vars") # [ctx, compute stream, copy stream]
   h = ccallfn(cuda.cuCtxSetCurrent, rt_vars.index(0).load())

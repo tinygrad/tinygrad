@@ -8,7 +8,7 @@ from tinygrad.device import BufferStorage, BufferSpec, HostAllocator, Compiled, 
 from tinygrad.renderer import Compiler, CompileError, TinyELF
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.codegen.hcq2 import ccall, make_program, get_call_kernel_args, encode_words, patch, loopify_patches
+from tinygrad.codegen.hcq2 import make_program, get_call_kernel_args, encode_words, patch, loopify_patches
 
 CC_CB = c.CFUNCTYPE[None, [c.POINTER[ctypes.c_char], c.POINTER[None], cl.size_t, c.POINTER[None]]]
 BP_CB = c.CFUNCTYPE[None, [cl.cl_program, c.POINTER[None]]]
@@ -40,7 +40,8 @@ class CLCompiler(Compiler):
 def cl_run(buf:UOp, cmds:tuple) -> UOp: # one in-order queue, every call after the last
   cb, calls = buf, []
   for fn, *args in cmds:
-    h = ccall(fn, *[cb.index(a[0]) if isinstance(a, tuple) else cb.bitcast(dtypes.uint64).index(a).load() if isinstance(a, int) else a for a in args])
+    vals = [cb.index(a[0]) if isinstance(a, tuple) else cb.bitcast(dtypes.uint64).index(a).load() if isinstance(a, int) else a for a in args]
+    h = UOp.ccall(fn, *vals)
     if fn is cl.clCreateImage: h = buf.bitcast(dtypes.uint64).index(args[-1][0] // 8).store(h) # the image replaces its errcode, not chained
     calls.append(h)
     cb = buf.after(h)
