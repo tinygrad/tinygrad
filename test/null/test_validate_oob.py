@@ -43,6 +43,15 @@ class TestValidateOOB(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         to_uops_list([buf.index(r.valid(r < 17)).load()])  # oob
 
+  def test_weakfloat_comparison_in_mask(self):
+    with Context(CHECK_OOB=1, SPEC=2):
+      buf = UOp.param(0, dtypes.int, 8)
+      r = UOp.range(16, 0)
+      mask = r.cast(dtypes.float) < 2.0
+      to_uops_list([buf.index(r.valid((r < 8) & mask)).load()])
+      with self.assertRaises(RuntimeError):
+        to_uops_list([buf.index(r.valid(mask)).load()])
+
   def test_variable_with_mask(self):
     with Context(CHECK_OOB=1, SPEC=2):
       buf = UOp.param(0, dtypes.int, 16)
