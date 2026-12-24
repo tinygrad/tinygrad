@@ -1863,15 +1863,15 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     #preprocess the matrix
     Q, R = (self if m >= n else self.transpose(-2, -1)).qr()
     num, q_num = min(m, n), max(m, n)
-    # TODO: codegen infinite loop without contiguous
-    U = R[..., :num, :num].contiguous()
-    V = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num)).contiguous()
+    U = R[..., :num, :num]
+    V = eye_num = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num))
     #prepare round robin pairing: identity on first half, reversed on second half
-    permute = self.arange(num//2, dtype=dtypes.int).cat(
-                self.arange(num//2, num, dtype=dtypes.int).flip(0))
+    order = self.arange(num//2, dtype=dtypes.int).cat(
+              self.arange(num//2, num, dtype=dtypes.int).flip(0))
     cols, h = self.arange(num, dtype=dtypes.int), num // 2
-    eye_num = self.eye(num, dtype=self.dtype).expand(b_shape + (num, num))
-    def one_round_jacobi(U, V, permute):
+    def one_round_jacobi(U, V, i):
+      # round i moves every column of the order on by i, an even num keeps column 0 in place
+      permute = (order - i) % num if num % 2 == 1 else order[:1].cat((order[1:] - 1 - i) % (num - 1) + 1)
       # permutation matrix P with P[a,b] = (a == permute[b]); first 2h columns are paired-column selectors
       P = cols.unsqueeze(1).eq(permute.unsqueeze(0)).cast(U.dtype)
       P_pair = P[..., :2*h]  # drops the runoff column for odd num
@@ -1892,13 +1892,9 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       Mj_a, Mj_b = Mj.unsqueeze(-1), Mj.unsqueeze(-2)
       cc, ss = (c - 1).reshape(b_shape + (h, 1, 1)), s.reshape(b_shape + (h, 1, 1))
       R = eye_num + (cc * (Mi_a * Mi_b + Mj_a * Mj_b) + ss * (Mi_a * Mj_b - Mj_a * Mi_b)).sum(-3)
-      U, V = U @ R, V @ R
-      #prepare the next round robin pairings
-      if num % 2 == 1: permute = (permute - 1) % num
-      else: permute = permute[0].reshape(1).cat(((permute[1:num] - 2) % (num - 1)) + 1)
-      return U, V, permute
+      return U @ R, V @ R
     # classical Jacobi converges in ~4 sweeps; one full sweep is (num-1) rounds for even num
-    for _ in range(4 * num): U, V, permute = one_round_jacobi(U, V, permute)
+    for i in range(4 * num): U, V = one_round_jacobi(U, V, i)
     #extract singular values and sort. construct U from Q
     S, indices = U.square().sum(-2).sqrt().sort(dim=-1, descending=True)
     new_indices = indices.unsqueeze(-2).expand(b_shape + (num, num))

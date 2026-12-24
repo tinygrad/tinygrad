@@ -41,6 +41,7 @@ class TestLinAlg(unittest.TestCase):
 
   def test_svd_nonfull_5_3(self): self._test_svd_nonfull((5,3))
   def test_svd_nonfull_3_5(self): self._test_svd_nonfull((3,5))
+  def test_svd_nonfull_6_6(self): self._test_svd_nonfull((6,6))
   def test_qr_general(self):
     sizes = [(3,6),(6,3),(2,2,2,2,2)]
     for size in sizes:
