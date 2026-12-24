@@ -69,7 +69,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual(set(slopkernels.__all__), {"generate_all", "get"})
     pkg_dir = pathlib.Path(slopkernels.__file__).resolve().parent
     forbidden_names, forbidden_attrs = {"Tensor", "Buffer", "Device", "getenv", "nn"}, {"realize", "numpy", "item"}
-    for p in [pkg_dir / "__init__.py", *(pkg_dir / "src").glob("*.py")]:
+    for p in [pkg_dir / "__init__.py", *(pkg_dir / "src").glob("*.py"), *(pkg_dir / "models").rglob("kernels.py")]:
       for node in ast.walk(ast.parse(p.read_text())):
         if isinstance(node, ast.Name): self.assertNotIn(node.id, forbidden_names, f"{p.name} must be pure UOp (found {node.id})")
         elif isinstance(node, ast.ImportFrom):
@@ -877,6 +877,66 @@ class TestSlopKernelsUIR(unittest.TestCase):
       tok = next(model.generate(list(prompt[:plen]), temperature=0.0))
       np.testing.assert_allclose(lg_buf.numpy()[0], ref_lg[plen - 1], rtol=2e-2, atol=5e-2)
       self.assertLess(float(ref_lg[plen - 1].max() - ref_lg[plen - 1, tok]), 0.05)
+
+  def test_muse_tier2_kernels(self):
+    dev, _ = self._require_amd(no_cdna=True)
+    from tinygrad.llm.ops import run_uop
+    from slopkernels.bench import _dequant_rows_np, _iq_lut
+    from slopkernels.models import kernels as K
+    from slopkernels.models.muse import kernels as MK
+    rng, mn, mk = np.random.default_rng(77), 64, 256
+    def _a(n:int): return UOp.alloc((1, 1, n), dtypes.float32, device=dev)
+    w0_t, w0_ref = _make_q8_0(rng, mn, mk)
+    w1_raw = rng.integers(0, 256, size=(mn, 98), dtype=np.uint8)
+    w1_raw[:, :2] = np.array([0.02], dtype=np.float16).view(np.uint8)
+    w1_t, w1_ref = _rt(w1_raw.reshape(-1)), _dequant_rows_np(w1_raw.reshape(-1), 18, 0, mn, 98, mk)
+    x_np = rng.normal(0, 0.3, (1, 1, mk)).astype(np.float32)
+    x_t, g0, g1, n0, n1 = _rt(x_np), _iq_lut(8, dev)[0], _iq_lut(18, dev)[0], int(w0_t.numel()), int(w1_t.numel())
+    r0, r1 = x_np[0, 0] @ w0_ref.T, x_np[0, 0] @ w1_ref.T
+    o0, o1 = run_uop(K.dual_quant_gemv(mn, mk, 8, n0, 18, n1, do_swiglu=False), (_a(mn), _a(mn)), w0_t, w1_t, x_t, g0, g1)
+    _close(o0.numpy()[0, 0], r0, 3e-2, 3e-2)
+    _close(o1.numpy()[0, 0], r1, 4e-2, 5e-2)
+    (osw,) = run_uop(K.dual_quant_gemv(mn, mk, 8, n0, 18, n1, do_swiglu=True), (_a(mn),), w0_t, w1_t, x_t, g0, g1)
+    _close(osw.numpy()[0, 0], (r0 / (1.0 + np.exp(-r0))) * r1, 4e-2, 5e-2)
+    # multi-wave post_res_norm (dim=256, waves=2 > 1) exercises both distinct LDS buffers and mixed norm dtypes
+    x_pr, sub_pr = (rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32) for _ in range(2))
+    wp_pr, wn_pr = rng.normal(1.0, 0.1, (256,)).astype(np.float16), rng.normal(1.0, 0.1, (256,)).astype(np.float32)
+    k_pr = MK.post_res_norm(256, 1, post_eps=1e-8, next_eps=1e-6, last_only=False,
+                            sub_dt=dtypes.float32, wp_dt=dtypes.half, wn_dt=dtypes.float32, h_dt=dtypes.float32)
+    xo, ho = run_uop(k_pr, (_a(256), _a(256)), _rt(x_pr), _rt(sub_pr), _rt(wp_pr), _rt(wn_pr), 1)
+    x_ref = x_pr + sub_pr * (np.mean(sub_pr * sub_pr, axis=-1, keepdims=True) + 1e-8) ** -0.5 * wp_pr.astype(np.float32)
+    _close(xo.numpy(), x_ref, 2e-3, 2e-3)
+    _close(ho.numpy(), x_ref * (np.mean(x_ref * x_ref, axis=-1, keepdims=True) + 1e-6) ** -0.5 * wn_pr, 2e-3, 2e-3)
+    # mixed-dtype swiglu (f32 gate + f16 up) and qk_norm_rope_kv (f32 q/k + f16 v, mixed norm weights)
+    fg_np, fu_np = rng.normal(0, 0.5, (1, 1, 64)).astype(np.float32), rng.normal(0, 0.5, (1, 1, 64)).astype(np.float16)
+    k_sw, fg_t, fu_t = K.swiglu(64, 1, gate_dt=dtypes.float32, up_dt=dtypes.half, out_dt=dtypes.float32), _rt(fg_np), _rt(fu_np)
+    (sw_m,) = run_uop(k_sw, (_a(64),), fg_t, fu_t, 1)
+    _close(sw_m.numpy(), (fg_np / (1.0 + np.exp(-fg_np))) * fu_np.astype(np.float32), 2e-3, 2e-3)
+    with self.assertRaises(AssertionError): run_uop(k_sw, (_a(64),), fu_t, fu_t, 1)
+    with self.assertRaises(AssertionError): run_uop(k_sw, (_a(32),), fg_t, fu_t, 1)
+    q_np, k_np = (rng.normal(0, 0.5, (1, 1, 64)).astype(np.float32) for _ in range(2))
+    v_np = rng.normal(0, 0.5, (1, 1, 64)).astype(np.float16)
+    wq_np, wk_np = rng.normal(1.0, 0.1, (64,)).astype(np.float32), rng.normal(1.0, 0.1, (64,)).astype(np.float16)
+    kv_b, frq = Tensor.zeros(2, 1, 1, 4, 64, dtype=dtypes.half, device=dev).realize(), Tensor.zeros(4, 64, dtype=dtypes.float32, device=dev).realize()
+    k_qk = MK.qk_norm_rope_kv(1, 1, 64, 1, 4, 4, use_rope=False, ring=False, eps=1e-6,
+                              q_dt=dtypes.float32, k_dt=dtypes.float32, v_dt=dtypes.half, wq_dt=dtypes.float32, wk_dt=dtypes.half)
+    qf, kvo = run_uop(k_qk, (UOp.alloc((1, 1, 1, 64), dtypes.half, device=dev), kv_b),
+                      _rt(q_np), _rt(k_np), _rt(v_np), _rt(wq_np), _rt(wk_np), frq, 0, 1)
+    _close(qf.numpy()[0, 0], q_np[0] * (np.mean(q_np[0] ** 2) + 1e-6) ** -0.5 * wq_np, 3e-3, 3e-3)
+    _close(kvo.numpy()[0, 0, 0, 0], k_np[0, 0] * (np.mean(k_np[0, 0] ** 2) + 1e-6) ** -0.5 * wk_np.astype(np.float32), 3e-3, 3e-3)
+    np.testing.assert_array_equal(kvo.numpy()[1, 0, 0, 0], v_np[0, 0])
+    # embd_norm OOB tokens (-1, vocab_size) output exact zeros; logits_head h=0xffffffff (idx=1, sd=0x48dd9b86) stays < 1.0 (no +27.63 spike)
+    k_en = K.embd_norm(mk, 2, 8, n0, mn, eps=1e-6, w_dt=dtypes.float32, h_dt=dtypes.half)
+    xe, he = run_uop(k_en, (UOp.alloc((1, 2, mk), dtypes.float32, device=dev), UOp.alloc((1, 2, mk), dtypes.half, device=dev)),
+                     w0_t, g0, _rt(np.array([[-1, mn]], dtype=np.int32)), Tensor.ones(mk, device=dev).realize(), 2)
+    np.testing.assert_array_equal(xe.numpy(), 0.0)
+    np.testing.assert_array_equal(he.numpy(), 0.0)
+    lg_np = np.zeros((1, 64), dtype=np.float32)
+    lg_np[0, 0] = 22.0
+    (tok_s,) = run_uop(K.logits_head(64, 64, chunks=32), (UOp.alloc((1, 1), dtypes.int32, device=dev),), _rt(lg_np),
+                       _rt(np.array([1.0], dtype=np.float32)), _rt(np.array([0x48dd9b86, 0], dtype=np.uint32)),
+                       _rt(np.array([0, 0], dtype=np.uint32)))
+    self.assertEqual(int(tok_s.numpy()[0, 0]), 0)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
