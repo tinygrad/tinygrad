@@ -622,10 +622,9 @@ jobs:
         run: |
           TESTS="test/runtime/test_ops.py test/runtime/test_dtype.py test/runtime/test_dtype_alu.py test/runtime/test_tensor_cores.py test/device/amd"
           if [[ '${{ matrix.backend }}' == amdllvm ]]; then TESTS+=" test/runtime/test_kernel_opts.py test/runtime/test_linearizer.py"; fi
-          DISK_TESTS="test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_offset test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_huge"
           # Exercise the shared runtime suites once across the LLVM jobs, not six times.
           case "${{ matrix.backend }}-${{ matrix.arch }}" in
-            amdllvm-gfx1100) TESTS+=" test/null/test_hcq2.py test/runtime/test_hcq2.py test/external/external_test_am.py $DISK_TESTS" ;;
+            amdllvm-gfx1100) TESTS+=" test/null/test_hcq2.py test/runtime/test_hcq2.py test/external/external_test_am.py test/runtime/test_disk_tensor.py::TestDiskTensor" ;;
             amdllvm-gfx950) TESTS="test/runtime/test_randomness.py test/runtime/test_jit.py test/runtime/test_search.py $TESTS" ;;
             amdllvm-gfx1201) TESTS="test/runtime/test_multitensor.py $TESTS" ;;
           esac
