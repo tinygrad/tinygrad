@@ -173,7 +173,7 @@ def split_kernel(s:UOp) -> UOp|None:
 
 pm_split_kernels = PatternMatcher([
   (UPat((Ops.STORE, Ops.END), name="s"), lambda s: split_kernel(s.src[0] if s.op is Ops.END else s)),
-  (UPat(GroupOp.Movement|{Ops.UNSHARD}, src=(UPat.var("x"),), allow_any_len=True), lambda x: x),
+  (UPat(GroupOp.Movement|{Ops.MAP}, src=(UPat.var("x"),), allow_any_len=True), lambda x: x),
 ])
 
 def remove_invariant_axes(ind, st, x):

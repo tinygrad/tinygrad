@@ -28,7 +28,7 @@ from tinygrad.helpers import colored, ansistrip, Target
 uops_colors = {Ops.LOAD: "#ffc0c0", Ops.STORE: "#87CEEB", Ops.CONST: "#e0e0e0", Ops.REDUCE: "#FF5B5B",
                Ops.RANGE: "#c8a0e0", Ops.BARRIER: "#ff8080", Ops.IF: "#c8b0c0", Ops.SPECIAL: "#c0c0ff",
                Ops.INDEX: "#CEF9B7", Ops.STACK: "#D8F9E4",
-               Ops.WMMA: "#efefc0", Ops.UNSHARD: "#f6ccff",
+               Ops.WMMA: "#efefc0", Ops.MAP: "#f6ccff",
                **{x:"#D8F9E4" for x in GroupOp.Movement}, **{x:"#ffffc0" for x in GroupOp.ALU}, Ops.THREEFRY:"#ffff80",
                Ops.BUFFER: "#B0BDFF", Ops.EXTERN: "#7FA8D8", Ops.GETADDR: "#9DB1F0", Ops.COPY: "#ff90c0", Ops.NATIVE: "#bf71b6",
                Ops.CALL: "#00B7C8", Ops.PARAM: "#14686F", Ops.SOURCE: "#c0c0c0", Ops.BINARY: "#404040",
@@ -40,7 +40,7 @@ uops_colors = {Ops.LOAD: "#ffc0c0", Ops.STORE: "#87CEEB", Ops.CONST: "#e0e0e0", 
 _named_keys = {"dtype", "addrspace", "axis", "op", "target"}
 _keywords = {"true", "false", "inf", "nan", "invalid"}
 # ops whose arg is one value with a name, and ops whose arg is a dataclass written as key=value per field
-_arg_key = {Ops.CAST:"dtype", Ops.BITCAST:"dtype", Ops.COPY:"device", Ops.GETADDR:"device", Ops.SPECIAL:"name", Ops.UNSHARD:"axes",
+_arg_key = {Ops.CAST:"dtype", Ops.BITCAST:"dtype", Ops.COPY:"device", Ops.GETADDR:"device", Ops.SPECIAL:"name", Ops.MAP:"axes",
             Ops.MSELECT:"index"}
 _skip_fields = {"buffer", "grad_fxn"}   # runtime objects
 

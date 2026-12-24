@@ -65,15 +65,15 @@ def shard_subview(full:UOp, multi:UOp) -> UOp:
   return full
 
 def elementwise_multi(root:UOp):
-  target = next(m for m in root.src if m.op is Ops.UNSHARD)
+  target = next(m for m in root.src if m.op is Ops.MAP)
   def can_handle(m:UOp) -> bool:
-    # same sharding (peel the UNSHARD), or a whole unsharded value of the full tile shape (takes its per-shard
+    # same sharding (peel the MAP), or a whole unsharded value of the full tile shape (takes its per-shard
     # sub-view), or a broadcast scalar
     if m.sharding: return m.sharding == target.sharding and m.ndim == target.ndim
     return m.shape == () or m.shape == target.shape
   if all(can_handle(m) for m in root.src):
     # every src either has the target sharding or is whole on every shard: run the op per-shard
-    srcs = [m.src[0] if m.op is Ops.UNSHARD else m if m.shape == () else shard_subview(m, target) for m in root.src]
+    srcs = [m.src[0] if m.op is Ops.MAP else m if m.shape == () else shard_subview(m, target) for m in root.src]
     # STACK adds a leading axis: the output is sharded one axis above its srcs
     return UOp(root.op, src=tuple(srcs)).unshard(tuple(ax+root.ndim-target.ndim for ax in target.arg), target.src[1:])
   # resharding: right-align the sources on the output axis
@@ -124,7 +124,7 @@ def pad_multi(root:UOp, multi:UOp):
   return multi.src[0]._mop(Ops.PAD, local_pad).unshard(multi.arg, multi.src[1:])
 
 def shrink_multi(root:UOp, multi:UOp):
-  # resolve each sharded axis independently: a shrink to exactly this range's own shard resolves the UNSHARD along
+  # resolve each sharded axis independently: a shrink to exactly this range's own shard resolves the MAP along
   # that axis (e.g. a fragment indexed by its LOCAL thread range becomes that thread's REG shard, no copy needed)
   local_marg = list(root.marg)
   remaining = list(multi.sharding)
@@ -145,7 +145,7 @@ def shrink_multi(root:UOp, multi:UOp):
   return val if not remaining else val.unshard(tuple(a for a,_ in remaining), tuple(r for _,r in remaining))
 
 def index_multi(root:UOp, multi:UOp):
-  # INDEX on UNSHARD: resolve each sharded axis into this range's own contiguous block.
+  # INDEX on MAP: resolve each sharded axis into this range's own contiguous block.
   idxs = list(root.src[1:])
   for ax, rng in multi.sharding:
     shard_sz = multi.src[0].shape[ax]
@@ -153,7 +153,7 @@ def index_multi(root:UOp, multi:UOp):
     if local.vmin >= 0 and local.vmax < shard_sz:
       idxs[ax] = local
       continue
-    raise RuntimeError(f"index_multi: cannot shard index {idxs[ax]} for UNSHARD axis {ax} with shard size {shard_sz}")
+    raise RuntimeError(f"index_multi: cannot shard index {idxs[ax]} for MAP axis {ax} with shard size {shard_sz}")
   return multi.src[0].index(*idxs)
 
 def _shard_idx(rng:UOp, dev_idx:int) -> int:
@@ -185,13 +185,13 @@ def store_value_multi(dest:UOp, multi:UOp):
 
 def store_dest_multi(root:UOp, multi:UOp):
   # STORE with a sharded dest: every shard stores into its own shard of the dest.
-  # the value is handled like in elementwise_multi: UNSHARD srcs peel, full-shape values take their per-shard sub-view
+  # the value is handled like in elementwise_multi: MAP srcs peel, full-shape values take their per-shard sub-view
   # (scalars arrive EXPANDed to the full shape by UOp.store's const_like, so they sub-view like everything else)
-  srcs = tuple(x.src[0] if x.op is Ops.UNSHARD else shard_subview(x, multi) if x.shape == multi.shape else x for x in root.src)
+  srcs = tuple(x.src[0] if x.op is Ops.MAP else shard_subview(x, multi) if x.shape == multi.shape else x for x in root.src)
   return root.replace(src=srcs)
 
 def passthrough_multi(root:UOp, multi:UOp):
-  new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src[1:])
+  new_src = (multi.src[0],)+tuple(x.src[0] if x.op is Ops.MAP else x for x in root.src[1:])
   return UOp(root.op, src=new_src, arg=root.arg).unshard(tuple(root._axis_after(ax, rng.shard_count) for ax,rng in multi.sharding), multi.src[1:])
 
 def rewrite_into_function(call:UOp):
@@ -200,33 +200,33 @@ def rewrite_into_function(call:UOp):
   # shard through the normal store rules), and all srcs (args and RETURNEDs) become their per-shard views
   new_body = graph_rewrite(call.body, multi_pm, name="subcall")
   assert new_body.op is Ops.SINK
-  return call.replace(src=(new_body,) + tuple(a.src[0] if a.op is Ops.UNSHARD else a for a in call.src[1:]))
+  return call.replace(src=(new_body,) + tuple(a.src[0] if a.op is Ops.MAP else a for a in call.src[1:]))
 
 # NOTE: this is the same pattern as unrolled ranges
 multi_pm = PatternMatcher([
-  (UPat(GroupOp.ALU | {Ops.STACK}, name="root", custom_early_reject=set([Ops.UNSHARD])), elementwise_multi),
-  (UPat(Ops.REDUCE, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), reduce_multi),
-  (UPat(Ops.RESHAPE, src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), reshape_multi),
-  (UPat((Ops.EXPAND, Ops.PERMUTE), src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), passthrough_multi),
-  (UPat(Ops.PAD, src=(UPat(Ops.UNSHARD, name="multi"), UPat(), UPat()), name="root"), pad_multi),
-  (UPat(Ops.SHRINK, src=(UPat(Ops.UNSHARD, name="multi"), UPat(), UPat()), name="root"), shrink_multi),
-  (UPat(Ops.INDEX, src=(UPat(Ops.UNSHARD, name="multi"),), name="root", allow_any_len=True), index_multi),
-  (UPat(Ops.AFTER, src=(UPat(Ops.UNSHARD), UPat(Ops.STORE, src=(UPat(Ops.UNSHARD, name="dest"), UPat(Ops.UNSHARD, name="src"))))), store_after_multi),
+  (UPat(GroupOp.ALU | {Ops.STACK}, name="root", custom_early_reject=set([Ops.MAP])), elementwise_multi),
+  (UPat(Ops.REDUCE, src=(UPat(Ops.MAP, name="multi"), ), name="root"), reduce_multi),
+  (UPat(Ops.RESHAPE, src=(UPat(Ops.MAP, name="multi"), UPat()), name="root"), reshape_multi),
+  (UPat((Ops.EXPAND, Ops.PERMUTE), src=(UPat(Ops.MAP, name="multi"), UPat()), name="root"), passthrough_multi),
+  (UPat(Ops.PAD, src=(UPat(Ops.MAP, name="multi"), UPat(), UPat()), name="root"), pad_multi),
+  (UPat(Ops.SHRINK, src=(UPat(Ops.MAP, name="multi"), UPat(), UPat()), name="root"), shrink_multi),
+  (UPat(Ops.INDEX, src=(UPat(Ops.MAP, name="multi"),), name="root", allow_any_len=True), index_multi),
+  (UPat(Ops.AFTER, src=(UPat(Ops.MAP), UPat(Ops.STORE, src=(UPat(Ops.MAP, name="dest"), UPat(Ops.MAP, name="src"))))), store_after_multi),
   # a COPY of a sharded value copies every shard to the target device
-  (UPat(Ops.COPY, src=(UPat(Ops.UNSHARD, name="multi"),), allow_any_len=True, name="copy"), lambda multi,copy: copy_multi(multi, copy.arg)),
-  (UPat(Ops.ALLREDUCE, src=(UPat(Ops.UNSHARD, name="multi"),), name="red"),
+  (UPat(Ops.COPY, src=(UPat(Ops.MAP, name="multi"),), allow_any_len=True, name="copy"), lambda multi,copy: copy_multi(multi, copy.arg)),
+  (UPat(Ops.ALLREDUCE, src=(UPat(Ops.MAP, name="multi"),), name="red"),
     lambda multi,red: multi.src[0].allreduce(*red.arg).unshard(multi.arg, multi.src[1:])),
 
-  # rewrite value-producing calls explicitly for UNSHARD
+  # rewrite value-producing calls explicitly for MAP
   # NOTE: lambda for late binding, rewrite_into_function references multi_pm
   (UPat(Ops.CALL, name="call"), lambda call: rewrite_into_function(call)),
-  (UPat(Ops.AFTER, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root", allow_any_len=True), passthrough_multi),
-  # just strip the UNSHARD from non-value-producing CALLs (custom kernels, etc.) — value-producing CALLs are handled by rewrite_into_function
-  (UPat(Ops.CALL, dtype=dtypes.void, name="root", custom_early_reject=set([Ops.UNSHARD])), lambda root:
-    UOp(root.op, src=tuple(x.src[0] if x.op is Ops.UNSHARD else x for x in root.src), arg=root.arg)),
-  (UPat((Ops.CAST, Ops.BITCAST, Ops.STAGE), src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), passthrough_multi),
+  (UPat(Ops.AFTER, src=(UPat(Ops.MAP, name="multi"), ), name="root", allow_any_len=True), passthrough_multi),
+  # just strip the MAP from non-value-producing CALLs (custom kernels, etc.) — value-producing CALLs are handled by rewrite_into_function
+  (UPat(Ops.CALL, dtype=dtypes.void, name="root", custom_early_reject=set([Ops.MAP])), lambda root:
+    UOp(root.op, src=tuple(x.src[0] if x.op is Ops.MAP else x for x in root.src), arg=root.arg)),
+  (UPat((Ops.CAST, Ops.BITCAST, Ops.STAGE), src=(UPat(Ops.MAP, name="multi"), ), name="root"), passthrough_multi),
   # STORE of a sharded value into an unsharded dest (e.g. a fragment into a full output tile)
-  (UPat(Ops.STORE, src=(UPat.var("dest"), UPat(Ops.UNSHARD, name="multi"))), store_value_multi),
+  (UPat(Ops.STORE, src=(UPat.var("dest"), UPat(Ops.MAP, name="multi"))), store_value_multi),
   # STORE into a sharded dest (e.g. the fragment init): every shard stores into its own shard
-  (UPat(Ops.STORE, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root", allow_any_len=True), store_dest_multi),
+  (UPat(Ops.STORE, src=(UPat(Ops.MAP, name="multi"), ), name="root", allow_any_len=True), store_dest_multi),
 ])+replace_allreduce
