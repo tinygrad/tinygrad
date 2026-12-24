@@ -6,7 +6,7 @@ from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, B
 from tinygrad.device import is_iface_usb
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, uopfunc
-from tinygrad.codegen.hcq2 import ccall, patch, poll, copy_bytes
+from tinygrad.codegen.hcq2 import patch, poll, copy_bytes
 with contextlib.suppress(ImportError):
   import fcntl, _posixshmem
   from tinygrad.runtime.autogen import io_uring, libc
@@ -108,7 +108,7 @@ def disk_read(file:UOp, srcs:UOp, counts:UOp, fd:UOp, rings:UOp, sqes:UOp) -> UO
 
   # submits the reads, waits for all, marks the chunk read
   to_submit = nreads.cast(dtypes.int).after(rings.after(queued)[p.sq_off.tail // 4].store((tail + nreads).cast(dtypes.uint32)))
-  done = ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
+  done = UOp.ccall(libc.syscall, io_uring.NR_io_uring_enter, fd.index(0).load(), to_submit, to_submit, io_uring.IORING_ENTER_GETEVENTS, 0, 0)
   reaped = rings.after(done)[p.cq_off.head // 4].store(rings.after(done)[p.cq_off.tail // 4])
   return counts.after(reaped)[0].store(n + 1).end(chunk).end(copy).sink()
 

@@ -1233,6 +1233,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
+  @staticmethod
+  def ccall(fn:Any, *args:UOp|int) -> UOp:
+    ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
+    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:

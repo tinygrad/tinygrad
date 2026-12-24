@@ -8,7 +8,7 @@ from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.cstyle import MetalRenderer
 from tinygrad.runtime.autogen import metal
 from tinygrad.runtime.support.c import DLL
-from tinygrad.codegen.hcq2 import ccall, patch, layout_args, to_name, get_call_kernel_args
+from tinygrad.codegen.hcq2 import patch, layout_args, to_name, get_call_kernel_args
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 
 # 13 is requestType that metal uses to compile source code into MTLB, there aren't any docs or symbols.
@@ -90,7 +90,7 @@ def mtl_handle(d, name:str) -> UOp:
 
 @uopfunc
 def mtl_send(obj:UOp, sel:UOp, a:UOp, b:UOp, c:UOp, out:UOp|None=None) -> UOp: # objc_msgSend by the selector's name, the result to out
-  c = ccall(MSGSEND, obj, ccall(SELNAME, sel), a, b, c)
+  c = UOp.ccall(MSGSEND, obj, UOp.ccall(SELNAME, sel), a, b, c)
   return (out.index(0).store(c) if out is not None else c).sink()
 
 def mtl_msg(obj:UOp, sel:str, *args:UOp|int, out:UOp|None=None) -> UOp:
