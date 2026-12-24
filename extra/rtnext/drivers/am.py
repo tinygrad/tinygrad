@@ -1,5 +1,6 @@
 from __future__ import annotations
-import array, ctypes, dataclasses, functools
+import array, ctypes, functools
+from dataclasses import replace
 from typing import Any, Callable
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
@@ -9,7 +10,7 @@ from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, cfield
+from tinygrad.codegen.hcq2 import get_time_ms
 from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
@@ -47,8 +48,8 @@ class State(c.Struct):
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
-def mmio_for(s:UOp) -> UOp: return UOp.extern((1 << 17,), dtypes.uint32, s.device, "am_mmio", volatile=True)
-def vram_for(s:UOp) -> UOp: return UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram", volatile=True)
+def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 17,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
+def vram_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram")).replace(arg=replace(m.arg, volatile=True))
 
 # boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
 VERSION = 0xA0000010
@@ -78,24 +79,24 @@ def am_init(s:UOp, arch:str) -> UOp:
   s, fini = RREG32(s, gc.regSCRATCH_REG6)
   s, fault = RREG32(s, gmc_pf_status_reg(arch))
   # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
-  clean = UOp.const(True) if arch == "gfx950" else fini.eq(0) & fault.eq(0) & cfield(s, State.force_reset).load().eq(0)
+  clean = UOp.const(True) if arch == "gfx950" else fini.eq(0) & fault.eq(0) & s.cfield(State.force_reset).load().eq(0)
   partial = ver.eq(VERSION) & clean
-  s = s.after(cfield(s, State.partial).store(partial.cast(dtypes.uint64)))
+  s = s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64)))
 
   # A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these. It ends at the first block that fails
   for init_hw in [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]:
-    s = UOp.cond(cfield(s, State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch), s)
-  for init_hw in [gfx_init_hw, sdma_init_hw, am_late_init]: s = UOp.cond(cfield(s, State.err).load().eq(0), lambda s: init_hw(s, arch), s)
+    s = UOp.cond(s.cfield(State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch), s)
+  for init_hw in [gfx_init_hw, sdma_init_hw, am_late_init]: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch), s)
   return s
 
 @uopfunc
 def am_late_init(s:UOp, arch:str) -> UOp:
-  gc, partial = ip_for(arch, "gc"), cfield(s, State.partial).load().ne(0)
+  gc, partial = ip_for(arch, "gc"), s.cfield(State.partial).load().ne(0)
 
   # Boot state for the next boot: the tmr size, the version, a session to finalize. Scratch registers are writable after gfx init
-  s = UOp.cond(partial.logical_not(), lambda s: WREG32(s, gc.regSCRATCH_REG5, cfield(s, State.tmr_size).load()), s)
+  s = UOp.cond(partial.logical_not(), lambda s: WREG32(s, gc.regSCRATCH_REG5, s.cfield(State.tmr_size).load()), s)
   s, tmr_size = RREG32(s, gc.regSCRATCH_REG5)
-  s = s.after(cfield(s, State.tmr_size).store(tmr_size.cast(dtypes.uint64)))
+  s = s.after(s.cfield(State.tmr_size).store(tmr_size.cast(dtypes.uint64)))
   s = WREG32(s, gc.regSCRATCH_REG7, VERSION)
   s = WREG32(s, gc.regSCRATCH_REG6, 1)
 
@@ -112,13 +113,13 @@ def am_late_init(s:UOp, arch:str) -> UOp:
 def am_fini(s:UOp, arch:str) -> UOp:
   for fini_hw in [sdma_fini_hw, gfx_dequeue_hqds]: s = fini_hw(s, arch)
   s = smu_set_clocks(s, arch, 0)
-  dirty = cfield(s, State.fault).load() | cfield(s, State.err).load()
+  dirty = s.cfield(State.fault).load() | s.cfield(State.err).load()
   return WREG32(s, ip_for(arch, "gc").regSCRATCH_REG6, dirty.cast(dtypes.uint32)) # finalized, cleanly unless the gpu faulted
 
 @uopfunc
 def am_recover(s:UOp, arch:str) -> UOp:
   for recover_hw in [gfx_reset_mec, sdma_fini_hw, sdma_init_hw]: s = recover_hw(s, arch)
-  return s.after(cfield(s, State.fault).store(0))
+  return s.after(s.cfield(State.fault).store(0))
 
 @uopfunc
 def am_reset(s:UOp, arch:str) -> UOp:
@@ -128,7 +129,7 @@ def am_reset(s:UOp, arch:str) -> UOp:
   s, sos = psp_sos_alive(s, arch)
   s = UOp.cond(sos, lambda s: smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GetSmuVersion, timeout_ms=100, err=""), s)
   s, smu = RREG32(s, MP1.regMP1_SMN_C2PMSG_90)
-  live, hive = sos & smu.ne(0), cfield(s, State.hive).load().ne(0)
+  live, hive = sos & smu.ne(0), s.cfield(State.hive).load().ne(0)
   s = wait_cond(s, lambda s: (s, live & hive), value=False, timeout_ms=0, err="the hive is in a bad state, use extra/amdpci/hive_reset.py")
   s = UOp.cond(live & hive.logical_not(), lambda s: am_mode1_reset(s, arch), s)
 
@@ -142,7 +143,7 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
   s, ver = RREG32(s, ip_for(arch, "gc").regSCRATCH_REG7)
   s = gfx_dequeue_hqds(s, arch)
   s = UOp.cond(ver.eq(VERSION), lambda s: smu_set_clocks(s, arch, 0), s)
-  s = s.after(cfield(s, State.err).store(0))
+  s = s.after(s.cfield(State.err).store(0))
   for halt in [gfx_halt_engines, sdma_halt_engines]: s = halt(s, arch)
   s = sleep(s, 0.1)
   s = sleep(smu_mode1_reset(s, arch), 0.5)
@@ -155,7 +156,7 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
 def RCFG(s:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   word = word.after(word.after(s).index(0).store(UOp.const(val, dtypes.uint32)))
-  s = s.after(ccall(fn, cfield(s, State.cfg).load().cast(dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
+  s = s.after(UOp.ccall(fn, s.cfield(State.cfg).load().cast(dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
   return s, word.after(s).index(0).load()
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
@@ -189,14 +190,14 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
   loop = UOp.loop(next(UOp.unique_num), s, start)
   read, val = cb(s.after(loop))
   polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
-  alive = cfield(s.after(polled), State.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
+  alive = s.after(polled).cfield(State.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
   s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
   if not err: return s
 
   # The first error stays, the waits after it do not wait
-  failed = miss.after(s).index(0).load() & cfield(s, State.err).load().eq(0)
+  failed = miss.after(s).index(0).load() & s.cfield(State.err).load().eq(0)
   msg = err.encode().ljust(State.err_msg.size, b"\0")
-  return UOp.cond(failed, lambda s: mem_copy(s.after(cfield(s, State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
+  return UOp.cond(failed, lambda s: mem_copy(s.after(s.cfield(State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
 
 def wait_reg(s:UOp, reg:AMDReg, mask:int, value:int, **kwargs) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)
@@ -317,7 +318,7 @@ def gmc_init_state(s:UOp, arch:str) -> UOp:
 
   fields = [(State.vram_size, vram_size), (State.fb_base, fb_base), (State.fb_end, fb_end), (State.hive, hive), (State.paddr_base, paddr_base),
             (State.mc_base, fb_base + paddr_base)]
-  return s.after(*[cfield(s, field).store(val) for field, val in fields])
+  return s.after(*[s.cfield(field).store(val) for field, val in fields])
 
 def gmc_pf_status_reg(arch:str) -> AMDReg:
   return getattr(ip_for(arch, "gc"), f"regGCVM_L2_PROTECTION_FAULT_STATUS{'_LO32' if arch.startswith('gfx12') else ''}")
@@ -327,7 +328,7 @@ def gmc_init_hw(s:UOp, arch:str, ip:str="mmhub") -> UOp:
   gfx9, mtype_uc = arch == "gfx950", import_soc(VERSIONS[arch]["gc"]).MTYPE_UC
   kinds = ['pde0', 'dummy_page', 'range', 'valid', 'read', 'write', 'execute']
   faults = {f'{x}_protection_fault_enable_{y}':1 for x in kinds for y in ['interrupt', 'default']}
-  paddr_base = cfield(s, State.paddr_base).load()
+  paddr_base = s.cfield(State.paddr_base).load()
   for hub in ips_for(arch, ip):
     def reg(name:str) -> AMDReg: return getattr(hub, f"reg{'MM' if ip == 'mmhub' else 'GC'}{name}")
 
@@ -335,8 +336,8 @@ def gmc_init_hw(s:UOp, arch:str, ip:str="mmhub") -> UOp:
     s = WREG32(s, reg("MC_VM_AGP_BASE"), 0)
     s = WREG32(s, reg("MC_VM_AGP_BOT"), 0xffffffffffff >> 24)
     s = WREG32(s, reg("MC_VM_AGP_TOP"), 0)
-    s = WREG32(s, reg("MC_VM_SYSTEM_APERTURE_LOW_ADDR"), cfield(s, State.fb_base).load() >> 18)
-    s = WREG32(s, reg("MC_VM_SYSTEM_APERTURE_HIGH_ADDR"), cfield(s, State.fb_end).load() >> 18)
+    s = WREG32(s, reg("MC_VM_SYSTEM_APERTURE_LOW_ADDR"), s.cfield(State.fb_base).load() >> 18)
+    s = WREG32(s, reg("MC_VM_SYSTEM_APERTURE_HIGH_ADDR"), s.cfield(State.fb_end).load() >> 18)
     s = WREG32_PAIR(s, reg("MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB"), reg("MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB"),
                     (paddr_base + SYSTEM_PAGE) >> 12)
     s = WREG32_PAIR(s, reg("VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32"), reg("VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32"),
@@ -440,12 +441,12 @@ def smu_read(s:UOp, arch:str, msg:int, param:UOp|int) -> tuple[UOp, UOp]: # send
 
 @uopfunc
 def smu_query(s:UOp, arch:str, msg:int) -> UOp: # State.ret is the param, then the answer
-  s, val = smu_read(s, arch, msg, cfield(s, State.ret).load().cast(dtypes.uint32))
-  return s.after(cfield(s, State.ret).store(val.cast(dtypes.uint64)))
+  s, val = smu_read(s, arch, msg, s.cfield(State.ret).load().cast(dtypes.uint32))
+  return s.after(s.cfield(State.ret).store(val.cast(dtypes.uint64)))
 
 @uopfunc
 def smu_init_hw(s:UOp, arch:str) -> UOp:
-  smu, table = smu_for(arch), cfield(s, State.mc_base).load() + SMU_TABLE
+  smu, table = smu_for(arch), s.cfield(State.mc_base).load() + SMU_TABLE
   s = smu_send_msg(s, arch, smu.PPSMC_MSG_SetDriverDramAddrHigh, hi32(table).cast(dtypes.uint32))
   s = smu_send_msg(s, arch, smu.PPSMC_MSG_SetDriverDramAddrLow, lo32(table).cast(dtypes.uint32))
   return smu_send_msg(s, arch, smu.PPSMC_MSG_EnableAllSmuFeatures)
@@ -508,7 +509,7 @@ def gfx_init_hw(s:UOp, arch:str) -> UOp:
   s = gmc_init_hw(s, arch, "gc")
 
   # A partial boot resets the mec, a full boot sets up the gc and starts it
-  partial = cfield(s, State.partial).load().ne(0)
+  partial = s.cfield(State.partial).load().ne(0)
   s = UOp.cond(partial, lambda s: gfx_reset_mec(s, arch), s)
   return UOp.cond(partial.logical_not(), lambda s: gfx_init_gc(s, arch), s)
 
@@ -590,11 +591,11 @@ def gfx_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int,
       **({'compute_tg_chunk_size':1, 'compute_current_logic_xcc_id':xcc, 'cp_mqd_stride_size':0x1000} if arch == "gfx950" else {}))
     for se in range(4 if arch == "gfx950" else 8): setattr(mqd, f'compute_static_thread_mgmt_se{se}', 0xffffffff)
     mqd_paddr = MQDS + 0x1000 * (len(gcs) * queue + xcc)
-    mqd_mc = cfield(s, State.mc_base).load() + mqd_paddr
+    mqd_mc = s.cfield(State.mc_base).load() + mqd_paddr
     s = mem_copy(s, vram_for(s), mqd_paddr, bytes(mqd), [(mqd_t.cp_mqd_base_addr_lo.offset, mqd_mc)])
     words, first = memoryview(bytes(mqd)).cast('I')[0x80:], gc.regCP_MQD_BASE_ADDR
     for i in range(gc.regCP_HQD_PQ_WPTR_HI.offset + 1 - first.offset):
-      reg = dataclasses.replace(first, offset=first.offset + i)
+      reg = replace(first, offset=first.offset + i)
       s = WREG32(s, reg, [lo32(mqd_mc), hi32(mqd_mc)][i] if i < 2 else words[i])
 
     # Activate it
@@ -666,7 +667,7 @@ def gfx_dequeue_hqd(s:UOp, arch:str, xcc:int) -> UOp:
   s = WREG32(s, gc.regSPI_COMPUTE_QUEUE_RESET, 0x1)
 
   # the kernel tolerates a timeout too; a wedged wave of a faulted gpu can survive RESET_WAVES
-  return UOp.cond(cfield(s, State.fault).load().eq(0), lambda s: wait_reg(s, gc.regCP_HQD_ACTIVE, 0x1, 0), s)
+  return UOp.cond(s.cfield(State.fault).load().eq(0), lambda s: wait_reg(s, gc.regCP_HQD_ACTIVE, 0x1, 0), s)
 
 @uopfunc
 def gfx_dequeue_hqds(s:UOp, arch:str) -> UOp:
@@ -683,11 +684,11 @@ def gfx_dequeue_hqds(s:UOp, arch:str) -> UOp:
 def ih_init_hw(s:UOp, arch:str) -> UOp:
   ih = ip_for(arch, "osssys")
   for ring, wptr, suf in IH_RINGS:
-    ring_mc = cfield(s, State.mc_base).load() + ring
+    ring_mc = s.cfield(State.mc_base).load() + ring
     s = WREG32_PAIR(s, getattr(ih, f"regIH_RB_BASE{suf}"), getattr(ih, f"regIH_RB_BASE_HI{suf}"), ring_mc >> 8)
     s = WREG32(s, getattr(ih, f"regIH_RB_CNTL{suf}"), mc_space=4, wptr_overflow_clear=1, rb_size=((IH_RING_SIZE//4)-1).bit_length(),
       mc_snoop=1, mc_ro=0, mc_vmid=0, **({'rb_full_drain_enable': 1} if suf else {'wptr_overflow_enable': 1, 'rptr_rearm': 1}))
-    if not suf: s = WREG32_PAIR(s, ih.regIH_RB_WPTR_ADDR_LO, ih.regIH_RB_WPTR_ADDR_HI, cfield(s, State.mc_base).load() + wptr)
+    if not suf: s = WREG32_PAIR(s, ih.regIH_RB_WPTR_ADDR_LO, ih.regIH_RB_WPTR_ADDR_HI, s.cfield(State.mc_base).load() + wptr)
     s = WREG32(s, getattr(ih, f"regIH_RB_WPTR{suf}"), 0)
     s = WREG32(s, getattr(ih, f"regIH_RB_RPTR{suf}"), 0)
     s = WREG32(s, getattr(ih, f"regIH_DOORBELL_RPTR{suf}"), enable=0)
@@ -729,8 +730,8 @@ def ih_drain(s:UOp, arch:str) -> UOp: # what is new in the ring, the last page f
   s = UOp.cond(clear.ne(0), lambda s: WREG32(s, bif_reg, clear), s)
 
   fields = [(State.ih_rptr, rptr), (State.ih_wptr, wptr_fields['offset']), (State.pf_status, status), (State.ras, cntlr | athub << 1)]
-  s = s.after(*[cfield(s, field).store(val.cast(dtypes.uint64)) for field, val in fields])
-  return s.after(cfield(s, State.pf_addr).store((addr_hi.cast(dtypes.uint64) << 32 | addr_lo) << 12))
+  s = s.after(*[s.cfield(field).store(val.cast(dtypes.uint64)) for field, val in fields])
+  return s.after(s.cfield(State.pf_addr).store((addr_hi.cast(dtypes.uint64) << 32 | addr_lo) << 12))
 
 @functools.cache
 def ih_sources(arch:str) -> dict[int, dict[int, str]]: # the names of the sources of interrupts, by client
@@ -848,7 +849,7 @@ def psp_sos_alive(s:UOp, arch:str) -> tuple[UOp, UOp]:
 def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> UOp: # rows: words of cmd the program fills in
   # The command, and its frame in the ring at the wptr
   s, prev_wptr = RREG32(s, psp_reg(arch, 67))
-  frame_t, mc_base = am.struct_psp_gfx_rb_frame, cfield(s, State.mc_base).load()
+  frame_t, mc_base = am.struct_psp_gfx_rb_frame, s.cfield(State.mc_base).load()
   s = mem_copy(s, vram_for(s), PSP_CMD, bytes(cmd), rows)
   s = mem_copy(s, vram_for(s), PSP_RING + prev_wptr.cast(dtypes.int64) * 4, bytes(frame_t()), [(frame_t.cmd_buf_addr_lo.offset, mc_base + PSP_CMD),
     (frame_t.fence_addr_lo.offset, mc_base + PSP_FENCE), (frame_t.fence_value.offset, prev_wptr + 1)])
@@ -898,7 +899,7 @@ def psp_load_sos(s:UOp, arch:str) -> UOp:
     if fw_type not in fw_sos(arch): continue
     s = psp_wait_for_bootloader(s, arch)
     s = psp_prep_msg1(s, arch, fw_sos(arch)[fw_type])
-    s = WREG32(s, psp_reg(arch, 36), (cfield(s, State.mc_base).load() + PSP_MSG1) >> 20)
+    s = WREG32(s, psp_reg(arch, 36), (s.cfield(State.mc_base).load() + PSP_MSG1) >> 20)
     s = WREG32(s, psp_reg(arch, 35), compid)
     if compid != am.PSP_BL__LOAD_SOSDRV: s = psp_wait_for_bootloader(s, arch)
   return wait_cond(s, lambda s: psp_sos_alive(s, arch), err="sos failed to start")
@@ -911,7 +912,7 @@ def psp_ring_create(s:UOp, arch:str) -> UOp:
 
   # Wait until the sOS is ready, then create the ring
   s = wait_reg(s, psp_reg(arch, 64), 0x80000000, 0x80000000, err="sos not ready")
-  s = WREG32_PAIR(s, psp_reg(arch, 69), psp_reg(arch, 70), cfield(s, State.mc_base).load() + PSP_RING)
+  s = WREG32_PAIR(s, psp_reg(arch, 69), psp_reg(arch, 70), s.cfield(State.mc_base).load() + PSP_RING)
   s = WREG32(s, psp_reg(arch, 71), PSP_RING_SIZE)
   s = sleep(WREG32(s, psp_reg(arch, 64), am.PSP_RING_TYPE__KM << 16), 0.02)
   return wait_reg(s, psp_reg(arch, 64), 0x8000FFFF, 0x80000000, err="sos ring not created")
@@ -921,22 +922,22 @@ def psp_load_ip_fw(s:UOp, arch:str, fw_type:int, blob:memoryview) -> UOp:
   s = psp_prep_msg1(s, arch, blob)
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW)
   cmd.cmd.cmd_load_ip_fw.fw_size, cmd.cmd.cmd_load_ip_fw.fw_type = len(blob), fw_type
-  return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, cfield(s, State.mc_base).load() + PSP_MSG1)])
+  return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, s.cfield(State.mc_base).load() + PSP_MSG1)])
 
 @uopfunc
 def psp_load_toc(s:UOp, arch:str) -> UOp: # TMR is the size the toc asks for
   s = psp_prep_msg1(s, arch, toc:=fw_sos(arch)[am.PSP_FW_TYPE_PSP_TOC])
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC)
   cmd.cmd.cmd_load_toc.toc_size = len(toc)
-  s = psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, cfield(s, State.mc_base).load() + PSP_MSG1)])
+  s = psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, s.cfield(State.mc_base).load() + PSP_MSG1)])
   s, tmr_size = mem_load(s, vram_for(s), (PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.tmr_size.offset) // 4)
-  return s.after(cfield(s, State.tmr_size).store(tmr_size.cast(dtypes.uint64)))
+  return s.after(s.cfield(State.tmr_size).store(tmr_size.cast(dtypes.uint64)))
 
 @uopfunc
 def psp_setup_tmr(s:UOp, arch:str) -> UOp:
   cmd, tmr_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SETUP_TMR), am.struct_psp_gfx_cmd_setup_tmr
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
   if arch == "gfx950": return psp_ring_submit(s, arch, cmd) # no toc, no tmr of ours
-  mc_base, paddr_base, tmr_size = [cfield(s, field).load() for field in (State.mc_base, State.paddr_base, State.tmr_size)]
+  mc_base, paddr_base, tmr_size = [s.cfield(field).load() for field in (State.mc_base, State.paddr_base, State.tmr_size)]
   return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY + tmr_t.buf_phy_addr_lo.offset, mc_base + TMR),
     (PSP_CMD_BODY + tmr_t.system_phy_addr_lo.offset, paddr_base + TMR), (PSP_CMD_BODY + tmr_t.buf_size.offset, tmr_size.cast(dtypes.uint32))])

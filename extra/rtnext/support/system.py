@@ -4,7 +4,7 @@ from tinygrad.uop.ops import UOp
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, BufferSpec, host_of
 from tinygrad.helpers import round_up
-from tinygrad.codegen.hcq2 import ccall, patch
+from tinygrad.codegen.hcq2 import patch
 from tinygrad.runtime.autogen import libc
 
 # *** uops helpers
@@ -14,9 +14,9 @@ def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem
 
 def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
   src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=s.device, name="data"), rows, data.ljust(n, b'\0'))
-  return s.after(ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
+  return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
 
-def sleep(s:UOp, secs:float) -> UOp: return s.after(ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
+def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
 
 # *** pci
 

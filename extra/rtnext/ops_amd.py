@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Any, Callable, NamedTuple
 import array, ctypes, struct, functools
 from dataclasses import dataclass
-from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, ccall, get_call_kernel_args
+from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear, run_linear
@@ -40,7 +40,7 @@ def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -
   rs, n, p = ring.max_numel(), words.max_numel() // 4, put.index(0).load()
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
   for dst, src, count in ((tail, 0, first), (0, first, n - first)):
-    cmdbuf = ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
+    cmdbuf = UOp.ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
   w = put.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
@@ -297,8 +297,8 @@ def amd_sdma_push(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
   tail = (p % rs).cast(dtypes.int)
   fits = (size <= rs - tail).cast(dtypes.int)
   start, pad = fits * tail, (1 - fits) * (rs - tail)
-  zeros = ccall(libc.memset, ring.after(cmdbuf).index(tail // 4), 0, pad.cast(dtypes.uint64))
-  copy = ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size, dtypes.uint64))
+  zeros = UOp.ccall(libc.memset, ring.after(cmdbuf).index(tail // 4), 0, pad.cast(dtypes.uint64))
+  copy = UOp.ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size, dtypes.uint64))
   w = put.after(wptr.after(copy).index(0).store(nxt:=p + (pad + size).cast(p.dtype)).barrier()).index(0).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
