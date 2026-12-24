@@ -82,7 +82,7 @@ def load_rewrites(data:VizData) -> None:
       # get source and binary from Ops.PROGRAM
       if s.name == "linearize/render": lin_idx, depth = j, s.depth
       if lin_idx is not None and (j+1 == len(rewrites) or rewrites[j+1].depth <= depth):
-        steps.append(create_step("View UOp List", ("/uops", i, len(steps)), lin_idx, depth=depth))
+        steps.append(create_step("View Linear", ("/uops", i, len(steps)), lin_idx, depth=depth))
         steps.append(create_step("View Source", ("/code", i, len(steps)), lin_idx, depth=depth))
         steps.append(create_step("View Disassembly", ("/asm", i, len(steps)), (k.ret, lin_idx), depth=depth))
         lin_idx = None
@@ -640,7 +640,7 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     if (sink:=get_sink_at(("do_linearize",), viz_data, i, data, src=1, alt="View Program")) is None: return {"src":"No linear found"}
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
     ret:dict = {}
-    with soft_err(lambda err: ret.update(err)): ret["src"] = render_uir(list(sink.toposort(enter_calls=True))[:-1])
+    with soft_err(lambda err: ret.update(err)): ret["src"] = render_uir(sink)
     return ret
   if fmt == "code":
     if (sink:=get_sink_at(("do_render",), viz_data, i, data, src=2, alt="View Program")) is None: return {"src":"No source found"}
