@@ -495,6 +495,7 @@ class TestVizIntegration(unittest.TestCase):
     lin_render = ansistrip(get_render(viz.data, steps[lin_idx]["query"])["src"])
     self.assertIn("sink", lin_render)
     self.assertIn("native", lin_render)
+    self.assertIn("linear", lin_render)
     # Ops.SOURCE renders
     src_render = get_render(viz.data, steps[src_idx]["query"])["src"]
     self.assertIn("undeclared_name", src_render)
