@@ -1,16 +1,15 @@
 from __future__ import annotations
 import itertools
-from typing import Iterable
 from tinygrad import Tensor, UOp
 from tinygrad.engine.jit import _TinyJit
 from tinygrad.helpers import unwrap
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
-               caches:Iterable[Tensor]=()):
+               caches:list[Tensor]|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
-    self.sw, self.ring, self.recurrent, self.caches = sw, ring, recurrent, [t.uop for t in caches]
+    self.sw, self.ring, self.recurrent, self.caches = sw, ring, recurrent, [t.uop for t in caches or []]
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0

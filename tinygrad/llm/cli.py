@@ -6,7 +6,7 @@ from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up
 from tinygrad.llm.gguf import gguf_parse
-from tinygrad.llm.model import Transformer, _default_chunk_size
+from tinygrad.llm.model import Transformer
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -95,21 +95,17 @@ def main():
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
-    refs: dict = dict(Tensor._device_seeds)
+    refs, gguf_name = dict(Tensor._device_seeds), f"{path.name} {path.stat().st_size}"
     if args.export or args.jit:
-      kv, entries = gguf_parse(path)
-      layout = [(name, data.uop.buffer_view[1], shape, typ) for name, (data, shape, typ) in entries.items()]
-      # the weights of a sharded or multi-part model are saved in the file
-      if args.shard == 1 and kv.get('split.count', 1) == 1: refs["gguf"] = Tensor(path).to(None).realize()
+      kv = gguf_parse(path)[0]
+      if args.shard == 1 and kv.get('split.count', 1) == 1: refs[gguf_name] = Tensor(path).to(None).realize()
     if args.jit:
-      args.max_context, saved_layout, caches = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
-      if saved_layout != layout: raise ValueError(f"{args.jit} was not exported from {path}")
-      refs["caches"] = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in caches]
-      jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs=refs).items()}
-    model, kv = ((LLMRunner(jits, {"weights":refs.get("gguf", Tensor(args.jit))}, args.max_context, recurrent=True, caches=refs["caches"]), kv)
-                 if args.jit else
+      args.max_context, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
+      caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
+      jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs={**refs, "caches":caches}).items()}
+    model, kv = ((LLMRunner(jits, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches), kv) if args.jit else
                  Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
-                 Transformer.from_gguf(refs.get("gguf", path), args.max_context, shard=args.shard,
+                 Transformer.from_gguf(refs.get(gguf_name, path), args.max_context, shard=args.shard,
                                        draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
@@ -142,13 +138,9 @@ def main():
 
   if args.export:
     assert isinstance(model, LLMRunner) or not (model.config.ple or model.config.dflash), "can't export per-layer embeddings or a draft model"
-    jits = model.jits if isinstance(model, LLMRunner) else \
-      {_default_chunk_size(model.config, model.token_embd.weight.device):model.prefill_jit, 1:model.rollout_jit}
-    caches = [u.storage_base for u in (model.caches if isinstance(model, LLMRunner) else
-                                       [t.uop for name, t in nn.state.get_state_dict(model).items() if "cache_" in name or "_state" in name])]
-    refs["caches"] = [Tensor(u) for u in caches]
-    metadata = {"llm":str((args.max_context, layout, [(u.shape, u.dtype.name, u.device) for u in caches]))}
-    return jit_save({str(cs):jit for cs, jit in jits.items()}, args.export, metadata, refs=refs)
+    caches = [Tensor(u.storage_base) for u in model.caches]
+    metadata = {"llm":str((args.max_context, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+    return jit_save({str(cs):jit for cs, jit in model.jits.items()}, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
