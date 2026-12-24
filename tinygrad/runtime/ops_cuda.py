@@ -43,7 +43,7 @@ pm_cuda = PatternMatcher([ # None is the stream
                      sig[1:2].getaddr(ctx))),
 ])
 
-def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp:
+def cuda_submit_with_pm(pm_cuda, s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]) -> UOp:
   (call, *deps), q = s.src, s.src[0].src[1]
   rt_vars = UOp.param(0, dtypes.uint64, 3, q.device, name="rt_vars") # [ctx, compute stream, copy stream]
   h = ccallfn(cuda.cuCtxSetCurrent, rt_vars.index(0).load())
@@ -51,6 +51,8 @@ def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> 
     stream = rt_vars.after(h).index(2 if q.arg.name.startswith("COPY") else 1).load() # the stream after the last call
     h = ccallfn(fn, *[stream if a is None else UOp.const(a, dtypes.uint64) if isinstance(a, int) else a for a in args])
   return h.sink(arg=KernelInfo(call.body.arg.name)).call(UOp.extern((3,), dtypes.uint64, q.device, "handles").after(*deps))
+
+def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp: return cuda_submit_with_pm(pm_cuda, s, ccallfn)
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("cuda_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), cuda_submit),
