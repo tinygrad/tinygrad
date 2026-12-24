@@ -871,8 +871,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual((sorted(model.jits), model.ring, len(nn.state.get_parameters(model))), ([1, 32], 64, len(entries)))
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
     tier2_req = {
-      1: ("muse_embd_norm", "muse_dual_quant_gemv", "muse_qk_norm_rope_kv", "muse_attn_gate", "muse_post_res_norm", "muse_logits_head_part"),
-      32: ("muse_embd_norm", "muse_qk_norm_rope_kv", "muse_attn_gate", "muse_post_res_norm", "muse_swiglu", "muse_logits_head_part"),
+      1: ("embd_norm", "dual_quant_gemv", "muse_qk_norm_rope_kv", "attn_gate", "muse_post_res_norm", "logits_head_part"),
+      32: ("embd_norm", "muse_qk_norm_rope_kv", "attn_gate", "muse_post_res_norm", "swiglu", "logits_head_part"),
     }
     from tinygrad.helpers import ansistrip
     for cs, j in model.jits.items():
@@ -936,7 +936,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     dev, _ = self._require_amd(no_cdna=True)
     from tinygrad.llm.ops import run_uop
     from slopkernels.bench import _dequant_rows_np, _iq_lut
-    from slopkernels.models.muse import kernels as K, sample as muse_sample
+    from slopkernels.models import kernels as K
+    from slopkernels.models.muse import kernels as MK, sample as muse_sample
     rng, mn, mk = np.random.default_rng(77), 64, 256
     w0_t, w0_ref = _make_q8_0(rng, mn, mk)
     w1_raw = rng.integers(0, 256, size=(mn, 98), dtype=np.uint8)
@@ -960,7 +961,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # post_res_norm with dim=256 (waves=2 > 1) exercises both distinct LDS reduction buffers
     x_pr, sub_pr = rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32), rng.normal(0, 0.5, (1, 1, 256)).astype(np.float32)
     wp_pr, wn_pr = rng.normal(1.0, 0.1, (256,)).astype(np.float16), rng.normal(1.0, 0.1, (256,)).astype(np.float16)
-    k_pr = K.post_res_norm(256, 1, post_eps=1e-8, next_eps=1e-6, last_only=False, sub_dt=dtypes.float32, w_dt=dtypes.half, h_dt=dtypes.float32)
+    k_pr = MK.post_res_norm(256, 1, post_eps=1e-8, next_eps=1e-6, last_only=False, sub_dt=dtypes.float32, w_dt=dtypes.half, h_dt=dtypes.float32)
     xo, ho = run_uop(k_pr, (UOp.alloc((1, 1, 256), dtypes.float32, device=dev), UOp.alloc((1, 1, 256), dtypes.float32, device=dev)),
                      _rt(x_pr), _rt(sub_pr), _rt(wp_pr), _rt(wn_pr), 1)
     x_ref = x_pr + sub_pr * (np.mean(sub_pr * sub_pr, axis=-1, keepdims=True) + 1e-8) ** -0.5 * wp_pr.astype(np.float32)

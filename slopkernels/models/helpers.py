@@ -4,6 +4,7 @@ from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
+from slopkernels.models import kernels as K
 from slopkernels.specs.ops import finalize_logits, linear
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
@@ -39,6 +40,12 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
+  if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (11, 12)
+      and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1):
+    seed, cnt = Tensor._next_counter(lg.device, 1)
+    k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)
+    return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device),),
+                       lg.contiguous(), temperature.to(lg.device).float().reshape(1), seed, cnt)[0]
   logits = finalize_logits(lg, vocab_size, scale, softcap) / temperature.float().maximum(1e-12)
   gumbel = logits - Tensor.rand_like(logits).maximum(1e-12).log().neg().log()
   return (ret if (ret := ops.argmax(gumbel, keepdim=True)) is not None else gumbel.argmax(-1, keepdim=True)).cast(dtypes.int32)

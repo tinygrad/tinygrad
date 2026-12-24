@@ -3,19 +3,11 @@ from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.runner import LLMRunner
-from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample as _sample_fallback
-from slopkernels.models.muse import kernels as K
+from slopkernels.models import kernels as K
+from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
+from slopkernels.models.muse import kernels as MK
 from slopkernels.specs.muse import MuseConfig
 from slopkernels.specs.ops import rmsnorm, rope_freqs
-
-def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
-  if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (11, 12)
-      and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1):
-    seed, cnt = Tensor._next_counter(lg.device, 1)
-    k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)
-    return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device),),
-                   lg.contiguous(), temperature.to(lg.device).float().reshape(1), seed, cnt)[0]
-  return _sample_fallback(lg, temperature, vocab_size, scale, softcap)
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
   c, dev = MuseConfig.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
@@ -71,8 +63,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if T_pad == 1 and (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False)) is not None: k, v = kv
       else: k, v = _lin(p+"attn_k.weight", h, T), _lin(p+"attn_v.weight", h, T)
       w_q, w_k = weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"]
-      k_qk = K.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, T_pad, int(kvs[i].shape[3]), flen,
-                               use_rope=c.rope_layers[i], ring=bool(ring_i), eps=c.norm_eps, in_dt=q.dtype, w_dt=w_q.dtype)
+      k_qk = MK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, T_pad, int(kvs[i].shape[3]), flen,
+                                use_rope=c.rope_layers[i], ring=bool(ring_i), eps=c.norm_eps, in_dt=q.dtype, w_dt=w_q.dtype)
       q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1), kvs[i]),
                                    q, k, v, w_q, w_k, frq_t, start_pos, T)
       attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (start_pos,), sw=sw_i, causal=True, ring=ring_i, q_len=T))
@@ -80,8 +72,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (ag,) = ops.run_uop(k_ag, (_alloc((1, T_pad, h_loc * c.head_dim), h_dt, ax=2),), attn, gate, T)
       sub = _lin(p+"attn_output.weight", ag, T)
       w_pa, w_fn = weights[p+"post_attention_norm.weight"], weights[p+"ffn_norm.weight"]
-      k_pr1 = K.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=False,
-                              sub_dt=sub.dtype, w_dt=w_pa.dtype, h_dt=h_dt)
+      k_pr1 = MK.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=False,
+                               sub_dt=sub.dtype, w_dt=w_pa.dtype, h_dt=h_dt)
       x, h = ops.run_uop(k_pr1, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), x, sub, w_pa, w_fn, T)
       if T_pad == 1 and (sw_out := _dual_dec(p+"ffn_gate.weight", p+"ffn_up.weight", h, ffn_loc, True)) is not None: (act,) = sw_out
       else:
@@ -89,8 +81,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         (act,) = ops.run_uop(K.swiglu(ffn_loc, T_pad, in_dt=fg.dtype, out_dt=h_dt), (_alloc((1, T_pad, ffn_loc), h_dt, ax=2),), fg, fu, T)
       ff = _lin(p+"ffn_down.weight", act, T)
       w_pf, w_nx = weights[p+"post_ffw_norm.weight"], weights["output_norm.weight" if last else f"blk.{i+1}.attn_norm.weight"]
-      k_pr2 = K.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=last,
-                              sub_dt=ff.dtype, w_dt=w_pf.dtype, h_dt=dtypes.float32 if last else h_dt)
+      k_pr2 = MK.post_res_norm(dim, T_pad, post_eps=c.post_norm_eps, next_eps=c.norm_eps, last_only=last,
+                               sub_dt=ff.dtype, w_dt=w_pf.dtype, h_dt=dtypes.float32 if last else h_dt)
       if last: (h,) = ops.run_uop(k_pr2, (_alloc((1, 1, dim)),), x, ff, w_pf, w_nx, T)
       else: x, h = ops.run_uop(k_pr2, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), x, ff, w_pf, w_nx, T)
 
