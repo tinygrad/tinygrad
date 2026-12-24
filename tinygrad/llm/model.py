@@ -1255,6 +1255,10 @@ class Transformer:
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
+  @property
+  def jits(self): return {_default_chunk_size(self.config, self.token_embd.weight.device):self.prefill_jit, 1:self.rollout_jit}
+  @property
+  def caches(self): return [t.uop for name, t in nn.state.get_state_dict(self).items() if "cache_" in name or "_state" in name]
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
