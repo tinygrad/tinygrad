@@ -176,7 +176,7 @@ def _small_block(sb_base:UOp, sub:UOp, qt:int) -> UOp:
 _DOT_U8_QUANTS = {Q8_0, Q4_K, Q5_K, Q6_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S}
 
 def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
-                         stream_w:bool|UOp=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), dpp:bool|UOp=False) -> UOp:
+                         stream_w:bool|UOp=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), dpp:bool|UOp=False, fill_rid:int=33) -> UOp:
   c8080 = UOp.const(0x80808080, dtypes.uint32)
   sel01, sel23 = UOp.const(0x05010400, dtypes.uint32), UOp.const(0x07030602, dtypes.uint32)
   sel01z, sel23z = UOp.const(0x05000400, dtypes.uint32), UOp.const(0x07000600, dtypes.uint32)
@@ -187,14 +187,14 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
     return s_.where(p.load(arg="nontemporal"), p.load()) if isinstance(s_, UOp) else p.load(arg="nontemporal" if s_ else None)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
   def fill8(fn_w:Callable[[UOp], UOp]) -> UOp:
-    j = UOp.range(8, 33)
+    j = UOp.range(8, fill_rid)
     return wr.after(*deps)[j].store(fn_w(j)).end(j)
   def fill4_pairs(fn_p:Callable[[UOp], tuple[UOp, UOp]]) -> UOp:
-    j = UOp.range(4, 33)
+    j = UOp.range(4, fill_rid)
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def fill16_pairs(fn_p:Callable[[UOp], tuple[UOp, UOp]]) -> UOp:
-    j = UOp.range(8, 33)
+    j = UOp.range(8, fill_rid)
     h0, h1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j * 2].store(h0), wr.after(*deps)[j * 2 + 1].store(h1)).end(j)
   def st_v(v:UOp) -> UOp:

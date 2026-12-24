@@ -1,10 +1,24 @@
 from __future__ import annotations
+from dataclasses import replace
 from typing import Callable
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
+from tinygrad.uop.ops import Ops
 from slopkernels.specs.ops import finalize_logits, linear
+
+def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tuple[Tensor, ...]:
+  if kern.op is Ops.SINK and kern.arg is None:
+    dev = outs[0].device
+    kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(dev), arg=replace(b.arg, device=dev))
+                            for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
+  used = {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  out_uops = tuple(o.uop if isinstance(o, Tensor) else o for o in outs)
+  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
+               for i, a in enumerate(args, len(out_uops)))
+  c = kern.call(*out_uops, *call_args)
+  return tuple(Tensor(o.after(c)) for o in out_uops)
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
   default_cs: tuple[int, ...] = ((64, 256) if max_context >= 512 else (32,) if max_context >= 32 else ())
@@ -24,9 +38,12 @@ def kv_update(cache:Tensor, kv:Tensor, sp:int|UOp, ring:int=0) -> Tensor:
   rolled = vp.cat(vp, dim=3)[:, :, :, ring - p:2 * ring - p]
   return Tensor(cache.uop.after(cache.uop.store(in_range.where(rolled, cache).uop)))
 
-def make_lin(weights:dict[str, Tensor]) -> Callable[[str, Tensor], Tensor]:
-  packed = {k: (fp[0], fp[1], int(w.shape[1]), int(w.shape[0]), w.uop.axis)
-            for k, w in weights.items() if w.ndim == 2 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
+def packed_weights(weights:dict[str, Tensor]) -> dict[str, tuple[int, Tensor, int, int, int|None]]:
+  return {k: (fp[0], fp[1], int(w.shape[1]), int(w.shape[0]), w.uop.axis)
+          for k, w in weights.items() if w.ndim == 2 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
+
+def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None) -> Callable[[str, Tensor], Tensor]:
+  packed = packed_weights(weights) if packed is None else packed
   def _lin(key:str, x:Tensor) -> Tensor:
     if (p := packed.get(key)) is not None:
       if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4])) is not None: return o
