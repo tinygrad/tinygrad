@@ -1171,8 +1171,8 @@ class GatedDeltaNetBlock(FFNBlock):
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None)
 
-class Transformer:
-  def __init__(self, config:TransformerConfig):
+class Transformer(LLMRunner):
+  def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None):
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
     if config.ssm: config = replace(config, qk_norm=config.head_dim)
     self.config = config
@@ -1200,15 +1200,21 @@ class Transformer:
     if config.hc and config.hc.low_rank: self.output_hc, self.output_norm = GatedResidual(config, inject=False), lambda x: x
     if config.attn_res_block_size: self.output_res_score = AttentionResidual(config)
     self.output = Linear(config.dim, config.padded_vocab_size or config.vocab_size, bias=False)
-    self.max_context = config.max_context
-    self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     self._position_count: int|None = None
+    has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
     if config.dflash is not None:
-      assert not self.has_recurrent_block
-      self.dflash, self.spec_jit = DFlash(config), TinyJit(self._spec_step)
+      assert not has_recurrent_block
+      self.dflash = DFlash(config)
+    dev = device or self.token_embd.weight.device
+    chunk_size = 1 if has_recurrent_block and not amd_custom_kernels_supported(dev) else _default_chunk_size(config, dev)
+    super().__init__({chunk_size:self.prefill_jit, 1:self.rollout_jit}, {}, config.max_context, config.sliding_window,
+                     _ring_size(config, chunk_size) if config.sliding_window else 0,
+                     recurrent=has_recurrent_block or bool(config.dflash or config.rel_attn or config.compress_ratios),
+                     ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')], vocab_size=config.vocab_size,
+                     spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0)
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
@@ -1250,7 +1256,7 @@ class Transformer:
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[LLMRunner, dict]:
+                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1457,7 +1463,7 @@ class Transformer:
         sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
       config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
                                                    int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
-    model = Transformer(config)
+    model = Transformer(config, devices if shard > 1 else None)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
@@ -1467,11 +1473,11 @@ class Transformer:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
       Tensor.realize(*params)
     for i in config.ple.layers if config.ple else (): model.blk[i].ple.table = GGUFPackedTable(unwrap(ple_entry))
-    return model.runner(), kv
+    return model, kv
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[LLMRunner, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
@@ -1520,7 +1526,7 @@ class Transformer:
       indexer=IndexerConfig(cfg['index_n_heads'], cfg['index_head_dim'], cfg['index_topk'], rope_dim=cfg['qk_rope_head_dim'],
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
-    model = Transformer(config)
+    model = Transformer(config, devices if shard > 1 else None)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
@@ -1546,17 +1552,11 @@ class Transformer:
       packed = [s.bitcast(dtypes.uint8).contiguous() for s in params]
       Tensor.realize(*packed)
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
-    return model.runner(), cfg
+    return model, cfg
+
+  def warmup(self, prefill:int=1):
+    for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
 
   def _spec_step(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
     draft_tokens, draft_probs = self.dflash(anchor_id, anchor_pos, temperature, self.token_embd, self.output)
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
-
-  def runner(self) -> LLMRunner:
-    c, dev = self.config, self.token_embd.weight.device
-    chunk_size = 1 if self.has_recurrent_block and not amd_custom_kernels_supported(dev) else _default_chunk_size(c, dev)
-    return LLMRunner({chunk_size:self.prefill_jit, 1:self.rollout_jit}, self, c.max_context, c.sliding_window,
-                     _ring_size(c, chunk_size) if c.sliding_window else 0,
-                     recurrent=self.has_recurrent_block or bool(c.dflash or c.rel_attn or c.compress_ratios),
-                     ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')],
-                     spec_jit=self.spec_jit if c.dflash else None, n_draft=c.dflash.n_draft if c.dflash else 0, vocab_size=c.vocab_size)

@@ -13,26 +13,26 @@ V_TOKS = UOp.variable("toks", 1, 32)  # 32 is the default chunk_size in generate
 class TestTransformerGenerate(unittest.TestCase):
   def test_warmup_then_generate_with_default_chunk(self):
     # warmup must not capture JIT graphs that generate()'s default chunk_size then rejects
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
     model.warmup()
     self.assertIsInstance(next(model.generate([5, 6, 7, 8])), int)
 
   def test_first_recurrent_generate_before_state_init(self):
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
     model.recurrent = True
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, lambda *_: Tensor([[42]]))):
+    with patch.object(Transformer, '__call__', return_value=Tensor([[42]])):
       self.assertEqual(next(model.generate([0])), 42)
 
   def test_recurrent_live_state_reuse(self):
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
     model.recurrent = True
     model._cached_tokens = [1, 2, 3, 4, 5]
     self.assertEqual(model.get_start_pos([1, 2, 3, 4, 5, 42, 10]), 5)
     calls = []
-    def mock_call(tokens, temperature, *start_pos):
+    def mock_call(self, tokens, start_pos, temperature, **kwargs):
       calls.append((tokens.shape, start_pos))
       return Tensor([[42]])
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)):
+    with patch.object(Transformer, '__call__', mock_call):
       next(model.generate([1, 2, 3, 4, 5, 42, 10]))
     # resumes from the reused state at position 5 and consumes the 2 new tokens (one chunk or two decode steps)
     self.assertEqual(calls[0][1], (V_START_POS.bind(5),))
@@ -40,24 +40,24 @@ class TestTransformerGenerate(unittest.TestCase):
     self.assertEqual(sum(ntok(c[0]) for c in calls), 2)
 
   def test_recurrent_divergent_prompt_restarts(self):
-    model, calls = Transformer(TEST_CONFIG).runner(), []
+    model, calls = Transformer(TEST_CONFIG), []
     model.recurrent, model._cached_tokens = True, [1, 2, 9]
-    def mock_call(tokens, temperature, *start_pos):
+    def mock_call(self, tokens, start_pos, temperature):
       calls.append(start_pos)
       return Tensor([[42]])
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)): next(model.generate([1, 2, 10, 11]))
+    with patch.object(Transformer, '__call__', mock_call): next(model.generate([1, 2, 10, 11]))
     self.assertEqual(calls[0], (V_START_POS.bind(0),))
 
   def test_kv_cache_reuse(self):
     """Test that generate reuses the KV cache when tokens extend the cached prefix."""
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
 
     captured_inputs = []
-    def mock_call(tokens, temperature, *start_pos):
+    def mock_call(self, tokens, start_pos, temperature, **kwargs):
       captured_inputs.append((tokens.shape, start_pos))
       return Tensor([[42]])
 
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)):
+    with patch.object(Transformer, '__call__', mock_call):
       # first conversation: prefill 5 tokens + 1 decode
       tokens = [1, 2, 3, 4, 5]
       gen = model.generate(tokens)
@@ -75,14 +75,14 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_kv_cache_invalidation(self):
     """Test that generate invalidates the KV cache when tokens diverge from the cached prefix."""
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
 
     captured_inputs = []
-    def mock_call(tokens, temperature, *start_pos):
+    def mock_call(self, tokens, start_pos, temperature, **kwargs):
       captured_inputs.append((tokens.shape, start_pos))
       return Tensor([[42]])
 
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)):
+    with patch.object(Transformer, '__call__', mock_call):
       # first conversation
       gen = model.generate([1, 2, 3, 4, 5])
       next(gen)
@@ -99,14 +99,14 @@ class TestTransformerGenerate(unittest.TestCase):
     """When prompt > chunk_size, all chunks should be prefill"""
     from tinygrad.uop.ops import resolve
     from dataclasses import replace
-    model = Transformer(replace(TEST_CONFIG, max_context=64)).runner()
+    model = Transformer(replace(TEST_CONFIG, max_context=64))
 
     def get_prefill_flags(tokens, chunk_size):
       is_prefill = []
-      def mock_call(tokens, temperature, *start_pos):
+      def mock_call(self, tokens, start_pos, temperature, **kwargs):
         is_prefill.append(resolve(tokens.shape[1] != 1))
         return Tensor([[42]])
-      with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)):
+      with patch.object(Transformer, '__call__', mock_call):
         gen = model.generate(tokens, chunk_size=chunk_size)
         for _ in range(3): next(gen)
       model._cached_tokens = []
@@ -127,16 +127,16 @@ class TestTransformerGenerate(unittest.TestCase):
       rng = np.random.RandomState(1234)
       for t in get_state_dict(m).values():
         t.assign(Tensor(rng.uniform(-1, 1, t.shape).astype(np.float32))).realize()
-      return m.runner()
+      return m
     def prefill(m, chunk_size):
       gen = m.generate(list(range(1, 9)), chunk_size=chunk_size, temperature=0.0)
       next(gen)
-      return [b.cache_kv.numpy() for b in m.weights.blk]
+      return [b.cache_kv.numpy() for b in m.blk]
     for g, r in zip(prefill(model(), 4), prefill(model(), 8)):
       np.testing.assert_allclose(g[:, :, :, :8, :], r[:, :, :, :8, :], atol=1e-5)
 
   def test_kv_cache_resume_matches_fresh(self):
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
 
     # generate 2 tokens, then abandon
     prompt = list(range(1, 6))
@@ -157,7 +157,7 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_temperature_zero_is_greedy(self):
     """Temperature 0 (or near 0) should produce deterministic output."""
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
     tokens = list(range(1, 6))
     results = [list(zip(range(5), model.generate(list(tokens)))) for _ in range(3)]
     # all runs should produce the same tokens
@@ -165,19 +165,19 @@ class TestTransformerGenerate(unittest.TestCase):
     self.assertEqual(results[1], results[2])
 
   def test_recurrent_temperature_high_produces_variety(self):
-    model = Transformer(TEST_CONFIG).runner()
+    model = Transformer(TEST_CONFIG)
     model.recurrent = True
-    outputs = {model.weights.forward(Tensor([[1]]), Tensor([2.0]), 0).item() for _ in range(5)}
+    outputs = {model.forward(Tensor([[1]]), Tensor([2.0]), 0).item() for _ in range(5)}
     self.assertGreater(len(outputs), 1)
 
   def test_temperature_passed_to_forward(self):
-    """Temperature from generate should be passed through to the jit."""
-    model = Transformer(TEST_CONFIG).runner()
+    """Temperature from generate should be passed through to __call__."""
+    model = Transformer(TEST_CONFIG)
     captured_temps = []
-    def mock_call(tokens, temperature, *start_pos):
+    def mock_call(self, tokens, start_pos, temperature, **kwargs):
       captured_temps.append(float(temperature.item()))
       return Tensor([[42]])
-    with patch.object(model, 'jits', dict.fromkeys(model.jits, mock_call)):
+    with patch.object(Transformer, '__call__', mock_call):
       gen = model.generate([1, 2, 3], temperature=0.6)
       next(gen)
     self.assertAlmostEqual(captured_temps[-1], 0.6, places=5)

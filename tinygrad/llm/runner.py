@@ -1,12 +1,12 @@
 from __future__ import annotations
 import itertools
-from typing import Any, Callable
+from typing import Callable
 from tinygrad import Tensor, UOp
 from tinygrad.engine.jit import _TinyJit
 from tinygrad.nn.state import get_state_dict
 
 class LLMRunner:
-  def __init__(self, jits:dict[int, _TinyJit], weights:Any, max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
+  def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
@@ -18,12 +18,15 @@ class LLMRunner:
 
   @property
   def caches(self) -> list[UOp]:
-    return self._caches + [t.uop for name, t in get_state_dict(self.weights).items() if "cache_" in name or "_state" in name]
+    return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
+
+  def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
+    return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
 
   def warmup(self, prefill:int=1):
-    for cs in self._buckets or [1]:
+    for cs in (1, *self._buckets):
       for i in range(2):
-        list(zip(range(2), self.generate([i] * min(cs, self.max_context - 2), chunk_size=cs)))
+        next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
         self._cached_tokens.clear()
       if prefill != 1 and cs >= prefill: break
 
@@ -53,14 +56,14 @@ class LLMRunner:
         start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
       else:
         n_toks = min(chunk_size, len(tokens) - start_pos)
-        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if start_pos < prompt_len else 1
+        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if start_pos < prompt_len and chunk_size > 1 else 1
         for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
         if out is None or start_pos < prompt_len:
           inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
           if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
         else: inp = out
         self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
-        out = self.jits[cs](inp.contiguous(), temp, v_start_pos.bind(start_pos)).realize()
+        out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
         start_pos += n_toks
         if start_pos < len(tokens): continue
         step = [int(out.item())]
