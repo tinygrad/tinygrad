@@ -3,7 +3,7 @@ import functools, math, pathlib
 from collections.abc import Callable
 from dataclasses import replace
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.dtype import least_upper_dtype
+from tinygrad.dtype import AddrSpace, least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
 from tinygrad.llm.gguf import QUANT_SIZES
 from tinygrad.renderer.cstyle import HIPRenderer
@@ -42,11 +42,15 @@ def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tupl
     dev = outs[0].device
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(dev), arg=replace(b.arg, device=dev))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  used = {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  params = {p.arg.slot: p for p in kern.toposort() if p.op is Ops.PARAM}
   out_uops = tuple(o.uop if isinstance(o, Tensor) else o for o in outs)
-  call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
-               for i, a in enumerate(args, len(out_uops)))
-  c = kern.call(*out_uops, *call_args)
+  all_args = (*out_uops, *(UOp.const(0) if i not in params else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
+                           for i, a in enumerate(args, len(out_uops))))
+  for i, a in enumerate(all_args):
+    if (p := params.get(i)) is not None and p.addrspace is not AddrSpace.ALU:
+      assert a.dtype == p.dtype and prod(a.max_shard_shape) == prod(p.shape), (
+        f"run_uop slot {i}: expected ({p.dtype}, {p.shape}), got ({a.dtype}, {a.max_shard_shape})")
+  c = kern.call(*all_args)
   return tuple(Tensor(o.after(c)) for o in out_uops)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
