@@ -91,4 +91,4 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if isinstance(dev, tuple): lg = lg.to(dev[0])
     return sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap).to(tokens.device)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring)
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring, caches=kvs)

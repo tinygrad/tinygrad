@@ -26,7 +26,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   conv_states = {i: Tensor.zeros(1, c.conv_kernel - 1, conv_ch, device=dev) for i in range(c.n_blk) if c.ssm_layers[i]}
   rec_states = {i: Tensor.zeros(1, c.n_v_heads, c.head_v_dim, c.head_k_dim, device=dev) for i in range(c.n_blk) if c.ssm_layers[i]}
   frq_t = rope_freqs(c.rope_dim, flen, c.rope_theta, dev)
-  Tensor.realize(*kvs.values(), *conv_states.values(), *rec_states.values(), frq_t)
+  Tensor.realize(*(caches:=[*kvs.values(), *conv_states.values(), *rec_states.values()]), frq_t)
 
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
     T, T_pad = tokens.shape[1], tokens.max_shape[1]
@@ -77,4 +77,4 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers))
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers), caches=caches)
