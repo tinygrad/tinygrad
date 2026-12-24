@@ -223,7 +223,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       st = _rt(init.copy())
       out_r, st_r = _gdn_ref(q, k, v, b, a, init, sp)
       got = _krun("amd_gated_delta", (1, 2, 4, 8), dev, *args, st, UOp.const(sp), UOp.const(4),
-                  batch=1, heads=2, tokens=4, v_tiles=2, k_blks=1, alpha_k=1, arch=tgt[0]).numpy()
+                  batch=1, heads=2, k_heads=2, tokens=4, v_tiles=2, k_blks=1, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, out_r, rtol=2e-4, atol=2e-6)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-4, atol=2e-6)
     hc_args = (_rt(rng.normal(0, 0.2, (2, 24)).astype(np.float32)), _rt(rng.standard_normal((2, 128)).astype(np.float32)),
@@ -435,7 +435,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     st = _rt(s0.copy())
     out_r, st_r = _gdn_ref(q, k, v, b, a, s0, 1)
     got = _krun("amd_gated_delta", (1, 1, 16, 32), dev, *(_rt(x) for x in (q, k, v, b, a)), st, UOp.const(1), UOp.const(16),
-                batch=1, heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak, arch=tgt[0]).numpy()
+                batch=1, heads=1, k_heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak, arch=tgt[0]).numpy()
     np.testing.assert_allclose(got, out_r, rtol=2e-3, atol=2e-4)
     np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 
@@ -467,7 +467,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       st = _rt(s0.copy())
       out_r, st_r = _gdn_ref(qg, kg, vg, bg, ag, s0, sp)
       got = _krun("amd_gated_delta", (1, 1, 16, 16), dev, *gargs, st, sp_v.bind(sp), UOp.const(16),
-                  batch=1, heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+                  batch=1, heads=1, k_heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, out_r, rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 

@@ -300,10 +300,12 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
       b = UOp.const(-1152.0, dtypes.float32) * sc
       return put_sc(fill8(lambda j: _nibble_lut(pr[j % 4].load(), _sh((j // 4) * 4), IQ4NL_U8_LUT)), sc, sc, b, b)
     def _iq4_sc_fb() -> UOp:
-      sc = _iq4_scale(raw, base, sub, stream=False)
+      sc = _iq4_scale(raw, base, sub, stream=stream_w)
       b = UOp.const(-1152.0, dtypes.float32) * sc
       return put_sc(fill8(lambda j: _nibble_lut(pr[j % 4].load(), _sh((j // 4) * 4), IQ4NL_U8_LUT)), sc, sc, b, b)
-    return _by_dpp(_iq4_sc_dpp, _iq4_sc_fb)
+    if stream_w is True or dpp is False: return _iq4_sc_fb()
+    if stream_w is False: return _by_dpp(_iq4_sc_dpp, _iq4_sc_fb)
+    return UOp(Ops.WHERE, src=(stream_w.logical_not() if dpp is True else dpp & stream_w.logical_not(), _iq4_sc_dpp(), _iq4_sc_fb()))
   if qt == MXFP4:
     pv = ld(raw[base + 1], 16).bitcast(dtypes.uint32)
     pr, sc = st_v(pv), _e8m0_halved(ld(raw[base], st=False))
@@ -427,7 +429,7 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
     rq = _qraw(raw, q)
     base = _gemv_base(q, rq.dtype.itemsize, row_base + r_i, grp, out_features, in_features, wg_g, group_rows)
     if gate is not None: base = gate(tok, base, q, rq.dtype.itemsize)
-    sw_q = stream_w if q in (Q4_K, Q8_0, IQ4_XS) else False
+    sw_q = stream_w if q in (Q4_K, Q5_K, Q8_0, IQ4_XS) else False
     return _direct_group_dot_fn(rq, base, grp % 8, q, grid_lds if (lds_grid and q == IQ3_XXS) else grid, wr, sc_r,
                                 stream_w=sw_q, lane=lane, deps=(s, r_i), dpp=dpp)
   fill_done = _qswitch(qt, [(q, _dot_for(q)) for q in qtypes])
