@@ -645,8 +645,8 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     if (sink:=get_sink_at(("do_render",), viz_data, i, data, src=2, alt="View Program")) is None: return {"src":"No source found"}
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
     ast = unwrap(get_sink_at(("do_render",), viz_data, i, data, src=0, alt="View Program"))
-    extern_srcs = [u.arg for u in ast.toposort(lambda u: u.op is not Ops.LINEAR, enter_calls=True) if u.op is Ops.SOURCE]
-    return {"src":"\n".join([sink.arg, *reversed(extern_srcs)]), "lang":"cpp"}
+    call_srcs = [u.arg for u in ast.toposort(lambda u: u.op is not Ops.LINEAR, enter_calls=True) if u.op is Ops.SOURCE]
+    return {"src":"\n".join([sink.arg, *reversed(call_srcs)]), "lang":"cpp"}
   if fmt == "asm":
     renderer, idx = data
     if (sink:=get_sink_at(("do_compile","do_assemble"), viz_data, i, idx, src=3, alt="View Program")) is None: return {"src":"No binary found"}
