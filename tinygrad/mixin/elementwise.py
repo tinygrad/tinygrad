@@ -845,7 +845,7 @@ class ElementwiseMixin(CreationMixin):
   def log1p(self) -> Self:
     """Computes `log(1 + x)` element-wise, using a fourth-order expansion near zero to avoid cancellation."""
     x = self.cast(least_upper_dtype(self.dtype, dtypes.float32))
-    # switch when the fourth-order term x^4/4 reaches machine epsilon
+    # switch when the fourth-order term x^4/4 reaches machine epsilon(2^(-mantissa_bits))
     eps = 2.0 ** -dtypes.finfo(x.dtype)[1]
     small = x.abs() < (4 * eps)**0.25
     t = small.where(x, 0)
