@@ -294,13 +294,15 @@ class TestDTypeALU(unittest.TestCase):
     self.assertEqual((((c.where(0, b*2**30)-2**30)+c.where(0, b*2**30)) < 2**29).tolist(), [False, True])
 
   def test_float_reassociate(self):
-    x, y, c = Tensor([1e8]), Tensor([3.]), Tensor([True])
+    x, c = Tensor([1e8]), Tensor([True])
     self.assertEqual(((x-1e8)+Tensor([1.])).tolist(), [1.])
     self.assertEqual(((Tensor([1e30])*1e10)*Tensor([1e-30])).tolist(), [math.inf])
-    self.assertEqual(((x+y)+y).tolist(), [1e8])
     self.assertEqual(((Tensor([1.])+(z:=Tensor([1e38]))*4)+z*-3).tolist(), [math.inf])
     self.assertEqual(((Tensor([1.])+z*-3.5)+z).tolist(), [-math.inf])
     self.assertEqual(((Tensor([1.])+c.where(1e8, x))+c.where(-1e8, x)).tolist(), [0.])
+
+  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, NIRRenderer), "mesa f81f3c85 folds (x+y)+y into x+2*y")
+  def test_float_reassociate_add(self): self.assertEqual(((Tensor([1e8])+(y:=Tensor([3.])))+y).tolist(), [1e8])
 
   @unittest.skipIf(Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer), "backend compiler reassociates floats")
   def test_float_reassociate_consts(self): self.assertEqual(((Tensor([1.])+1e8)-1e8).tolist(), [0.])
