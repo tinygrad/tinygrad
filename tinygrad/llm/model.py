@@ -1189,26 +1189,6 @@ class GatedDeltaNetBlock(FFNBlock):
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None)
 
-class _SlotPhaseJit:
-  # Slot mode specializes each phase by logical batch size; positions and slot IDs rebind at runtime.
-  def __init__(self, fxn:Callable):
-    self.fxn, self.jits = fxn, {}
-
-  @property
-  def cnt(self) -> int: return sum(jit.cnt for jit in self.jits.values())
-
-  @property
-  def captured(self) -> UOp|None:
-    for jit in reversed(self.jits.values()):
-      if jit.captured is not None: return jit.captured
-    return None
-
-  def reset(self):
-    for jit in self.jits.values(): jit.reset()
-
-  def __call__(self, batch_size:int, *args) -> Tensor:
-    if batch_size not in self.jits: self.jits[batch_size] = TinyJit(self.fxn)
-    return self.jits[batch_size](*args)
 
 class Transformer:
   def __init__(self, config:TransformerConfig):
@@ -1247,10 +1227,10 @@ class Transformer:
     self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     self._cached_tokens: list[int] = []
     self._position_count: int|None = None
-    # we specialize the JIT for prefill and rollout; slot mode further specializes by batch and position count
-    jit_cls = _SlotPhaseJit if config.max_slots else TinyJit
-    self.prefill_jit = jit_cls(self.forward)
-    self.rollout_jit = jit_cls(self.forward)
+    if config.max_slots:
+      self.prefill_jits, self.rollout_jits = {}, {}
+    else:
+      self.prefill_jit, self.rollout_jit = TinyJit(self.forward), TinyJit(self.forward)
     if config.dflash is not None:
       assert not self.has_recurrent_block
       self.dflash, self.spec_jit = DFlash(config), TinyJit(self._spec_step)
@@ -1312,8 +1292,11 @@ class Transformer:
       if self._position_count is None: self._position_count = len(start_pos)
       assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
+    if self.config.max_slots:
+      jits, B = (self.prefill_jits if resolve(tokens.shape[1] != 1) else self.rollout_jits), tokens.shape[0]
+      if B not in jits: jits[B] = TinyJit(self.forward)
+      return jits[B](tokens.contiguous(), temperature, *positions, *slots)
     jit = self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit
-    if self.config.max_slots: return jit(tokens.shape[0], tokens.contiguous(), temperature, *positions, *slots)
     return jit(tokens.contiguous(), temperature, *positions)
   @property
   def jits(self):

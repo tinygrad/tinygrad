@@ -44,8 +44,8 @@ def test_slots_replay(config):
         np.testing.assert_allclose(block.cache_kv[:, slot, :, :end].numpy(), reference.cache_kv[:, 0, :, :end].numpy(), atol=2e-5, rtol=2e-5)
       if block.indexer:
         np.testing.assert_allclose(block.indexer.cache_kg[slot, :end].numpy(), reference.indexer.cache_kg[0, :end].numpy(), atol=2e-5, rtol=2e-5)
-  assert model.prefill_jit.cnt == 3 and model.prefill_jit.captured is not None
-  assert model.rollout_jit.cnt == 5 and model.rollout_jit.captured is not None
+  assert model.prefill_jits[2].cnt == 3 and model.prefill_jits[2].captured is not None
+  assert model.rollout_jits[2].cnt == 5 and model.rollout_jits[2].captured is not None
 
 
 def test_slot_validation():
@@ -70,7 +70,7 @@ def test_single_slot_boundary():
   model = Transformer(replace(CONFIG, max_slots=1))
   temperature = Tensor([0.0])
   for pos in (0, 1, 15): model(Tensor([[1]]), (pos,), temperature).realize()
-  assert model.rollout_jit.cnt == 3 and model.rollout_jit.captured is not None
+  assert model.rollout_jits[1].cnt == 3 and model.rollout_jits[1].captured is not None
 
 
 def test_default_slots():
@@ -83,4 +83,4 @@ def test_default_slots():
   model(tokens, (2, 2), temperature).realize()
   np.testing.assert_array_equal(model.blk[0].cache_kv[:, 2].numpy(), saved)
   assert model.blk[0].cache_kv.shape[1] == 3
-  assert model.rollout_jit.cnt == 3 and model.rollout_jit.captured is not None
+  assert model.rollout_jits[2].cnt == 3 and model.rollout_jits[2].captured is not None
