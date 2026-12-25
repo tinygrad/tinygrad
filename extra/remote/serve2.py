@@ -3,11 +3,10 @@ import sys, signal, socket, struct, mmap, ctypes, platform, dataclasses
 from typing import Callable
 from tinygrad.runtime.autogen import libc
 from tinygrad.device import Buffer, BufferSpec, Compiled
-from tinygrad.helpers import unwrap
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_and_compile, lower_call
+from tinygrad.codegen.compile import lower_linear
 from tinygrad.codegen.hcq2 import HCQInfo
 
 # *** the link: the argument of every program, sent to the user on connect and after each program
@@ -80,4 +79,4 @@ if __name__ == "__main__":
   for sig in (signal.SIGINT, signal.SIGTERM): signal.signal(sig, signal.SIG_DFL)
   program = serve(serve_link, Node(), int(sys.argv[1]) if len(sys.argv) > 1 else 6667)
   launch = UOp.sink(program, arg=KernelInfo("run_serve", optimized=True)).call(hcq=HCQInfo(("CPU",)))
-  run_linear(link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(launch)),)))), update_stats=False, jit=True)
+  run_linear(link_linear(lower_linear(UOp(Ops.LINEAR, src=(launch,)), profile=False)), update_stats=False, jit=True)

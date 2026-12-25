@@ -2,12 +2,13 @@ from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF, Renderer
+from tinygrad.codegen import to_program
 from tinygrad.runtime.support.c import Struct
 
 # **** calls
@@ -51,9 +52,9 @@ def estimate_uop(call:UOp) -> Estimates:
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
-  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
-  dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
-  return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
+  # a copy pushes from its src if it can, a kernel runs on its first buffer's device
+  bufs, able = (call.src[2:0:-1], HCQ_DEVS - UVM_DEVS) if call.body.op is Ops.STORE else (get_call_arg_uops(call)[:1], HCQ_DEVS)
+  return next((d for b in bufs if (d:=Device.canonicalize(to_tuple(b.device)[0])).split(":")[0] in able), None)
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
@@ -111,7 +112,7 @@ def _is_link_patch(w:UOp) -> bool:
   if w.op is Ops.BUFFER: return w.addrspace is AddrSpace.GLOBAL # a register is written at runtime
   if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM}: return False
   if w.op is Ops.PROGRAM: return True
-  return all(_is_link_patch(s) for s in w.src)
+  return all(_is_link_patch(s) for s in set(w.src) if s.op is not Ops.CONST)
 
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
@@ -220,16 +221,7 @@ class DepsTracker:
       self.ranges[key].append((start, end, is_write, tag))
     return dedup(waits)
 
-def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, queue) per call
-  tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
-  qs = {q: queue_param(*q) for q in dedup(tracker.queue_of)}
-  for tag, (c, dev, queue) in enumerate(batch):
-    outs, ins = get_call_outs_ins(c)
-    deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
-    subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
-  return UOp(Ops.LINEAR, src=tuple(subs))
-
-def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
+def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, it submits them without the host
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
@@ -247,15 +239,18 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     else:
       run = [(c, unwrap(d)) for c, d in grp]
       groups = {d: (host_of(d), d if is_iface_usb(d) else (t:=Device.target_for(d)).interface or t.device) for d in dedup(d for _, d in run)}
-      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if groups[d] == g]) for g in dedup(groups.values()))))
+      srcs.append(merge_run([[(c, d, queue_for(c)) for c, d in run if groups[d] == g] for g in dedup(groups.values())], profile))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge
 
-def merge_batch(batch:UOp, profile:bool) -> UOp:
-  subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
-  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
-  deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
+def merge_batch(batch:list[tuple[UOp, str, str]], profile:bool) -> UOp: # (call, device, queue) per call
+  calls, queue_of = [c for c, _, _ in batch], [(dev, queue) for _, dev, queue in batch]
+  tracker, deps = DepsTracker(queue_of), list[list[int]]()
+  for tag, c in enumerate(calls):
+    outs, ins = get_call_outs_ins(c)
+    accesses = [(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU]
+    deps.append(tracker.access_resources(accesses, tag))
 
   # the other devices whose memory a call touches: a usb gpu can't reach host memory
   reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
@@ -302,7 +297,7 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
         barrier = tag
         lines[q].append(UOp(Ops.BARRIER))
       if call_waits[tag]: lines[q] += waits(call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
-      lines[q] += stamp[:1] + list(subs[tag].body.src) + stamp[1:]
+      lines[q] += stamp[:1] + [calls[tag]] + stamp[1:]
       if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
   for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
 
@@ -321,22 +316,21 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
-  while host_of(host) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
-  return call
+  return sink.call(*(slots.values() if profile else ()), hcq=info)
 
-def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
-  calls = [merge_batch(b, profile) for b in run.src]
-  sink = UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg)
-  return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
+def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the batches of a run are one call: no batch waits alone
+  calls, bodies = [merge_batch(b, profile) for b in run], defaultdict[str, list[UOp]](list)
+  for b, c in zip(run, calls): bodies[host_of(b[0][1])] += c.body.src
 
-def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
+  # the body of a host is one call on that host, farthest first, until the host is this machine
+  while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
+    call = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
+    bodies[host_of(host)].append(submit_on(call, host, "COMPUTE:0"))
+  sink, info = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg), sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
+  return calls[0].replace(src=(sink, *[a for c in calls for a in c.src[1:]]), arg=replace(calls[0].arg, hcq=info))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
-  l = enqueue(l)
-  if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Enqueued Calls")
-  l = merge(l, profile)
+  l = enqueue(l, profile)
   if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Queue Programs")
   return l
 
@@ -411,6 +405,7 @@ def hoist_links(ctx:list[UOp], a:UOp) -> UOp|None:
   if not links: return None
   ctx.extend(links)
   return a.src[0].after(*rest)
+pm_skip_links = PatternMatcher([(UPat((Ops.STORE, Ops.PROGRAM), name="u"), lambda u: panic(BottomUpGate) if _is_link_patch(u) else None)])
 pm_hoist_links = PatternMatcher([(UPat(Ops.AFTER, name="a"), hoist_links)])
 
 pm_lift_deps = PatternMatcher([
@@ -422,30 +417,46 @@ pm_lift_deps = PatternMatcher([
   (UPat(Ops.AFTER, src=(UPat(Ops.AFTER, name="a"),), allow_any_len=True, name="u"), lambda a, u: a.src[0].after(*dedup([*a.src[1:], *u.src[1:]]))),
 ])
 
-def _needs_arg(u:UOp, root:bool) -> bool:
-  if u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN): return u.addrspace is AddrSpace.GLOBAL or u.is_variable
-  # every Variable is an arg, the root also takes the inputs
-  return u.op is Ops.PARAM and (u.is_variable or root)
+def _needs_arg(u:UOp) -> bool: # every address, Variable and input, a function's own params have names
+  if u.op is Ops.PARAM: return u.is_variable or u.arg.name is None
+  return u.op is Ops.GETADDR or (u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN) and (u.addrspace is AddrSpace.GLOBAL or u.is_variable))
 
-def _param_for(u:UOp, slot:int) -> UOp:
+def add_arg(ctx:list[UOp], u:UOp) -> UOp|None:
+  if not _needs_arg(u): return u.replace(arg=replace(u.arg, device=None)) if u.op is Ops.PARAM else None
+
+  # an address is always a new arg, in terms of the args the caller passed
+  own = {p: ctx[p.arg.slot].without_after for p in u.toposort() if p.op is Ops.PARAM and not _needs_arg(p)}
+  slot = ctx.index(u) if u.op is not Ops.GETADDR and u in ctx else len(ctx)
+  if slot == len(ctx): ctx.append(u.substitute(own, walk=True))
+
   if u.op is Ops.GETADDR or u.is_variable:
     return UOp.param(slot, u.commit_dtype(dtypes.i32), name=u.arg.name if u.is_variable else None, addrspace=AddrSpace.ALU).cast(u.dtype)
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
   return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
+pm_add_args = PatternMatcher([(UPat((Ops.PARAM, Ops.GETADDR, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN), name="u"), add_arg)])
 
-def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
-  body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
-  nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
-  leaves = dedup([u for u in nodes if _needs_arg(u, root)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
-  slots = args + (new:=[u for u in leaves if u not in args])
-  body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
+def lift(call:UOp) -> UOp: # callees are lifted already
+  body = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps")
+  body = graph_rewrite(body, pm_add_args, ctx=(args:=list(call.src[1:])), bottom_up=True, walk=True, name="lift args")
+  return call.replace(src=(body, *args))
+pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
 
-  # new args in the caller
-  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and p.arg.name and not _needs_arg(p, root)}
-  return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
+# **** 5. lower
 
-pm_lift = PatternMatcher([
-  # a param of a lowered function
-  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
-])
+def lower_call(call:UOp, device:str="CPU") -> UOp|None:
+  # lower for the device that runs it, then every storage and address is an arg
+  rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
+  body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
+  lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
+
+  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
+
+  # link patches wait after the call
+  return lifted.after(*dedup(lt_patches))
+
+def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program, the link patches wait after its submit
+  encoded = graph_rewrite(call, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name=f"encode {dev}")
+  lowered = unwrap(lower_call(encoded, dev))
+  fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
+  program = to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:])
+  return make_submit(program, q=queue_param(dev, queue), deps=patches)

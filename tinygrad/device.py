@@ -70,6 +70,7 @@ def host_of(dev:str="") -> str:
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
   return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
+# TODO: this and its uses (hcq2 stage_copy, enqueue and merge_batch, ops_disk) go once a usb gpu's host is its controller
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
 # **************** Profile ****************
@@ -345,7 +346,7 @@ class Compiled:
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])
   pm_encode:PatternMatcher = PatternMatcher([])
-  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_lower:defaultdict[str, PatternMatcher] = defaultdict(lambda: PatternMatcher([])) # by the host that runs the body
   pm_link:PatternMatcher = PatternMatcher([])
   link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
