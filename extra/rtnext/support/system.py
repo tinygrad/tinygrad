@@ -1,10 +1,9 @@
 from __future__ import annotations
 import os, mmap, array, ctypes
-from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import round_up
+from tinygrad.helpers import round_up, ceildiv
 from tinygrad.codegen.hcq2 import patch
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear, run_linear
@@ -16,19 +15,11 @@ from tinygrad.runtime.support import c
 def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
 def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
 
-def mem_fields(s:UOp, mem:UOp, *fields) -> UOp: # fields of the struct in mem, and their values
-  return s.after(*[(at:=mem.after(s).cfield(field)).store(UOp.const(val, at.dtype)) for field, val in fields])
-
 def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
   src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=s.device, name="data"), rows, data.ljust(n, b'\0'))
   return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
-
-def do_while(s:UOp, step:Callable[[UOp], UOp], cond:Callable[[UOp], UOp]) -> UOp:
-  loop = UOp.loop(next(UOp.unique_num), s)
-  body = UOp(Ops.NOOP).after(state:=step(s.after(loop)))
-  return s.after(body.backedge(loop, cond(state)))
 
 # *** pci
 
@@ -53,85 +44,67 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
-def pci_read(s:UOp, fd:UOp|int, off:UOp|int, size:int) -> tuple[UOp, UOp]: # a word of a config space
-  fd, size, off = UOp.const(fd, dtypes.int32), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)
+def pci_cfg(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int|None=None) -> tuple[UOp, UOp]: # a word of a config space: reads, or writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  s = s.after(UOp.ccall(libc.pread, fd, word.after(word.after(s).index(0).store(0)).index(0), size, off))
+  word = word.after(s).index(0).set(UOp.const(0 if val is None else val, dtypes.uint32))
+  fn = libc.pread if val is None else libc.pwrite
+  s = s.after(UOp.ccall(fn, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
   return s, word.after(s).index(0).load()
 
-def pci_write(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int) -> UOp:
-  fd, size, off = UOp.const(fd, dtypes.int32), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)
-  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  return s.after(UOp.ccall(libc.pwrite, fd, word.after(word.after(s).index(0).store(UOp.const(val, dtypes.uint32))).index(0), size, off))
-
-class PCIState(c.Struct): # where the programs are, and the next free 2 MB of both windows. then what they found: address and size of each bar
-  _fields_ = [(name, ctypes.c_uint32) for name in ("cap", "size", "bar", "ids", "free", "free_pref")] + [("bars", ctypes.c_uint64 * 2 * 6)]
+class PCIState(c.Struct): # address and size of each bar, the ids. then where pci_setup is: a capability, a bar, the free 2 MB of both windows
+  _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar", "free", "free_pref")]
 
 @uopfunc
-def pci_setup(s:UOp, bus:int) -> UOp:
+def pci_setup(state:UOp, bus:int) -> UOp:
   # The bridges pass on memory from 256 MB, and prefetchable memory from 32 GB
   enable = pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER
   bridge = UOp.range(bus, next(UOp.unique_num), dtype=dtypes.int)
-  b = pci_write(s.after(bridge), bridge, pci.PCI_PRIMARY_BUS, 4, (bridge.cast(dtypes.uint32) + 1) * 256 + (bus << 16))
-  b = pci_write(b, bridge, pci.PCI_MEMORY_BASE, 4, 0xffff1000)
-  b = pci_write(b, bridge, pci.PCI_PREF_MEMORY_BASE, 4, 0xffff0000)
-  b = pci_write(b, bridge, pci.PCI_PREF_BASE_UPPER32, 4, 8)
-  b = pci_write(b, bridge, pci.PCI_PREF_LIMIT_UPPER32, 4, 0xffffffff)
-  b = pci_write(b, bridge, pci.PCI_COMMAND, 1, enable)
-  s = s.after(UOp(Ops.NOOP).after(b).end(bridge))
+  buses = (bridge.cast(dtypes.uint32) + 1) * 256 + (bus << 16)
+  s = state.after(bridge)
+  for off, size, val in ((pci.PCI_PRIMARY_BUS, 4, buses), (pci.PCI_MEMORY_BASE, 4, 0xffff1000), (pci.PCI_PREF_MEMORY_BASE, 4, 0xffff0000),
+                         (pci.PCI_PREF_BASE_UPPER32, 4, 8), (pci.PCI_PREF_LIMIT_UPPER32, 4, 0xffffffff), (pci.PCI_COMMAND, 1, enable)):
+    s, _ = pci_cfg(s, bridge, off, size, val)
+  state = state.after(UOp(Ops.NOOP).after(s).end(bridge))
 
   # A resizable bar gets its largest size, before the bars get their addresses
-  s = mem_fields(s, s, (PCIState.cap, 0x100))
-  s = do_while(s, lambda s: s.after(pci_setup_cap(s, bus)), lambda s: s.cfield(PCIState.cap).load().ne(0))
-
-  # The bars are one after the other in both windows
-  s = mem_fields(s, s, (PCIState.bar, 0), (PCIState.free, (256 << 20) >> 21), (PCIState.free_pref, (32 << 30) >> 21))
-  s = do_while(s, lambda s: s.after(pci_setup_bar(s, bus)), lambda s: s.cfield(PCIState.bar).load() < 6)
-
-  s = pci_write(s, bus, pci.PCI_COMMAND, 1, enable)
-  s, ids = pci_read(s, bus, pci.PCI_VENDOR_ID, 4)
-  return mem_fields(s, s, (PCIState.ids, ids)).sink()
-
-@uopfunc
-def pci_setup_cap(s:UOp, bus:int) -> UOp:
-  s, hdr = pci_read(s, bus, cap:=s.cfield(PCIState.cap).load(), 4)
+  state = state.cfield(PCIState.cap).set(0x100)
+  loop = UOp.loop(next(UOp.unique_num), state)
+  s, hdr = pci_cfg(state.after(loop), bus, cap:=state.after(loop).cfield(PCIState.cap).load(), 4)
   def resize(s:UOp) -> UOp:
-    s, sizes = pci_read(s, bus, cap + pci.PCI_REBAR_CAP, 4)
-    s = mem_fields(s, s, (PCIState.size, 0))
-    i = UOp.range(28, next(UOp.unique_num), dtype=dtypes.uint32) # bit 4 + i: it can be 1 MB << i
-    best = ((sizes >> (i + 4)) & 1).ne(0).where(i, s.after(i).cfield(PCIState.size).load())
-    s = s.after(s.cfield(PCIState.size).store(best).end(i))
-    s, ctrl = pci_read(s, bus, cap + pci.PCI_REBAR_CTRL, 4)
-    size = s.cfield(PCIState.size).load() << pci.PCI_REBAR_CTRL_BAR_SHIFT
-    return pci_write(s, bus, cap + pci.PCI_REBAR_CTRL, 4, (ctrl & (~pci.PCI_REBAR_CTRL_BAR_SIZE & 0xffffffff)) | size)
+    s, sizes = pci_cfg(s, bus, cap + pci.PCI_REBAR_CAP, 4)
+    s, ctrl = pci_cfg(s, bus, cap + pci.PCI_REBAR_CTRL, 4)
+    size = (i:=UOp.range(28, next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint32) # bit 4 + size: it can be 1 MB << size
+    largest = ((sizes >> (size + 4)) & 1).ne(0).where(size, 0).reduce(i, arg=Ops.MAX)
+    ctrl = (ctrl & ~pci.PCI_REBAR_CTRL_BAR_SIZE) | (largest << pci.PCI_REBAR_CTRL_BAR_SHIFT)
+    return pci_cfg(s, bus, cap + pci.PCI_REBAR_CTRL, 4, ctrl)[0]
   s = UOp.cond(pci.PCI_EXT_CAP_ID(hdr).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, s)
-  return mem_fields(s, s, (PCIState.cap, hdr.eq(0xffffffff).where(0, pci.PCI_EXT_CAP_NEXT(hdr)))).sink()
+  following = hdr.eq(0xffffffff).where(0, pci.PCI_EXT_CAP_NEXT(hdr))
+  state = state.after(s.cfield(PCIState.cap).store(following).backedge(loop, following.ne(0)))
 
-@uopfunc
-def pci_setup_bar(s:UOp, bus:int) -> UOp:
-  i = s.cfield(PCIState.bar).load()
-  s, bar = pci_read(s, bus, reg:=i * 4 + pci.PCI_BASE_ADDRESS_0, 4)
+  # The bars are one after the other in both windows, in units of 2 MB
+  state = state.cfield(PCIState.bar).set(0).cfield(PCIState.free).set((256 << 20) >> 21).cfield(PCIState.free_pref).set((32 << 30) >> 21)
+  loop = UOp.loop(next(UOp.unique_num), state)
+  i = state.after(loop).cfield(PCIState.bar).load()
+  s, bar = pci_cfg(state.after(loop), bus, reg:=i * 4 + pci.PCI_BASE_ADDRESS_0, 4)
   is_mem = (bar & pci.PCI_BASE_ADDRESS_SPACE).eq(pci.PCI_BASE_ADDRESS_SPACE_MEMORY)
   wide, pref = is_mem & (bar & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0), (bar & pci.PCI_BASE_ADDRESS_MEM_PREFETCH) >> 3
-
   def assign(s:UOp) -> UOp: # in two words: 64 bits are costly on the 8051
-    # The bits of its size do not take ones
-    s = pci_write(s, bus, reg, 4, 0xffffffff)
-    s, lo = pci_read(s, bus, reg, 4)
-    s = UOp.cond(wide, lambda s: pci_write(s, bus, reg + 4, 4, 0xffffffff), s)
-    s, hi = pci_read(s, bus, reg + 4, 4)
+    s, lo = pci_cfg(pci_cfg(s, bus, reg, 4, 0xffffffff)[0], bus, reg, 4)
+    s = UOp.cond(wide, lambda s: pci_cfg(s, bus, reg + 4, 4, 0xffffffff)[0], s)
+    s, hi = pci_cfg(s, bus, reg + 4, 4)
     size_lo = ((lo & 0xfffffff0) ^ 0xffffffff) + 1
     size_hi = wide.where((hi ^ 0xffffffff) + size_lo.eq(0).cast(dtypes.uint32), 0)
 
-    # Its address is the next free one of its window, in units of 2 MB
-    s, addr = mem_load(s, s, PCIState.free.offset // 4 + pref)
-    s = pci_write(s, bus, reg, 4, addr << 21)
-    s = UOp.cond(wide, lambda s: pci_write(s, bus, reg + 4, 4, addr >> 11), s)
-    s = mem_store(s, s, PCIState.free.offset // 4 + pref, addr + (size_hi << 11) + (size_lo >> 21) + (size_lo & 0x1fffff).ne(0).cast(dtypes.uint32))
-    for j, word in enumerate((addr << 21, addr >> 11, size_lo, size_hi)): s = mem_store(s, s, PCIState.bars.offset // 4 + i * 4 + j, word)
-    return s
-  s = UOp.cond(is_mem, assign, s)
-  return mem_fields(s, s, (PCIState.bar, i + 1 + wide.cast(dtypes.uint32))).sink() # the upper half of a wide bar is not a bar
+    s, addr = mem_load(s, s, free:=PCIState.free.offset // 4 + pref)
+    s, _ = pci_cfg(s, bus, reg, 4, addr << 21)
+    s = UOp.cond(wide, lambda s: pci_cfg(s, bus, reg + 4, 4, addr >> 11)[0], s)
+    for j, word in enumerate((addr << 21, addr >> 11, size_lo, size_hi)): s = mem_store(s, s, i * 4 + j, word)
+    return mem_store(s, s, free, addr + (size_hi << 11) + ceildiv(size_lo, 1 << 21))
+  following = i + 1 + wide.cast(dtypes.uint32) # the upper half of a wide bar is not a bar
+  state = state.after(UOp.cond(is_mem, assign, s).cfield(PCIState.bar).store(following).backedge(loop, following < 6))
+
+  s, ids = pci_cfg(pci_cfg(state, bus, pci.PCI_COMMAND, 1, enable)[0], bus, pci.PCI_VENDOR_ID, 4)
+  return s.cfield(PCIState.ids).set(ids).sink()
 
 # *** host
 
