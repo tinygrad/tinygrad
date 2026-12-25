@@ -2,10 +2,10 @@ from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF, Renderer
 from tinygrad.runtime.support.c import Struct
@@ -411,6 +411,7 @@ def hoist_links(ctx:list[UOp], a:UOp) -> UOp|None:
   if not links: return None
   ctx.extend(links)
   return a.src[0].after(*rest)
+pm_skip_links = PatternMatcher([(UPat((Ops.STORE, Ops.PROGRAM), name="u"), lambda u: panic(BottomUpGate) if _is_link_patch(u) else None)])
 pm_hoist_links = PatternMatcher([(UPat(Ops.AFTER, name="a"), hoist_links)])
 
 pm_lift_deps = PatternMatcher([

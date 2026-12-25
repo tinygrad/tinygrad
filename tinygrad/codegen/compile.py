@@ -8,7 +8,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_hoist_links, pm_lift, lift
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_skip_links, pm_hoist_links, pm_lift, lift
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -94,7 +94,7 @@ def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
 
   # encode the submits, farthest first, then lower what runs here
-  chain = graph_rewrite(sched_batches(linear, profile), pm_lower_level+Compiled.pm_encode, enter_calls=True, name="encode")
+  chain = graph_rewrite(sched_batches(linear, profile), pm_lower_level+Compiled.pm_encode, bpm=pm_skip_links, enter_calls=True, name="encode")
   lin = graph_rewrite(chain, pm_lower_call, walk=True, name="lower root")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
