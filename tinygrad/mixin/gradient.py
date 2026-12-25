@@ -64,7 +64,7 @@ def partial_store_gradient(ctx:UOp, dest:UOp, view:UOp):
 def softmax_gradient(ctx:UOp, ret:UOp):
   p, x = ret.src
   axis = ret.arg
-  # Center the incoming gradient at the largest probability to avoid subtracting nearly equal values.
+  # center the incoming gradient at the largest probability to avoid subtracting nearly equal values.
   center = ctx.src[0] if ctx.op is Ops.EXPAND and not ctx.src[0].shape else ctx.gather(axis, x.argmax(axis, keepdim=True))
   h = ctx - center
   return None, (p * (h - (p*h).sum(axis, keepdim=True))).cast(x.dtype)

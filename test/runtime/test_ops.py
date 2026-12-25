@@ -971,7 +971,7 @@ class TestOps(TensorTestCase):
     helper_test_op(None, torch.log, Tensor.log, vals=[[math.inf, -math.inf, math.nan]])
     helper_test_op([()], torch.log, Tensor.log)
   def test_log1p(self):
-    # Sample both sides of the float32 Taylor cutoff (~0.02628).
+    # sample both sides of the float32 taylor cutoff (~0.02628).
     vals = np.array([-0.99, -0.1, -0.0263, -0.0262, -1e-5, -1e-9, 0., 1e-9, 1e-5, 0.0262, 0.0263, 0.1, 1., 5.], dtype=np.float32)
     helper_test_op(None, torch.log1p, Tensor.log1p, vals=[vals], atol=0, rtol=5e-6, grad_atol=0, grad_rtol=1e-5)
     helper_test_op(None, torch.log1p, Tensor.log1p, vals=[[-1., -2., math.inf, -math.inf, math.nan]], forward_only=True)
@@ -1567,7 +1567,7 @@ class TestOps(TensorTestCase):
     helper_test_op([()], torch.nn.Softmax(dim=0), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
     helper_test_op([()], torch.nn.Softmax(dim=-1), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
   def test_softmax_collapse(self):
-    # Float32 rounds 1 + 2*exp(-18) to 1. Compare tiny values with zero absolute tolerance.
+    # float32 rounds 1 + 2*exp(-18) to 1. compare tiny values with zero absolute tolerance.
     x = Tensor([[9., -9., -9.], [-9., 9., -9.]], dtype=dtypes.float32)
     tail = math.exp(-18)
     loss = math.log1p(2*tail)

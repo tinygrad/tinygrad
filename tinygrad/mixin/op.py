@@ -731,9 +731,9 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     mask, acc = self.eq(mx), sum_acc_dtype(e.dtype)
     n = mask.cast(acc).sum(axis, keepdim=True)
     tail = mask.where(0, e).sum(axis, keepdim=True, dtype=acc)
-    # Reserve one maximum for log1p so small tails survive rounding (arXiv:2610.31642, Eq. 5).
+    # reserve one maximum for log1p so small tails survive rounding (arxiv:2610.31642, eq. 5).
     s = n - 1 + tail
-    # s < 1 guarantees a unique maximum. Keep mx attached so its gradient includes the other classes.
+    # s < 1 guarantees a unique maximum. keep mx attached so its gradient includes the other classes.
     shifted = (mask & (s < 1) & mx.isfinite()).where(0, m)
     return shifted - s.log1p().cast(e.dtype)
 
@@ -1738,7 +1738,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
   @staticmethod
   def _binary_crossentropy_backward(grad:UOp, call:UOp) -> tuple[UOp, UOp]:
     p, y = call.src[1:3]
-    # match PyTorch BCE by clamping the prediction gradient's denominator.
+    # match pytorch bce by clamping the prediction gradient's denominator.
     dtype = least_upper_dtype(p.dtype, dtypes.float32)
     x, target = p.cast(dtype), y.cast(dtype)
     prediction_grad = (grad * (x-target) / (x*(1-x)).clamp(min_=1e-12)).cast(p.dtype)
