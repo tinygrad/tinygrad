@@ -3,9 +3,9 @@ from typing import Callable
 from tinygrad import Tensor
 from tinygrad.llm import ops
 from tinygrad.llm.runner import LLMRunner
-from slopkernels.models import muse, qwen35
+from slopkernels.models import muse, qwen35, qwen35moe
 
-MODELS: dict[str, Callable[..., LLMRunner]] = {"muse-glimmer": muse.build, "qwen35": qwen35.build}
+MODELS: dict[str, Callable[..., LLMRunner]] = {"muse-glimmer": muse.build, "qwen35": qwen35.build, "qwen35moe": qwen35moe.build}
 
 def check_supported(arch:str, device:str|tuple[str, ...]|None) -> None:
   if arch not in MODELS: raise NotImplementedError(f"slopkernels.models has no prefill/decode JIT builder for {arch!r}")
