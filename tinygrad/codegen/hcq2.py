@@ -426,29 +426,26 @@ pm_lift_deps = PatternMatcher([
   (UPat(Ops.AFTER, src=(UPat(Ops.AFTER, name="a"),), allow_any_len=True, name="u"), lambda a, u: a.src[0].after(*dedup([*a.src[1:], *u.src[1:]]))),
 ])
 
-def _needs_arg(u:UOp) -> bool: # every Variable and input, a function's own params have names
+def _needs_arg(u:UOp) -> bool: # every address, Variable and input, a function's own params have names
   if u.op is Ops.PARAM: return u.is_variable or u.arg.name is None
-  return u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN) and (u.addrspace is AddrSpace.GLOBAL or u.is_variable)
+  return u.op is Ops.GETADDR or (u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN) and (u.addrspace is AddrSpace.GLOBAL or u.is_variable))
 
-def _param_for(u:UOp, slot:int) -> UOp:
+def add_arg(ctx:list[UOp], u:UOp) -> UOp|None:
+  if not _needs_arg(u): return u.replace(arg=replace(u.arg, device=None)) if u.op is Ops.PARAM else None
+
+  # an address is always a new arg, in terms of the args the caller passed
+  own = {p: ctx[p.arg.slot].without_after for p in u.toposort() if p.op is Ops.PARAM and not _needs_arg(p)}
+  slot = ctx.index(u) if u.op is not Ops.GETADDR and u in ctx else len(ctx)
+  if slot == len(ctx): ctx.append(u.substitute(own, walk=True))
+
   if u.op is Ops.GETADDR or u.is_variable:
     return UOp.param(slot, u.commit_dtype(dtypes.i32), name=u.arg.name if u.is_variable else None, addrspace=AddrSpace.ALU).cast(u.dtype)
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
   return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
+pm_add_args = PatternMatcher([(UPat((Ops.PARAM, Ops.GETADDR, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN), name="u"), add_arg)])
 
 def lift(call:UOp) -> UOp: # callees are lifted already
-  body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
-  nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
-  leaves = dedup([u for u in nodes if _needs_arg(u)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
-  slots = args + (new:=[u for u in leaves if u not in args])
-  body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
-
-  # new args in the caller
-  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and not _needs_arg(p)}
-  return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
-
-pm_lift = PatternMatcher([
-  # a param of a lowered function
-  (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
-])
+  body = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps")
+  body = graph_rewrite(body, pm_add_args, ctx=(args:=list(call.src[1:])), bottom_up=True, walk=True, name="lift args")
+  return call.replace(src=(body, *args))
+pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
