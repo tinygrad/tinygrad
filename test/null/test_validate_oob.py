@@ -35,6 +35,15 @@ class TestValidateOOB(unittest.TestCase):
     with Context(CHECK_OOB=1, SPEC=2), self.assertRaises(RuntimeError):
       to_uops_list([buf.index(a - b).load()])
 
+  def test_generated_symbols_are_independent_of_params(self):
+    with Context(CHECK_OOB=1, SPEC=2):
+      buf, r = UOp.param(0, dtypes.int, 8), UOp.range(16, 0)
+      with self.assertRaises(RuntimeError):
+        to_uops_list([buf.index(r.cast(dtypes.float).cast(dtypes.int) - Variable("cast0", 0, 15)).load()])
+      p, q = (UOp.variable(n, False, True, dtypes.bool) for n in ("cmplt0", "cmplt3"))
+      with self.assertRaises(RuntimeError):
+        to_uops_list([buf.index(r.valid((UOp.const(2.0, dtypes.float) < r.cast(dtypes.float)) & p.logical_not() & q.logical_not())).load()])
+
   def test_range_with_mask(self):
     with Context(CHECK_OOB=1, SPEC=2):
       buf = UOp.param(0, dtypes.int, 16)
