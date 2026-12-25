@@ -72,8 +72,8 @@ pm_beam = PatternMatcher([
 def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   # lower for the device that runs it, then every storage and address is an arg
   rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
-  lowered = graph_rewrite(call, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
-  lifted = graph_rewrite(lowered, pm_lift, walk=True, enter_calls=True, name="lift")
+  body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
+  lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
 
   if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
 
