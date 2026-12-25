@@ -51,9 +51,9 @@ def estimate_uop(call:UOp) -> Estimates:
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
-  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
-  dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
-  return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
+  # a copy pushes from its src if it can, a kernel runs on its first buffer's device
+  bufs, able = (call.src[2:0:-1], HCQ_DEVS - UVM_DEVS) if call.body.op is Ops.STORE else (get_call_arg_uops(call)[:1], HCQ_DEVS)
+  return next((d for b in bufs if (d:=Device.canonicalize(to_tuple(b.device)[0])).split(":")[0] in able), None)
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
