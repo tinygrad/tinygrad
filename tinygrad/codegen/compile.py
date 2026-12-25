@@ -4,7 +4,7 @@ from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Targ
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, host_of, Compiled
-from tinygrad.dtype import AddrSpace
+from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
@@ -87,7 +87,7 @@ def lower_level(submit:UOp, level:UOp, q:UOp) -> UOp:
   program = to_program((call:=lowered.without_after).body, Device.renderer_for(q.device, True)).call(*call.src[1:])
   return submit.body.replace(src=(lowered.substitute({call: program}),)).call(q)
 pm_lower_level = PatternMatcher([
-  (UPat.sink(UPat.sink().call(name="level", allow_any_len=True)).call(UPat(Ops.PARAM, name="q"), name="submit"), lower_level)])
+  (UPat.sink(UPat.sink().call(name="level", allow_any_len=True)).call(UPat(Ops.PARAM, dtypes.void, name="q"), name="submit"), lower_level)])
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def lower_linear(linear:UOp, profile:bool) -> UOp:
