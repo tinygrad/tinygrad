@@ -5,7 +5,7 @@ from tinygrad.helpers import DEBUG, diskcache, unwrap, to_tuple, to_name, round_
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on, pm_lift_deps
+from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -106,7 +106,7 @@ def link_address(g:UOp) -> UOp|None:
   cell = f"(__xdata unsigned long long*)A_{b.device.replace(':', '_')}__{b.arg.name}"
   return UOp.native(f"(*{cell}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(inline=True)
 
-Compiled.pm_lower["ASM24"] = pm_lift_deps + PatternMatcher([
+Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: UOp.native("do_get_time_ms").call(ms.index(0))),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args),
   (UPat(Ops.EXTERN, name="b"), link_symbol),
