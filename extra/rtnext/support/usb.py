@@ -37,11 +37,16 @@ ARGS, FAR_SIZE = 0x5E00, 0x1000
 # *** 1. copies: vram <-> sram
 
 SRAM_SIZE, HALF, SLOT = 0x80000, 0x40000, 0x4000
-GO, DONE, READY = 0x800, 0x804, 0x200C # in usb_sys, the xdata 0xA000 of the 8051
+GO, READY = 0x800, 0x200C # in sys, the xdata 0xA000 of the 8051
+
+MEM = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
+       "sys": (0x3000, 0x820000)} # bytes and address
+
+def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((MEM[name][0] // dt.itemsize,), dt, node, name)
 
 def usb_copy_kernel(dev:str, out:bool) -> UOp:
   vram, sram = UOp.param(0, dtypes.uint8, 1 << 40, dev), UOp.param(1, dtypes.uint8, SRAM_SIZE, dev)
-  sys = UOp.param(2, dtypes.uint32, 0x3000 // 4, dev, volatile=True)
+  sys = UOp.param(2, dtypes.uint32, MEM["sys"][0] // 4, dev, volatile=True)
   size = UOp.param(3, dtypes.uint64, addrspace=AddrSpace.ALU)
 
   win = SRAM_SIZE if out else HALF
@@ -62,7 +67,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
   words = move(dtypes.uint64, (j * 1024 + lane) * 8, ready).end(j)
   done = move(dtypes.uint8, nbytes // 8 * 8 + lane, words).barrier(arg="system").barrier()
 
-  rows = [(READY, UOp.const(0))] * out + [(GO, UOp.const(0)), (DONE, n + 1)]
+  rows = [(READY, UOp.const(0))] * out + [(GO, UOp.const(0)), (GO + 4, n + 1)]
   for off, val in rows:
     done = sys.after(done).index(UOp.const(off // 4).valid(first)).store(val.cast(dtypes.uint32)).barrier(arg="system")
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
@@ -70,7 +75,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
 def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None: # the gpu copies vram <-> sram, this machine sram <-> host
   if not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
   out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), dst.nbytes()
-  sram, sys = UOp.extern((SRAM_SIZE,), dtypes.uint8, node, "usb_sram"), UOp.extern((0x3000 // 4,), dtypes.uint32, node, "usb_sys")
+  sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
   kernel = usb_copy_kernel(dev, out).call((src if out else dst).bitcast(dtypes.uint8), sram, sys, UOp.const(nbytes, dtypes.uint64))
   return UOp(Ops.LINEAR, src=(kernel, copy_bytes(dst, sram, nbytes) if out else copy_bytes(sram, src, nbytes)))
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
@@ -272,7 +277,7 @@ def usb_exec(link:UOp, image:UOp, req:UOp) -> UOp:
   return usb_run(link, dev, image, req, n, at)
 
 def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
-  args, s = UOp.extern((5,), dtypes.uint32, dev, "args"), UOp.extern((2,), dtypes.uint32, dev, "words")
+  args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
   go, chunks, sectors, start, following = [args.index(i).load() for i in range(5)]
 
   # The gpu starts, and is done with the chunks before this one
@@ -377,9 +382,7 @@ class ASM24Device(Compiled):
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.decode())}
 
     # what the programs link to: its memory, this machine's, and the transfers
-    mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
-           "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000)}
-    bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in mem.items()}
+    bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
     for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
       xfer = libusb.libusb_alloc_transfer(0).contents
@@ -408,6 +411,6 @@ class ASM24Allocator(Allocator[ASM24Device]):
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
   words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
-  host_run("pci_setup", pci_setup(UOp.extern((ctypes.sizeof(PCIState) // 4,), dtypes.uint32, node, "pci_state"), bus))
+  host_run("pci_setup", pci_setup(usb_mem(node, "pci_state"), bus))
   state = PCIState.from_buffer_copy(found.host[:])
   return {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(state.bars) if size}, state.ids >> 16
