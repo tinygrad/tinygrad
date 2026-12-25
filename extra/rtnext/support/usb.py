@@ -100,7 +100,7 @@ def link_symbol(b:UOp) -> UOp|None:
 
 def link_address(g:UOp) -> UOp|None:
   b, offset = g.src[0].buffer_view
-  if b.op is not Ops.EXTERN or not str(g.arg).startswith("ASM24"): return None
+  if b.op is not Ops.EXTERN: return None
   cell = f"(__xdata unsigned long long*)A_{b.device.replace(':', '_')}__{b.arg.name}"
   return UOp.native(f"(*{cell}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(inline=True)
 
@@ -141,8 +141,6 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([ # a pointer is 2 bytes
-    (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="fn"),), allow_any_len=True, name="x"), lambda ctx,x,fn:
-     None if fn.arg.fmt else f"{fn.arg.code}({', '.join(ctx[a] for a in x.src[1:])})" + (";" if x.dtype is dtypes.void else "")),
     (UPat(Ops.REFPARAM, src=(UPat(), UPat(Ops.LOAD, name="v")), name="x"), lambda ctx,x,v: f"(({ctx.param_type(x)})*(__xdata unsigned*)&{ctx[v]})"),
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: # nothing runs the initializers of a loaded program
      f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
