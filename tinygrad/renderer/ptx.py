@@ -146,7 +146,7 @@ class PTXRenderer(Renderer):
 .target TARGET
 .address_size 64
 .visible .entry"""
-  barrier = {None: "bar.sync\t0;", "system": "membar.sys;"}
+  barrier = {None: "bar.sync\t0;", "system": "membar.sys;", "warp": "bar.warp.sync\t0xffffffff;"}
   types: dict[DType, str] = { dtypes.int8: "s16", dtypes.int16: "s16", dtypes.int32: "s32", dtypes.int64: "s64",
                               dtypes.uint8: "u16", dtypes.uint16: "u16", dtypes.uint32: "u32", dtypes.uint64: "u64",
                               dtypes.float16: "f16", dtypes.float32: "f32", dtypes.float64: "f64", dtypes.bool: "pred" }

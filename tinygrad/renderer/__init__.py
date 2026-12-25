@@ -125,6 +125,11 @@ class Renderer:
 
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
+  @property
+  def warp_size(self) -> int|None:
+    if self.target.arch.startswith("gfx9"): return 64
+    if self.target.arch.startswith(("gfx1", "sm_")): return 32
+    return None
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
   def asm(self, prg:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def supported_dtypes(self) -> set[DType]:

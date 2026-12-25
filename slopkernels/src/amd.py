@@ -1197,7 +1197,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   sT_mid = s_T.after(b_t8, r_fsub2).reshape(sup_ch, 16, 2, 8)
   t10_init = buf_a.after(buf_a.after(b_t8, r_fsub2).store(buf_a.const_like(0.0)))
   t10_done = wmma_st(buf_a, lds_frag(sT_mid, w_ch, lane_c), (bh8_buf.after(b_t8, r_fsub2), bh16_buf.after(b_t8, r_fsub2)), t10_init)
-  t10_pk_r, sT_u32_2 = pk_xor1(buf_a.after(t10_done), t10_done, 241), s_T.after(t10_done).bitcast(dtypes.uint32)
+  t10_pk_r, sT_u32_2 = pk_xor1(buf_a.after(t10_done), t10_done, 241), s_T.after(t10_done.barrier(arg="warp")).bitcast(dtypes.uint32)
   t10_r4 = UOp.group(*(sT_u32_2[((w_ch * 16 + 8 + e) * 8 + lane_c // 2).valid(
     lane_g.eq(1) & (lane_c < 8) & (lane_c & 1).eq(0))].store(t10_pk_r[e].load()) for e in range(8)))
   t10_r3 = UOp.group(*(sT_u32_2[((w_ch * 16 + e * 2 + lane_g) * 8 + lane_c // 2).valid(
@@ -1487,12 +1487,12 @@ def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:
   hr, b_rev = hist.after(h_acc), 255 - tid.minimum(255)
   my_s = hr[0, b_rev].load() + hr[1, b_rev].load() + hr[2, b_rev].load() + hr[3, b_rev].load()
   s1 = UOp.group(btot[tid.valid(tid < 256)].store(my_s),
-                 wsum[0, wave.valid(wave < 8)].store(warp_reduce(my_s, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
+                 wsum[0, wave.valid(lane.eq(0) & (wave < 8))].store(warp_reduce(my_s, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
   wi, li = UOp.range(8, 50), UOp.range(32, 60)
   ex = ((wi < wave).where(wsum.after(s1)[0, wi].load(), u32(0)).reduce(wi, arg=(Ops.ADD, 0)) +
         (li < lane).where(btot.after(s1)[wave.minimum(7) * 32 + li].load(), u32(0)).reduce(li, arg=(Ops.ADD, 0)))
   hit, rem_h = (tid < 256) & (ex < rem_now) & ((ex + my_s) >= rem_now), (ex + my_s).eq(rem_now).where(u32(0), rem_now - ex)
-  s2 = wsum[1, wave.valid(wave < 8)].store(warp_reduce(hit.where(((tid.cast(dtypes.uint32) + u32(1)) << u32(16)) | rem_h, u32(0)),
+  s2 = wsum[1, wave.valid(lane.eq(0) & (wave < 8))].store(warp_reduce(hit.where(((tid.cast(dtypes.uint32) + u32(1)) << u32(16)) | rem_h, u32(0)),
                                                        Ops.MAX, full_wave=True, dpp=dpp)).barrier()
   win, rem_out = (res := wsum.after(s2)[1, r := UOp.range(8, 51)].load().reduce(r, arg=(Ops.MAX, 0))) >> u32(16), res & u32(0xffff)
   p_done = UOp.group(st[0].store(win.ne(u32(0)).where(pref | ((u32(256) - win) << shift), u32(0x00800000))), st[1].store(rem_out)).end(r_act).end(p)
@@ -1503,7 +1503,7 @@ def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:
   is_gt, is_eq = valid_e & rem_fin.eq(u32(0)).where(key_e >= thresh, key_e > thresh), valid_e & rem_fin.ne(u32(0)) & key_e.eq(thresh)
   v_e = is_gt.cast(dtypes.uint32) | (is_eq.cast(dtypes.uint32) << u32(16))
   sc = UOp.group(hist.after(p_done, ce)[tid // 256, tid % 256].store(v_e),
-                 btot.after(p_done, ce)[wave].store(warp_reduce(v_e, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
+                 btot.after(p_done, ce)[wave.valid(lane.eq(0))].store(warp_reduce(v_e, Ops.ADD, full_wave=True, dpp=dpp))).barrier()
   hr_e, bt_e, wg, wl, wt = hist.after(sc), btot.after(sc), UOp.range(16, 70), UOp.range(32, 71), UOp.range(16, 72)
   pre = ((wg < wave).where(bt_e[wg].load(), u32(0)).reduce(wg, arg=(Ops.ADD, 0)) +
          (wl < lane).where(hr_e[wave // 8, (wave % 8) * 32 + wl].load(), u32(0)).reduce(wl, arg=(Ops.ADD, 0)))

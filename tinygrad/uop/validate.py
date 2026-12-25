@@ -1,7 +1,9 @@
-from typing import NamedTuple
+from __future__ import annotations
+from typing import Callable, Iterable, NamedTuple
+import functools
 from tinygrad.uop.ops import PatternMatcher, UPat, GroupOp, Ops, UOp, python_alu, range_str
-from tinygrad.dtype import dtypes, Invalid
-from tinygrad.helpers import cpu_profile
+from tinygrad.dtype import dtypes, Invalid, AddrSpace
+from tinygrad.helpers import cpu_profile, is_image_shape, partition
 import z3
 
 # older versions of z3 dont have some operators like & overloaded
@@ -13,6 +15,7 @@ class Z3Context(NamedTuple):
   values: dict[UOp, z3.ExprRef]
   bv: z3.BitVecSortRef
   bits: int|None # if something can be undefined, the bits of a weakint. vmin/vmax can't be used then
+  race: RaceContext|None = None
 
 z3_ops = {**python_alu, Ops.WHERE: z3.If, Ops.MAX: lambda a,b: z3.If(a<b, b, a), Ops.TRUNCDIV: lambda a,b: a/b, Ops.TRUNCMOD: z3.SRem,
           Ops.DIV: lambda a,b: (a-a%b)/b, Ops.MOD: lambda a,b: a%b}
@@ -75,7 +78,8 @@ z3_renderer = PatternMatcher([
   (UPat(GroupOp.ALU, name="x"), z3_alu),
 ])
 
-def uops_to_z3(solver:z3.Solver, *uops: UOp) -> list[z3.ExprRef]:
+def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None) -> dict[UOp, z3.ExprRef]:
+  pm = z3_race_renderer if race is not None else z3_renderer
   # gate on upstream memory addressing, but keep INDEX as an unknown LOAD
   lst = list(UOp.sink(*uops).toposort(gate=lambda x: x.op not in {Ops.SHRINK, Ops.ALLOC, Ops.BUFFER}
                                       and (x.dtype in dtypes.ints+(dtypes.bool, dtypes.weakint) or x.op is Ops.SINK)))[:-1]
@@ -83,12 +87,16 @@ def uops_to_z3(solver:z3.Solver, *uops: UOp) -> list[z3.ExprRef]:
   width = 2 + max((int(v).bit_length() for u in lst if u.arg is not Invalid for v in (u.vmin, u.vmax)), default=0)
   # if something can be undefined, make space to compute every result exactly
   bits = max([width]+[u.dtype.bitsize for u in lst if u.dtype in dtypes.ints]) if any(maybe_undefined(u) for u in lst) else None
-  ctx = Z3Context(solver, {}, z3.BitVecSort(width if bits is None else 2*bits+2, ctx=solver.ctx), bits)
+  ctx = Z3Context(solver, {}, z3.BitVecSort(width if bits is None else 2*bits+2, ctx=solver.ctx), bits, race)
   for u in lst:
-    if (z3_rewritten:=z3_renderer.rewrite(u, ctx=ctx)) is None: raise NotImplementedError(f"{u.op} is not supported by z3")
+    if (z3_rewritten:=pm.rewrite(u, ctx=ctx)) is None: raise NotImplementedError(f"{u.op} is not supported by z3")
     ctx.values[u] = z3_wrap(u, z3_rewritten, ctx)
   assert all(u in ctx.values for u in uops), "UOp failed to rewrite to z3!"
-  return [ctx.values[u] for u in uops]
+  return ctx.values
+
+def uops_to_z3(solver:z3.Solver, *uops:UOp) -> list[z3.ExprRef]:
+  values = render_z3(solver, *uops)
+  return [values[u] for u in uops]
 
 # z3 prints bitvectors as unsigned
 def model_str(model:z3.ModelRef) -> str:
@@ -107,3 +115,161 @@ def validate_index_with_z3(sz:int, idx:UOp, gate:UOp) -> bool:
   print(f"idx={idx.render(simplify=False)}")
   print(f"mask={gate.render(simplify=False)}")
   return False
+
+# *** data races: two different threads access overlapping bytes without ordering and at least one writes
+
+RACE_TIMEOUT_MS = 60_000
+
+class RaceContext(NamedTuple):
+  thread_ids: list[UOp]
+  group_ids: list[UOp]
+  barrier_loops: set[UOp]
+
+def z3_call(x:UOp, ctx:Z3Context) -> z3.ExprRef:
+  """Give each unknown value its own function. Equal arguments force equal results across threads."""
+  assert ctx.race is not None
+  thread_ids, group_ids, barrier_loops = ctx.race
+  # Loads at the same index share a value. Local memory can be reused across workgroups and barrier iterations.
+  if x.op is Ops.LOAD and (index:=x.src[0]).op is Ops.INDEX and index.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL):
+    inputs = list(index.src[1:])
+    if index.addrspace is AddrSpace.LOCAL: inputs += [*group_ids, *(r for r in x.ranges if r in barrier_loops)]
+  else: inputs = [*thread_ids, *x.ranges]
+
+  args = [ctx.values[u] for u in inputs]
+  result_sort = z3.BoolSort(ctx.solver.ctx) if x.dtype == dtypes.bool else ctx.bv
+  value = z3.Function(f"{x.op.name.lower()}{len(ctx.values)}", *(arg.sort() for arg in args), result_sort)(*args)
+  # Keep the bound inside the expression, so it also holds after substitution and under ForAll.
+  if x.dtype != dtypes.bool: value = z3.If(z3.And(x.vmin <= value, value <= x.vmax), value, z3.BitVecVal(x.vmin, ctx.bv))
+  if x.op is Ops.LOAD and len(x.src) == 3:
+    _, fallback, gate = x.src
+    return z3.If(ctx.values[gate], value, ctx.values[fallback])
+  return value
+
+# Only id and parameter bounds belong to the whole kernel. Access and barrier predicates bound their own ranges.
+z3_race_renderer = PatternMatcher([
+  (UPat((Ops.LOAD, Ops.INDEX, Ops.CALL), name="x"), z3_call),
+  (UPat((Ops.CAST, Ops.BITCAST)+tuple(GroupOp.Comparison), src=(UPat(dtype=dtypes.floats),), allow_any_len=True, name="x"), z3_call),
+  # After codegen moves gates to LOAD/STORE, any remaining invalid branch must not constrain unrelated accesses.
+  (UPat.var("cond").where(UPat.var("x"), UPat(Ops.CONST, arg=Invalid)), lambda ctx,cond,x: ctx.values[x]),
+  (UPat(Ops.RANGE, name="x"), lambda x,ctx: z3.BitVec(f"r{range_str(x)}", ctx.bv)),
+]) + z3_renderer
+
+def offset(ptr:UOp) -> UOp:
+  if ptr.op in (Ops.AFTER, Ops.BITCAST, Ops.CAST): return offset(ptr.src[0])
+  if ptr.op not in (Ops.INDEX, Ops.SHRINK): return UOp.const(0)
+  base, idx = ptr.src[0], ptr.src[1].cast(dtypes.weakint)
+  if is_image_shape(shape:=base._shape): idx = (idx*shape[1]+ptr.src[2].cast(dtypes.weakint))*4
+  return offset(base) + idx*ptr.dtype.itemsize
+
+def access_size(u:UOp) -> int: return u.src[0].max_numel()*u.src[0].dtype.itemsize
+
+def make_substitution(coords:Iterable[z3.ExprRef], suffix:str) -> Callable:
+  """Return a function that substitutes only the selected Z3 variables. For example, make_substitution([r], "k") maps r < n to r@k < n."""
+  subs = [(v, z3.Const(f"{v}@{suffix}", v.sort())) for v in coords]
+  @functools.cache
+  def substitute(expr): return z3.substitute(expr, *subs)
+  return substitute
+
+def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
+  """Rule out divergent barriers and conflicting memory accesses for two arbitrary threads."""
+  ops = sink.toposort()
+  if any(u.op is Ops.BACKEDGE for u in ops):
+    print(f"# CHECK_RACES: skipping {sink.arg.name} (contains BACKEDGE)")
+    return
+  native = [u for u in ops if u.op is Ops.CALL and u.body.op is Ops.NATIVE]
+  if cnt:=sum(any(x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) for x in u.src[1:]) for u in native):
+    print(f"# CHECK_RACES: {sink.arg.name} has {cnt} native calls with pointers whose memory accesses are not checked")
+  if not (thread_ids:=sorted((u for u in ops if u.op is Ops.SPECIAL), key=lambda u: u.arg)): return
+
+  barriers = [u for u in ops if u.op is Ops.BARRIER and u.arg in (None, "warp")]
+  barriers.extend(u for u in native if "s_barrier(" in str(u.body.arg.code))
+  barrier_loops = {r for b in barriers for r in b.ranges}
+  local_ids, group_ids = partition(thread_ids, lambda u: u.arg[0] == "l")
+  warp = UOp.const(0)
+  if any(bar.arg == "warp" for bar in barriers):
+    if warp_size is None or warp_size <= 0: raise RuntimeError("no proof: warp barrier requires a known warp size")
+    local_id = UOp.const(0)
+    for u in reversed(local_ids): local_id = local_id*u.src[0].cast(dtypes.weakint) + u.cast(dtypes.weakint)
+    warp = local_id//warp_size
+
+  # Only buffers with a store can race. Loads used in indices or gates are still rendered as dependencies.
+  buffers: dict[UOp, list[UOp]] = {}
+  for u in ops:
+    if u.op in (Ops.LOAD, Ops.STORE) and u.src[0].addrspace in (AddrSpace.LOCAL, AddrSpace.GLOBAL):
+      buffers.setdefault(u.src[0].buf_uop, []).append(u)
+  buffers = {buf:group for buf,group in buffers.items() if any(u.op is Ops.STORE for u in group)}
+  if not buffers and not barriers: return
+
+  # Render once. Kernel parameters and uninterpreted functions stay shared.
+  ranges = [r for r in ops if r.op is Ops.RANGE]
+  span = {u:((start:=offset(u.src[0])), start+access_size(u)) for group in buffers.values() for u in group}
+  inputs = [x for u,s in span.items() for x in (*s, *u.src[2:])]
+  ctx = z3.Context()
+  base = z3.Solver(ctx=ctx)
+  z3map = render_z3(base, *thread_ids, warp, *ranges, *inputs, race=RaceContext(thread_ids, group_ids, barrier_loops))
+  # Give each access its own thread IDs and loop counters (r@1 and r@2).
+  # Both thread mappings leave barrier counters (r@k) unchanged so the accesses refer to the same barrier occurrence.
+  map_to_t1, map_to_t2 = (make_substitution((z3map[u] for u in thread_ids+ranges), suffix) for suffix in ("1", "2"))
+  map_to_occurrence = make_substitution((z3map[r] for r in barrier_loops), "k")
+  range_bounds = {r:z3.And(z3map[r] >= 0, z3map[r] < z3map[r.src[0]]) for r in ranges}
+
+  # Pass ctx explicitly when the conjunction can be empty.
+  same_group = z3.And([map_to_t1(z3map[g]) == map_to_t2(z3map[g]) for g in group_ids], ctx)
+  same_warp = z3.And(same_group, map_to_t1(z3map[warp]) == map_to_t2(z3map[warp]))
+  different_threads = z3.Or(*(map_to_t1(z3map[i]) != map_to_t2(z3map[i]) for i in thread_ids))
+  bounds = z3.And(base.assertions())
+
+  @functools.cache
+  def possible(test:z3.BoolRef) -> bool:
+    solver = z3.Solver(ctx=ctx)
+    solver.set(timeout=RACE_TIMEOUT_MS, relevancy=0)
+    solver.add(map_to_t1(bounds), map_to_t2(bounds), test)
+    with cpu_profile("validate races with z3", "TINY"):
+      if (res:=solver.check()) == z3.unsat: return False
+    if res == z3.unknown: raise RuntimeError(f"no proof: {solver.reason_unknown()}")
+    print(model_str(solver.model()))
+    return True
+
+  # Each barrier has a Boolean function phase(k) shared by both threads. True means occurrence k has already happened.
+  barrier_phases = {}
+  for i,bar in enumerate(barriers):
+    # Can one thread reach barrier occurrence k while another in the same workgroup (or warp for a warp barrier) skips it?
+    active = map_to_occurrence(z3.And([range_bounds[r] for r in bar.ranges], ctx))
+    scope = same_warp if bar.arg == "warp" else same_group
+    t1_is_active, t2_is_active = map_to_t1(active), map_to_t2(active)
+    if possible(z3.And(scope, t1_is_active != t2_is_active)): raise RuntimeError("possible barrier divergence")
+    occurrence_vars = {r:map_to_occurrence(z3map[r]) for r in sorted(bar.ranges, key=lambda r: -len(r.ranges))}
+    phase = z3.Function(f"phase{i}", *(k.sort() for k in occurrence_vars.values()), z3.BoolSort(ctx))
+    barrier_phases[bar] = occurrence_vars, phase(*occurrence_vars.values()), active
+
+  def touches(u:UOp, byte:z3.BitVecRef) -> z3.BoolRef:
+    """Can u access the chosen byte in the shared barrier phase?"""
+    constraints = [range_bounds[r] for r in u.ranges] + [z3map[gate] for gate in u.src[2:]]
+    if u.src[0].addrspace is AddrSpace.LOCAL:
+      constraints.append(same_group)
+      for bar,(occurrence_vars,shared_phase,occurrence_exists) in barrier_phases.items():
+        # Has this access crossed occurrence k? If the access has no order wrt to the barrier than we get an OR condition
+        crossed = True if bar in u.backward_slice else False if u in bar.backward_slice else shared_phase
+        # Compare from the inside out. The outermost differing iteration decides.
+        for r,k in occurrence_vars.items():
+          if r not in u.ranges: continue
+          if crossed is True: crossed = k <= z3map[r]
+          elif crossed is False: crossed = k < z3map[r]
+          else: crossed = z3.Or(k < z3map[r], z3.And(k == z3map[r], crossed))
+        if crossed is shared_phase: continue
+        # A store before the barrier in iteration i requires phase(k) == (k < i). A load after it requires phase(k) == (k <= i).
+        same_phase = z3.Implies(occurrence_exists, shared_phase == crossed)
+        if occurrence_vars: same_phase = z3.ForAll(list(occurrence_vars.values()), same_phase)
+        constraints.append(z3.Implies(same_warp, same_phase) if bar.arg == "warp" else same_phase)
+    start, end = span[u]
+    return z3.simplify(z3.And(*constraints, z3map[start] <= byte, byte < z3map[end]))
+
+  # Can one thread write a byte that another thread reads or writes? Both mappings preserve the byte and phase(k).
+  for buf,group in buffers.items():
+    start, _ = span[group[0]]
+    byte = z3.FreshConst(z3map[start].sort(), "byte")
+    touches_byte = {u:touches(u, byte) for u in group}
+    t1_writes = map_to_t1(z3.Or([touches_byte[u] for u in group if u.op is Ops.STORE]))
+    t2_accesses = map_to_t2(z3.Or(*touches_byte.values()))
+    if possible(z3.And(different_threads, t1_writes, t2_accesses)):
+      raise RuntimeError(f"possible data race on {buf.addrspace.name} buffer {buf.arg.slot}")
