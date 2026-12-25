@@ -8,6 +8,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_r
 from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF, Renderer
+from tinygrad.codegen import to_program
 from tinygrad.runtime.support.c import Struct
 
 # **** calls
@@ -70,7 +71,7 @@ def make_program(prg:UOp, size:int, device:str) -> UOp:
   if PROFILE: Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
   return UOp.alloc((size,), dtypes.u8, slot, device=device, name="program")
 
-def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.void, 1, dev, name=queue) # the queue instance: its device and name
+def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
 def make_submit(*cmds:UOp, q:UOp, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
   kind = to_name(Device.get_class(q.device).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
   return UOp.sink(*cmds, arg=KernelInfo(kind)).call(q).after(*deps)
@@ -321,10 +322,10 @@ def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the 
   calls, bodies = [merge_batch(b, profile) for b in run], defaultdict[str, list[UOp]](list)
   for b, c in zip(run, calls): bodies[host_of(b[0][1])] += c.body.src
 
-  # one function per host, farthest first
+  # the body of a host is one call on that host, farthest first, until the host is this machine
   while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
-    level = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
-    bodies[host_of(host)].append(make_submit(level, q=queue_param(host, "COMPUTE:0"), deps=()))
+    call = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
+    bodies[host_of(host)].append(submit_on(call, host, "COMPUTE:0"))
   sink = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg)
   return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
 
@@ -439,3 +440,21 @@ def lift(call:UOp) -> UOp: # callees are lifted already
   body = graph_rewrite(body, pm_add_args, ctx=(args:=list(call.src[1:])), bottom_up=True, walk=True, name="lift args")
   return call.replace(src=(body, *args))
 pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
+
+def lower_call(call:UOp, device:str="CPU") -> UOp|None:
+  # encode the submits, lower for the device that runs it, then every storage and address is an arg
+  rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
+  body = graph_rewrite(call.body, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name="encode")
+  body = graph_rewrite(body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
+  lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
+
+  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
+
+  # link patches wait after the call
+  return lifted.after(*dedup(lt_patches))
+
+def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program, the link patches wait after its submit
+  lowered = unwrap(lower_call(call, dev))
+  fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
+  program = to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:])
+  return make_submit(program, q=queue_param(dev, queue), deps=patches)

@@ -1,14 +1,14 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, VIZ, dedup, unwrap
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of, Compiled
-from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.device import Device, DEV, host_of
+from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_skip_links, pm_hoist_links, pm_lift
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -69,34 +69,14 @@ pm_beam = PatternMatcher([
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
 
-def lower_call(call:UOp, device:str="CPU") -> UOp|None:
-  # lower for the device that runs it, then every storage and address is an arg
-  rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
-  body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
-  lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
-
-  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
-
-  # link patches wait after the call
-  return lifted.after(*dedup(lt_patches))
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
-
-def lower_level(submit:UOp, level:UOp, q:UOp) -> UOp:
-  # the submit gets the program of the level, the link patches wait after it
-  lowered = unwrap(lower_call(level, q.device))
-  call, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
-  program = to_program(call.body, Device.renderer_for(q.device, True)).call(*call.src[1:])
-  return submit.body.replace(src=(program,)).call(q).after(*patches)
-pm_lower_level = PatternMatcher([
-  (UPat.sink(UPat.sink().call(name="level", allow_any_len=True)).call(UPat(Ops.PARAM, dtypes.void, name="q"), name="submit"), lower_level)])
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
 
-  # encode the submits, farthest first, then lower what runs here
-  chain = graph_rewrite(sched_batches(linear, profile), pm_lower_level, bpm=Compiled.pm_encode+pm_skip_links, enter_calls=True, name="encode")
-  lin = graph_rewrite(chain, pm_lower_call, walk=True, name="lower root")
+  # other hosts have their programs, lower what runs here
+  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower root")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
 def get_targets(u:UOp) -> list[Target]:
