@@ -55,6 +55,8 @@ def test_slot_validation():
                           ((-1, 0), "out of range"), ((0, 3), "out of range")]:
     with pytest.raises(AssertionError, match=message): model(tokens, (0, 0), temperature, cache_slots=slots)
   assert not hasattr(model.blk[0], "cache_kv")
+  with pytest.raises(AssertionError, match="one position per batch row in slot mode"):
+    model(tokens, (0,), temperature, cache_slots=(0, 1))
   with pytest.raises(AssertionError, match="slot capacity"):
     model(Tensor([[1, 2], [3, 4]]), (15, 0), temperature, cache_slots=(0, 1))
   count = UOp.variable("tokens", 1, 2).bind(2)
@@ -71,14 +73,14 @@ def test_single_slot_boundary():
   assert model.rollout_jit.cnt == 3 and model.rollout_jit.captured is not None
 
 
-def test_shared_position_and_default_slots():
+def test_default_slots():
   model = Transformer(replace(CONFIG, max_slots=3))
   for weight in get_state_dict(model).values(): weight.assign(Tensor.randn(weight.shape)*0.2).realize()
   tokens, temperature = Tensor([[1], [2]]), Tensor([0.0])
-  model(tokens, (0,), temperature).realize()
-  model(tokens, (1,), temperature, cache_slots=(2, 0)).realize()
+  model(tokens, (0, 0), temperature).realize()
+  model(tokens, (1, 1), temperature, cache_slots=(2, 0)).realize()
   saved = model.blk[0].cache_kv[:, 2].numpy().copy()
-  model(tokens, (2,), temperature).realize()
+  model(tokens, (2, 2), temperature).realize()
   np.testing.assert_array_equal(model.blk[0].cache_kv[:, 2].numpy(), saved)
   assert model.blk[0].cache_kv.shape[1] == 3
   assert model.rollout_jit.cnt == 3 and model.rollout_jit.captured is not None

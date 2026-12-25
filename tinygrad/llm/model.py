@@ -1190,7 +1190,7 @@ class GatedDeltaNetBlock(FFNBlock):
                                           axis=1 if kda else None)
 
 class _SlotPhaseJit:
-  # Slot mode specializes each phase by logical batch and position count, while positions and slot IDs rebind at runtime.
+  # Slot mode specializes each phase by logical batch size; positions and slot IDs rebind at runtime.
   def __init__(self, fxn:Callable):
     self.fxn, self.jits = fxn, {}
 
@@ -1206,9 +1206,9 @@ class _SlotPhaseJit:
   def reset(self):
     for jit in self.jits.values(): jit.reset()
 
-  def __call__(self, key:tuple[int, int], *args) -> Tensor:
-    if key not in self.jits: self.jits[key] = TinyJit(self.fxn)
-    return self.jits[key](*args)
+  def __call__(self, batch_size:int, *args) -> Tensor:
+    if batch_size not in self.jits: self.jits[batch_size] = TinyJit(self.fxn)
+    return self.jits[batch_size](*args)
 
 class Transformer:
   def __init__(self, config:TransformerConfig):
@@ -1259,9 +1259,9 @@ class Transformer:
     cache_slots:StartPos = ()
     if self.config.max_slots:
       assert draft_probs is None, "cache slots do not support speculative decoding"
-      position_count = len(start_pos) - tokens.shape[0]
-      assert position_count in (1, tokens.shape[0]), "expected positions followed by one cache slot per batch row"
-      start_pos, cache_slots = start_pos[:position_count], start_pos[position_count:]
+      B = tokens.shape[0]
+      assert len(start_pos) == 2*B, "expected one position and one cache slot per batch row"
+      start_pos, cache_slots = start_pos[:B], start_pos[B:]
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
@@ -1298,6 +1298,7 @@ class Transformer:
     assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
     slots:StartPos = ()
     if self.config.max_slots:
+      assert len(start_pos) == tokens.shape[0], "expected one position per batch row in slot mode"
       ids = cache_slots if cache_slots is not None else tuple(range(tokens.shape[0]))
       assert len(ids) == tokens.shape[0] and len(set(ids)) == len(ids), "expected one distinct cache slot per batch row"
       assert all(0 <= slot < self.config.max_slots for slot in ids), "cache slot is out of range"
@@ -1312,7 +1313,7 @@ class Transformer:
       assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     jit = self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit
-    if self.config.max_slots: return jit((tokens.shape[0], len(start_pos)), tokens.contiguous(), temperature, *positions, *slots)
+    if self.config.max_slots: return jit(tokens.shape[0], tokens.contiguous(), temperature, *positions, *slots)
     return jit(tokens.contiguous(), temperature, *positions)
   @property
   def jits(self):
