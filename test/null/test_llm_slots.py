@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 from tinygrad import Context, Tensor
 from tinygrad.llm.model import Transformer, TransformerConfig
-from tinygrad.llm.scheduler import Request, Scheduler, FixedSlotModelAdapter
+from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter
 from tinygrad.nn.state import get_state_dict, load_state_dict
 
 CONFIG = TransformerConfig(num_blocks=1, dim=8, hidden_dim=16, n_heads=2, n_kv_heads=1, norm_eps=1e-5,
   vocab_size=32, head_dim=4, rope_theta=10000, rope_dim=4, v_head_dim=4, max_context=48)
 
-class RecordingAdapter(FixedSlotModelAdapter):
+class RecordingAdapter(ModelAdapter):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
     self.attach_calls:list[tuple[Request,int]] = []
@@ -74,7 +74,7 @@ class FixedSlotTest(unittest.TestCase):
   def test_legacy_warmup_then_slotted_decode(self):
     model = self.model(1)
     model.warmup()  # legacy rollout uses temperature shape (1,), which the slotted B=1 path must match
-    adapter = FixedSlotModelAdapter(model)
+    adapter = ModelAdapter(model)
     sched = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk)
     req = Request([1], max_tokens=2)
     expected = self.reference(model, [1], 2)
@@ -142,7 +142,7 @@ class FixedSlotTest(unittest.TestCase):
     self.assertEqual(sum(end-start for start,end,_,_ in adapter.prefill_calls), len(prompt)+1)
 
   def test_slot_exhaustion_invalidation_and_lru(self):
-    adapter = FixedSlotModelAdapter(self.model(2), prefill_chunk=2)
+    adapter = ModelAdapter(self.model(2), prefill_chunk=2)
     first, second, waiting = Request([1]), Request([2]), Request([3])
     self.assertTrue(adapter.attach(first))
     self.assertTrue(adapter.attach(second))
@@ -177,9 +177,9 @@ class FixedSlotTest(unittest.TestCase):
 
   def test_configuration_validation(self):
     with self.assertRaisesRegex(AssertionError, "max_slots"):
-      FixedSlotModelAdapter(Transformer(CONFIG))
+      ModelAdapter(Transformer(CONFIG))
     recurrent = SimpleNamespace(config=SimpleNamespace(max_slots=1), has_recurrent_block=True)
     with self.assertRaisesRegex(AssertionError, "recurrent"):
-      FixedSlotModelAdapter(recurrent)
+      ModelAdapter(recurrent)
 
 if __name__ == "__main__": unittest.main()

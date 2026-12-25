@@ -1,7 +1,7 @@
 from __future__ import annotations
 import queue
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.llm.model import _default_chunk_size
 
@@ -35,12 +35,6 @@ class Request:
     # On resume, replay everything except the last emitted token; decode consumes that token next.
     return len(self.ids) if not self.generated else len(self.ids) + len(self.generated) - 1
 
-class ModelAdapter(Protocol):
-  max_context: int
-  def attach(self, req:Request) -> bool: ...  # False leaves req untouched; True transfers one active lease to req
-  def prefill(self, req:Request, end:int, *, replay:bool=False) -> StepResult: ...  # returns n == end
-  def decode(self, reqs:list[Request]) -> list[StepResult]: ...  # same order; n advances by len(tokens), which is nonempty
-  def release(self, req:Request, *, keep:bool) -> None: ...  # exactly once per attach; finalizes to emitted tokens
 
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None):
@@ -191,8 +185,8 @@ class SlotState:
   n: int = 0
   last_used: int = 0
 
-class FixedSlotModelAdapter:
-  """Expose an attention-only Transformer with physical KV slots to Scheduler."""
+class ModelAdapter:
+  """Own model execution and physical cache state for a Transformer."""
   def __init__(self, model:Transformer, prefill_chunk:int|None=None):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
