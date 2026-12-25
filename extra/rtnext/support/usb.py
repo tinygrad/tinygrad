@@ -10,7 +10,7 @@ from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support import c
-from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
+from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
 from extra.rtnext.support.system import pci_setup, host_link, host_run
 
@@ -124,6 +124,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 # *** sdcc: the stack is 190 bytes, no pass may spill
 
 SDCC = "sdcc -mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
+LINK = f"--nostdlib --xram-loc {DATA:#x} --xram-size {STACK - DATA:#x} --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
 
 @diskcache
 def sdcc(files:tuple[tuple[str, bytes], ...], flags:str, out:str) -> bytes:
@@ -174,14 +175,13 @@ def usb_image(dev:ASM24Device, obj:bytes) -> Buffer: # where it goes and its ent
   symbols += [f"-Wl-g_{sym}={usb_symbol(dev, sym):#x}" for sym in re.findall(r"S _([LA]_\w+) Ref", rel)]
 
   size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
-  if dev.code + size > CODE_END: dev.code, dev.generation = CODE, dev.generation + 1
-  entry = dev.code + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
+  addr = dev.code.alloc(size)
+  dev.generation += addr == CODE # it started over
+  entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  memory = f"--code-loc {dev.code:#x} --xram-loc {DATA:#x} --xram-size {STACK - DATA:#x} --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
-  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"--nostdlib {memory} {' '.join(symbols)} p.rel -o p.ihx", "p.ihx") # it wants a .lst
+  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {' '.join(symbols)} p.rel -o p.ihx", "p.ihx") # it wants a .lst
   code = b"".join(bytes.fromhex(line[9:-2]) for line in ihx.decode().splitlines() if line[7:9] == "00")
-  image = struct.pack('<4Q', dev.generation, size, dev.code, entry) + code.ljust(size, b"\0")
-  dev.code += size
+  image = struct.pack('<4Q', dev.generation, size, addr, entry) + code.ljust(size, b"\0")
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
@@ -375,7 +375,7 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code, self.generation = CODE, 0
+    self.code, self.generation = BumpAllocator(CODE_END - CODE, base=CODE), 0
     self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
 
     text = b""
