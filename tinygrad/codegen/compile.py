@@ -82,10 +82,11 @@ def lower_call(call:UOp, device:str="CPU") -> UOp|None:
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
 def lower_level(submit:UOp, level:UOp, q:UOp) -> UOp:
-  # the submit gets the program of the level
+  # the submit gets the program of the level, the link patches wait after it
   lowered = unwrap(lower_call(level, q.device))
-  program = to_program((call:=lowered.without_after).body, Device.renderer_for(q.device, True)).call(*call.src[1:])
-  return submit.body.replace(src=(lowered.substitute({call: program}),)).call(q)
+  call, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
+  program = to_program(call.body, Device.renderer_for(q.device, True)).call(*call.src[1:])
+  return submit.body.replace(src=(program,)).call(q).after(*patches)
 pm_lower_level = PatternMatcher([
   (UPat.sink(UPat.sink().call(name="level", allow_any_len=True)).call(UPat(Ops.PARAM, dtypes.void, name="q"), name="submit"), lower_level)])
 

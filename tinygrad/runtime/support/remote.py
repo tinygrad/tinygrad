@@ -8,12 +8,11 @@ from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args
 from tinygrad.engine.realize import get_runtime
 
 def remote_submit(s:UOp, q:UOp) -> UOp:
-  call, link_patches = (line:=s.body.src[0]).without_after, line.src[1:] if line.op is Ops.AFTER else ()
-  prg, pad = call.body, -struct.calcsize(REMOTE_REQ) % 8
+  prg, pad = (call:=s.body.src[0]).body, -struct.calcsize(REMOTE_REQ) % 8
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)), hdr:=pad + struct.calcsize(REMOTE_REQ))
   size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
   blob = (bytes(pad) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0)).ljust(size, b"\0")
-  req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog").after(*link_patches)
+  req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog")
   req = patch(req, [(pad + struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(prg,), arg=q.device)), *args], blob)
   sock = UOp.extern((1,), dtypes.int32, q.device, "remote_sock")
   return UOp.ccall(libc.write, sock.index(0).load(), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
