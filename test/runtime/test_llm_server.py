@@ -19,13 +19,13 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_first_recurrent_generate_before_state_init(self):
     model = Transformer(TEST_CONFIG)
-    model.has_recurrent_block = True
+    model.recurrent = True
     with patch.object(Transformer, '__call__', return_value=Tensor([[42]])):
       self.assertEqual(next(model.generate([0])), 42)
 
   def test_recurrent_live_state_reuse(self):
     model = Transformer(TEST_CONFIG)
-    model.has_recurrent_block = True
+    model.recurrent = True
     model._cached_tokens = [1, 2, 3, 4, 5]
     self.assertEqual(model.get_start_pos([1, 2, 3, 4, 5, 42, 10]), 5)
     calls = []
@@ -41,7 +41,7 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_recurrent_divergent_prompt_restarts(self):
     model, calls = Transformer(TEST_CONFIG), []
-    model.has_recurrent_block, model._cached_tokens = True, [1, 2, 9]
+    model.recurrent, model._cached_tokens = True, [1, 2, 9]
     def mock_call(self, tokens, start_pos, temperature):
       calls.append(start_pos)
       return Tensor([[42]])
@@ -166,7 +166,7 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_recurrent_temperature_high_produces_variety(self):
     model = Transformer(TEST_CONFIG)
-    model.has_recurrent_block = True
+    model.recurrent = True
     outputs = {model.forward(Tensor([[1]]), Tensor([2.0]), 0).item() for _ in range(5)}
     self.assertGreater(len(outputs), 1)
 

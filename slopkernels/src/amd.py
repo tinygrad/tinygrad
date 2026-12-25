@@ -995,11 +995,13 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   sup_ch = sc_r4 if rdna4 is True else (sc_r3 if rdna4 is False else UOp(Ops.WHERE, src=(rdna4, sc_r4, sc_r3)))
   threads, sup_tok = waves * WARP_SIZE, sup_ch * 16
 
+  q_heads = q.shape[1]
   core_f, v_f = core.reshape(BH, tokens, value_dim), v.reshape(BH, tokens, value_dim)
-  q_f, k_f = q.reshape(BH, tokens, D), k.reshape(BH, tokens, D)
+  q_f, k_f = q.reshape(batch * q_heads, tokens, D), k.reshape(batch * q_heads, tokens, D)
   beta_f, alpha_f, state_f = beta.reshape(BH, tokens), alpha.reshape(BH, tokens, alpha_k), state.reshape(BH, value_dim, D)
   wg, wave, lane = UOp.range(BH * v_wgs, 0, AxisType.GLOBAL), UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   bh, v_wg, tid, lane_g, lane_c = wg // v_wgs, wg % v_wgs, wave * WARP_SIZE + lane, lane // 16, lane % 16
+  bh_k = (bh // heads) * q_heads + (bh % q_heads)
   v_sub, kw, w_ch, w_role = wave // k_split, wave % k_split, wave % sup_ch, wave // sup_ch
   v_col, is_g0 = (v_wg * n_vsub + v_sub) * 16 + lane_c, lane_g.eq(0)
   z0, o1 = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
@@ -1070,7 +1072,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   c_loc_s, rp_loc, dk, ta_l, tb_l = rp_all // 8, rp_all % 8, dk4 * 4, rp_all * 2, rp_all * 2 + 1
   ta_g, tb_g = t_base + ta_l, t_base + tb_l
   def ld_pk(src:UOp, tg:UOp) -> tuple[UOp, UOp]:
-    r, vl = _amd_load(src[bh, tg.minimum(tokens - 1), dk], 4), tg < tokens
+    r, vl = _amd_load(src[bh_k, tg.minimum(tokens - 1), dk], 4), tg < tokens
     return _cvt_pk_f16(vl.where(r[0], z0), vl.where(r[1], z0), inline=False), _cvt_pk_f16(vl.where(r[2], z0), vl.where(r[3], z0), inline=False)
   ka, kb, qa, qb = ld_pk(k_f, ta_g), ld_pk(k_f, tb_g), ld_pk(q_f, ta_g), ld_pk(q_f, tb_g)
   skq_u32 = skq.after(sup_r).bitcast(dtypes.uint32).reshape(n_skq, sup_tok, n_ch8, 4)
@@ -1121,7 +1123,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   t_lk = c_loc_k * 16 + rp * 2 + ab
   t_gk = t_base + t_lk
   vl_k = t_gk < tokens
-  ks_v, qs_v = _amd_load(k_f[bh, t_gk.minimum(tokens - 1), k_col]), _amd_load(q_f[bh, t_gk.minimum(tokens - 1), k_col])
+  ks_v, qs_v = _amd_load(k_f[bh_k, t_gk.minimum(tokens - 1), k_col]), _amd_load(q_f[bh_k, t_gk.minimum(tokens - 1), k_col])
   l_d = (L_r[rp * 2 + ab].load() - L_ref).maximum(cn20).minimum(c20)
   up_v, ki_v, c_k = _fast_exp2(l_d), vl_k.where(ks_v * _fast_exp2(-l_d), z0), swz(t_lk, ch8_k)
   ab_done = UOp.group(
@@ -1276,21 +1278,23 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
 def _gated_delta_scalar_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, *, k_blks:UOp, alpha_k:UOp, start_pos:UOp,
                                rdna4:bool|UOp=False, r_blk:int=4, w_cnt:int|UOp=1, valid_tokens:UOp|None=None) -> UOp:
   batch, heads, tokens, value_dim = core.shape
+  q_heads = q.shape[1]
   v_tiles, key_dim, BH = value_dim // (r_blk * w_cnt), k_blks * 32, batch * heads
   core_f, v_f = core.reshape(BH, tokens, value_dim), v.reshape(BH, tokens, value_dim)
-  q_f, k_f = q.reshape(BH, tokens, key_dim), k.reshape(BH, tokens, key_dim)
+  q_f, k_f = q.reshape(batch * q_heads, tokens, key_dim), k.reshape(batch * q_heads, tokens, key_dim)
   beta_f, alpha_f, state_f = beta.reshape(BH, tokens), alpha.reshape(BH, tokens, alpha_k), state.reshape(BH, value_dim, key_dim)
   if valid_tokens is not None: tokens = _unbind(valid_tokens).minimum(tokens).maximum(1)
   wg = UOp.range(BH * v_tiles, 0, AxisType.GLOBAL)
   wave = UOp.range(w_cnt, 1, AxisType.LOCAL) if (isinstance(w_cnt, UOp) or w_cnt > 1) else UOp.const(0, dtypes.weakint)
   lane = UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   bh_sc, row_base, z0 = wg // v_tiles, ((wg % v_tiles) * w_cnt + wave) * r_blk, UOp.const(0.0, dtypes.float32)
+  bh_k = (bh_sc // heads) * q_heads + (bh_sc % q_heads)
   ci_u, r_init = UOp.range(k_blks, 604, AxisType.UPCAST), UOp.range(r_blk, 603, AxisType.UPCAST)
   tok_r, r_out = UOp.range(tokens, 602), UOp.range(r_blk, 605, AxisType.UPCAST)
   col_sc, cur_sc = lane * k_blks + ci_u, UOp.alloc((r_blk, k_blks), dtypes.float32, addrspace=AddrSpace.REG)
   cur_sc = cur_sc.after(cur_sc[r_init, ci_u].store(
     start_pos.eq(0).where(z0, state_f[bh_sc, row_base + r_init, col_sc].load().float())).end(ci_u, r_init))
-  kv_s, qv_s = k_f[bh_sc, tok_r, col_sc].load(), q_f[bh_sc, tok_r, col_sc].load()
+  kv_s, qv_s = k_f[bh_k, tok_r, col_sc].load(), q_f[bh_k, tok_r, col_sc].load()
   bv_s, av_s = beta_f[bh_sc, tok_r].load(), alpha_f[bh_sc, tok_r, col_sc % alpha_k].load()
   kqv_s = warp_reduce((kv_s * qv_s).reduce(ci_u, arg=(Ops.ADD, 0)), full_wave=True, dpp=rdna4)
   sc_stores: list[UOp] = []

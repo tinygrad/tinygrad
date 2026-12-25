@@ -86,7 +86,7 @@ def gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor,
   ak = K if alpha.ndim == 4 else 1
   target = _slop_target(q.device)
   kern = unwrap(slopkernels.get("amd_gated_delta")).specialize(
-    batch=B, heads=H, tokens=T, v_tiles=V // 4, k_blks=K // 32, alpha_k=ak, arch=target[0] if target else 9)
+    batch=B, heads=H, k_heads=H, tokens=T, v_tiles=V // 4, k_blks=K // 32, alpha_k=ak, arch=target[0] if target else 9)
   out = UOp.alloc((B, H, T, V), dtypes.float32, device=q.device)
   srcs = [s.uop if s.uop.op is Ops.AFTER else s.contiguous().uop for s in (q, k, v, beta)]
   srcs += [alpha.uop.reshape(B, H, T, ak) if alpha.uop.op is Ops.AFTER else alpha.contiguous().reshape(B, H, T, ak).uop]

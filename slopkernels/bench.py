@@ -747,7 +747,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_gd(gh:int, gt:int, gd_k:int, ak:int, *, b:int=1, gd_v:int|None=None, start_pos:int=1, wide_alpha:bool=False) -> None:
     gv = gd_k if gd_v is None else gd_v
-    kw: dict[str, int | float] = dict(batch=b, heads=gh, tokens=gt, v_tiles=gv // 4, k_blks=gd_k // 32, alpha_k=ak, arch=target[0])
+    kw: dict[str, int | float] = dict(batch=b, heads=gh, k_heads=gh, tokens=gt, v_tiles=gv // 4, k_blks=gd_k // 32, alpha_k=ak, arch=target[0])
     spec = KernelSpec("amd_gated_delta", (b, gh, gt, gv),
                       (((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gd_k), dtypes.float32), ((b, gh, gt, gv), dtypes.float32),
                        ((b, gh, gt), dtypes.float32), ((b, gh, gt, ak), dtypes.float32), ((b, gh, gv, gd_k), dtypes.float32),

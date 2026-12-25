@@ -309,7 +309,7 @@ class ClangRenderer(CStyleLanguage):
 
   def render_vector_prefix(self, dt:DType, count:int) -> str:
     # round (down) to power of two (this is actually the default clang behavior)
-    alignment = dt.itemsize if self.target.device == "CPU" else (2**int(math.log2(dt.itemsize * count)) if not dtypes.is_bool(dt) else 1)
+    alignment = dt.itemsize if self.target.device in ("CPU", "DSP") else (2**int(math.log2(dt.itemsize * count)) if not dtypes.is_bool(dt) else 1)
     vec = self._render_dtype(dt, count, AddrSpace.REG)
     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({alignment}),ext_vector_type({count})));"
 
@@ -433,7 +433,7 @@ class CUDARenderer(CStyleLanguage):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cuda import NVRTCCompiler, NVCCCompiler
     iface, dev, arch = target.interface, target.device, target.arch
-    self.compiler = (NVCCCompiler if use_nvcc else NVRTCCompiler)(arch, ptx=iface.startswith("MOCK") or dev == "CUDA", cache_key=dev.lower())
+    self.compiler = (NVCCCompiler if use_nvcc else NVRTCCompiler)(arch, ptx=iface.startswith("MOCK") or dev == "CUDA")
     self.tensor_cores = tc.get_cuda(arch)
 
   # language options
