@@ -1,18 +1,15 @@
 import struct
-from tinygrad.helpers import unwrap
 from tinygrad.device import Device, Compiled, Buffer, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.system import RemoteCmd, REMOTE_REQ
-from tinygrad.codegen import to_program
 from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args
-from tinygrad.codegen.compile import lower_call
 from tinygrad.engine.realize import get_runtime
 
 def remote_submit(s:UOp, q:UOp) -> UOp:
-  call, link_patches = (line:=unwrap(lower_call(s.body.src[0]))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
-  prg, pad = to_program(call.body, Device.renderer_for(q.device, True)), -struct.calcsize(REMOTE_REQ) % 8
+  call, link_patches = (line:=s.body.src[0]).without_after, line.src[1:] if line.op is Ops.AFTER else ()
+  prg, pad = call.body, -struct.calcsize(REMOTE_REQ) % 8
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)), hdr:=pad + struct.calcsize(REMOTE_REQ))
   size = max([o + w.dtype.itemsize for o, w in args], default=hdr)
   blob = (bytes(pad) + struct.pack(REMOTE_REQ, RemoteCmd.EXEC_PROG, 0, 0, 0, size - hdr, 0)).ljust(size, b"\0")
