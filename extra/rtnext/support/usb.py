@@ -392,10 +392,10 @@ class ASM24Device(Compiled):
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
     super().__init__(dev)
-    self.xdata, self.far, self.vram = TLSFAllocator(0x3000, base=0x1000), None, 0
+    self.xdata, self.gpu = TLSFAllocator(0x3000, base=0x1000), None
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    pool, base = (self.xdata, 0) if size < FAR_SIZE else (self.far, self.vram)
+    pool, base = (self.xdata, 0) if size < FAR_SIZE or options.external_ptr else (self.gpu.vram, self.gpu.bars[0]._buf)
     addr = options.external_ptr or base + pool.alloc(round_up(size, pool.block_size))
     return BufferStorage(addr, (pool, base), USBMMIOInterface(self.dev, addr, size))
 

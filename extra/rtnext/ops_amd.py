@@ -368,7 +368,7 @@ class USBIface(PCIIface):
 
     # the 8051 has no room for the firmware of the gpu: it is in vram, past what a boot uses
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
-    node.allocator.far, node.allocator.vram = TLSFAllocator(16 << 20, base=256 << 20), self.bars[0]._buf
+    self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
     self.run(am_init_state)
     full, rest = am_init_blocks(self.arch)
     for init_hw, *args in ([] if self.state.partial else full) + rest:
@@ -388,17 +388,16 @@ class USBIface(PCIIface):
 class AMDAllocator(Allocator['AMDDevice']):
   def __init__(self, dev:AMDDevice):
     super().__init__(dev)
-    self.vram, self.host_ptes = gmc_init_pages(dev.iface, dev.iface.host_size)
+    dev.iface.vram, self.host_ptes = gmc_init_pages(dev.iface, dev.iface.host_size)
     self.window = TLSFAllocator(dev.iface.host_size, base=HOST, block_size=0x1000)
-    if isinstance(dev.iface, USBIface): Device[dev.iface.host].allocator.far = self.vram
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    paddr = self.vram.alloc(size:=round_up(size, 0x1000))
+    paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
     return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size))
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
-    self.vram.free(storage.meta)
+    self.dev.iface.vram.free(storage.meta)
 
   def _map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
     iface = self.dev.iface
