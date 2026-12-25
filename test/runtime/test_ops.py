@@ -1566,6 +1566,28 @@ class TestOps(TensorTestCase):
     helper_test_op([(45)], torch.nn.Softmax(dim=0), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
     helper_test_op([()], torch.nn.Softmax(dim=0), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
     helper_test_op([()], torch.nn.Softmax(dim=-1), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
+  def test_softmax_collapse(self):
+    # Float32 rounds 1 + 2*exp(-18) to 1. Compare tiny values with zero absolute tolerance.
+    x = Tensor([[9., -9., -9.], [-9., 9., -9.]], dtype=dtypes.float32)
+    tail = math.exp(-18)
+    loss = math.log1p(2*tail)
+    grad = np.array([[-2, 1, 1], [1, -2, 1]]) * tail / (1+2*tail)
+    ce = x.cross_entropy(Tensor([0, 1]), reduction="none")
+    for out, value, g in ((ce, loss, grad), (x.log_softmax().diagonal(), -loss, -grad),
+                          (x.softmax().diagonal(), math.exp(-loss), -grad * math.exp(-loss))):
+      dx = out.sum().gradient(x)[0]
+      np.testing.assert_allclose(out.numpy(), value, rtol=2e-6, atol=0)
+      np.testing.assert_allclose(dx.numpy(), g, rtol=2e-6, atol=0)
+
+  def test_softmax_weighted_gradient(self):
+    x = Tensor([[2., 2., 0.], [0., 20., 0.]])
+    weights = Tensor([[1., 3., -2.], [2., 1., 3.]])
+    p = x.softmax()
+    np.testing.assert_array_equal(p.sum().gradient(x)[0].numpy(), np.zeros(x.shape))
+    ref = torch.tensor(x.numpy(), dtype=torch.float64, requires_grad=True)
+    (ref.softmax(-1) * torch.tensor(weights.numpy())).sum().backward()
+    np.testing.assert_allclose((p * weights).sum().gradient(x)[0].numpy(), ref.grad.numpy(), rtol=2e-6, atol=0)
+
   def test_softmax_other_axis(self):
     helper_test_op([(3,4,5)], lambda x: x.softmax(0), atol=1e-7, grad_atol=2e-7)
     helper_test_op([(3,4,5)], lambda x: x.softmax(1), atol=1e-7, grad_atol=2e-7)
