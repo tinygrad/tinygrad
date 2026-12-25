@@ -437,7 +437,7 @@ def add_arg(ctx:list[UOp], u:UOp) -> UOp|None:
 pm_add_args = PatternMatcher([(UPat((Ops.PARAM, Ops.GETADDR, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN), name="u"), add_arg)])
 
 def lift(call:UOp) -> UOp: # callees are lifted already
-  body = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps")
+  body = graph_rewrite(call.body, pm_renumber_slots, init_ctx=itertools.count, walk=True, name="renumber slots")
   body = graph_rewrite(body, pm_add_args, ctx=(args:=list(call.src[1:])), bottom_up=True, walk=True, name="lift args")
   return call.replace(src=(body, *args))
 pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
@@ -446,7 +446,7 @@ pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=T
 
 def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   # lower for the device that runs it, then every storage and address is an arg
-  rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
+  rules, lt_patches = pm_lift_deps + Compiled.pm_lower[device.split(":")[0]], list[UOp]()
   body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
   lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
 
