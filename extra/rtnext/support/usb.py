@@ -420,6 +420,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
   Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(8)
   buf = Compiled.link_bufs[to_name(node, "pci_state")]
+  buf.host[:] = bytes(buf.nbytes)
   host_run("pci_setup", pci_setup(UOp.extern((ctypes.sizeof(PCIState) // 4,), dtypes.uint32, node, "pci_state"), bus))
   state = PCIState.from_buffer_copy(buf.host[:])
   return {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(state.bars) if size}, state.ids >> 16
