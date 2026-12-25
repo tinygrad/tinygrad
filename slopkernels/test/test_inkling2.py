@@ -65,7 +65,7 @@ def _make_inkling2_entries(rng:np.random.Generator, ctx:int=128, smoke:bool=Fals
     "inkling2_loop.attention.log_scale_floor": 4,
     "inkling2_loop.attention.log_scale_alpha": 0.1,
     "inkling2_loop.shortconv.l_cache": conv_k,
-    "inkling2_loop.attn_res.block_size": 2,
+    "inkling2_loop.attn_res.block_size": 1 if smoke else 2,
     "inkling2_loop.expert_count": n_exp,
     "inkling2_loop.expert_used_count": k_exp,
     "inkling2_loop.expert_weights_scale": 2.0,
