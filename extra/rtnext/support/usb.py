@@ -93,21 +93,19 @@ def link_args(call:UOp) -> UOp|None: # an arg costs the 8051 stack and code
   params = {u: args[u.arg.slot] for u in call.body.toposort() if u.op is Ops.PARAM and u.arg.slot in args}
   return call.replace(src=(call.body.substitute(params), *call.src[1:])) if params else None
 
-def link_symbol(b:UOp) -> UOp|None:
-  if on_pcie(b): return None
+def link_extern(b:UOp) -> UOp: # its symbol is near memory, or a cell with the address of far memory
   symbol = UOp.native(f"L_{b.device.replace(':', '_')}__{b.arg.name}", dtype=dtypes.uint64, fmt=True).call(inline=True)
   return b.replace(op=Ops.REFPARAM, src=(b.src[0], symbol))
 
 def link_address(g:UOp) -> UOp|None:
   b, offset = g.src[0].buffer_view
   if b.op is not Ops.EXTERN: return None
-  cell = f"(__xdata unsigned long long*)A_{b.device.replace(':', '_')}__{b.arg.name}"
-  return UOp.native(f"(*{cell}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(inline=True)
+  return UOp.native(f"(*(__xdata unsigned long long*){{}}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(link_extern(b), inline=True)
 
 Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: UOp.native("do_get_time_ms").call(ms.index(0))),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args),
-  (UPat(Ops.EXTERN, name="b"), link_symbol),
+  (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
    UOp.native("tlp_move").call(tlp_addr(dst, i), tlp_addr(src, j), n) if on_pcie(dst) and on_pcie(src) else None),
@@ -154,39 +152,42 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     name, kernel, bufs = super()._render(uops)
     return name, [re.sub(r"^(\s*)(for \()?((?:unsigned )?long(?: long)?) (\w+) = ", r"\1static \3 \4; \2\4 = ", line) for line in kernel], bufs
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(set(re.findall(r"\b[LA]_\w+", "\n".join(kernel + (prefix or [])))))]
+    externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(set(re.findall(r"\bL_\w+", "\n".join(kernel + (prefix or [])))))]
     natives = {u.body.arg.code: u for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and not u.body.arg.fmt}
     externs += [f"extern {self.render_dtype(u.dtype)} {fn}({', '.join(map(self.render_type, u.src[1:]))});" for fn, u in natives.items()]
     return super().render_kernel(function_name, kernel, bufs, uops, externs + [x for x in prefix or [] if not x.startswith("extern")])
 
 # *** programs
 
-def usb_symbol(dev:ASM24Device, sym:str) -> int:
-  node, name = sym[2:].split("__")
-  addr = resolve_extern(LinkCtx([]), UOp.extern((1,), dtypes.uint8, node.replace("_", ":"), name)).getaddr(dev.device).val
-  if sym[0] == "L": return addr
-  if addr not in dev.cells: dev.cells[addr] = Buffer(dev.device, 8, initial_value=struct.pack('<Q', addr))
-  return dev.cells[addr]._buf
+def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what the object references -> its address
+  linked = [u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL]
+  externs = {u.src[1].body.arg.code: u.replace(op=Ops.EXTERN, src=u.src[:1]) for u in linked}
+  addrs = {sym: resolve_extern(LinkCtx([]), b).getaddr(dev.device).val for sym, b in externs.items()}
 
-def usb_image(dev:ASM24Device, obj:bytes) -> Buffer: # where it goes and its entry, then the code
-  if (key:=(dev.generation, obj)) in dev.images: return dev.images[key]
+  far = {sym: addrs[sym] for sym, b in externs.items() if on_pcie(b)}
+  dev.cells |= {addr: Buffer(dev.device, 8, initial_value=struct.pack('<Q', addr)) for addr in far.values() if addr not in dev.cells}
+
+  symbols = {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
+  return {sym: symbols[sym] for sym in re.findall(r"S _(\w+) Ref", prg.src[3].arg.decode())} # an unused one fails the link
+
+def usb_image(dev:ASM24Device, prg:UOp) -> Buffer: # where it goes and its entry, then the code
+  if (key:=(dev.generation, obj:=prg.src[3].arg)) in dev.images: return dev.images[key]
   rel = obj.decode()
-  symbols = [flag for flag in dev.flags if f"S {flag[5:].split('=')[0]} Ref" in rel] # an unused one fails the link
-  symbols += [f"-Wl-g_{sym}={usb_symbol(dev, sym):#x}" for sym in re.findall(r"S _([LA]_\w+) Ref", rel)]
+  symbols = " ".join(f"-Wl-g_{sym}={addr:#x}" for sym, addr in usb_symbols(dev, prg).items())
 
   size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
   addr = dev.code.alloc(size)
   dev.generation += addr == CODE # it started over
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {' '.join(symbols)} p.rel -o p.ihx", "p.ihx") # it wants a .lst
+  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {symbols} p.rel -o p.ihx", "p.ihx") # it wants a .lst
   code = b"".join(bytes.fromhex(line[9:-2]) for line in ihx.decode().splitlines() if line[7:9] == "00")
   image = struct.pack('<4Q', dev.generation, size, addr, entry) + code.ljust(size, b"\0")
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
   if not g.arg.startswith("ASM24"): return None
-  image = usb_image(Device[g.arg], prg.src[3].arg)
+  image = usb_image(Device[g.arg], prg)
   return UOp.const(image.host.addr, dtypes.uint64)
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), link_program)]) + Compiled.pm_link
 
@@ -382,9 +383,8 @@ class ASM24Device(Compiled):
     while b"\0" not in text:
       check(libusb.libusb_control_transfer(handle, 0xC0, 0xE4, FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
       text += bytes(data)
-    self.flags = text.split(b"\0")[0].decode().split() # the firmware's calls, for the linker
-    calls = re.findall(r"_(tlp_read|tlp_write)=(\w+)", " ".join(self.flags))
-    Compiled.link_bufs |= {to_name(self.device, name): int(addr, 16) for name, addr in calls}
+    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.split(b"\0")[0].decode())}
+    Compiled.link_bufs |= {to_name(self.device, name): self.calls[name] for name in ("tlp_read", "tlp_write")}
 
     mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000), "pci_rows": (104, None)}
     Compiled.link_bufs |= {to_name(self.device, k): Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for k, (n, at) in mem.items()}
