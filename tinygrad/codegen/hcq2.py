@@ -326,8 +326,8 @@ def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the 
   while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
     call = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
     bodies[host_of(host)].append(submit_on(call, host, "COMPUTE:0"))
-  sink = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg)
-  return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
+  sink, info = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg), sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
+  return calls[0].replace(src=(sink, *[a for c in calls for a in c.src[1:]]), arg=replace(calls[0].arg, hcq=info))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
   l = enqueue(l, profile)
