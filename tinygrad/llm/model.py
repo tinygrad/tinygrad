@@ -287,6 +287,24 @@ class PLEConfig:
     mults, heads = len(self.multipliers) // n, len(v) // n
     return replace(self, multipliers=self.multipliers[j*mults:][:mults], vocab_sizes=v[j*heads:][:heads], offset=sum(v[:j*heads]))
 
+  @staticmethod
+  def from_kv(kv:dict, head_dim:int) -> PLEConfig:
+    arch = kv['general.architecture']
+    return PLEConfig(tuple(kv[f'{arch}.ple.layers']), head_dim, tuple(kv[f'{arch}.ple.layer_multipliers']),
+                     tuple(kv[f'{arch}.ple.head_vocab_sizes']), kv.get(f'{arch}.ple.eos_token_id', kv.get(f'{arch}.engram.pad_token_id', 0)),
+                     kv.get(f'{arch}.ple.conv_kernel', 0), tuple(kv.get(f'{arch}.engram.token_map', ())),
+                     cut_at_pad=f'{arch}.ple.eos_token_id' in kv)
+
+  def write_rows(self, table:GGUFPackedTable, max_context:int, tokens:list[int], start_pos:int, n_toks:int, chunk_size:int):
+    # hash the n-grams ending at each token (t0*m0 ^ t1*m1 ^ ..., pad before the start or a pad)
+    n, ids, offsets = len(self.multipliers), [], list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
+    for p in range(start_pos, start_pos+n_toks):
+      ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
+      if self.token_map: ctx = [self.token_map[c] for c in ctx]
+      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
+      ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
+    table.write(start_pos, ids, max_context+chunk_size)
+
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
   source_layer: int
@@ -810,14 +828,7 @@ class PLELayer:
       self.conv_state = Tensor.zeros(x.shape[0], self.hist, self.count*self.dim, device=x.device)
 
   def write_rows(self, tokens:list[int], start_pos:int, n_toks:int, chunk_size:int):
-    # hash the n-grams ending at each token (t0*m0 ^ t1*m1 ^ ..., pad before the start or a pad)
-    ple, n, ids, offsets = self.ple, len(self.ple.multipliers), [], list(itertools.accumulate(self.ple.vocab_sizes, initial=self.ple.offset))
-    for p in range(start_pos, start_pos+n_toks):
-      ctx = [ple.pad if p < i or ple.cut_at_pad and ple.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
-      if ple.token_map: ctx = [ple.token_map[c] for c in ctx]
-      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, ple.multipliers)), lambda a,b: a^b))[1:]
-      ids.append([hashes[j*(n-1)//len(ple.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(ple.vocab_sizes, offsets))])
-    self.table.write(start_pos, ids, self.max_context+chunk_size)
+    self.ple.write_rows(self.table, self.max_context, tokens, start_pos, n_toks, chunk_size)
 
   def __call__(self, x:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for per-layer embeddings"
@@ -1255,18 +1266,18 @@ class Transformer(LLMRunner):
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
-  def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
+  def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
+                shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
       try: from slopkernels.models import check_supported, load_model
       except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
     # TODO: remove the need for copy to default device
-    kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
+    kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:
       assert shard == 1, "tensor parallel is not supported for draft"
-      dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
+      dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
@@ -1434,10 +1445,7 @@ class Transformer(LLMRunner):
       indexer_shared=tuple(not full for full in kv[f'{arch}.attention.indexer.types']) if f'{arch}.attention.indexer.types' in kv else
         tuple(i > 2 and i % 4 != 2 for i in range(num_blocks)) if arch == 'glm-dsa' and kv[f'{arch}.context_length'] >= 1048576 else
         tuple(f'blk.{i}.indexer.attn_q_b.weight' not in state_dict for i in range(num_blocks)) if arch.startswith('deepseek4') else (),
-      ple=PLEConfig(tuple(kv[f'{arch}.ple.layers']), ple_entry[1][1], tuple(kv[f'{arch}.ple.layer_multipliers']),
-                    tuple(kv[f'{arch}.ple.head_vocab_sizes']), kv.get(f'{arch}.ple.eos_token_id', kv.get(f'{arch}.engram.pad_token_id', 0)),
-                    kv.get(f'{arch}.ple.conv_kernel', 0), tuple(kv.get(f'{arch}.engram.token_map', ())),
-                    cut_at_pad=f'{arch}.ple.eos_token_id' in kv) if ple_entry else None,
+      ple=PLEConfig.from_kv(kv, ple_entry[1][1]) if ple_entry else None,
       expert_latent_dim=kv.get(f'{arch}.expert_latent_length', 0), attn_res_block_size=kv.get(f'{arch}.attn_res.block_size', 0),
       situ=(kv[f'{arch}.activation.situ_beta'], kv[f'{arch}.activation.situ_linear_beta']) if f'{arch}.activation.situ_beta' in kv else None,
       compress_ratios=tuple(kv[f'{arch}.attention.compress_ratios'][:num_blocks]) if arch.startswith('deepseek4') else (),
@@ -1556,6 +1564,12 @@ class Transformer(LLMRunner):
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
+    if self.spec_jit is not None:  # the last tokens of the context are decoded without a draft
+      for _ in range(2): self(Tensor([[0]], dtype="int32"), (UOp.variable("start_pos", 0, self.max_context-1).bind(1),), Tensor([0.0])).realize()
+      self._cached_tokens = []
+
+  @property
+  def caches(self) -> list[UOp]: return super().caches + [b.ple.table.rows.uop for b in self.blk if hasattr(b, 'ple')]
 
   def _spec_step(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
     draft_tokens, draft_probs = self.dflash(anchor_id, anchor_pos, temperature, self.token_embd, self.output)

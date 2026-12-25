@@ -1,12 +1,12 @@
 from __future__ import annotations
-import sys, argparse, ast, json, pathlib, time, re
-from typing import TYPE_CHECKING
+import sys, argparse, ast, functools, json, pathlib, time, re
+from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import nn, Device, Tensor
 from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
-from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up
-from tinygrad.llm.gguf import gguf_parse
-from tinygrad.llm.model import Transformer
+from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up, unwrap
+from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
+from tinygrad.llm.model import PLEConfig, Transformer
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -95,18 +95,28 @@ def main():
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
-    refs, gguf_name = dict(Tensor._device_seeds), f"{path.name} {path.stat().st_size}"
+    refs: dict[str, Any] = dict(Tensor._device_seeds)
+    ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
     if args.export or args.jit:
-      kv = gguf_parse(path)[0]
-      if args.shard == 1 and kv.get('split.count', 1) == 1: refs[gguf_name] = Tensor(path).to(None).realize()
+      ggufs = [gguf_parse(p) for p in files]
+      if args.shard == 1: refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
     if args.jit:
-      args.max_context, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
+      args.max_context, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
       caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
-      jits = {int(cs):jit for cs, jit in jit_load(args.jit, refs={**refs, "caches":caches}).items()}
-    model, kv = ((LLMRunner(jits, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches), kv) if args.jit else
-                 Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
-                 Transformer.from_gguf(refs.get(gguf_name, path), args.max_context, shard=args.shard,
-                                       draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
+      jits, (kv, entries) = jit_load(args.jit, refs={**refs, "caches":caches}), ggufs[0]
+      ple_writes: list[Callable] = []
+      if (ple_entry := entries.get('per_layer_token_embd.weight')) is not None:
+        ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+        for i, rows in zip(ple.layers, caches[-len(ple.layers):]):
+          (table := GGUFPackedTable(ple_entry)).rows = rows
+          ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, args.max_context))
+      spec_jit = jits.pop("spec", None)
+      model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
+                        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=len(kv['tokenizer.ggml.tokens']))
+    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
+    else:
+      draft = ggufs[1] if args.draft else None
+      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
@@ -137,10 +147,11 @@ def main():
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark and not args.export else 1)
 
   if args.export:
-    assert not model.ple_writes and model.spec_jit is None, "can't export per-layer embeddings or a draft model"
     caches = [Tensor(u.storage_base) for u in model.caches]
-    metadata = {"llm":str((model.max_context, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-    return jit_save({str(cs):jit for cs, jit in model.jits.items()}, args.export, metadata, refs={**refs, "caches":caches})
+    metadata = {"llm":str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+    jits = {str(cs):jit for cs, jit in model.jits.items()}
+    if model.spec_jit is not None: jits["spec"] = model.spec_jit
+    return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
   if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
