@@ -31,7 +31,7 @@ def usb_list() -> list:
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540
-CODE, CODE_END = 0x4000, 0x10000
+FLAGS, CODE, CODE_END = 0x2100, 0x4000, 0x10000
 BUFS, DATA, STACK, ARGS = 0x1000, 0x4000, 0x5C00, 0x5E00
 FAR_SIZE = 0x1000
 
@@ -163,7 +163,6 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 # *** programs
 
 def usb_symbol(dev:ASM24Device, sym:str) -> int:
-  if (fn:=Compiled.pm_link.rewrite(UOp(Ops.GETADDR, src=(UOp.native(sym),), arg="ASM24"))) is not None: return fn.val
   node, name = sym[2:].split("__")
   addr = resolve_extern(LinkCtx([]), UOp.extern((1,), dtypes.uint8, node.replace("_", ":"), name)).getaddr(dev.device).val
   if sym[0] == "L": return addr
@@ -173,7 +172,8 @@ def usb_symbol(dev:ASM24Device, sym:str) -> int:
 def usb_image(dev:ASM24Device, name:str, obj:bytes) -> Buffer:
   if (key:=(dev.generation, obj)) in dev.images: return dev.images[key]
   rel = obj.decode()
-  symbols = [f"-Wl-g_{sym}={usb_symbol(dev, sym):#x}" for sym in sorted(set(re.findall(r"S _(\w+) Ref", rel)))] # an unused one fails the link
+  symbols = [flag for flag in dev.flags if f"S {flag[5:].split('=')[0]} Ref" in rel] # an unused one fails the link
+  symbols += [f"-Wl-g_{sym}={usb_symbol(dev, sym):#x}" for sym in re.findall(r"S _([LA]_\w+) Ref", rel)]
 
   code_size = round_up(sum(int(size, 16) for size in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
   if dev.code + code_size > CODE_END: dev.code, dev.generation = CODE, dev.generation + 1
@@ -188,29 +188,6 @@ def usb_image(dev:ASM24Device, name:str, obj:bytes) -> Buffer:
     if line[7:9] == "00": image[(off:=32 + int(line[3:7], 16) - dev.code):off + int(line[1:3], 16)] = bytes.fromhex(line[9:-2])
   dev.code += code_size
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
-
-Compiled.pm_link += PatternMatcher([
-  (UPat.native("tlp_r4").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2000, dtypes.uint64)),
-  (UPat.native("tlp_r8").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2003, dtypes.uint64)),
-  (UPat.native("tlp_w4").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2006, dtypes.uint64)),
-  (UPat.native("tlp_w8").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2009, dtypes.uint64)),
-  (UPat.native("tlp_copy").f(Ops.GETADDR, arg="ASM24"), lambda:          UOp.const(0x200C, dtypes.uint64)),
-  (UPat.native("tlp_move").f(Ops.GETADDR, arg="ASM24"), lambda:          UOp.const(0x200F, dtypes.uint64)),
-  (UPat.native("memcpy").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2012, dtypes.uint64)),
-  (UPat.native("pread").f(Ops.GETADDR, arg="ASM24"), lambda:             UOp.const(0x2015, dtypes.uint64)),
-  (UPat.native("pwrite").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x2018, dtypes.uint64)),
-  (UPat.native("usleep").f(Ops.GETADDR, arg="ASM24"), lambda:            UOp.const(0x201B, dtypes.uint64)),
-  (UPat.native("do_get_time_ms").f(Ops.GETADDR, arg="ASM24"), lambda:    UOp.const(0x201E, dtypes.uint64)),
-  (UPat.native("sram_arm").f(Ops.GETADDR, arg="ASM24"), lambda:          UOp.const(0x2021, dtypes.uint64)),
-  (UPat.native("tlp_read").f(Ops.GETADDR, arg="ASM24"), lambda:          UOp.const(0x2024, dtypes.uint64)),
-  (UPat.native("tlp_write").f(Ops.GETADDR, arg="ASM24"), lambda:         UOp.const(0x2027, dtypes.uint64)),
-  (UPat.native("__sdcc_xpush_regs").f(Ops.GETADDR, arg="ASM24"), lambda: UOp.const(0x202A, dtypes.uint64)),
-  (UPat.native("__sdcc_xpop_regs").f(Ops.GETADDR, arg="ASM24"), lambda:  UOp.const(0x202D, dtypes.uint64)),
-  (UPat.native("_mullong").f(Ops.GETADDR, arg="ASM24"), lambda:          UOp.const(0x2030, dtypes.uint64)),
-  (UPat.native("spx").f(Ops.GETADDR, arg="ASM24"), lambda:               UOp.const(0x3D, dtypes.uint64)),
-  (UPat.native("bpx").f(Ops.GETADDR, arg="ASM24"), lambda:               UOp.const(0x3E, dtypes.uint64)),
-  (UPat.native("bp").f(Ops.GETADDR, arg="ASM24"), lambda:                UOp.const(0x3F, dtypes.uint64)),
-])
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
   if not g.arg.startswith("ASM24"): return None
@@ -267,7 +244,7 @@ def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: 
   req = UOp.placeholder((64,), dtypes.uint64, addrspace=AddrSpace.REG)
   req = req.after(req.after(i).index(0).store(addr + off), req.after(i).index(1).store(size))
   if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
-  fn = UOp(Ops.GETADDR, src=(UOp.native("tlp_write" if write else "tlp_read"),), arg="ASM24")
+  fn = UOp.extern((), dtypes.uint64, None, to_name(dev, "tlp_write" if write else "tlp_read"))
   step = usb_start_request(link.after(i), dev, RUN, fn, ARGS, req.index(0), size + 16)
   if not write:
     step = usb_start_request(step.after(usb_wait(step, dev)), dev, READ, ARGS + 16, 0, ptr + off, size)
@@ -405,6 +382,14 @@ class ASM24Device(Compiled):
 
     self.code, self.generation = CODE, 0
     self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
+
+    text = b""
+    while b"\0" not in text:
+      check(libusb.libusb_control_transfer(handle, 0xC0, 0xE4, FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
+      text += bytes(data)
+    self.flags = text.split(b"\0")[0].decode().split() # the firmware's calls, for the linker
+    calls = re.findall(r"_(tlp_read|tlp_write)=(\w+)", " ".join(self.flags))
+    Compiled.link_bufs |= {to_name(self.device, name): int(addr, 16) for name, addr in calls}
 
     mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000), "pci_rows": (104, None)}
     Compiled.link_bufs |= {to_name(self.device, k): Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for k, (n, at) in mem.items()}
