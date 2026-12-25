@@ -5,7 +5,7 @@ from tinygrad.helpers import DEBUG, diskcache, unwrap, to_tuple, to_name, round_
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
+from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on, copy_bytes
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -69,14 +69,12 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
     done = sys.after(done).index(UOp.const(off // 4).valid(first)).store(val.cast(dtypes.uint32)).barrier(arg="system")
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
 
-def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None: # the kernel waits for what this machine copies to and from the sram
+def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None: # the gpu copies vram <-> sram, this machine sram <-> host
   if not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
-  out = Device.canonicalize(to_tuple(src.device)[0]) == dev
-  (vram, host), node = (src, dst) if out else (dst, src), host_of(dev)
+  out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), dst.nbytes()
   sram, sys = UOp.extern((SRAM_SIZE,), dtypes.uint8, node, "usb_sram"), UOp.extern((0x3000 // 4,), dtypes.uint32, node, "usb_sys")
-  nbytes, ptr = UOp.const(host.nbytes(), dtypes.uint64), host.getaddr(host_of())
-  submit = submit_on(usb_accept(node).call(ptr, nbytes), node, "COPYOUT:0" if out else "COPYIN:0")
-  return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, Compiled.pm_encode.rewrite(submit))
+  kernel = usb_copy_kernel(dev, out).call((src if out else dst).bitcast(dtypes.uint8), sram, sys, UOp.const(nbytes, dtypes.uint64))
+  return UOp(Ops.LINEAR, src=(kernel, copy_bytes(dst, sram, nbytes) if out else copy_bytes(sram, src, nbytes)))
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
 # *** 2. gpu -> 8051
@@ -340,25 +338,26 @@ def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp:
   taken = UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)
   return link.after(UOp(Ops.NOOP).after(taken).end(i)).sink()
 
-def usb_take_copies(call:UOp) -> UOp|None: # this machine's half of a copy goes along with the call
-  kernels = [u for u in call.body.toposort(enter_calls=True) if u.op is Ops.CALL and u.body.op is Ops.PROGRAM and u.src[-1].op is Ops.CALL]
-  return call.replace(src=(call.body, *[u.src[-1] for u in kernels])) if kernels else None
-
 def usb_submit(call:UOp, q:UOp) -> UOp:
   rows = layout_args(get_call_kernel_args(call, call.body, (q.device,)))
   size = max((o + w.dtype.itemsize for o, w in rows), default=1)
   req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="usb_args"), rows, bytes(size))
-  ran = UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
-  for copy in [a for a in call.src[1:] if a.op is Ops.CALL]: ran = copy.replace(src=(copy.body, copy.src[1].after(ran), *copy.src[2:]))
-  return ran
+  return UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
+
+def usb_copy_submit(s:UOp, dst:UOp, src:UOp, q:UOp) -> UOp: # by the side that is the sram
+  shim, host = ("usb_copyout", dst) if src.device == q.device else ("usb_copyin", src)
+  link, accept = usb_host(q.device, "usb_link").after(*s.src[1:]), submit_on(usb_accept(q.device).call(), q.device, q.arg.name)
+  return UOp.native(shim).call(link, accept, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64))
 
 Compiled.pm_encode += PatternMatcher([
-  (UPat.sink().call(name="call"), usb_take_copies),
+  # a program -> usb_exec
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
-  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(UPat.var("ptr"), UPat.var("n")), arg=KernelInfo("asm24_copyin_submit")).call(UPat(name="q")),
-   lambda accept, ptr, n, q: UOp.native("usb_copyin").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(accept,), arg=q.device), ptr, n)),
-  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(UPat.var("ptr"), UPat.var("n")), arg=KernelInfo("asm24_copyout_submit")).call(UPat(name="q")),
-   lambda accept, ptr, n, q: UOp.native("usb_copyout").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(accept,), arg=q.device), ptr, n)),
+  # a copy with the sram -> usb_copyin or usb_copyout
+  (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
+   .after(allow_any_len=True, name="s"), usb_copy_submit),
+  # the program that accepts a copy -> its address
+  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
+   lambda accept, q: UOp(Ops.GETADDR, src=(accept,), arg=q.device)),
 ])
 Compiled.pm_lower["CPU"] += PatternMatcher([
   (UPat.native("usb_exec").call(UPat.var("link"), UPat.var("image"), UPat.var("req")), usb_exec),
@@ -418,8 +417,8 @@ class ASM24Device(Compiled):
       Compiled.link_bufs[to_name(self.device, name)] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
 
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    self.mem_read = host_link(host_of(), "mem_read", usb_memory(link, self.device, False, *args))
-    self.mem_write = host_link(host_of(), "mem_write", usb_memory(link, self.device, True, *args))
+    self.mem_read = host_link("mem_read", usb_memory(link, self.device, False, *args))
+    self.mem_write = host_link("mem_write", usb_memory(link, self.device, True, *args))
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
@@ -438,7 +437,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   rows = Compiled.link_bufs[to_name(node, "pci_rows")]
   rows.host[:] = bytes(104)
-  host_run(node, "pci_setup", pci_setup(UOp.extern((26,), dtypes.uint32, node, "pci_rows"), bus))
+  host_run("pci_setup", pci_setup(UOp.extern((26,), dtypes.uint32, node, "pci_rows"), bus))
   *words, ids = rows.host.view(fmt='Q')[:]
   bars = {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(zip(words[::2], words[1::2])) if size}
   Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(8)

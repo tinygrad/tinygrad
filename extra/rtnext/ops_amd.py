@@ -328,7 +328,7 @@ class PCIIface:
     self.run(am_init)
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
-    host_run(self.host_dev, fn.__name__, fn(state_for(self.host_dev), self.arch, *args))
+    host_run(fn.__name__, fn(state_for(self.host_dev), self.arch, *args))
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
 
@@ -378,7 +378,7 @@ class USBIface(PCIIface):
 
   def run(self, fn:Callable[..., UOp], *args):
     self.node_state.host[:] = bytes(self.state)
-    host_run(self.host, fn.__name__, fn(state_for(self.host), self.arch, *args))
+    host_run(fn.__name__, fn(state_for(self.host), self.arch, *args))
     ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
