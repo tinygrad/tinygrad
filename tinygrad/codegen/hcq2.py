@@ -426,10 +426,9 @@ pm_lift_deps = PatternMatcher([
   (UPat(Ops.AFTER, src=(UPat(Ops.AFTER, name="a"),), allow_any_len=True, name="u"), lambda a, u: a.src[0].after(*dedup([*a.src[1:], *u.src[1:]]))),
 ])
 
-def _needs_arg(u:UOp, root:bool) -> bool:
-  if u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN): return u.addrspace is AddrSpace.GLOBAL or u.is_variable
-  # every Variable is an arg, the root also takes the inputs
-  return u.op is Ops.PARAM and (u.is_variable or root)
+def _needs_arg(u:UOp) -> bool: # every Variable and input, a function's own params have names
+  if u.op is Ops.PARAM: return u.is_variable or u.arg.name is None
+  return u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN) and (u.addrspace is AddrSpace.GLOBAL or u.is_variable)
 
 def _param_for(u:UOp, slot:int) -> UOp:
   if u.op is Ops.GETADDR or u.is_variable:
@@ -437,15 +436,15 @@ def _param_for(u:UOp, slot:int) -> UOp:
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
   return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
 
-def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
+def lift(call:UOp) -> UOp: # callees are lifted already
   body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
   nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
-  leaves = dedup([u for u in nodes if _needs_arg(u, root)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
+  leaves = dedup([u for u in nodes if _needs_arg(u)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
   slots = args + (new:=[u for u in leaves if u not in args])
   body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
 
   # new args in the caller
-  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and p.arg.name and not _needs_arg(p, root)}
+  own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and not _needs_arg(p)}
   return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
 
 pm_lift = PatternMatcher([

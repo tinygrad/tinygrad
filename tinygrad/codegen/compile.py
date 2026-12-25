@@ -8,7 +8,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_skip_links, pm_hoist_links, pm_lift, lift
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_skip_links, pm_hoist_links, pm_lift
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -70,15 +70,15 @@ pm_beam = PatternMatcher([
 ])
 
 def lower_call(call:UOp, device:str="CPU") -> UOp|None:
-  # lower the body for its device
+  # lower for the device that runs it, then every storage and address is an arg
   rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
-  body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
-  body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
+  lowered = graph_rewrite(call, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
+  lifted = graph_rewrite(lowered, pm_lift, walk=True, enter_calls=True, name="lift")
 
   if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
 
-  # batch args, link patches wait after the call
-  return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))
+  # link patches wait after the call
+  return lifted.after(*dedup(lt_patches))
 pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="call", allow_any_len=True), lower_call)])
 
 def lower_level(submit:UOp, level:UOp, q:UOp) -> UOp:
