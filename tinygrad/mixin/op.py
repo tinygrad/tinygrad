@@ -705,8 +705,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.softmax(axis=0).numpy())
     ```
     """
-    _, e, ss = self._softmax(axis, dtype)
-    return e * ss.reciprocal()
+    return self.log_softmax(axis, dtype).exp()
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -728,8 +727,18 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.log_softmax(axis=0).numpy())
     ```
     """
-    m, _, ss = self._softmax(axis, dtype)
-    return m - ss.log()
+    # exclude one maximum before log1p so small tails survive rounding (arXiv:2610.31642, Eq. 5).
+    if axis is None: return self.flatten().log_softmax(-1, dtype).reshape(self.shape)
+    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0:
+      m, _, ss = self._softmax(axis, dtype)
+      return m - ss.log()
+    mask = self.argmax(axis, keepdim=True)._one_hot_along_dim(self.shape[axis], axis)
+    mx = mask.where(self, 0).sum(axis, keepdim=True, dtype=self.dtype)
+    m = (mask & mx.isfinite()).where(0, self - mx)
+    if dtype is not None: m = m.cast(dtype)
+    e = m.exp()
+    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=sum_acc_dtype(e.dtype))
+    return m - tail.log1p().cast(e.dtype)
 
   def softmin(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
