@@ -705,7 +705,27 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.softmax(axis=0).numpy())
     ```
     """
-    return self.log_softmax(axis, dtype).exp()
+    if axis is None: return self.flatten().softmax(-1, dtype).reshape(self.shape)
+    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0: return self.log_softmax(axis, dtype).exp()
+    m, e, _ = self._uop.param_like(0)._softmax(axis, dtype)
+    # Count tied maxima alongside the tail in one kernel. log(n + tail) = log(n) + log1p(tail/n).
+    mask, acc = m.eq(0), sum_acc_dtype(e.dtype)
+    n = mask.cast(acc).sum(axis, keepdim=True)
+    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=acc)
+    p = (m - (n.log() + (tail/n).log1p()).cast(e.dtype)).exp()
+    return self._wrap_uop(p.call_with_output(self._uop, grad_fxn=functools.partial(OpMixin._softmax_backward, axis=axis)))
+
+  @staticmethod
+  def _softmax_backward(grad:UOp, call:UOp, axis:int) -> tuple[UOp]:
+    from tinygrad.uop.ops import UPat
+    x, p = call.src[1], call.src[2].after(call)
+    # Undo call_gradient's copy of a broadcast scalar. Its value is the same at every index.
+    buf = UPat.var("buf")
+    cloned = buf.after(buf.store(UPat(Ops.EXPAND, name="seed"))).match(grad, {})
+    if cloned and (seed:=cloned[0]["seed"]).device is None and not seed.src[0].shape: grad, center = seed, seed.src[0]
+    else: center = grad.gather(axis, x.argmax(axis, keepdim=True))
+    h = grad - center
+    return ((p * (h - (p*h).sum(axis, keepdim=True))).cast(x.dtype),)
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
