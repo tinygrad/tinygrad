@@ -461,6 +461,8 @@ jobs:
         qemu: "true"
     - name: Run tests
       run: MOCKDSP=1 DEV=DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/device/dsp
+    - name: Run process replay tests
+      uses: ./.github/actions/process-replay
 
   testlinux:
     strategy:
