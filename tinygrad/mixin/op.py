@@ -1796,6 +1796,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     if Y.device is not None and self.device is not None and Y.device != self.device:
       raise RuntimeError(f"expected Y and self on the same device, {Y.device=}, {self.device=}")
     log_probs = self.log_softmax()
+    # avoid fusing log_softmax into the loss reduction on rusticl image buffers
+    if IMAGE and isinstance(self.device, str) and self.device.split(":")[0] == "CL": log_probs = log_probs.contiguous()
     loss_mask = Y.ne(ignore_index)
     y = Y.unsqueeze(-1)._one_hot_along_dim(self.shape[-1], dim=-1)
     loss = (log_probs * y).sum(-1)
