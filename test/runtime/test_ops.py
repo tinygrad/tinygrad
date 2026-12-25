@@ -1576,6 +1576,9 @@ class TestOps(TensorTestCase):
     for out, value, g in ((ce, loss, grad), (x.log_softmax().diagonal(), -loss, -grad),
                           (x.softmax().diagonal(), math.exp(-loss), -grad * math.exp(-loss))):
       dx = out.sum().gradient(x)[0]
+      if COMPILE_ONLY:
+        Tensor.realize(out, dx)
+        continue
       np.testing.assert_allclose(out.numpy(), value, rtol=2e-6, atol=0)
       np.testing.assert_allclose(dx.numpy(), g, rtol=2e-6, atol=0)
 
@@ -1583,10 +1586,14 @@ class TestOps(TensorTestCase):
     x = Tensor([[2., 2., 0.], [0., 20., 0.]])
     weights = Tensor([[1., 3., -2.], [2., 1., 3.]])
     p = x.softmax()
-    np.testing.assert_array_equal(p.sum().gradient(x)[0].numpy(), np.zeros(x.shape))
-    ref = torch.tensor(x.numpy(), dtype=torch.float64, requires_grad=True)
-    (ref.softmax(-1) * torch.tensor(weights.numpy())).sum().backward()
-    np.testing.assert_allclose((p * weights).sum().gradient(x)[0].numpy(), ref.grad.numpy(), rtol=2e-6, atol=0)
+    summed, weighted = p.sum().gradient(x)[0], (p * weights).sum().gradient(x)[0]
+    if COMPILE_ONLY:
+      Tensor.realize(summed, weighted)
+      return
+    np.testing.assert_array_equal(summed.numpy(), np.zeros(x.shape))
+    ref = torch.tensor(x.numpy(), dtype=torch.float64, device="cpu", requires_grad=True)
+    (ref.softmax(-1) * torch.tensor(weights.numpy(), device="cpu")).sum().backward()
+    np.testing.assert_allclose(weighted.numpy(), ref.grad.numpy(), rtol=2e-6, atol=0)
 
   def test_softmax_other_axis(self):
     helper_test_op([(3,4,5)], lambda x: x.softmax(0), atol=1e-7, grad_atol=2e-7)
