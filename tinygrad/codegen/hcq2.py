@@ -321,14 +321,17 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
-  while host_of(host) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
-  return call
+  return sink.call(*(slots.values() if profile else ()), hcq=info)
 
 def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
-  calls = [merge_batch(b, profile) for b in run.src]
-  sink = UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg)
+  calls, bodies = [merge_batch(b, profile) for b in run.src], defaultdict[str, list[UOp]](list)
+  for b, c in zip(run.src, calls): bodies[host_of(b.src[0].without_after.src[1].device)] += c.body.src
+
+  # one function per host, farthest first
+  while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
+    level = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
+    bodies[host_of(host)].append(make_submit(level, q=queue_param(host, "COMPUTE:0"), deps=()))
+  sink = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg)
   return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
 
 def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
