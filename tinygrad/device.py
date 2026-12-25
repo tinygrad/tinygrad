@@ -345,7 +345,7 @@ class Compiled:
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])
   pm_encode:PatternMatcher = PatternMatcher([])
-  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_lower:defaultdict[str, PatternMatcher] = defaultdict(lambda: PatternMatcher([])) # by the host that runs the body
   pm_link:PatternMatcher = PatternMatcher([])
   link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
