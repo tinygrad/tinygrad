@@ -220,16 +220,7 @@ class DepsTracker:
       self.ranges[key].append((start, end, is_write, tag))
     return dedup(waits)
 
-def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, queue) per call
-  tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
-  qs = {q: queue_param(*q) for q in dedup(tracker.queue_of)}
-  for tag, (c, dev, queue) in enumerate(batch):
-    outs, ins = get_call_outs_ins(c)
-    deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
-    subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
-  return UOp(Ops.LINEAR, src=tuple(subs))
-
-def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
+def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, it submits them without the host
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
@@ -247,15 +238,18 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
     else:
       run = [(c, unwrap(d)) for c, d in grp]
       groups = {d: (host_of(d), d if is_iface_usb(d) else (t:=Device.target_for(d)).interface or t.device) for d in dedup(d for _, d in run)}
-      srcs.append(UOp(Ops.LINEAR, src=tuple(enqueue_batch([(c, d, queue_for(c)) for c, d in run if groups[d] == g]) for g in dedup(groups.values()))))
+      srcs.append(merge_run([[(c, d, queue_for(c)) for c, d in run if groups[d] == g] for g in dedup(groups.values())], profile))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge
 
-def merge_batch(batch:UOp, profile:bool) -> UOp:
-  subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
-  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
-  deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
+def merge_batch(batch:list[tuple[UOp, str, str]], profile:bool) -> UOp: # (call, device, queue) per call
+  calls, queue_of = [c for c, _, _ in batch], [(dev, queue) for _, dev, queue in batch]
+  tracker, deps = DepsTracker(queue_of), list[list[int]]()
+  for tag, c in enumerate(calls):
+    outs, ins = get_call_outs_ins(c)
+    accesses = [(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU]
+    deps.append(tracker.access_resources(accesses, tag))
 
   # the other devices whose memory a call touches: a usb gpu can't reach host memory
   reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
@@ -302,7 +296,7 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
         barrier = tag
         lines[q].append(UOp(Ops.BARRIER))
       if call_waits[tag]: lines[q] += waits(call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
-      lines[q] += stamp[:1] + list(subs[tag].body.src) + stamp[1:]
+      lines[q] += stamp[:1] + [calls[tag]] + stamp[1:]
       if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
   for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
 
@@ -323,9 +317,9 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   return sink.call(*(slots.values() if profile else ()), hcq=info)
 
-def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
-  calls, bodies = [merge_batch(b, profile) for b in run.src], defaultdict[str, list[UOp]](list)
-  for b, c in zip(run.src, calls): bodies[host_of(b.src[0].without_after.src[1].device)] += c.body.src
+def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the batches of a run are one call: no batch waits alone
+  calls, bodies = [merge_batch(b, profile) for b in run], defaultdict[str, list[UOp]](list)
+  for b, c in zip(run, calls): bodies[host_of(b[0][1])] += c.body.src
 
   # one function per host, farthest first
   while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
@@ -334,12 +328,8 @@ def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call
   sink = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg)
   return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
 
-def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
-
 def sched_batches(l:UOp, profile:bool) -> UOp:
-  l = enqueue(l)
-  if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Enqueued Calls")
-  l = merge(l, profile)
+  l = enqueue(l, profile)
   if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Queue Programs")
   return l
 
