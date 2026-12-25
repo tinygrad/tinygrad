@@ -719,10 +719,10 @@ class TestCustomKernelSharded(unittest.TestCase):
     with self.assertRaises(RuntimeError): Tensor.custom_kernel(out, Tensor([7.]).realize(), fxn=kernel)[0].realize()
 
 class TestUnshardIndex(unittest.TestCase):
-  """Regression tests for INDEX on UNSHARD (fragment) resolution in codegen/multi.py.
+  """Regression tests for INDEX on MAP (fragment) resolution in codegen/multi.py.
 
-  A fragment is a per-thread REG buffer wrapped in UNSHARD over LOCAL thread ranges.
-  index_multi must resolve an INDEX on the UNSHARD view into an INDEX on the per-thread
+  A fragment is a per-thread REG buffer wrapped in MAP over LOCAL thread ranges.
+  index_multi must resolve an INDEX on the MAP view into an INDEX on the per-thread
   shard. Ownership is contiguous: idx = rng*shard_sz + local (thread rng owns [rng*shard_sz, ...)).
   Other placements are movement ops on the fragment.
   """
@@ -793,10 +793,10 @@ def _run_fragment_kernel(testcase, kernel, out_shape, inputs=()):
     raise
 
 class TestUnshardAlu(unittest.TestCase):
-  """Tests for ALU on (fragment) UNSHARD values in codegen/multi.py's elementwise_multi.
+  """Tests for ALU on (fragment) MAP values in codegen/multi.py's elementwise_multi.
 
-  An ALU with UNSHARD srcs lowers to per-shard ops when every src is one of:
-    same sharding:  peel the UNSHARD, keep the layout
+  An ALU with MAP srcs lowers to per-shard ops when every src is one of:
+    same sharding:  peel the MAP, keep the layout
     scalar:         broadcast to every shard
     whole unsharded same-shape value: takes its per-shard sub-view (shard_subview)
   """
@@ -814,7 +814,7 @@ class TestUnshardAlu(unittest.TestCase):
 
   @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_local, "fragment tests need LOCAL ranges")
   def test_alu_whole_value_subview(self):
-    # UNSHARD + whole unsharded same-shape value: each shard adds its own sub-view of A.
+    # MAP + whole unsharded same-shape value: each shard adds its own sub-view of A.
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
       frag = UOp.placeholder((8,), dtypes.float32, 0, AddrSpace.LOCAL).unshard((0,), (ty,))

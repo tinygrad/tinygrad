@@ -409,7 +409,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
           if len(ps) != len(self.marg) or not all(resolve(0<=o) and resolve(sz>=0) and resolve(o+sz<=s) for s,(o,sz) in zip(ps, self.marg)):
             raise ValueError(f"invalid shrink {self.marg} for {ps}")
           return tuple(sz for _,sz in self.marg)
-        case Ops.UNSHARD: return tuple(s*self.src[1:][self.arg.index(a)].shard_count if a in self.arg else s for a,s in enumerate(ps))
+        case Ops.MAP: return tuple(s*self.src[1:][self.arg.index(a)].shard_count if a in self.arg else s for a,s in enumerate(ps))
         case Ops.REDUCE:
           num_axes = self.arg[1]
           if not isinstance(num_axes, int) or num_axes < 0 or num_axes > len(ps):
@@ -427,7 +427,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def shard_shape(self) -> tuple[sint, ...]:
     if not isinstance(self.device, tuple) or self.axis is None: return self.shape
-    dcount = self.src[1].shard_count if self.op is Ops.UNSHARD else len(self.device)
+    dcount = self.src[1].shard_count if self.op is Ops.MAP else len(self.device)
     return tuple(x//dcount if i == self.axis else x for i,x in enumerate(self.shape))
 
   @property
@@ -440,8 +440,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in range_start: return self.src[range_start[self.op]:]
     if self.op is Ops.AFTER: return tuple(flatten([x.ended_ranges for x in self.src[1:]]))
     if self.op is Ops.BARRIER: return tuple(flatten([x.ended_ranges for x in self.src]))
-    # UNSHARD ends its sharding ranges
-    if self.op is Ops.UNSHARD: return self.src[1:]
+    # MAP ends its sharding ranges
+    if self.op is Ops.MAP: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
     return ()
@@ -654,7 +654,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   def unshard(self, axis:int|tuple[int, ...]|None, device_range:UOp|tuple[UOp, ...]|None=None):
     assert axis is not None, "multi None is no longer supported"
-    # an UNSHARD carries the value and one sharding range per sharded axis (arg is the tuple of sharded axes,
+    # a MAP carries the value and one sharding range per sharded axis (arg is the tuple of sharded axes,
     # sorted). the single-axis axis form defaults the range to a DEVICE range over the devices; a range need not
     # be DEVICE, e.g. a LOCAL range shards a kernel tile into per-thread fragments
     if isinstance(axis, int): axis = (axis,)
@@ -664,7 +664,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if isinstance(device_range, UOp): device_range = (device_range,)
     assert isinstance(device_range, tuple) and len(axis) == len(device_range) and len(set(axis)) == len(axis)
     axis, device_range = map(tuple, zip(*sorted(zip(axis, device_range))))
-    return UOp(Ops.UNSHARD, src=(self, *device_range), arg=axis)
+    return UOp(Ops.MAP, src=(self, *device_range), arg=axis)
 
   @property
   def shard_count(self) -> int: return int(self.vmax)+1
@@ -672,13 +672,13 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def sharding(self) -> tuple[tuple[int, UOp], ...]:
     """(axis, RANGE) pairs this value is sharded over (the source of truth for shard bounds/counts)."""
-    return tuple(zip(self.arg, self.src[1:])) if self.op is Ops.UNSHARD else ()
+    return tuple(zip(self.arg, self.src[1:])) if self.op is Ops.MAP else ()
 
   @functools.cached_property
   def axis(self) -> int|None:
     # COPY removes axis. TODO: add more tests for this, and consider MSELECT/MSTACK
     if self.op is Ops.COPY: return None
-    if self.op is Ops.UNSHARD:
+    if self.op is Ops.MAP:
       if len(self.arg) != 1: raise RuntimeError(f"UOp is sharded on multiple axes {self.arg}, use .sharding")
       return self.arg[0]
     # NOTE: we always choose [-1]. src axes are right-aligned into the output shape
@@ -688,7 +688,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     dcount = 1
     if self.op is Ops.RESHAPE:
       dcount = len(self.device) if isinstance(self.device, tuple) else \
-        next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.UNSHARD).shard_count
+        next(u.src[1] for u in self.src[0].toposort() if u.op is Ops.MAP).shard_count
     return self._axis_after(src_axis, dcount)
 
   def _axis_after(self, src_axis:int, dcount:int):
@@ -723,7 +723,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if is_disk_device(device):
       raise RuntimeError("COPY to DISK is not allowed; use STORE to an explicit disk buffer")
     if self.dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {self.dtype}")
-    # multi-device COPYs carry the DEVICE range as src[1] (like UNSHARD's sharding ranges)
+    # multi-device COPYs carry the DEVICE range as src[1] (like MAP's sharding ranges)
     return UOp(Ops.COPY, src=(self, *UOp.device_range_src(device)), arg=device)
   def store_call(self, src:UOp) -> UOp:
     """Executable bulk transfer into this buffer."""
@@ -744,14 +744,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.DETACH: return self.src[0].base  # DETACH can't change base
     return self
 
-  # base with UNSHARD
+  # base with MAP
   @property
-  def unsharded_base(self) -> UOp: return self.src[0].base if self.op is Ops.UNSHARD else self.base
+  def unsharded_base(self) -> UOp: return self.src[0].base if self.op is Ops.MAP else self.base
 
-  # the storage this uop ultimately targets: base with UNSHARD, BITCAST and AFTER stripped
+  # the storage this uop ultimately targets: base with MAP, BITCAST and AFTER stripped
   @recursive_property
   def _storage_base(self) -> UOp|None:
-    if self.op in GroupOp.Movement|{Ops.DETACH, Ops.BITCAST, Ops.AFTER, Ops.UNSHARD}: return self.src[0].storage_base
+    if self.op in GroupOp.Movement|{Ops.DETACH, Ops.BITCAST, Ops.AFTER, Ops.MAP}: return self.src[0].storage_base
     return None
   @property
   def storage_base(self) -> UOp: return self if (base:=self._storage_base) is None else base
@@ -871,7 +871,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in {Ops.SPECIAL, Ops.RANGE, Ops.CONST}: return AddrSpace.ALU
     if self.op is Ops.BINARY: return AddrSpace.GLOBAL
     if self.op is Ops.LOAD: return AddrSpace.ALU # LOAD brings things into the ALU
-    if self.op in {Ops.INDEX, Ops.CAST, Ops.AFTER, Ops.REDUCE, Ops.MSTACK, Ops.MSELECT, Ops.END, Ops.UNSHARD}:
+    if self.op in {Ops.INDEX, Ops.CAST, Ops.AFTER, Ops.REDUCE, Ops.MSTACK, Ops.MSELECT, Ops.END, Ops.MAP}:
       return self.src[0].addrspace
     if self.op in GroupOp.Movement: return self.src[0].addrspace
     if self.op in {Ops.STACK, Ops.WMMA} or self.op in GroupOp.Elementwise:
@@ -913,7 +913,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   def has_buffer_identity(self, after_ok=False):
     """Check if this UOp has a storage identity in the graph, whether or not its buffer is bound."""
-    if self.op in {Ops.RESHAPE, Ops.UNSHARD, Ops.MSELECT}: return self.src[0].has_buffer_identity(after_ok)
+    if self.op in {Ops.RESHAPE, Ops.MAP, Ops.MSELECT}: return self.src[0].has_buffer_identity(after_ok)
     if after_ok and self.op == Ops.AFTER: return self.src[0].has_buffer_identity(after_ok)
     return self.op in GroupOp.Defines and self.addrspace is not AddrSpace.ALU
 
@@ -930,7 +930,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     from tinygrad.device import Buffer, MultiBuffer
     # a bare STAGE (same-device materialization) keeps the source's buffer
     if self.op is Ops.STAGE and self.arg is None: return self.src[0].buffer
-    if self.op in {Ops.CONTIGUOUS_BACKWARD, Ops.RESHAPE, Ops.UNSHARD, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
+    if self.op in {Ops.CONTIGUOUS_BACKWARD, Ops.RESHAPE, Ops.MAP, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
     # this buffer can process disk tensors and simple movement ops.
     # NOTE: the view Buffer returned here is transient (short-lived), it only wraps an offset into the base BUFFER's storage
     if self is not self.base:
@@ -953,7 +953,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return self.arg.buffer
   @property
   def realized(self) -> Buffer|MultiBuffer|None:
-    if self.op is Ops.UNSHARD: return self.src[0].realized
+    if self.op is Ops.MAP: return self.src[0].realized
     # only these can be realized
     if self.op not in (Ops.BUFFER, Ops.MSTACK): return None
     # LOCAL/REG scratch buffers are never realized
@@ -1216,12 +1216,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
-    # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
+    # multi-device values become a per-shard sized param wrapped in MAP: the sharding lives in the graph, not the arg
     if isinstance(self.device, tuple) and self.axis is not None:
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
     return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
-    """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the UNSHARD gives back the multiplied shape"""
+    """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the MAP gives back the multiplied shape"""
     storage_shape = _sshape(shape := tuple(ssimplify(s) for s in shape))
     ret = self.reshape(storage_shape) if shape else self
     if tuple(storage_shape) != tuple(shape): ret = ret.shrink_to(shape)

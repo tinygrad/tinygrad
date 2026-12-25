@@ -791,10 +791,10 @@ class Test2DShard(unittest.TestCase):
     np.testing.assert_equal(out.numpy(), ref.numpy() + 1)
     np.testing.assert_equal(t.numpy(), ref.numpy())
   def test_2d_shard_elementwise_movement(self):
-    # the canonical device tuple keeps the 2-axis UNSHARD in the Tensor (no COPY to a replicated value)
+    # the canonical device tuple keeps the 2-axis MAP in the Tensor (no COPY to a replicated value)
     ref = Tensor.arange(16).reshape(4, 4).contiguous().realize()
     t = Tensor(ref.uop.copy_to_device(devices_4)._shard(0, self.rng0)._shard(1, self.rng1).unshard((0, 1), (self.rng0, self.rng1)))
-    self.assertIs(t.uop.op, Ops.UNSHARD)
+    self.assertIs(t.uop.op, Ops.MAP)
     out = ((t + 1).permute(1, 0).reshape(2, 2, 4) * t.permute(1, 0).reshape(2, 2, 4)).numpy()
     np.testing.assert_equal(out, ((ref.numpy() + 1) * ref.numpy()).T.reshape(2, 2, 4))
 
