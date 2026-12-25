@@ -1,12 +1,13 @@
 from __future__ import annotations
 import functools, math
+from typing import Callable
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, _amd_byte_perm, _amd_fdot2, _amd_load, _argmax_kernel, _fast_exp2,
                                  _lane_xor, _nat, _reg, _unbind, warp_reduce)
-from slopkernels.src.amd_gguf import (_DOT_U8_QUANTS, IQ3_XXS, _direct_group_dot_fn, _gemv_base, _load_grid_lds,
-                                      _load_x_32, _qraw)
+from slopkernels.src.amd_gguf import (_DOT_U8_QUANTS, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q8_0, _direct_group_dot_fn, _gemv_base,
+                                      _load_grid_lds, _load_x_32, _qraw)
 
 _GRID_LEN = {16: 512, 17: 1024, 18: 256, 19: 4096, 21: 512, 22: 2048}
 
@@ -23,8 +24,27 @@ def _block_sum(val:UOp, wave:UOp, lane:UOp, waves:int, lds:UOp|None, rid:int, de
   wi = UOp.range(waves, rid)
   return lds.after(b)[wi].load().reduce(wi, arg=(Ops.ADD, 0)), (dep, b)
 
+def _dequant_group(raw:UOp, grid_use:UOp, qt:int, row_id:UOp, grp:UOp, dim:int, lane:UOp, deps:tuple[UOp, ...],
+                   out_fn:Callable[[UOp, int, list[UOp]], UOp]) -> UOp:
+  wr, sc_r = UOp.alloc((16,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
+  rq = _qraw(raw, qt)
+  base = _gemv_base(qt, rq.dtype.itemsize, row_id, grp, UOp.const(1, dtypes.weakint), UOp.const(dim, dtypes.weakint),
+                    UOp.const(0, dtypes.weakint), None)
+  fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, grid_use, wr, sc_r, stream_w=False, lane=lane, deps=deps, dpp=False)
+  wr_r, sc_v = wr.after(fill_done), sc_r.after(fill_done)
+  if qt in _DOT_U8_QUANTS:
+    jd, c1024 = UOp.range(8, 31), UOp.const(1024.0, dtypes.float32)
+    w_u = wr_r[jd].load()
+    a_u, b_u = (jd < 4).where(sc_v[0].load(), sc_v[1].load()), (jd < 4).where(sc_v[2].load(), sc_v[3].load())
+    vs = [(c1024 + ((w_u >> (8 * k)) & 255).float()) * a_u + b_u for k in range(4)]
+    return out_fn(jd, 4, vs).end(jd, *reversed(deps))
+  jd = UOp.range(16, 36)
+  h2 = wr_r[jd].load().reshape((1,)).bitcast(dtypes.half)
+  a_h = (jd < 8).where(sc_v[0].load(), sc_v[1].load())
+  return out_fn(jd, 2, [h2[0].float() * a_h, h2[1].float() * a_h]).end(jd, *reversed(deps))
+
 @functools.cache
-def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, vocab_size:int, *, eps:float, w_dt:DType, h_dt:DType) -> UOp:
+def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, vocab_size:int, *, eps:float, w_dt:DType, h_dt:DType, norm_x:bool=True) -> UOp:
   assert dim % 32 == 0, f"embd_norm requires dim % 32 == 0, got {dim}"
   x_out, h_out = _p(0, (1, T_pad, dim), dtypes.float32), _p(1, (1, T_pad, dim), h_dt)
   raw, grid = _p(2, (raw_bytes,), dtypes.uint8), _p(3, (_GRID_LEN.get(qt, 1),), dtypes.uint32)
@@ -37,51 +57,40 @@ def embd_norm(dim:int, T_pad:int, qt:int, raw_bytes:int, vocab_size:int, *, eps:
   tid, tok_raw = wave * 32 + lane, tokens[0, tok].load().cast(dtypes.weakint)
   tok_ok, tok_id = (tok_raw >= 0) & (tok_raw < vocab_size), tok_raw.maximum(0).minimum(vocab_size - 1)
   grid_use = _load_grid_lds(grid, qt, tid, threads) if qt == IQ3_XXS else grid
-  ss1, c1024 = _reg((1,), 0.0), UOp.const(1024.0, dtypes.float32)
+  ss1, z = _reg((1,), 0.0), UOp.const(0.0, dtypes.float32)
 
   s1 = UOp.range(steps, 5)
   grp_raw = tid + s1 * threads
   ok_g, grp = grp_raw < groups, grp_raw.minimum(groups - 1)
   r_ok = UOp.range(ok_g.cast(dtypes.weakint), 6)
-  wr, sc_r = UOp.alloc((16,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
-  rq = _qraw(raw, qt)
-  base = _gemv_base(qt, rq.dtype.itemsize, tok_id, grp, UOp.const(1, dtypes.weakint), UOp.const(dim, dtypes.weakint),
-                    UOp.const(0, dtypes.weakint), None)
-  fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, grid_use, wr, sc_r, stream_w=False, lane=lane, deps=(s1, r_ok), dpp=False)
-  wr_r, sc_v = wr.after(fill_done), sc_r.after(fill_done)
-  if qt in _DOT_U8_QUANTS:
-    jd = UOp.range(8, 31)
-    w_u = wr_r[jd].load()
-    a_u, b_u = (jd < 4).where(sc_v[0].load(), sc_v[1].load()), (jd < 4).where(sc_v[2].load(), sc_v[3].load())
-    vs = [(c1024 + ((w_u >> (8 * k)) & 255).float()) * a_u + b_u for k in range(4)]
-    p1 = UOp.group(*(x_out[0, tok, grp * 32 + jd * 4 + k].store(vs[k]) for k in range(4)),
-                   ss1[0].store(ss1.after(s1, r_ok, jd)[0].load() +
-                                vs[0] * vs[0] + vs[1] * vs[1] + vs[2] * vs[2] + vs[3] * vs[3])).end(jd, r_ok, s1)
-  else:
-    jd = UOp.range(16, 36)
-    h2 = wr_r[jd].load().reshape((1,)).bitcast(dtypes.half)
-    a_h = (jd < 8).where(sc_v[0].load(), sc_v[1].load())
-    v0, v1 = h2[0].float() * a_h, h2[1].float() * a_h
-    p1 = UOp.group(x_out[0, tok, grp * 32 + jd * 2].store(v0), x_out[0, tok, grp * 32 + jd * 2 + 1].store(v1),
-                   ss1[0].store(ss1.after(s1, r_ok, jd)[0].load() + v0 * v0 + v1 * v1)).end(jd, r_ok, s1)
+  def _embd_store(jd:UOp, stride:int, vs:list[UOp]) -> UOp:
+    vs0 = [tok_ok.where(v, z) for v in vs]
+    return UOp.group(
+      *(x_out[0, tok, grp * 32 + jd * stride + k].store(vs0[k]) for k in range(stride)),
+      ss1[0].store(functools.reduce(lambda a, b: a + b, (v * v for v in vs0), ss1.after(s1, r_ok, jd)[0].load())))
+  p1 = _dequant_group(raw, grid_use, qt, tok_id, grp, dim, lane, (s1, r_ok), _embd_store)
   lds = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) if waves > 1 else None
   tot1, dep1 = _block_sum(ss1.after(p1)[0].load(), wave, lane, waves, lds, 40, p1)
   mean1 = tot1 * UOp.const(1.0 / dim, dtypes.float32)
   inv1 = (mean1 + UOp.const(eps, dtypes.float32)).rsqrt()
-  inv2 = (mean1 * inv1 * inv1 + UOp.const(eps, dtypes.float32)).rsqrt()
 
   x_r1, s2, k2 = x_out.after(*dep1), UOp.range(steps, 41), UOp.range(8, 42)
   g2_raw = tid + s2 * threads
   ok2, g2 = g2_raw < groups, g2_raw.minimum(groups - 1)
   d2 = g2 * 32 + k2 * 4
   xv2, wa2 = _amd_load(x_r1[0, tok, d2], 4), _amd_load(w_attn[d2], 4)
-  xn = [tok_ok.where(xv2[j] * inv1, UOp.const(0.0, dtypes.float32)) for j in range(4)]
-  p2 = UOp.group(*(x_r1[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
-                 *(h_out[0, tok, (d2 + j).valid(ok2)].store((xn[j] * inv2 * wa2[j].float()).cast(h_dt)) for j in range(4))).end(k2, s2)
-  return p2.end(lane, wave, tok).sink(arg=KernelInfo(name="embd_norm", opts_to_apply=()))
+  xn = [tok_ok.where(xv2[j] * inv1, z) for j in range(4)]
+  if norm_x:
+    inv2 = (mean1 * inv1 * inv1 + UOp.const(eps, dtypes.float32)).rsqrt()
+    p2 = UOp.group(*(x_r1[0, tok, (d2 + j).valid(ok2)].store(xn[j]) for j in range(4)),
+                   *(h_out[0, tok, (d2 + j).valid(ok2)].store((xn[j] * inv2 * wa2[j].float()).cast(h_dt)) for j in range(4))).end(k2, s2)
+    return p2.end(lane, wave, tok).sink(arg=KernelInfo(name="embd_norm", opts_to_apply=()))
+  p2 = UOp.group(*(h_out[0, tok, (d2 + j).valid(ok2)].store((xn[j] * wa2[j].float()).cast(h_dt)) for j in range(4))).end(k2, s2)
+  return UOp.group(p1, p2).end(lane, wave, tok).sink(arg=KernelInfo(name="embd_norm", opts_to_apply=()))
 
 @functools.cache
-def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *, do_swiglu:bool) -> UOp:
+def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *,
+                    do_swiglu:bool, stream_w:bool=False) -> UOp:
   assert in_features % 32 == 0, f"dual_quant_gemv requires in_features % 32 == 0, got {in_features}"
   s0 = 1 if do_swiglu else 2
   out0, out1 = _p(0, (1, 1, out_features), dtypes.float32), None if do_swiglu else _p(1, (1, 1, out_features), dtypes.float32)
@@ -122,7 +131,8 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
     rq = _qraw(raw_p, qt)
     base = _gemv_base(qt, rq.dtype.itemsize, row_base + r_i, grp, UOp.const(out_features, dtypes.weakint),
                       UOp.const(in_features, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
-    fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, g_use, wr, sc_r, stream_w=False, lane=lane, deps=dep, dpp=True, fill_rid=fill_rid)
+    fill_done = _direct_group_dot_fn(rq, base, grp % 8, qt, g_use, wr, sc_r, stream_w=stream_w and qt in (Q4_K, Q5_K, Q8_0, IQ4_XS),
+                                     lane=lane, deps=dep, dpp=True, fill_rid=fill_rid)
     wr_r, sc_v = wr.after(fill_done), sc_r.after(fill_done)
     d0i, d1i = d0r.after(d0r.after(*dep, fill_done)[0].store(z)), d1r.after(d1r.after(*dep, fill_done)[0].store(z))
     if qt in _DOT_U8_QUANTS:
@@ -172,10 +182,10 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
   return st.end(lane, wave_k, rb).sink(arg=KernelInfo(name="dual_quant_gemv", opts_to_apply=()))
 
 @functools.cache
-def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt:DType) -> UOp:
+def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt:DType, interleaved_qg:bool=False) -> UOp:
   assert D_h % 4 == 0, f"attn_gate requires head_dim % 4 == 0, got {D_h}"
   out = _p(0, (1, T_pad, H * D_h), out_dt)
-  attn, gate = _p(1, (1, H, T_pad, D_h), attn_dt), _p(2, (1, T_pad, H * D_h), gate_dt)
+  attn, gate = _p(1, (1, H, T_pad, D_h), attn_dt), _p(2, (1, T_pad, H * (2 if interleaved_qg else 1) * D_h), gate_dt)
   total4 = (H * D_h) // 4
   waves = min(8, max(1, (total4 + 31) // 32))
   threads = waves * 32
@@ -184,7 +194,7 @@ def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt
   i4 = blk * threads + wave * 32 + lane
   ok, d0 = i4 < total4, i4.minimum(total4 - 1) * 4
   h, dh = d0 // D_h, d0 % D_h
-  av, gv = _amd_load(attn[0, h, tok, dh], 4), _amd_load(gate[0, tok, d0], 4)
+  av, gv = _amd_load(attn[0, h, tok, dh], 4), _amd_load(gate[0, tok, (h * 2 + 1) * D_h + dh if interleaved_qg else d0], 4)
   one = UOp.const(1.0, dtypes.float32)
   st = UOp.group(*(out[0, tok, (d0 + j).valid(ok)].store(
     (av[j].float() * (one + _fast_exp2(-gv[j].float() * LOG2E)).reciprocal()).cast(out_dt)) for j in range(4)))

@@ -319,7 +319,7 @@ def find_packed(decoded:Tensor, in_features:int) -> tuple[int, Tensor]|None:
   """(ggml type, packed words) if `decoded` is the lazy dequantization of packed ggml weights, rows of in_features."""
   packed_sizes = {t: decoded.numel() * sz // 256 for t, sz in QUANT_SIZES.items() if in_features % _GGML_QUANT[t][0] == 0}
   if not packed_sizes: return None
-  ops = (Ops.UNSHARD,) if decoded.uop.axis is not None else (Ops.SHRINK, Ops.BUFFER)
+  ops = (Ops.MAP,) if decoded.uop.axis is not None else (Ops.SHRINK, Ops.BUFFER)
   raw = next((u for u in decoded.uop.toposort() if u.op in ops and u.dtype == dtypes.uint8 and prod(u.shape) in packed_sizes.values()), None)
   if raw is None: return None
   def unwrapped(u:UOp) -> UOp:

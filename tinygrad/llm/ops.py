@@ -241,13 +241,14 @@ def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:
 
 def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_dep:Tensor, pos:int|UOp, T:int|UOp) -> Tensor|None:
   if q.uop.axis is not None or state_dep.uop.axis is not None or (target := amd_target(q.device)) is None: return None
-  B, heads, T_pad, head_k_dim, head_v_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]), int(v.shape[3])
-  if not (head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
+  B, heads, k_heads, T_pad = int(v.shape[0]), int(v.shape[1]), int(q.shape[1]), int(q.shape[2])
+  head_k_dim, head_v_dim = int(q.shape[3]), int(v.shape[3])
+  if not (heads % k_heads == 0 and head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
   alpha_k = head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == head_k_dim) else 1
   alpha_in = alpha.reshape(B, heads, T_pad, alpha_k).contiguous()
   return _run_kernel("amd_gated_delta", (B, heads, T_pad, head_v_dim), q.device,
                      q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
-                     batch=B, heads=heads, tokens=T_pad, v_tiles=head_v_dim // 4,
+                     batch=B, heads=heads, k_heads=k_heads, tokens=T_pad, v_tiles=head_v_dim // 4,
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
