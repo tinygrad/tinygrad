@@ -363,9 +363,8 @@ class USBIface(PCIIface):
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
     self.node_state = Buffer(self.host, sz)
-    Compiled.link_bufs[to_name(self.host, "am_state")] = self.node_state
-    Compiled.link_bufs[to_name(self.host, "am_vram")] = self.bars[0]
-    Compiled.link_bufs[to_name(self.host, "am_mmio")] = self.bars[5]
+    linked = {"am_state": self.node_state, "am_vram": self.bars[0], "am_mmio": self.bars[5]}
+    Compiled.link_bufs |= {to_name(self.host, name): buf for name, buf in linked.items()}
 
     # the 8051 has no room for the firmware of the gpu: it is in vram, past what a boot uses
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
