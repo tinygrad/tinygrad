@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re
 from dataclasses import replace
-from tinygrad.helpers import DEBUG, diskcache, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import diskcache, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
@@ -126,15 +126,15 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 SDCC = "sdcc -mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
 
 @diskcache
-def sdcc(files:tuple[tuple[str, bytes], ...], flags:str, out:tuple[str, ...]) -> tuple[bytes, ...]:
+def sdcc(files:tuple[tuple[str, bytes], ...], flags:str, out:str) -> bytes:
   with tempfile.TemporaryDirectory() as d:
     for name, data in files: pathlib.Path(d, name).write_bytes(data)
     log = system(f"{SDCC} {flags}", cwd=d)
     if "?ASlink" in log: raise RuntimeError(f"sdcc failed: {log}")
-    return tuple(pathlib.Path(d, name).read_bytes() for name in out)
+    return pathlib.Path(d, out).read_bytes()
 
 class SDCCCompiler(Compiler):
-  def compile(self, src:str) -> bytes: return sdcc((("p.c", src.encode()),), "-c p.c -o p.rel", ("p.rel",))[0]
+  def compile(self, src:str) -> bytes: return sdcc((("p.c", src.encode()),), "-c p.c -o p.rel", "p.rel")
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler(), " "
@@ -169,29 +169,26 @@ def usb_symbol(dev:ASM24Device, sym:str) -> int:
   if addr not in dev.cells: dev.cells[addr] = Buffer(dev.device, 8, initial_value=struct.pack('<Q', addr))
   return dev.cells[addr]._buf
 
-def usb_image(dev:ASM24Device, name:str, obj:bytes) -> Buffer:
+def usb_image(dev:ASM24Device, obj:bytes) -> Buffer: # where it goes and its entry, then the code
   if (key:=(dev.generation, obj)) in dev.images: return dev.images[key]
   rel = obj.decode()
   symbols = [flag for flag in dev.flags if f"S {flag[5:].split('=')[0]} Ref" in rel] # an unused one fails the link
   symbols += [f"-Wl-g_{sym}={usb_symbol(dev, sym):#x}" for sym in re.findall(r"S _([LA]_\w+) Ref", rel)]
 
-  code_size = round_up(sum(int(size, 16) for size in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
-  if dev.code + code_size > CODE_END: dev.code, dev.generation = CODE, dev.generation + 1
-  memory = f"--code-loc {dev.code:#x} --code-size {CODE_END - dev.code:#x} --xram-loc {DATA:#x} --xram-size {STACK - DATA:#x}"
-  flags = f"--nostdlib {memory} --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2 {' '.join(symbols)} p.rel -o p.ihx"
-  ihx, linker_map = sdcc((("p.rel", obj), ("p.lst", b'')), flags, ("p.ihx", "p.map")) # it wants a .lst
-  entry = int(unwrap(re.search(rf"^C:\s+([0-9A-F]{{8}})\s+_{name}\s", linker_map.decode(), re.M)).group(1), 16)
-  if DEBUG >= 2: print(f"8051: {name} is {code_size} bytes of code at {dev.code:#x}")
+  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
+  if dev.code + size > CODE_END: dev.code, dev.generation = CODE, dev.generation + 1
+  entry = dev.code + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  image = bytearray(struct.pack('<4Q', dev.generation, code_size, dev.code, entry) + bytes(code_size))
-  for line in ihx.decode().splitlines():
-    if line[7:9] == "00": image[(off:=32 + int(line[3:7], 16) - dev.code):off + int(line[1:3], 16)] = bytes.fromhex(line[9:-2])
-  dev.code += code_size
+  memory = f"--code-loc {dev.code:#x} --xram-loc {DATA:#x} --xram-size {STACK - DATA:#x} --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
+  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"--nostdlib {memory} {' '.join(symbols)} p.rel -o p.ihx", "p.ihx") # it wants a .lst
+  code = b"".join(bytes.fromhex(line[9:-2]) for line in ihx.decode().splitlines() if line[7:9] == "00")
+  image = struct.pack('<4Q', dev.generation, size, dev.code, entry) + code.ljust(size, b"\0")
+  dev.code += size
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
   if not g.arg.startswith("ASM24"): return None
-  image = usb_image(Device[g.arg], prg.src[0].arg.function_name, prg.src[3].arg)
+  image = usb_image(Device[g.arg], prg.src[3].arg)
   return UOp.const(image.host.addr, dtypes.uint64)
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), link_program)]) + Compiled.pm_link
 
