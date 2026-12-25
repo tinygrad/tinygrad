@@ -95,7 +95,7 @@ def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
 
   # encode the submits, farthest first, then lower what runs here
-  chain = graph_rewrite(sched_batches(linear, profile), pm_lower_level+Compiled.pm_encode, bpm=pm_skip_links, enter_calls=True, name="encode")
+  chain = graph_rewrite(sched_batches(linear, profile), pm_lower_level, bpm=Compiled.pm_encode+pm_skip_links, enter_calls=True, name="encode")
   lin = graph_rewrite(chain, pm_lower_call, walk=True, name="lower root")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
