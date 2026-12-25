@@ -734,6 +734,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       return m - ss.log()
     mask = self.argmax(axis, keepdim=True)._one_hot_along_dim(self.shape[axis], axis)
     mx = mask.where(self, 0).sum(axis, keepdim=True, dtype=self.dtype)
+    # keep mx attached so its gradient is the negative sum of the other gradients
     m = (mask & mx.isfinite()).where(0, self - mx)
     if dtype is not None: m = m.cast(dtype)
     e = m.exp()
