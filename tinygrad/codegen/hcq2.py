@@ -442,10 +442,9 @@ def lift(call:UOp) -> UOp: # callees are lifted already
 pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
 
 def lower_call(call:UOp, device:str="CPU") -> UOp|None:
-  # encode the submits, lower for the device that runs it, then every storage and address is an arg
+  # lower for the device that runs it, then every storage and address is an arg
   rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
-  body = graph_rewrite(call.body, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name="encode")
-  body = graph_rewrite(body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
+  body = graph_rewrite(call.body, rules, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name=f"lower {device}")
   lifted = graph_rewrite(call.replace(src=(body, *call.src[1:])), pm_lift, walk=True, enter_calls=True, name="lift")
 
   if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
@@ -454,7 +453,7 @@ def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   return lifted.after(*dedup(lt_patches))
 
 def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program, the link patches wait after its submit
-  lowered = unwrap(lower_call(call, dev))
-  fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
-  program = to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:])
-  return make_submit(program, q=queue_param(dev, queue), deps=patches)
+  encoded = graph_rewrite(call, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name="encode")
+  lowered = unwrap(lower_call(encoded, dev))
+  program = to_program((fn:=lowered.without_after).body, Device.renderer_for(dev, True)).call(*fn.src[1:])
+  return make_submit(program, q=queue_param(dev, queue), deps=lowered.src[1:] if lowered is not fn else ())

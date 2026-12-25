@@ -3,12 +3,12 @@ from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to
 from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of
+from tinygrad.device import Device, DEV, host_of, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, lower_call
+from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_skip_links, lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -75,8 +75,9 @@ pm_lower_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), name="cal
 def lower_linear(linear:UOp, profile:bool) -> UOp:
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
 
-  # other hosts have their programs, lower what runs here
-  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower root")
+  # other hosts have their programs, encode what runs here, then lower it
+  chain = graph_rewrite(sched_batches(linear, profile), Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name="encode")
+  lin = graph_rewrite(chain, pm_lower_call, walk=True, name="lower root")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
 def get_targets(u:UOp) -> list[Target]:
