@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
-from extra.rtnext.support.system import pci_setup, host_link, host_run
+from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run
 
 Device.get_class(host_of()) # the host's rules register first: these go in front of them
 
@@ -387,7 +387,8 @@ class ASM24Device(Compiled):
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.split(b"\0")[0].decode())}
 
     # what the programs link to: its memory, this machine's, and the transfers
-    mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000), "pci_rows": (104, None)}
+    mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
+           "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000)}
     host = {name: usb_host(self.device, name).nbytes() for name in ("usb_request", "usb_stage", "usb_link")}
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in mem.items()}
     bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in host.items()}
@@ -416,11 +417,9 @@ class ASM24Allocator(Allocator[ASM24Device]):
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
-def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
-  rows = Compiled.link_bufs[to_name(node, "pci_rows")]
-  rows.host[:] = bytes(104)
-  host_run("pci_setup", pci_setup(UOp.extern((26,), dtypes.uint32, node, "pci_rows"), bus))
-  *words, ids = rows.host.view(fmt='Q')[:]
-  bars = {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(zip(words[::2], words[1::2])) if size}
+def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
   Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(8)
-  return bars, ids >> 16
+  buf = Compiled.link_bufs[to_name(node, "pci_state")]
+  host_run("pci_setup", pci_setup(UOp.extern((ctypes.sizeof(PCIState) // 4,), dtypes.uint32, node, "pci_state"), bus))
+  state = PCIState.from_buffer_copy(buf.host[:])
+  return {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(state.bars) if size}, state.ids >> 16

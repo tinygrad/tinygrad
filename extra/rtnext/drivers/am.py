@@ -11,7 +11,7 @@ from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
 from tinygrad.codegen.hcq2 import get_time_ms
-from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pci_cfg
+from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pci_read, pci_write
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -165,10 +165,10 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
 
 # **** access
 
-def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return pci_cfg(s, s.cfield(State.cfg).load(), off, size)
+def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return pci_read(s, s.cfield(State.cfg).load(), off, size)
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
-  return RCFG(pci_cfg(s, s.cfield(State.cfg).load(), off, size, val)[0], off, size)[0]
+  return RCFG(pci_write(s, s.cfield(State.cfg).load(), off, size, val), off, size)[0]
 
 # registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
