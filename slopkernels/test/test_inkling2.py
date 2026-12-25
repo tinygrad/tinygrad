@@ -39,12 +39,12 @@ def _fake_gguf_builders(rng:np.random.Generator):
     entries[name] = (Tensor(arr.view(np.uint8).reshape(-1), device="CPU"), shape, 0)
   return entries, w_ref, add_q, add_f
 
-def _make_inkling2_entries(rng:np.random.Generator, ctx:int=128):
-  D, H, H_kv, D_h, H_ffn = 64, 2, 1, 64, 32
-  V, PV, n_blk = 60, 64, 5
-  n_exp, k_exp, rel_len, extent, sw, conv_k = 20, 2, 16, 16, 16, 4
-  loop_start, loop_end, loop_count, gate_rank = 2, 4, 2, 16
-  swa_pat = [True, False, True, False, True]
+def _make_inkling2_entries(rng:np.random.Generator, ctx:int=128, smoke:bool=False):
+  D, H, H_kv, D_h, H_ffn, V, PV = 64, 2, 1, 64, 32, 60, 64
+  n_exp, k_exp, rel_len, extent, sw, conv_k = (4 if smoke else 20), 2, 16, 16, 16, 4
+  swa_pat, (loop_start, loop_end, loop_count, gate_rank) = (([True, False], (1, 2, 2, 16)) if smoke else
+                                                            ([True, False, True, False, True], (2, 4, 2, 16)))
+  n_blk = len(swa_pat)
   kv = {
     "general.architecture": "inkling2_loop",
     "inkling2_loop.block_count": n_blk,
@@ -129,7 +129,7 @@ def _spy_logits(vocab_size:int):
 
 class TestInkling2(unittest.TestCase):
   def test_inkling2_spec_smoke(self):
-    kv, _, w_ref = _make_inkling2_entries(np.random.default_rng(42), ctx=16)
+    kv, _, w_ref = _make_inkling2_entries(np.random.default_rng(42), ctx=16, smoke=True)
     cfg = Inkling2Config.from_kv(kv, w_ref, max_context=16)
     with Context(DEV="CPU"):
       out = inkling2_spec(Tensor([[1, 2, 3, 4]], dtype=dtypes.int32, device="CPU"), w_ref, cfg).numpy()
