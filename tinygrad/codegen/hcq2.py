@@ -178,6 +178,7 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
 
   from tinygrad.runtime.ops_disk import is_disk_read
   host, peer, iface = host_of(device), devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  if iface.endswith("USB"): host = last_host(device) # its copies are with this machine, whatever its host is
   reach = {"PYTHON", "NPY", "DISK"} if iface.endswith("USB") else {iface, "PYTHON"} | ({"DISK"} if is_disk_read(call) else set()) # ops_disk stages it
   if t.device != host and peer not in (device, host) and (host_of(peer) != host or ((o:=Device.target_for(peer)).interface or o.device) not in reach):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
