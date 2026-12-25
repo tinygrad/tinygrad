@@ -242,6 +242,7 @@ spec_full = PatternMatcher([
   (UPat((Ops.LOAD, Ops.STORE)), lambda: True),
 
   # gradient markers exist only before export, pm_export removes them
+  (UPat(Ops.SOFTMAX_BACKWARD, src=(UPat(), UPat())), lambda: True),
   (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), src=(UPat(),), arg=None), lambda: True),
 ])+spec_tensor+spec_program+spec_hcq
 

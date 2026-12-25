@@ -369,7 +369,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return wmma_b + (self.src[2].shape[-1],)
 
       # passthrough ops
-      case Ops.MSTACK | Ops.MSELECT | Ops.DETACH | Ops.CONTIGUOUS_BACKWARD | Ops.AFTER | Ops.LOAD | \
+      case Ops.MSTACK | Ops.MSELECT | Ops.DETACH | Ops.SOFTMAX_BACKWARD | Ops.CONTIGUOUS_BACKWARD | Ops.AFTER | Ops.LOAD | \
            Ops.COPY | Ops.ALLREDUCE | Ops.STORE | Ops.END | Ops.CALL:
         return self.src[0]._shape
 
@@ -930,7 +930,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     from tinygrad.device import Buffer, MultiBuffer
     # a bare STAGE (same-device materialization) keeps the source's buffer
     if self.op is Ops.STAGE and self.arg is None: return self.src[0].buffer
-    if self.op in {Ops.CONTIGUOUS_BACKWARD, Ops.RESHAPE, Ops.MAP, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
+    if self.op in {Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD, Ops.RESHAPE, Ops.MAP, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
     # this buffer can process disk tensors and simple movement ops.
     # NOTE: the view Buffer returned here is transient (short-lived), it only wraps an offset into the base BUFFER's storage
     if self is not self.base:
@@ -1128,7 +1128,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # PAD adds zeros, as does a read with a masked coordinate
     if self.op is Ops.PAD or (self.op is Ops.INDEX and not all(c.get_valid() is UOp.const(True) for c in self.src[1:])):
       return min(self.src[0].vmin, 0), max(self.src[0].vmax, 0)
-    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}: return self.src[0]._min_max
+    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD}:
+      return self.src[0]._min_max
     if self.op is Ops.CAST and dtypes.is_float(self.dtype): return rounded(self.dtype, *self.src[0]._min_max)
     if self.op is Ops.CAST and dtypes.is_int(self.dtype):
       smin, smax = (math.trunc(v) if math.isfinite(v) else v for v in self.src[0]._min_max)

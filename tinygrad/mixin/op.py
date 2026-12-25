@@ -679,12 +679,6 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     m = (mx:=self.max(axis=axis, keepdim=True).detach()).isfinite().where(mx, 0)
     return (self - m).exp().sum(axis=axis, keepdim=keepdim).log() + (m if keepdim else m.squeeze(axis))
 
-  def _softmax(self, axis, dtype:DTypeLike|None=None) -> tuple[Self, Self, Self]:
-    m = self - self.max(axis=axis, keepdim=True).detach()
-    if dtype is not None: m = m.cast(dtype)
-    e = m.exp()
-    return m, e, e.sum(axis=axis, keepdim=True)
-
   def softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
     Applies the softmax function to the tensor along the specified axis.
@@ -706,26 +700,9 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ```
     """
     if axis is None: return self.flatten().softmax(-1, dtype).reshape(self.shape)
-    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0: return self.log_softmax(axis, dtype).exp()
-    m, e, _ = self._uop.param_like(0)._softmax(axis, dtype)
-    # Count tied maxima alongside the tail in one kernel. log(n + tail) = log(n) + log1p(tail/n).
-    mask, acc = m.eq(0), sum_acc_dtype(e.dtype)
-    n = mask.cast(acc).sum(axis, keepdim=True)
-    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=acc)
-    p = (m - (n.log() + (tail/n).log1p()).cast(e.dtype)).exp()
-    return self._wrap_uop(p.call_with_output(self._uop, grad_fxn=functools.partial(OpMixin._softmax_backward, axis=axis)))
-
-  @staticmethod
-  def _softmax_backward(grad:UOp, call:UOp, axis:int) -> tuple[UOp]:
-    from tinygrad.uop.ops import UPat
-    x, p = call.src[1], call.src[2].after(call)
-    # Undo call_gradient's copy of a broadcast scalar. Its value is the same at every index.
-    buf = UPat.var("buf")
-    cloned = buf.after(buf.store(UPat(Ops.EXPAND, name="seed"))).match(grad, {})
-    if cloned and (seed:=cloned[0]["seed"]).device is None and not seed.src[0].shape: grad, center = seed, seed.src[0]
-    else: center = grad.gather(axis, x.argmax(axis, keepdim=True))
-    h = grad - center
-    return ((p * (h - (p*h).sum(axis, keepdim=True))).cast(x.dtype),)
+    p = self.log_softmax(axis, dtype).exp()
+    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0: return p
+    return self._wrap_uop(p._uop.alu(Ops.SOFTMAX_BACKWARD, self._uop, arg=axis))
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -747,19 +724,18 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.log_softmax(axis=0).numpy())
     ```
     """
-    # exclude one maximum before log1p so small tails survive rounding (arXiv:2610.31642, Eq. 5).
-    if axis is None: return self.flatten().log_softmax(-1, dtype).reshape(self.shape)
-    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0:
-      m, _, ss = self._softmax(axis, dtype)
-      return m - ss.log()
-    mask = self.argmax(axis, keepdim=True)._one_hot_along_dim(self.shape[axis], axis)
-    mx = mask.where(self, 0).sum(axis, keepdim=True, dtype=self.dtype)
-    # keep mx attached so its gradient is the negative sum of the other gradients
-    m = (mask & mx.isfinite()).where(0, self - mx)
+    mx = self.max(axis, keepdim=True)
+    m = self - mx
     if dtype is not None: m = m.cast(dtype)
     e = m.exp()
-    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=sum_acc_dtype(e.dtype))
-    return m - tail.log1p().cast(e.dtype)
+    mask, acc = self.eq(mx), sum_acc_dtype(e.dtype)
+    n = mask.cast(acc).sum(axis, keepdim=True)
+    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=acc)
+    # Reserve one maximum for log1p so small tails survive rounding (arXiv:2610.31642, Eq. 5).
+    s = n - 1 + tail
+    # s < 1 guarantees a unique maximum. Keep mx attached so its gradient includes the other classes.
+    shifted = (mask & (s < 1) & mx.isfinite()).where(0, m)
+    return shifted - s.log1p().cast(e.dtype)
 
   def softmin(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
