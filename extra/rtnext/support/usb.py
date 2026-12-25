@@ -57,8 +57,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
 
   def move(dt:DType, off:UOp, dep:UOp) -> UOp:
     inside = off + dt.itemsize <= nbytes
-    gpu = vram.bitcast(dt).after(dep).index(((n * win + off) // dt.itemsize).valid(inside))
-    staged = sram.bitcast(dt).after(dep).index(((start + off) // dt.itemsize).valid(inside))
+    gpu, staged = [b.bitcast(dt).after(dep).index(((at + off) // dt.itemsize).valid(inside)) for b, at in ((vram, n * win), (sram, start))]
     return staged.store(gpu.load()) if out else gpu.store(staged.load())
   j = UOp.range(ceildiv(nbytes, 8 * 1024), 3, dtype=dtypes.uint64)
   words = move(dtypes.uint64, (j * 1024 + lane) * 8, ready).end(j)
@@ -160,7 +159,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 
 # *** programs
 
-def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what the object references -> its address
+def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what it can reference -> its address
   linked = [u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL]
   externs = {u.src[1].body.arg.code: u.replace(op=Ops.EXTERN, src=u.src[:1]) for u in linked}
   addrs = {sym: resolve_extern(LinkCtx([]), b).getaddr(dev.device).val for sym, b in externs.items()}
@@ -168,28 +167,27 @@ def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what the object r
   far = {sym: addrs[sym] for sym, b in externs.items() if on_pcie(b)}
   dev.cells |= {addr: Buffer(dev.device, 8, initial_value=struct.pack('<Q', addr)) for addr in far.values() if addr not in dev.cells}
 
-  symbols = {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
-  return {sym: symbols[sym] for sym in re.findall(r"S _(\w+) Ref", prg.src[3].arg.decode())} # an unused one fails the link
+  return {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer: # where it goes and its entry, then the code
   if (key:=(dev.generation, obj:=prg.src[3].arg)) in dev.images: return dev.images[key]
   rel = obj.decode()
-  symbols = " ".join(f"-Wl-g_{sym}={addr:#x}" for sym, addr in usb_symbols(dev, prg).items())
+  symbols = usb_symbols(dev, prg)
+  defs = " ".join(f"-Wl-g_{sym}={symbols[sym]:#x}" for sym in re.findall(r"S _(\w+) Ref", rel)) # an unused one fails the link
 
   size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
   addr = dev.code.alloc(size)
   dev.generation += addr == CODE # it started over
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {symbols} p.rel -o p.ihx", "p.ihx") # it wants a .lst
+  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {defs} p.rel -o p.ihx", "p.ihx") # it wants a .lst
   code = b"".join(bytes.fromhex(line[9:-2]) for line in ihx.decode().splitlines() if line[7:9] == "00")
   image = struct.pack('<4Q', dev.generation, size, addr, entry) + code.ljust(size, b"\0")
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
   if not g.arg.startswith("ASM24"): return None
-  image = usb_image(Device[g.arg], prg)
-  return UOp.const(image.host.addr, dtypes.uint64)
+  return UOp.const(usb_image(Device[g.arg], prg).host.addr, dtypes.uint64)
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), link_program)]) + Compiled.pm_link
 
 # *** 3. 8051 -> host
@@ -374,18 +372,15 @@ class ASM24Device(Compiled):
     self.code, self.generation = BumpAllocator(CODE_END - CODE, base=CODE), 0
     self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
 
-    text = b"" # the calls of the firmware, as flags of the linker
-    while b"\0" not in text:
-      check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
-      text += bytes(data)
-    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.split(b"\0")[0].decode())}
+    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), FLAGS, 1, data:=(ctypes.c_ubyte * 512)(), 512, 1000))
+    text = bytes(data)[:bytes(data).index(0)] # the calls of the firmware, as flags of the linker
+    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.decode())}
 
     # what the programs link to: its memory, this machine's, and the transfers
     mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
            "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000)}
-    host = {name: usb_host(self.device, name).nbytes() for name in ("usb_request", "usb_stage", "usb_link")}
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in mem.items()}
-    bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in host.items()}
+    bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
     for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
       xfer = libusb.libusb_alloc_transfer(0).contents
       xfer.dev_handle, xfer.type, xfer.timeout, xfer.flags = handle, kind, 30000, libusb.LIBUSB_TRANSFER_SHORT_NOT_OK
@@ -394,8 +389,7 @@ class ASM24Device(Compiled):
     self.error_state = bufs["usb_link"].view(8, 0)
 
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    self.mem_read = host_link("mem_read", usb_memory(link, self.device, False, *args))
-    self.mem_write = host_link("mem_write", usb_memory(link, self.device, True, *args))
+    self.mem_read, self.mem_write = [host_link("usb_memory", usb_memory(link, self.device, write, *args)) for write in (False, True)]
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
@@ -412,9 +406,8 @@ class ASM24Allocator(Allocator[ASM24Device]):
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
-  Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(8)
-  buf = Compiled.link_bufs[to_name(node, "pci_state")]
-  buf.host[:] = bytes(buf.nbytes)
+  words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
+  for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
   host_run("pci_setup", pci_setup(UOp.extern((ctypes.sizeof(PCIState) // 4,), dtypes.uint32, node, "pci_state"), bus))
-  state = PCIState.from_buffer_copy(buf.host[:])
+  state = PCIState.from_buffer_copy(found.host[:])
   return {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(state.bars) if size}, state.ids >> 16
