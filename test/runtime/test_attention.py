@@ -1,6 +1,7 @@
 import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
+from tinygrad.llm.runner import LLMRunner
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig, CompressedAttentionBlock,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
@@ -94,11 +95,15 @@ class TestAttention(unittest.TestCase):
     # Checks ring gating and prefix reuse; ring wraparound numerics are covered by test_update_cache_ring / test_rel_swa_ring_cache.
     blk = TransformerBlock(self._make_config(dim=2, hidden_dim=2, n_heads=1, max_context=128, sliding_window=4))
     blk._init_state(Tensor.zeros(1, 8, 2)[:, :UOp.variable("toks", 1, 8).bind(4), :])
-    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 64), blk._reusable_prefix_len(39, 100), blk._reusable_prefix_len(38, 100)),
-                     (64, 10, 39, 0))
+    runner, toks = LLMRunner({1:None}, {}, 128, sw=4, ring=blk.ring), list(range(101))
+    def reusable(prefix_len, cached_len):
+      runner._cached_tokens = toks[:cached_len]
+      return runner.get_start_pos(toks[:prefix_len] + [-1])
+    self.assertEqual((blk.ring, reusable(10, 64), reusable(39, 100), reusable(38, 100)), (64, 10, 39, 0))
     del blk.cache_kv
     blk._init_state(Tensor.zeros(1, 1, 2))
-    self.assertEqual((blk.ring, blk._reusable_prefix_len(10, 16)), (0, 10))
+    runner.ring = blk.ring
+    self.assertEqual((blk.ring, reusable(10, 16)), (0, 10))
     blk._attention(Tensor.zeros(1, 5, 2), (0,))
     del blk.cache_kv
     blk._init_state(Tensor.zeros(2, 1, 2))
