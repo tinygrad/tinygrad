@@ -152,7 +152,8 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     name, kernel, bufs = super()._render(uops)
     return name, [re.sub(r"^(\s*)(for \()?((?:unsigned )?long(?: long)?) (\w+) = ", r"\1static \3 \4; \2\4 = ", line) for line in kernel], bufs
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(set(re.findall(r"\bL_\w+", "\n".join(kernel + (prefix or [])))))]
+    symbols = {u.src[1].body.arg.code for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
+    externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(symbols)]
     natives = {u.body.arg.code: u for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and not u.body.arg.fmt}
     externs += [f"extern {self.render_dtype(u.dtype)} {fn}({', '.join(map(self.render_type, u.src[1:]))});" for fn, u in natives.items()]
     return super().render_kernel(function_name, kernel, bufs, uops, externs + [x for x in prefix or [] if not x.startswith("extern")])
