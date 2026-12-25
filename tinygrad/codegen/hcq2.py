@@ -111,7 +111,7 @@ def _is_link_patch(w:UOp) -> bool:
   if w.op is Ops.BUFFER: return w.addrspace is AddrSpace.GLOBAL # a register is written at runtime
   if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM}: return False
   if w.op is Ops.PROGRAM: return True
-  return all(_is_link_patch(s) for s in w.src)
+  return all(_is_link_patch(s) for s in set(w.src) if s.op is not Ops.CONST)
 
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
