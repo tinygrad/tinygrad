@@ -72,7 +72,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
     done = sys.after(done).index(UOp.const(off // 4).valid(first)).store(val.cast(dtypes.uint32)).barrier(arg="system")
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
 
-def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None: # the gpu copies vram <-> sram, this machine sram <-> host
+def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
   out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), dst.nbytes()
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
@@ -163,7 +163,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 
 # *** programs
 
-def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what it can reference -> its address
+def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = [u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL]
   externs = {u.src[1].body.arg.code: u.replace(op=Ops.EXTERN, src=u.src[:1]) for u in linked}
   addrs = {sym: resolve_extern(LinkCtx([]), b).getaddr(dev.device).val for sym, b in externs.items()}
@@ -173,7 +173,7 @@ def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]: # what it can refer
 
   return {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
 
-def usb_image(dev:ASM24Device, prg:UOp) -> Buffer: # where it goes and its entry, then the code
+def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (key:=(dev.generation, obj:=prg.src[3].arg)) in dev.images: return dev.images[key]
   rel = obj.decode()
   symbols = usb_symbols(dev, prg)
@@ -201,7 +201,7 @@ class Link(c.Struct): # what the 8051 has loaded: a bit for each PAGE
 
 CTRL, MOVE = 512, 496 # bytes of a control transfer, and of a tlp_read or tlp_write in it
 
-HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": ctypes.sizeof(Link)} # their bytes
+HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": ctypes.sizeof(Link)}
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern((HOST[name],), dtypes.uint8, host_of(), to_name(dev, name))
 
@@ -215,7 +215,7 @@ def usb_start(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UOp) -> UOp
   return UOp.cond(link.cfield(Link.err).load().eq(0) & n.ne(0), submit, link).sink()
 
 @uopfunc
-def usb_wait(link:UOp, dev:str) -> UOp: # for both transfers
+def usb_wait(link:UOp, dev:str) -> UOp:
   run, bulk = [(xfer:=usb_host(dev, name)).replace(arg=replace(xfer.arg, volatile=True)) for name in ("usb_run", "usb_bulk")]
   status = libusb.struct_libusb_transfer.status
 
@@ -257,7 +257,6 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
   head = UOp.param(0, dtypes.uint64, 4).replace(op=Ops.REFPARAM, src=(UOp.const(4), image))
   generation, nbytes, addr, entry = [head.index(i).load() for i in range(4)]
 
-  # The code is sent once in a generation
   bit = UOp.const(1, dtypes.uint64) << (addr - CODE) // PAGE
   loaded = link.cfield(Link.generation).load().eq(generation).where(link.cfield(Link.loaded).load(), 0)
   def load(link:UOp) -> UOp:
@@ -279,7 +278,6 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
   go, chunks, sectors, start, following = [args.index(i).load() for i in range(5)]
 
-  # The gpu starts, and is done with the chunks before this one
   s = s.index(0).set(go)
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   done = s.after(loop).index(1).load()
@@ -317,15 +315,13 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
   req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="usb_args"), rows, bytes(size))
   return UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
 
-def usb_copy_submit(s:UOp, dst:UOp, src:UOp, q:UOp) -> UOp: # by the side that is the sram
+def usb_copy_submit(s:UOp, dst:UOp, src:UOp, q:UOp) -> UOp:
   out, host = (True, dst) if src.device == q.device else (False, src)
   link, accept = usb_host(q.device, "usb_link").after(*s.src[1:]), submit_on(usb_accept(q.device).call(), q.device, q.arg.name)
   return UOp.native("usb_copy").call(link, accept, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64), UOp.const(out))
 
 Compiled.pm_encode += PatternMatcher([
-  # a program -> usb_exec
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
-  # a copy with the sram -> usb_copy
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
    .after(allow_any_len=True, name="s"), usb_copy_submit),
   # the program that accepts a copy -> its address
@@ -381,7 +377,6 @@ class ASM24Device(Compiled):
     text = bytes(data)[:bytes(data).index(0)] # the calls of the firmware, as flags of the linker
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.decode())}
 
-    # what the programs link to: its memory, this machine's, and the transfers
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
     for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
@@ -408,7 +403,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
-def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
+def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
   host_run("pci_setup", pci_setup(usb_mem(node, "pci_state"), bus))

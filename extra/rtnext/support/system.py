@@ -44,14 +44,14 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
-def pci_cfg(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int|None=None) -> tuple[UOp, UOp]: # a word of a config space: reads, or writes val
+def pci_cfg(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int|None=None) -> tuple[UOp, UOp]:
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   word = word.after(s).index(0).set(UOp.const(0 if val is None else val, dtypes.uint32))
   fn = libc.pread if val is None else libc.pwrite
   s = s.after(UOp.ccall(fn, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
   return s, word.after(s).index(0).load()
 
-class PCIState(c.Struct): # address and size of each bar, the ids. then where pci_setup is: a capability, a bar, the free 2 MB of both windows
+class PCIState(c.Struct): # bars: address and size
   _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar", "free", "free_pref")]
 
 @uopfunc
