@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
-from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run
+from extra.rtnext.support.system import PCIState, pci_setup, mem_fields, do_while, host_link, host_run
 
 Device.get_class(host_of()) # the host's rules register first: these go in front of them
 
@@ -30,7 +30,7 @@ def usb_list() -> list:
 
 # *** firmware
 
-READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540
+READ, LOAD, RUN = (0xC0, 0xE4), (0x40, 0xF4), (0x40, 0xF5) # type and request of a control transfer
 FLAGS, CODE, CODE_END = 0x2100, 0x4000, 0x10000
 BUFS, DATA, STACK, ARGS = 0x1000, 0x4000, 0x5C00, 0x5E00
 FAR_SIZE = 0x1000
@@ -194,8 +194,20 @@ Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR,
 
 # *** 3. 8051 -> host
 
+class Link(c.Struct): # what the 8051 has loaded: a bit for each 1 KB of code
+  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "generation", "loaded")]
+
+class Move(c.Struct): # the args of tlp_read and tlp_write
+  _fields_ = [("addr", ctypes.c_uint64), ("size", ctypes.c_uint64), ("data", ctypes.c_ubyte * 496)]
+
+class Words(c.Struct): # at GO and DONE
+  _fields_ = [(name, ctypes.c_uint32) for name in ("go", "done")]
+
+class Accept(c.Struct): # the args of usb_accept: bit 15 of the sectors is a copy to the host
+  _fields_ = [(name, ctypes.c_uint32) for name in ("go", "chunks", "sectors", "start", "following")]
+
 HOST = {"usb_run": ((16,), dtypes.uint32), "usb_bulk": ((16,), dtypes.uint32), "usb_request": ((520,), dtypes.uint8),
-        "usb_stage": ((SRAM_SIZE,), dtypes.uint8), "usb_link": ((3,), dtypes.uint64)}
+        "usb_stage": ((SRAM_SIZE,), dtypes.uint8), "usb_link": ((ctypes.sizeof(Link) // 8,), dtypes.uint64)}
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern(*HOST[name], host_of(), to_name(dev, name))
 
@@ -203,65 +215,69 @@ def usb_host(dev:str, name:str) -> UOp: return UOp.extern(*HOST[name], host_of()
 def usb_start(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UOp) -> UOp:
   xfer, t = usb_host(dev, name), libusb.struct_libusb_transfer
   def submit(link:UOp) -> UOp:
-    fields = [(xfer.after(link).cfield(field), val) for field, val in ((t.endpoint, endpoint), (t.buffer, data), (t.length, n))]
-    filled = xfer.after(*[field.store(UOp.const(val, field.dtype)) for field, val in fields])
-    rc = UOp.ccall(libusb.libusb_submit_transfer, filled.index(0))
-    status = (rc < 0).where(UOp.const(1, dtypes.uint32), UOp.const(0xff, dtypes.uint32))
-    return link.after(xfer.after(link).cfield(t.status).store(status))
-  return UOp.cond(link.index(0).load().eq(0) & n.ne(0), submit, link).sink()
+    link = mem_fields(link, xfer, (t.endpoint, endpoint), (t.buffer, data), (t.length, n))
+    rc = UOp.ccall(libusb.libusb_submit_transfer, xfer.after(link).index(0))
+    return mem_fields(link, xfer, (t.status, (rc < 0).where(UOp.const(1, dtypes.uint32), UOp.const(0xff, dtypes.uint32))))
+  return UOp.cond(link.cfield(Link.err).load().eq(0) & n.ne(0), submit, link).sink()
 
 @uopfunc
-def usb_wait(link:UOp, dev:str) -> UOp:
+def usb_wait(link:UOp, dev:str) -> UOp: # for both transfers
   run, bulk = [(xfer:=usb_host(dev, name)).replace(arg=replace(xfer.arg, volatile=True)) for name in ("usb_run", "usb_bulk")]
   t = libusb.struct_libusb_transfer
 
-  loop = UOp.loop(next(UOp.unique_num), link)
-  events = UOp.ccall(libusb.libusb_handle_events_timeout, UOp.const(0, dtypes.uint64), UOp(Ops.BINARY, arg=bytes(16)).index(0).after(loop))
-  look = UOp.range(4000, next(UOp.unique_num)) # a loop of only system calls lets the cpu clock down
-  looked = UOp(Ops.NOOP).after(run.after(events, look).cfield(t.status).load()).end(look)
-  pending = [xfer.after(looked).cfield(t.status).load().eq(0xff) for xfer in (run, bulk)]
-  over = events.backedge(loop, pending[0] | pending[1])
+  def poll(link:UOp) -> UOp:
+    now = UOp(Ops.BINARY, arg=bytes(16)).index(0)
+    link = link.after(UOp.ccall(libusb.libusb_handle_events_timeout, UOp.const(0, dtypes.uint64), now.after(link)))
+    look = UOp.range(4000, next(UOp.unique_num)) # a loop of only system calls lets the cpu clock down
+    return link.after(UOp(Ops.NOOP).after(run.after(link, look).cfield(t.status).load()).end(look))
+  link = do_while(link, poll, lambda link: run.after(link).cfield(t.status).load().eq(0xff) | bulk.after(link).cfield(t.status).load().eq(0xff))
 
-  run, bulk = run.after(over), bulk.after(over)
+  run, bulk = run.after(link), bulk.after(link)
   short = bulk.cfield(t.length).load().ne(bulk.cfield(t.actual_length).load())
   failed = run.cfield(t.status).load() | bulk.cfield(t.status).load() | short.cast(dtypes.uint32)
-  return link.after(over).index(0).store(failed.cast(dtypes.uint64)).sink()
+  return link.after(link.cfield(Link.err).store(failed.cast(dtypes.uint64))).sink()
 
-def usb_start_request(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, data:UOp, n:UOp) -> UOp:
-  buf = usb_host(dev, "usb_request").after(link)
-  setup = buf.bitcast(dtypes.uint64).index(0).store(UOp.const(request, dtypes.uint64) | value << 16 | index << 32 | n << 48)
-  filled = UOp.ccall(libc.memcpy, buf.after(setup).index(8), data, n)
-  return link.after(usb_start(link.after(filled), dev, "usb_run", 0, buf.getaddr(host_of()), n + 8))
+def usb_start_request(link:UOp, dev:str, request:tuple[int, int], value:UOp|int, index:UOp|int, data:UOp, n:UOp) -> UOp:
+  buf, t = usb_host(dev, "usb_request"), libusb.struct_libusb_control_setup
+  link = mem_fields(link, buf, (t.bmRequestType, request[0]), (t.bRequest, request[1]), (t.wValue, value), (t.wIndex, index), (t.wLength, n))
+  link = link.after(UOp.ccall(libc.memcpy, buf.after(link).index(t.SIZE), data, n))
+  return link.after(usb_start(link, dev, "usb_run", 0, buf.getaddr(host_of()), n + t.SIZE))
 
 @uopfunc
 def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: # addr: xdata, or behind the pcie
-  off = 496 * (i:=UOp.range(ceildiv(n, 496), next(UOp.unique_num), dtype=dtypes.uint64))
-  size = (n - off).minimum(496)
+  i = UOp.range(ceildiv(n, Move.data.size), next(UOp.unique_num), dtype=dtypes.uint64)
+  off = i * Move.data.size
+  size = (n - off).minimum(Move.data.size)
 
-  req = UOp.placeholder((64,), dtypes.uint64, addrspace=AddrSpace.REG)
-  req = req.after(req.after(i).index(0).store(addr + off), req.after(i).index(1).store(size))
-  if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
+  s, req = link.after(i), UOp.placeholder((ctypes.sizeof(Move) // 8,), dtypes.uint64, addrspace=AddrSpace.REG)
+  s = mem_fields(s, req, (Move.addr, addr + off), (Move.size, size))
+  if write: s = s.after(UOp.ccall(libc.memcpy, req.after(s).index(Move.data.offset // 8), ptr + off, size))
   fn = UOp.extern((), dtypes.uint64, None, to_name(dev, "tlp_write" if write else "tlp_read"))
-  step = usb_start_request(link.after(i), dev, RUN, fn, ARGS, req.index(0), size + 16)
+  s = usb_start_request(s, dev, RUN, fn, ARGS, req.after(s).index(0), size + Move.data.offset)
+  s = s.after(usb_wait(s, dev))
+
+  # What it read is in its args
   if not write:
-    step = usb_start_request(step.after(usb_wait(step, dev)), dev, READ, ARGS + 16, 0, ptr + off, size)
-    step = step.after(UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_request").after(usb_wait(step, dev)).index(8), size))
-  return link.after(usb_wait(step, dev).end(i)).sink()
+    s = usb_start_request(s, dev, READ, ARGS + Move.data.offset, 0, ptr + off, size)
+    s = s.after(usb_wait(s, dev))
+    s = s.after(UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_request").after(s).index(libusb.struct_libusb_control_setup.SIZE), size))
+  return link.after(UOp(Ops.NOOP).after(s).end(i)).sink()
 
 @uopfunc
 def usb_start_exec(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UOp:
   head = UOp.placeholder((4,), dtypes.uint64, addrspace=AddrSpace.REG)
-  read = UOp.ccall(libc.memcpy, head.after(link).index(0), image, 32)
-  generation, nbytes, code, entry = (head.after(read).index(i).load() for i in range(4))
+  head = head.after(UOp.ccall(libc.memcpy, head.after(link).index(0), image, 32))
+  generation, size, addr, entry = [head.index(i).load() for i in range(4)]
 
-  bit = UOp.const(1, dtypes.uint64) << (code - CODE) // 1024
-  loaded = link.index(1).load().eq(generation).where(link.index(2).load(), 0)
+  # The code is sent once in a generation
+  bit = UOp.const(1, dtypes.uint64) << (addr - CODE) // 1024
+  loaded = link.cfield(Link.generation).load().eq(generation).where(link.cfield(Link.loaded).load(), 0)
   def load(link:UOp) -> UOp:
-    off = 512 * (block:=UOp.range(nbytes // 512, next(UOp.unique_num), dtype=dtypes.uint64))
-    sent = usb_start_request(link.after(block), dev, LOAD, code + off, 1, image + 32 + off, UOp.const(512, dtypes.uint64))
-    return link.after(usb_wait(sent, dev).end(block))
+    off = 512 * (block:=UOp.range(size // 512, next(UOp.unique_num), dtype=dtypes.uint64))
+    s = usb_start_request(link.after(block), dev, LOAD, addr + off, 1, image + 32 + off, UOp.const(512, dtypes.uint64))
+    return link.after(usb_wait(s, dev).end(block))
   link = UOp.cond((loaded & bit).eq(0), load, link)
-  link = link.after(link.index(1).store(generation), link.index(2).store(loaded | bit))
+  link = mem_fields(link, link, (Link.generation, generation), (Link.loaded, loaded | bit))
 
   return usb_start_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
@@ -272,45 +288,45 @@ def usb_exec(link:UOp, image:UOp, req:UOp) -> UOp:
     link, n = link.after(usb_memory(link, dev, True, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
   return usb_wait(link.after(usb_start_exec(link, dev, image, req, n, at)), dev)
 
-def usb_accept(dev:str) -> UOp: # bit 15 of the sectors: to the host
-  args, words = UOp.extern((5,), dtypes.uint32, dev, "args"), UOp.extern((2,), dtypes.uint32, dev, "words")
-  go, chunks, sectors, start, following = (args.index(i).load() for i in range(5))
-  words = words.after(words.index(0).store(go))
+def usb_accept(dev:str) -> UOp:
+  args, s = [UOp.extern((ctypes.sizeof(t) // 4,), dtypes.uint32, dev, name) for t, name in ((Accept, "args"), (Words, "words"))]
+  go, chunks, sectors, start, following = [args.cfield(getattr(Accept, name)).load() for name, _ in Accept._fields_]
 
-  loop = UOp.loop(next(UOp.unique_num), words, begin:=get_time_ms(words))
-  done = words.after(loop).index(1).load()
-  waited = done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000))
+  # The gpu starts, and is done with the chunks before this one
+  s = mem_fields(s, s, (Words.go, go))
+  begin = get_time_ms(s)
+  s = do_while(s, lambda s: s, lambda s: s.cfield(Words.done).load().ne(chunks) & (get_time_ms(s) - begin < 40000))
 
-  arm = (sectors.cast(dtypes.uint16), ceildiv(sectors & 0x7fff, SLOT // 512).cast(dtypes.uint8), start.cast(dtypes.uint8))
-  words = words.after(UOp.native("sram_arm").call(*[x.after(waited) for x in arm]))
-  words = words.after(words.index(1).store(0))
-  return words.index(0).store(following).sink(arg=KernelInfo("usb_accept", optimized=True))
+  slots = ceildiv(sectors & 0x7fff, SLOT // 512)
+  s = s.after(UOp.native("sram_arm").call(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
+  s = mem_fields(s, s, (Words.done, 0))
+  return mem_fields(s, s, (Words.go, following)).sink(arg=KernelInfo("usb_accept", optimized=True))
 
-def usb_turn(link:UOp, dev:str, accept:UOp, args:tuple[UOp|int, ...], endpoint:int, data:UOp, n:UOp) -> UOp: # a bulk in flight holds up a run
-  req = UOp.placeholder((len(args),), dtypes.uint32, addrspace=AddrSpace.REG)
-  req = req.after(*[req.after(link).index(i).store(UOp.const(arg, dtypes.uint32)) for i, arg in enumerate(args)])
-  link = link.after(usb_start_exec(link, dev, accept, req, UOp.const(len(args) * 4, dtypes.uint64)))
-  return usb_wait(link.after(usb_start(link, dev, "usb_bulk", endpoint, data, n)), dev)
+def usb_turn(link:UOp, dev:str, accept:UOp, endpoint:int, data:UOp, n:UOp, **args) -> UOp: # a bulk in flight holds up a run
+  req = UOp.placeholder((ctypes.sizeof(Accept) // 4,), dtypes.uint32, addrspace=AddrSpace.REG)
+  link = mem_fields(link, req, *[(getattr(Accept, name), val) for name, val in args.items()])
+  link = link.after(usb_start_exec(link, dev, accept, req.after(link), UOp.const(ctypes.sizeof(Accept), dtypes.uint64)))
+  link = link.after(usb_start(link, dev, "usb_bulk", endpoint, data, n))
+  return link.after(usb_wait(link, dev))
 
 @uopfunc
-def usb_copyin(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp:
+def usb_copyin(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn sends a half and starts the gpu on the one before
   i = UOp.range(ceildiv(n, HALF) + 2, next(UOp.unique_num), dtype=dtypes.uint64)
   sent = i - i.minimum(1)
   before, start, end = ((x * HALF).minimum(n) for x in (sent, i, i + 1))
-
-  args = (sent, sent, ceildiv(end - start, 512), (i & 1) * HALF // SLOT, 0)
-  return link.after(usb_turn(link.after(i), dev, accept, args, 0x02, ptr + before, start - before).end(i)).sink()
+  s = usb_turn(link.after(i), dev, accept, 0x02, ptr + before, start - before,
+               go=sent, chunks=sent, sectors=ceildiv(end - start, 512), start=(i & 1) * HALF // SLOT, following=0)
+  return link.after(UOp(Ops.NOOP).after(s).end(i)).sink()
 
 @uopfunc
-def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp:
+def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn starts the gpu on a window and takes it
   i = UOp.range(ceildiv(n, SRAM_SIZE) + 1, next(UOp.unique_num), dtype=dtypes.uint64)
   start, end = ((x * SRAM_SIZE).minimum(n) for x in (i, i + 1))
-  sectors = ceildiv(end - start, 512)
-
-  args, stage = (0, i, sectors.ne(0).where(sectors | 0x8000, 0), 0, i + 1), usb_host(dev, "usb_stage").getaddr(host_of())
-  turn = usb_turn(link.after(i), dev, accept, args, 0x81, stage, sectors * 512)
-  taken = UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)
-  return link.after(UOp(Ops.NOOP).after(taken).end(i)).sink()
+  sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
+  s = usb_turn(link.after(i), dev, accept, 0x81, stage, sectors * 512,
+               go=0, chunks=i, sectors=sectors.ne(0).where(sectors | 0x8000, 0), start=0, following=i + 1)
+  s = s.after(UOp.ccall(libc.memcpy, ptr + start, stage.after(s), end - start))
+  return link.after(UOp(Ops.NOOP).after(s).end(i)).sink()
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
   rows = layout_args(get_call_kernel_args(call, call.body, (q.device,)))
@@ -382,12 +398,12 @@ class ASM24Device(Compiled):
 
     text = b"" # the calls of the firmware, as flags of the linker
     while b"\0" not in text:
-      check(libusb.libusb_control_transfer(handle, 0xC0, 0xE4, FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
+      check(libusb.libusb_control_transfer(handle, *READ, FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
       text += bytes(data)
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.split(b"\0")[0].decode())}
 
     # what the programs link to: its memory, this machine's, and the transfers
-    mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
+    mem = {"args": (ctypes.sizeof(Accept), ARGS), "words": (ctypes.sizeof(Words), 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
            "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000)}
     host = {name: usb_host(self.device, name).nbytes() for name in ("usb_request", "usb_stage", "usb_link")}
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in mem.items()}
@@ -418,7 +434,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]: # its bars, and the device id
-  Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(8)
+  Compiled.link_bufs[to_name(node, "words")].host[:] = bytes(ctypes.sizeof(Words))
   buf = Compiled.link_bufs[to_name(node, "pci_state")]
   buf.host[:] = bytes(buf.nbytes)
   host_run("pci_setup", pci_setup(UOp.extern((ctypes.sizeof(PCIState) // 4,), dtypes.uint32, node, "pci_state"), bus))
