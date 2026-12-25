@@ -4,8 +4,6 @@ import array, ctypes, struct, functools
 from dataclasses import dataclass
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.codegen.compile import compile_linear
-from tinygrad.engine.realize import link_linear, run_linear
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv
@@ -16,12 +14,14 @@ from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc, import_module
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
+from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_run
+from extra.rtnext.support.usb import usb_list, usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
+from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
 from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
 
 RING_SIZE, SDMA_MAX_COPY = 16 << 20, 1 << 30
-CUS = {"gfx950": (4, 36), "gfx1100": (6, 96), "gfx1200": (2, 32), "gfx1201": (4, 64)} # of an xcc: shader engines, cus
+CUS = {"gfx950": (4, 36), "gfx1100": (6, 96), "gfx1102": (2, 32), "gfx1200": (2, 32), "gfx1201": (4, 64)} # of an xcc: shader engines, cus
 
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
 WAIT_REG_MEM_FUNCTION_EQ  = 3 # ==
@@ -306,6 +306,8 @@ def amd_sdma_push(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
 # the gpu of a pci device: am boots it, python and the programs of am share its state
 
 class PCIIface:
+  host_size, host_paddrs = HOST_SIZE, staticmethod(host_paddrs)
+
   def __init__(self, dev:AMDDevice, dev_id:int):
     gpus = pci_list(0x1002, tuple(PCI_IDS))
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
@@ -326,8 +328,7 @@ class PCIIface:
     self.run(am_init)
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
-    call = UOp.sink(fn(state_for(self.host_dev), self.arch, *args), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call()
-    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
+    host_run(self.host_dev, fn.__name__, fn(state_for(self.host_dev), self.arch, *args))
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
 
@@ -346,13 +347,51 @@ class PCIIface:
     ih_interrupt_handler(self)
     self.run(am_fini)
 
+# the gpu behind a usb controller: am runs on the 8051, a block at a time
+
+class USBIface(PCIIface):
+  host_size = 2 << 20
+
+  def host_paddrs(self, addr:int, size:int) -> list[int]: return list(range(addr, addr + size, 0x1000))
+
+  def __init__(self, dev:AMDDevice, dev_id:int):
+    self.count, self.host = len(usb_list()), Device.canonicalize(f"ASM24:{dev_id}")
+    self.name, node = self.host, Device[self.host]
+    self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
+    dev.error_state = node.error_state
+    self.arch = DEV.target("AMD").arch or PCI_IDS[pci_id]
+
+    self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
+    self.node_state = Buffer(self.host, sz)
+    Compiled.link_bufs[to_name(self.host, "am_state")] = self.node_state
+    Compiled.link_bufs[to_name(self.host, "am_vram")] = self.bars[0]
+    Compiled.link_bufs[to_name(self.host, "am_mmio")] = self.bars[5]
+
+    # the 8051 has no room for the firmware of the gpu: it is in vram, past what a boot uses
+    self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
+    node.allocator.far, node.allocator.vram = TLSFAllocator(16 << 20, base=256 << 20), self.bars[0]._buf
+    self.run(am_init_state)
+    full, rest = am_init_blocks(self.arch)
+    for init_hw, *args in ([] if self.state.partial else full) + rest:
+      self.run(init_hw, *args)
+      if init_hw is am_reset: usb_open(self.host, cfg) # a reset takes the bars
+
+  def run(self, fn:Callable[..., UOp], *args):
+    self.node_state.host[:] = bytes(self.state)
+    host_run(self.host, fn.__name__, fn(state_for(self.host), self.arch, *args))
+    ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
+    err, self.state.err = self.state.err, 0
+    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
+
 # *****************
 # the device: its memory is planned here
 
 class AMDAllocator(Allocator['AMDDevice']):
   def __init__(self, dev:AMDDevice):
     super().__init__(dev)
-    (self.vram, self.host_ptes), self.window = gmc_init_pages(dev.iface), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
+    self.vram, self.host_ptes = gmc_init_pages(dev.iface, dev.iface.host_size)
+    self.window = TLSFAllocator(dev.iface.host_size, base=HOST, block_size=0x1000)
+    if isinstance(dev.iface, USBIface): Device[dev.iface.host].allocator.far = self.vram
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     paddr = self.vram.alloc(size:=round_up(size, 0x1000))
@@ -363,9 +402,10 @@ class AMDAllocator(Allocator['AMDDevice']):
     self.vram.free(storage.meta)
 
   def _map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
+    iface = self.dev.iface
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-    flags = gmc_pte(self.dev.iface.arch, 0, am.AMDGPU_VM_PTB, 0, system=True, uncached=True, snooped=True)
-    ptes = array.array('Q', [paddr | flags for paddr in host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))])
+    flags = gmc_pte(iface.arch, 0, am.AMDGPU_VM_PTB, 0, system=True, uncached=True, snooped=True)
+    ptes = array.array('Q', [paddr | flags for paddr in iface.host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
     return BufferStorage(va, len(ptes))
 
@@ -384,7 +424,7 @@ class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer
 
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
-  ifaces = [PCIIface]
+  ifaces = [PCIIface, USBIface]
   timestamp_divider = 100.0  # AMD GPU clock: ticks/us
   sleep_timeout_ms = 200
 
@@ -408,7 +448,7 @@ class AMDDevice(Compiled):
     gart = Buffer(self.device, 0x100, options=spec, initial_value=bytes(0x100))
     eop = Buffer(self.device, 0x1000, preallocate=True) if name.startswith("COMPUTE") else None
     doorbell = self.iface.create_queue(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))
-    return AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, Buffer(host_of(), 8, initial_value=bytes(8)), eop)
+    return AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, Buffer(host_of(self.device), 8, initial_value=bytes(8)), eop)
 
   @functools.cached_property
   def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did
