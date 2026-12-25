@@ -286,25 +286,26 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   s = s.after(UOp.native("sram_arm").call(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
   return s.index(1).set(0).index(0).set(following).sink(arg=KernelInfo("usb_accept", optimized=True))
 
-def usb_turn(link:UOp, accept:UOp, endpoint:int, ptr:UOp, size:UOp, go, chunks, sectors, start, following) -> UOp:
+def usb_turn(link:UOp, dev:str, accept:UOp, endpoint:int, ptr:UOp, size:UOp, chunks, sectors, go=0, start=0, following=0) -> UOp:
   req = UOp.placeholder((5,), dtypes.uint32, addrspace=AddrSpace.REG).after(link)
   req = req.after(*[req.index(i).store(UOp.const(arg, dtypes.uint32)) for i, arg in enumerate((go, chunks, sectors, start, following))])
-  return usb_run(link, accept.arg, accept, req, UOp.const(req.nbytes(), dtypes.uint64), ARGS, endpoint, ptr, size)
+  return usb_run(link, dev, accept, req, UOp.const(req.nbytes(), dtypes.uint64), ARGS, endpoint, ptr, size)
 
-def usb_copyin(link:UOp, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn sends a half and starts the gpu on the one before
+@uopfunc
+def usb_copyin(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn sends a half and starts the gpu on the one before
   i = UOp.range(ceildiv(n, HALF) + 2, next(UOp.unique_num), dtype=dtypes.uint64)
   sent = i - i.minimum(1)
   before, start, end = ((x * HALF).minimum(n) for x in (sent, i, i + 1))
   sectors, slot = ceildiv(end - start, 512), (i & 1) * HALF // SLOT
-  return usb_turn(link.after(i), accept, 0x02, ptr + before, start - before, go=sent, chunks=sent, sectors=sectors, start=slot, following=0).end(i)
+  return usb_turn(link.after(i), dev, accept, 0x02, ptr + before, start - before, go=sent, chunks=sent, sectors=sectors, start=slot).end(i).sink()
 
-def usb_copyout(link:UOp, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn starts the gpu on a window and takes it
+@uopfunc
+def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn starts the gpu on a window and takes it
   i = UOp.range(ceildiv(n, SRAM_SIZE) + 1, next(UOp.unique_num), dtype=dtypes.uint64)
   start, end = ((x * SRAM_SIZE).minimum(n) for x in (i, i + 1))
-  sectors, stage = ceildiv(end - start, 512), usb_host(accept.arg, "usb_stage").getaddr(host_of())
-  to_host = sectors.ne(0).where(sectors | 0x8000, 0)
-  turn = usb_turn(link.after(i), accept, 0x81, stage, sectors * 512, go=0, chunks=i, sectors=to_host, start=0, following=i + 1)
-  return UOp(Ops.NOOP).after(UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)).end(i)
+  sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
+  turn = usb_turn(link.after(i), dev, accept, 0x81, stage, sectors * 512, chunks=i, sectors=sectors.ne(0).where(sectors | 0x8000, 0), following=i + 1)
+  return UOp(Ops.NOOP).after(UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)).end(i).sink()
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
   rows = layout_args(get_call_kernel_args(call, call.body, (q.device,)))
@@ -313,14 +314,14 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
   return UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
 
 def usb_copy_submit(s:UOp, dst:UOp, src:UOp, q:UOp) -> UOp: # by the side that is the sram
-  shim, host = ("usb_copyout", dst) if src.device == q.device else ("usb_copyin", src)
+  out, host = (True, dst) if src.device == q.device else (False, src)
   link, accept = usb_host(q.device, "usb_link").after(*s.src[1:]), submit_on(usb_accept(q.device).call(), q.device, q.arg.name)
-  return UOp.native(shim).call(link, accept, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64))
+  return UOp.native("usb_copy").call(link, accept, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64), UOp.const(out))
 
 Compiled.pm_encode += PatternMatcher([
   # a program -> usb_exec
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
-  # a copy with the sram -> usb_copyin or usb_copyout
+  # a copy with the sram -> usb_copy
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
    .after(allow_any_len=True, name="s"), usb_copy_submit),
   # the program that accepts a copy -> its address
@@ -329,8 +330,8 @@ Compiled.pm_encode += PatternMatcher([
 ])
 Compiled.pm_lower["CPU"] += PatternMatcher([
   (UPat.native("usb_exec").call(UPat.var("link"), UPat.var("image"), UPat.var("req")), usb_exec),
-  (UPat.native("usb_copyin").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n")), usb_copyin),
-  (UPat.native("usb_copyout").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n")), usb_copyout),
+  (UPat.native("usb_copy").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n"), UPat.cvar("out")),
+   lambda link, accept, ptr, n, out: (usb_copyout if out.val else usb_copyin)(link, accept.arg, accept, ptr, n)),
 ])
 
 # *** memory
