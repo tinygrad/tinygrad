@@ -80,7 +80,7 @@ def _b_qgemv() -> UOp:
   r3_w2 = r3_1t & (qt.eq(_gguf.IQ4_XS) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.Q4_K)) & (inf >= 4096) & (outf >= 2048) & (outf % 2).eq(0)
   w1 = (inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) | (is_moe & (tok >= 16) & (inf <= 2048))
   is_rpw2 = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._RPW2_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  rpw_dec = (r3_w2.logical_not() & (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288)))).where(
+  rpw_dec = (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288))).where(
     (inf <= 1024).where(1, (outf % 2).eq(0).where(2, 1)), 1)
   rpw_pre = ((tok <= 32) | (outf % 4).ne(0)).where((outf % 2).eq(0).where(2, 1), 4)
   rpw = (is_moe & (tok >= 16)).where(rpw_pre, rpw_dec)
@@ -177,7 +177,7 @@ def _b_qgemv() -> UOp:
                                          _p(4, (tok,), "i32"), _p(5, (mt_rt,), "i32"), _p(6, (mt_rt,), "i32"), _p(7, (mt_rt,), "i32"),
                                          _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
   k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
-  k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf, arch)
+  k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf)
   cond_iq4_lds = ((arch >= 11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS)
                   & (inf >= arch.eq(11).where(8192, 2048)))
   k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))

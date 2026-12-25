@@ -478,19 +478,16 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
   kname = name + (QUANT_NAMES[qt] if isinstance(qt, int) else "quant")
   return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
-def _iq4_lds_gemv_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_features:UOp, arch:UOp) -> UOp:
+def _iq4_lds_gemv_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_features:UOp) -> UOp:
   # Single-token IQ4_XS decode kernel using a 1KB in-LDS f16x2 byte LUT (zero global LUT load, zero x-sum bias).
   gc = in_features // 32
   k_waves = (gc + 31) // 32
   k_steps = (k_waves + 15) // 16
-  wk_full = (k_waves + k_steps - 1) // k_steps
-  r3_mid = arch.eq(11) & (in_features < 8192)
-  waves_k = r3_mid.where((in_features >= 6144).where(4, 2).minimum(k_waves), wk_full)
-  w_rows = r3_mid.where((in_features >= 6144).where((out_features % 2).eq(0).where(2, 1), (out_features % 4).eq(0).where(4, 1)), 1)
+  waves_k = (k_waves + k_steps - 1) // k_steps
   steps = (gc + waves_k * 32 - 1) // (waves_k * 32)
-  rb = UOp.range(out_features // w_rows, 0, AxisType.GLOBAL)
-  lane, wave_k, w_row = UOp.range(32, -1, AxisType.WARP), UOp.range(waves_k, 1, AxisType.LOCAL), UOp.range(w_rows, 2, AxisType.LOCAL)
-  row, tid, thr = rb * w_rows + w_row, (w_row * waves_k + wave_k) * 32 + lane, w_rows * waves_k * 32
+  row = UOp.range(out_features, 0, AxisType.GLOBAL)
+  lane, wave_k = UOp.range(32, -1, AxisType.WARP), UOp.range(waves_k, 1, AxisType.LOCAL)
+  tid, thr = wave_k * 32 + lane, waves_k * 32
   g_lds, gi = UOp.alloc((256,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range((256 + thr - 1) // thr, 20)
   b = tid + gi * thr
   bm = b.minimum(255).cast(dtypes.uint32)
@@ -514,10 +511,10 @@ def _iq4_lds_gemv_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_features:
       d = _amd_fdot2(lut_r[(w_u >> (b_i * 8)) & 255 if b_i else (w_u & 255)].load(), _cvt_pk_f16(x0[j][b_i], x1[j][b_i]), d)
   upd = acc[0].store(acc.after(s)[0].load() + ok.where(d * sc, z)).end(s)
   wsum = warp_reduce(acc.after(upd)[0].load(), full_wave=True, dpp=True)
-  w_lds = UOp.alloc((w_rows, waves_k), dtypes.float32, addrspace=AddrSpace.LOCAL)
-  w_r, kr = w_lds.after(w_lds[w_row, wave_k.valid(lane.eq(0))].store(wsum).barrier()), UOp.range(waves_k, 12)
-  return out[0, row.valid(wave_k.eq(0) & lane.eq(0))].store(w_r[w_row, kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
-    lane, wave_k, w_row, rb).sink(arg=KernelInfo(name="linear_quant", opts_to_apply=()))
+  w_lds = UOp.alloc((waves_k,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  w_r, kr = w_lds.after(w_lds[wave_k.valid(lane.eq(0))].store(wsum).barrier()), UOp.range(waves_k, 12)
+  return out[0, row.valid(wave_k.eq(0) & lane.eq(0))].store(w_r[kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
+    lane, wave_k, row).sink(arg=KernelInfo(name="linear_quant", opts_to_apply=()))
 
 # ******** 8-lane split q8_1 quantizer + zero-LDS RDNA3/4 sudot4 multi-token GEMV ********
 

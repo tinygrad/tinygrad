@@ -8,7 +8,7 @@ from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
 from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.models.qwen35 import kernels as QK
-from slopkernels.specs.ops import rope_freqs
+from slopkernels.specs.ops import rmsnorm, rope_freqs
 from slopkernels.specs.qwen35 import Qwen35Config
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
@@ -91,7 +91,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                            _alloc((1, c.n_v_heads, T_pad, c.head_v_dim)), cs_t), qkv, cw.flatten(1), start_pos, T)
           rec_in = rec_states[i]
         else:
-          window = Tensor(start_pos).eq(0).where(0, cs_t).cat(qkv.cast(cs_t.dtype), dim=1).contiguous()
+          window = (Tensor(start_pos).eq(0).where(0, cs_t).cat(qkv[:, :T].cast(cs_t.dtype), dim=1)
+                    .pad_to((1, c.conv_kernel - 1 + T_pad, conv_ch)).contiguous())
           conv_store = cs_t.uop.store(window[:, T:T + c.conv_kernel - 1].uop)
           cwf = cw.flatten(1)
           conv = functools.reduce(lambda a, b: a + b, (window[:, j:j + T_pad] * cwf[:, j] for j in range(c.conv_kernel))).silu()
@@ -102,9 +103,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           rec_in = Tensor(rec_states[i].uop.after(conv_store))
         core = unwrap(ops.gated_delta(q, k, v, beta, alpha, rec_in, start_pos, T))
         w_sn = weights[p+"ssm_norm.weight"]
-        (z,) = ops.run_uop(QK.gdn_norm_gate(c.n_v_heads, c.head_v_dim, T_pad, eps=c.norm_eps,
-                                            gate_dt=out_gate.dtype, w_dt=w_sn.dtype, out_dt=h_dt),
-                           (_alloc((1, T_pad, vd), h_dt),), core, out_gate, w_sn, T)
+        if c.head_v_dim % 32 == 0:
+          (z,) = ops.run_uop(QK.gdn_norm_gate(c.n_v_heads, c.head_v_dim, T_pad, eps=c.norm_eps,
+                                              gate_dt=out_gate.dtype, w_dt=w_sn.dtype, out_dt=h_dt),
+                             (_alloc((1, T_pad, vd), h_dt),), core, out_gate, w_sn, T)
+        else:
+          z = (rmsnorm(core.transpose(1, 2), w_sn, c.norm_eps)
+               * out_gate.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).float().silu()).reshape(1, T_pad, vd).cast(h_dt).contiguous()
         sub = _lin(p+"ssm_out.weight", z, T)
       else:
         qg = _lin(p+"attn_q.weight", h, T)
