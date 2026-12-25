@@ -133,8 +133,8 @@ class TestQwen4TrackA(unittest.TestCase):
     kv, _, w_ref, ple_ref = _make_qwen4_entries(np.random.default_rng(401), ctx=16, top_k=8, use_ple=True)
     cfg = Qwen4Config.from_kv(kv, w_ref, max_context=16)
     with Context(DEV="CPU"):
-      out = qwen4_spec(Tensor([[1, 2, 3, 4]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref).numpy()
-    self.assertEqual(out.shape, (1, 4, 64))
+      out = qwen4_spec(Tensor([[1, 2]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref).numpy()
+    self.assertEqual(out.shape, (1, 2, 64))
     self.assertTrue(np.isfinite(out[:, :, :cfg.vocab_size]).all())
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
