@@ -1,7 +1,12 @@
 from __future__ import annotations
 import queue
-from dataclasses import dataclass
-from typing import Any, Callable, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol, TYPE_CHECKING
+from tinygrad import Tensor, UOp, dtypes
+from tinygrad.llm.model import _default_chunk_size
+
+if TYPE_CHECKING:
+  from tinygrad.llm.model import Transformer
 
 @dataclass
 class StepResult:
@@ -176,3 +181,116 @@ class Scheduler:
     self.filling = [r for r in self.filling if not r.done]
     self.decoding = [r for r in self.decoding if not r.done]
     return changed
+
+@dataclass
+class SlotState:
+  """The valid token prefix and ownership lease for one physical KV-cache slot."""
+  id: int
+  owner: Request|None = None
+  tokens: list[int] = field(default_factory=list)
+  n: int = 0
+  last_used: int = 0
+
+class FixedSlotModelAdapter:
+  """Expose an attention-only Transformer with physical KV slots to Scheduler."""
+  def __init__(self, model:Transformer, prefill_chunk:int|None=None):
+    assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
+    assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
+    self.model = model
+    self.max_context = model.config.max_context
+    self.prefill_chunk = (_default_chunk_size(model.config, model.token_embd.weight.device)
+                          if prefill_chunk is None else prefill_chunk)
+    assert self.prefill_chunk > 0, "prefill_chunk must be positive"
+    self.prefill_chunk = min(self.prefill_chunk, self.max_context)
+    self.slots = [SlotState(i) for i in range(model.config.max_slots)]
+    self._clock = 0
+
+  def _touch(self, state:SlotState) -> None:
+    self._clock += 1
+    state.last_used = self._clock
+
+  def _state(self, req:Request) -> SlotState:
+    state = req.state
+    assert isinstance(state, SlotState), "request has no fixed-slot state"
+    assert state.owner is req and self.slots[state.id] is state, "request does not own its cache slot"
+    return state
+
+  @staticmethod
+  def _prefix_len(tokens:list[int], history:list[int], limit:int) -> int:
+    n = 0
+    for a, b in zip(tokens, history):
+      if n == limit or a != b: break
+      n += 1
+    return n
+
+  def attach(self, req:Request) -> bool:
+    assert not any(s.owner is req for s in self.slots), "request already owns a cache slot"
+    idle = [s for s in self.slots if s.owner is None]
+    if not idle: return False
+
+    history, limit = req.history, req.prefill_target - (not req.generated)
+    matches = [(self._prefix_len(s.tokens, history, min(limit, s.n)), s) for s in idle]
+    longest = max(n for n, _ in matches)
+    if longest:
+      # If prefixes tie, overwrite the least recently used divergent suffix.
+      state, restored = min((s for n, s in matches if n == longest), key=lambda s:(s.last_used, s.id)), longest
+    else:
+      free = [s for s in idle if not s.n]
+      state, restored = (min(free, key=lambda s:s.id) if free else min(idle, key=lambda s:(s.last_used, s.id))), 0
+
+    state.owner, state.n = req, restored
+    state.tokens = history[:restored]
+    self._touch(state)
+    req.state, req.n = state, restored
+    return True
+
+  def prefill(self, req:Request, end:int, *, replay:bool=False) -> StepResult:
+    state = self._state(req)
+    start, history = req.n, req.history
+    assert start == state.n and state.tokens == history[:start], "request cache frontier is inconsistent"
+    assert start < end <= req.prefill_target, "invalid prefill range"
+    count = end - start
+    chunk = self.prefill_chunk
+    assert count <= chunk
+    tokens = Tensor([history[start:end] + [0] * (chunk - count)], dtype=dtypes.int32)
+    if chunk > 1: tokens = tokens[:, :UOp.variable("toks", 1, chunk).bind(count)]
+    out = self.model(tokens, (start,), Tensor([req.temperature]), cache_slots=(state.id,)).realize()
+    emitted = not replay and not req.generated and end == req.prefill_target
+    result = StepResult([int(out.item())] if emitted else [], end)
+    state.tokens, state.n = history[:end], end
+    self._touch(state)
+    return result
+
+  def decode(self, reqs:list[Request]) -> list[StepResult]:
+    if not reqs: return []
+    states = [self._state(req) for req in reqs]
+    assert len({state.id for state in states}) == len(states), "decode requests must own distinct cache slots"
+    for req, state in zip(reqs, states):
+      assert req.n == state.n and req.n == len(req.history) - 1, "decode must consume the last emitted token"
+      assert state.tokens == req.history[:req.n], "request cache frontier is inconsistent"
+
+    tokens = Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
+    positions = tuple(req.n for req in reqs)
+    temperature = Tensor([reqs[0].temperature] if len(reqs) == 1 else [[req.temperature] for req in reqs])
+    out = self.model(tokens, positions, temperature, cache_slots=tuple(state.id for state in states)).realize()
+    # A single host transfer preserves input-row order and avoids one synchronization per request.
+    decoded = [int(t) for t in out.flatten().tolist()]
+    assert len(decoded) == len(reqs)
+    results = []
+    for req, state, token in zip(reqs, states, decoded):
+      history, n = req.history, req.n + 1
+      state.tokens, state.n = history[:n], n
+      self._touch(state)
+      results.append(StepResult([token], n))
+    return results
+
+  def release(self, req:Request, *, keep:bool) -> None:
+    state = self._state(req)
+    if keep:
+      assert req.n == state.n, "request cache frontier is inconsistent"
+      state.tokens, state.n = req.history[:req.n], req.n
+    else:
+      state.tokens, state.n = [], 0
+    state.owner = None
+    req.state = None
+    self._touch(state)
