@@ -51,7 +51,7 @@ if __name__ == "__main__":
     elif check == z3.sat:
       print(colored("simplify INCORRECT!", "red"))
       print(solver.model())
-      var_vals = {s:solver.model()[z] for s,z in zip(variable_names, z3_vars)}
+      var_vals = {s:solver.model().eval(z, model_completion=True).as_signed_long() for s,z in zip(variable_names, z3_vars)}
       print("reproduce with:")
       print("var_vals = ", var_vals)
       print("globals = var_vals|{'cdiv':cdiv,'cmod':cmod}")

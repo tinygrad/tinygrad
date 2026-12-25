@@ -30,14 +30,15 @@ class TestGroupedDims(unittest.TestCase):
     flat = UOp.const(0)
     for i, idx in enumerate(idxs):
       flat = flat + idx * int(math.prod(dims[i+1:]))
-    flat_p = flat.substitute({s: UOp(Ops.SPECIAL, src=s.src, arg=s.arg+"_p") for s in specials})
+    primed = {s: UOp(Ops.SPECIAL, src=s.src, arg=s.arg+"_p") for s in specials}
+    flat_p = flat.substitute(primed)
     solver = z3.Solver()
-    [z3_flat, z3_flat_p] = uops_to_z3(solver, flat, flat_p)
+    z3_flat, z3_flat_p, *z3_specials = uops_to_z3(solver, flat, flat_p, *primed.keys(), *primed.values())
     # bounds
     self.assertEqual(solver.check(z3_flat < 0), z3.unsat, f"flat can be negative: {dims=}")
     self.assertEqual(solver.check(z3_flat >= total), z3.unsat, f"flat can be >= {total}: {dims=}")
     # injectivity: flat == flat' but inputs differ => unsat
-    inputs_differ = z3.Or(*[z3.Int(s.arg) != z3.Int(s.arg+"_p") for s in specials])
+    inputs_differ = z3.Or(*[a != b for a,b in zip(z3_specials[:len(primed)], z3_specials[len(primed):])])
     self.assertEqual(solver.check(z3.And(z3_flat == z3_flat_p, inputs_differ)), z3.unsat, f"not injective: {dims=}")
 
   def test_grouped_dims(self):
