@@ -31,9 +31,8 @@ def usb_list() -> list:
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
-FLAGS, CODE, CODE_END = 0x2100, 0x4000, 0x10000
-BUFS, DATA, STACK, ARGS = 0x1000, 0x4000, 0x5C00, 0x5E00
-FAR_SIZE = 0x1000
+CODE, PAGE = 0x4000, 1024
+ARGS, FAR_SIZE = 0x5E00, 0x1000
 
 # *** 1. copies: vram <-> sram
 
@@ -121,7 +120,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 # *** sdcc: the stack is 190 bytes, no pass may spill
 
 SDCC = "sdcc -mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
-LINK = f"--nostdlib --xram-loc {DATA:#x} --xram-size {STACK - DATA:#x} --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
+LINK = "--nostdlib --xram-loc 0x4000 --xram-size 0x1c00 --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
 
 @diskcache
 def sdcc(files:tuple[tuple[str, bytes], ...], flags:str, out:str) -> bytes:
@@ -175,7 +174,7 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer: # where it goes and its entry
   symbols = usb_symbols(dev, prg)
   defs = " ".join(f"-Wl-g_{sym}={symbols[sym]:#x}" for sym in re.findall(r"S _(\w+) Ref", rel)) # an unused one fails the link
 
-  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), 1024)
+  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), PAGE)
   addr = dev.code.alloc(size)
   dev.generation += addr == CODE # it started over
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
@@ -192,12 +191,12 @@ Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR,
 
 # *** 3. 8051 -> host
 
-class Link(c.Struct): # what the 8051 has loaded: a bit for each 1 KB of code
+class Link(c.Struct): # what the 8051 has loaded: a bit for each PAGE
   _fields_ = [(name, ctypes.c_uint64) for name in ("err", "generation", "loaded")]
 
-MOVE = 496 # bytes of a tlp_read or tlp_write, after the address and the size
+CTRL, MOVE = 512, 496 # bytes of a control transfer, and of a tlp_read or tlp_write in it
 
-HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": 520, "usb_stage": SRAM_SIZE, "usb_link": ctypes.sizeof(Link)} # their bytes
+HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": ctypes.sizeof(Link)} # their bytes
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern((HOST[name],), dtypes.uint8, host_of(), to_name(dev, name))
 
@@ -239,7 +238,7 @@ def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: 
   off = i * MOVE
   size = (n - off).minimum(MOVE)
 
-  req = UOp.placeholder((2 + MOVE // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(link, i).index(0).set(addr + off).index(1).set(size)
+  req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(link, i).index(0).set(addr + off).index(1).set(size)
   if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
   fn = UOp.extern((), dtypes.uint64, None, to_name(dev, "tlp_write" if write else "tlp_read"))
   done = usb_request(link.after(i), dev, RUN, fn, ARGS, req.index(0), size + 16)
@@ -256,18 +255,18 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS, endpo
   generation, nbytes, addr, entry = [head.index(i).load() for i in range(4)]
 
   # The code is sent once in a generation
-  bit = UOp.const(1, dtypes.uint64) << (addr - CODE) // 1024
+  bit = UOp.const(1, dtypes.uint64) << (addr - CODE) // PAGE
   loaded = link.cfield(Link.generation).load().eq(generation).where(link.cfield(Link.loaded).load(), 0)
   def load(link:UOp) -> UOp:
-    off = 512 * (block:=UOp.range(nbytes // 512, next(UOp.unique_num), dtype=dtypes.uint64))
-    return link.after(usb_request(link.after(block), dev, LOAD, addr + off, 1, image + 32 + off, UOp.const(512, dtypes.uint64)).end(block))
+    off = CTRL * (block:=UOp.range(nbytes // CTRL, next(UOp.unique_num), dtype=dtypes.uint64))
+    return link.after(usb_request(link.after(block), dev, LOAD, addr + off, 1, image + 32 + off, UOp.const(CTRL, dtypes.uint64)).end(block))
   link = UOp.cond((loaded & bit).eq(0), load, link)
   link = link.cfield(Link.generation).set(generation).cfield(Link.loaded).set(loaded | bit)
   return usb_request(link, dev, RUN, entry, at, req.index(0), n, endpoint, ptr, size).sink()
 
 def usb_exec(link:UOp, image:UOp, req:UOp) -> UOp:
   dev, n, at = image.arg, UOp.const(req.max_numel(), dtypes.uint64), ARGS
-  if req.max_numel() > 512:
+  if req.max_numel() > CTRL:
     at = UOp.alloc((req.max_numel(),), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
     link, n = link.after(usb_memory(link, dev, True, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
   return usb_run(link, dev, image, req, n, at)
@@ -370,10 +369,10 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code, self.generation = BumpAllocator(CODE_END - CODE, base=CODE), 0
+    self.code, self.generation = BumpAllocator(0x10000 - CODE, base=CODE), 0
     self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
 
-    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), FLAGS, 1, data:=(ctypes.c_ubyte * 512)(), 512, 1000))
+    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x2100, 1, data:=(ctypes.c_ubyte * CTRL)(), CTRL, 1000))
     text = bytes(data)[:bytes(data).index(0)] # the calls of the firmware, as flags of the linker
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.decode())}
 
@@ -395,7 +394,7 @@ class ASM24Device(Compiled):
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
     super().__init__(dev)
-    self.xdata, self.far, self.vram = TLSFAllocator(DATA - BUFS, base=BUFS), None, 0
+    self.xdata, self.far, self.vram = TLSFAllocator(0x3000, base=0x1000), None, 0
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     pool, base = (self.xdata, 0) if size < FAR_SIZE else (self.far, self.vram)
