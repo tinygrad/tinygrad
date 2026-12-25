@@ -441,6 +441,8 @@ def lift(call:UOp) -> UOp: # callees are lifted already
   return call.replace(src=(body, *args))
 pm_lift = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift)])
 
+# **** 5. lower
+
 def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   # lower for the device that runs it, then every storage and address is an arg
   rules, lt_patches = Compiled.pm_lower[device.split(":")[0]], list[UOp]()
@@ -453,7 +455,8 @@ def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   return lifted.after(*dedup(lt_patches))
 
 def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program, the link patches wait after its submit
-  encoded = graph_rewrite(call, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name="encode")
+  encoded = graph_rewrite(call, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name=f"encode {dev}")
   lowered = unwrap(lower_call(encoded, dev))
-  program = to_program((fn:=lowered.without_after).body, Device.renderer_for(dev, True)).call(*fn.src[1:])
-  return make_submit(program, q=queue_param(dev, queue), deps=lowered.src[1:] if lowered is not fn else ())
+  fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
+  program = to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:])
+  return make_submit(program, q=queue_param(dev, queue), deps=patches)
