@@ -380,22 +380,23 @@ class ASM24Device(Compiled):
     self.code, self.generation = BumpAllocator(CODE_END - CODE, base=CODE), 0
     self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
 
-    text = b""
+    text = b"" # the calls of the firmware, as flags of the linker
     while b"\0" not in text:
       check(libusb.libusb_control_transfer(handle, 0xC0, 0xE4, FLAGS + len(text), 1, data:=(ctypes.c_ubyte * 64)(), 64, 1000))
       text += bytes(data)
     self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.split(b"\0")[0].decode())}
-    Compiled.link_bufs |= {to_name(self.device, name): self.calls[name] for name in ("tlp_read", "tlp_write")}
 
+    # what the programs link to: its memory, this machine's, and the transfers
     mem = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "usb_sram": (SRAM_SIZE, 0x200000), "usb_sys": (0x3000, 0x820000), "pci_rows": (104, None)}
-    Compiled.link_bufs |= {to_name(self.device, k): Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for k, (n, at) in mem.items()}
-    host = {k: Buffer(host_of(), n:=usb_host(self.device, k).nbytes(), initial_value=bytes(n)) for k in ("usb_request", "usb_stage", "usb_link")}
-    Compiled.link_bufs |= {to_name(self.device, k): buf for k, buf in host.items()}
-    self.error_state = host["usb_link"].view(8, 0)
+    host = {name: usb_host(self.device, name).nbytes() for name in ("usb_request", "usb_stage", "usb_link")}
+    bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in mem.items()}
+    bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in host.items()}
     for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
       xfer = libusb.libusb_alloc_transfer(0).contents
       xfer.dev_handle, xfer.type, xfer.timeout = handle, kind, 30000
-      Compiled.link_bufs[to_name(self.device, name)] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
+      bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
+    Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in {**self.calls, **bufs}.items()}
+    self.error_state = bufs["usb_link"].view(8, 0)
 
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
     self.mem_read = host_link("mem_read", usb_memory(link, self.device, False, *args))
