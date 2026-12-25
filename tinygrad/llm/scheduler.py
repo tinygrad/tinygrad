@@ -35,7 +35,6 @@ class Request:
     # On resume, replay everything except the last emitted token; decode consumes that token next.
     return len(self.ids) if not self.generated else len(self.ids) + len(self.generated) - 1
 
-
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
@@ -178,7 +177,6 @@ class Scheduler:
 
 @dataclass
 class SlotState:
-  """The valid token prefix and ownership lease for one physical KV-cache slot."""
   id: int
   owner: Request|None = None
   tokens: list[int] = field(default_factory=list)
@@ -186,7 +184,6 @@ class SlotState:
   last_used: int = 0
 
 class ModelAdapter:
-  """Own model execution and physical cache state for a Transformer."""
   def __init__(self, model:Transformer, prefill_chunk:int|None=None):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
