@@ -92,14 +92,14 @@ def broadcast_and_devec_wmma(b:UOp):
     src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
   return UOp.stack(*src).reshape(b.shape)
 
+pat_wmma = UPat(Ops.WMMA, name="wmma")
 pm_wmma_add = PatternMatcher([
-  (UPat(Ops.WMMA, name="wmma") + UPat.var("add"),
+  (pat_wmma + UPat.var("add"),
    lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
-  # push permute/reshape to the other side of the add
-  (UPat(Ops.PERMUTE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="permute") + UPat.var("add"),
-    lambda wmma,permute,add: (wmma + add.permute(argsort(permute.marg))).permute(permute.marg)),
-  (UPat(Ops.PERMUTE, src=(UPat(Ops.RESHAPE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="reshape"), UPat()), name="permute") + UPat.var("add"),
-    lambda wmma,reshape,permute,add: (wmma + add.permute(argsort(permute.marg)).reshape(wmma.shape)).reshape(reshape.shape).permute(permute.marg)),
+  # push permute/reshape to the other side of the add. a larger add stays outside, it would repeat the WMMA
+  ((UPat(Ops.PERMUTE, src=(UPat.any(pat_wmma, UPat(Ops.RESHAPE, src=(pat_wmma, UPat()))), UPat()), name="permute") + UPat.var("add")).named("x"),
+   lambda x,wmma,permute,add: (wmma + add.expand(x.shape).permute(argsort(permute.marg)).reshape(wmma.shape))
+    .reshape(permute.src[0].shape).permute(permute.marg) if x.shape == permute.shape else None),
 ])
 
 pm_expand_broadcast = pm_wmma_add+PatternMatcher([

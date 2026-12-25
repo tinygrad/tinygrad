@@ -150,6 +150,21 @@ class TestTensorCores(unittest.TestCase):
     helper_linearizer_opt(a.matmul(b, dtype=tc.dtype_out), [[Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))]],
                           atol=3e-2, rtol=1e-3, check_default_opt=False)
 
+  @Context(ALLOW_TF32=1)
+  @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
+  def test_tensor_cores_broadcast_add(self):
+    # the add broadcasts over M and varies over the batch, which the WMMA doesn't have. the WMMA is not repeated for an upcast batch
+    tc = next(tc for tc in Device[Device.DEFAULT].renderer.tensor_cores if tc.dtype_in not in dtypes.fp8s)
+    N, M, K = tc.dims
+    a, b, c = _tc_rand(M, K, dtype=tc.dtype_in), _tc_rand(K, N, dtype=tc.dtype_in), _tc_rand(2, 1, N, dtype=tc.dtype_out)
+    tc_opt, upcast_batch = Opt(OptOps.TC, 0, (-1, 0, 1)), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))
+    for opts in ([tc_opt], [tc_opt, upcast_batch]):
+      with self.subTest(opts=opts):
+        r = a.expand(2, M, K).matmul(b.expand(2, K, N), dtype=tc.dtype_out) + c
+        ast = helper_linearizer_opt(r, [opts], atol=3e-2, rtol=1e-3, check_default_opt=False)
+        program = to_program(replace_opts(ast, opts), Device[Device.DEFAULT].renderer)
+        self.assertEqual(len([u for u in program.src[1].src if u.op is Ops.WMMA]), 1)
+
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.tensor_cores, "test requires tensor cores")
   def test_tensor_cores_padto_warp(self):
     # the WARP is the hardware simdgroup width, it can't be padded
