@@ -222,9 +222,9 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   rel, symbols = obj.decode(), usb_symbols(dev, prg)
   sizes = {name: int(size, 16) for name, size in re.findall(r"^A (\w+) size (\w+)", rel, re.M)}
   externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
-  if sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{sizes['XSEG']} bytes of static data, {0x1C00} fit")
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
+  if len(code) > dev.code.size or sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{len(code)} bytes of code or {sizes['XSEG']} of data do not fit")
   addr = PINNED.get(prg.src[0].arg.name) or dev.code.alloc(len(code)) # code starts over when it is full
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
