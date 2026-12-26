@@ -212,11 +212,7 @@ def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = [u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL]
   externs = {u.src[1].body.arg.code: u.replace(op=Ops.EXTERN, src=u.src[:1]) for u in linked}
   addrs = {sym: resolve_extern(LinkCtx([]), b).getaddr(dev.device).val for sym, b in externs.items()}
-
-  far = {sym: addrs[sym] for sym, b in externs.items() if on_pcie(b)}
-  dev.cells |= {addr: Buffer(dev.device, 8, initial_value=struct.pack('<Q', addr)) for addr in far.values() if addr not in dev.cells}
-
-  return {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
+  return dev.calls | {sym: dev.cell(addr)._buf if on_pcie(externs[sym]) else addr for sym, addr in addrs.items()}
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
@@ -428,7 +424,7 @@ class ASM24Device(Compiled):
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
-    self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
+    self.images = dict[bytes, Buffer]()
     self.calls = dict(zip(("tlp_r4", "tlp_w4", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">7H", data)))
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
@@ -439,6 +435,9 @@ class ASM24Device(Compiled):
       bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
     Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in bufs.items()}
     self.error_state = bufs["usb_link"].view(8, 0)
+
+  @functools.cache
+  def cell(self, addr:int) -> Buffer: return Buffer(self.device, 8, initial_value=struct.pack('<Q', addr)) # holds the address of far memory
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
