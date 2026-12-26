@@ -53,7 +53,7 @@ class TestGEPAndVectorizeRewrite(unittest.TestCase):
 
 
 import inspect
-from tinygrad.uop.ops import graph_rewrite, _substitute, rewrite_group
+from tinygrad.uop.ops import graph_rewrite, _substitute, rewrite_group, RewriteContext
 from tinygrad.uop.symbolic import symbolic_simple
 
 def assert_not_reached(): assert False, "This function should not be reached"
@@ -177,6 +177,11 @@ class TestRecurse(unittest.TestCase):
       graph_rewrite(a, pm, bottom_up=True)
 
 class TestCallRewrite(unittest.TestCase):
+  @Context(SPEC=0)
+  def test_bodyless_call_with_spec_disabled(self):
+    call = UOp(Ops.CALL)
+    self.assertIs(graph_rewrite(call, PatternMatcher([])), call)
+
   def test_wrap_node_in_call(self):
     a = UOp.variable('a', 0, 10, dtype=dtypes.float).stage()
     call = UOp.native("f", a).call()
@@ -217,6 +222,43 @@ class TestBidirectional(unittest.TestCase):
     ctx_list = []
     graph_rewrite(c, pm, ctx=ctx_list, bpm=bpm)
     self.assertListEqual(ctx_list, [('+', True), (1, True), (1, False), (2, True), (2, False), ('+', False)])
+
+class TestUnifiedRewrite(unittest.TestCase):
+  def test_repeated_sources_share_one_rewrite(self):
+    a, b = UOp.const(1), UOp.const(2)
+    visits: list[UOp] = []
+    def replace_const(ctx, x):
+      ctx.append(x)
+      return UOp.const(2)
+    pm = PatternMatcher([(UPat(Ops.CONST, arg=1, name="x"), replace_const)])
+    # Repeated edges to one source should not use the stack budget of distinct nodes.
+    with Context(REWRITE_STACK_LIMIT=20):
+      self.assertIs(graph_rewrite(UOp.sink(*([a]*100)), pm, ctx=visits), UOp.sink(*([b]*100)))
+    self.assertEqual(visits, [a])
+
+  def test_tuple_subclass_preserves_operand_order(self):
+    class ReverseIteration(tuple):
+      def __iter__(self): return reversed(self)
+    a, b, c = UOp.variable("tuple_src", 0, 10), UOp.const(1), UOp.const(2)
+    src = ReverseIteration((a, b))
+    sub = UOp(Ops.SUB, src)
+    self.assertIs(sub.src, src)  # a cached SUB with a plain tuple would bypass this case
+    self.assertIs(graph_rewrite(sub, _substitute, {a:c}), UOp(Ops.SUB, (c, b)))
+
+  def test_leaf_resolved_by_reentrant_rewrite(self):
+    def bottom(ctx, x):
+      if (rewrite:=ctx.pop("rewrite", None)) is not None: ctx["inner"] = rewrite.unified_rewrite(x)
+    def top(ctx):
+      ctx["visits"] += 1
+      return UOp.const(2)
+    pm = PatternMatcher([(UPat(Ops.CONST, arg=1), top)])
+    bpm = PatternMatcher([(UPat(Ops.CONST, arg=1, name="x"), bottom)])
+    state = {"visits": 0}
+    state["rewrite"] = rewrite = RewriteContext(pm, bpm, state)
+    expected = UOp.const(2)
+    self.assertIs(rewrite.unified_rewrite(UOp.const(1)), expected)
+    self.assertIs(state.get("inner"), expected)
+    self.assertEqual(state["visits"], 1)
 
 class TestStopEarly(unittest.TestCase):
   def test_stop_early(self):
