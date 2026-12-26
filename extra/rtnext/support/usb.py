@@ -159,10 +159,11 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    UOp.native("tlp_copy").call(tlp_addr(dst), src, n) if on_pcie(dst) else near_copy(dst, src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("i")).store(UPat(dtype=dtypes.uint64, name="v")), lambda b, i, v: # the low half first
-   b.bitcast(dtypes.uint32).index(i * 2).set(v.cast(dtypes.uint32)).index(i * 2 + 1).store((v >> 32).cast(dtypes.uint32)) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("i")).load(dtype=dtypes.uint64), lambda b, i:
-   sum(b.bitcast(dtypes.uint32).index(i * 2 + half).load().cast(dtypes.uint64) << 32 * half for half in range(2)) if on_pcie(b) else None),
+  (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
+   UOp.native("tlp_copy").call(tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
+                               UOp.const(8, dtypes.uint64)) if on_pcie(p) else None),
+  (UPat(Ops.INDEX, name="p").load(dtype=dtypes.uint64), lambda p: (val:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(
+   UOp.native("tlp_fetch").call(tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint64))).index(0).load() if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: UOp.native(f"tlp_w{p.dtype.itemsize}").call(tlp_addr(p), v) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(), lambda p: UOp.native(f"tlp_r{p.dtype.itemsize}", dtype=p.dtype).call(tlp_addr(p)) if on_pcie(p) else None),
 ])
