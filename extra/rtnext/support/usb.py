@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re
 from dataclasses import replace
-from tinygrad.helpers import diskcache, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
@@ -125,21 +125,16 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 # *** sdcc: the stack is 190 bytes, no pass may spill
 
 SDCC = "sdcc -mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
-LINK = "--nostdlib --xram-loc 0x4000 --xram-size 0x1c00 --data-loc 0x43 --iram-size 0x80 -Wl-bBSEG=2"
-
-@diskcache
-def sdcc(files:tuple[tuple[str, bytes], ...], flags:str, out:str) -> bytes:
-  with tempfile.TemporaryDirectory() as d:
-    for name, data in files: pathlib.Path(d, name).write_bytes(data)
-    log = system(f"{SDCC} {flags}", cwd=d)
-    if "?ASlink" in log: raise RuntimeError(f"sdcc failed: {log}")
-    return pathlib.Path(d, out).read_bytes()
 
 class SDCCCompiler(Compiler):
-  def compile(self, src:str) -> bytes: return sdcc((("p.c", src.encode()),), "-c p.c -o p.rel", "p.rel")
+  def compile(self, src:str) -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+      pathlib.Path(d, "p.c").write_text(src)
+      system(f"{SDCC} -c p.c -o p.rel", cwd=d)
+      return pathlib.Path(d, "p.rel").read_bytes()
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
-  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler(), " "
+  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler(f"compile_{SDCC}"), " "
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([ # a pointer is 2 bytes
@@ -173,20 +168,37 @@ def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
 
   return {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
 
+def link_object(obj:bytes, addr:int, symbols:dict[str, int]) -> bytes:
+  rel = obj.decode()
+  sizes = {name: int(size, 16) for name, size in re.findall(r"^A (\w+) size (\w+)", rel, re.M)}
+  externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
+  if sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{sizes['XSEG']} bytes of static data, {0x1C00} fit")
+
+  areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
+  code = bytearray(sizes["CSEG"] + sizes["CONST"])
+
+  for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
+    line = bytearray.fromhex(text) # the offset in 3 bytes, then the code
+    for escape, *fields in reversed(re.findall(r" (?:F(.) )?(..) (..) (.. ..)", relocs)): # from the last: a byte is 3 before it is linked
+      mode, at, index = (int(field.replace(" ", ""), 16) for field in (escape + fields[0], *fields[1:]))
+      end = at + (3 if mode & 0x100 else 2)
+      value = int.from_bytes(line[at:end], "big") + (externs[index] if mode & 2 else bases[areas[index]])
+      hi, lo = value >> 8 & 0xFF, value & 0xFF
+      line[at:end] = {0: (hi, lo), 0x101: (lo,), 0x181: (hi,), 0x509: ((lo - 0x20) * 8 + (hi & 7),)}[mode & ~0x22] # word, low, high, bit
+    start = bases[areas[int(area.replace(" ", ""), 16)]] - addr + int.from_bytes(line[:3], "big")
+    code[start:start + len(line) - 3] = line[3:]
+  return bytes(code)
+
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (key:=(dev.generation, obj:=prg.src[3].arg)) in dev.images: return dev.images[key]
-  rel = obj.decode()
-  symbols = usb_symbols(dev, prg)
-  defs = " ".join(f"-Wl-g_{sym}={symbols[sym]:#x}" for sym in re.findall(r"S _(\w+) Ref", rel)) # an unused one fails the link
+  rel, symbols = obj.decode(), usb_symbols(dev, prg)
 
   size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), PAGE)
   addr = dev.code.alloc(size)
   dev.generation += addr == CODE # it started over
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  ihx = sdcc((("p.rel", obj), ("p.lst", b'')), f"{LINK} --code-loc {addr:#x} {defs} p.rel -o p.ihx", "p.ihx") # it wants a .lst
-  code = b"".join(bytes.fromhex(line[9:-2]) for line in ihx.decode().splitlines() if line[7:9] == "00")
-  image = struct.pack('<4Q', dev.generation, size, addr, entry) + code.ljust(size, b"\0")
+  image = struct.pack('<4Q', dev.generation, size, addr, entry) + link_object(obj, addr, symbols).ljust(size, b"\0")
   return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
