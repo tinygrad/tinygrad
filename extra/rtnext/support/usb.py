@@ -283,7 +283,7 @@ def usb_memory(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp
 
   if far:
     req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(done).index(0).set(at).index(1).set(size)
-    if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
+    req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
     at, done = UOp.const(ARGS + 16, dtypes.uint64), usb_wait(link.after(usb_run(done, dev, tlp_program(dev, write), req, size + 16)), dev)
 
   if not far or not write: # what a program read is in its args
