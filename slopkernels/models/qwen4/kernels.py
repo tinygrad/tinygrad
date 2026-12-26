@@ -183,16 +183,18 @@ def hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, x
 
 @functools.cache
 def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_only:bool, eps:float,
-                    x_dt:DType, xd_dt:DType, prob_dt:DType, sh_dt:DType, h_dt:DType, wsg_dt:DType,
+                    x_dt:DType, xd_dt:DType, prob_dt:DType|None, sh_dt:DType, h_dt:DType, wsg_dt:DType,
                     di_dt:DType, wn_dt:DType, xn_dt:DType) -> UOp:
   assert D % 4 == 0, f"hc_moe_res_norm requires D % 4 == 0, got {D}"
   s0, inj_off = (1 if last_only else 2), (0 if di_w == C else R)
   xs_out = None if last_only else _p(0, (1, T_pad, C, D), dtypes.float32)
   xn_out = _p(0 if last_only else 1, (1, 1 if last_only else T_pad, C * D), xn_dt)
-  x_in, x_down, probs = _p(s0, (1, T_pad, C, D), x_dt), _p(s0 + 1, (1, T_pad, K, D), xd_dt), _p(s0 + 2, (1, T_pad, K), prob_dt)
-  shexp, h, w_sg = _p(s0 + 3, (1, T_pad, D), sh_dt), _p(s0 + 4, (1, T_pad, D), h_dt), _p(s0 + 5, (D,), wsg_dt)
-  di, w_norm = _p(s0 + 6, (1, T_pad, di_w), di_dt), _p(s0 + 7, (C * D,), wn_dt)
-  vtok = _vtok(T_pad, s0 + 8)
+  x_in, x_down = _p(s0, (1, T_pad, C, D), x_dt), _p(s0 + 1, (1, T_pad, K, D), xd_dt)
+  probs = _p(s0 + 2, (1, T_pad, K), prob_dt) if prob_dt is not None else None
+  p0 = s0 + (3 if probs is not None else 2)
+  shexp, h, w_sg = _p(p0, (1, T_pad, D), sh_dt), _p(p0 + 1, (1, T_pad, D), h_dt), _p(p0 + 2, (D,), wsg_dt)
+  di, w_norm = _p(p0 + 3, (1, T_pad, di_w), di_dt), _p(p0 + 4, (C * D,), wn_dt)
+  vtok = _vtok(T_pad, p0 + 5)
   n4 = D // 4
   waves = min(8, max(1, (n4 + 31) // 32))
   threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
@@ -225,7 +227,7 @@ def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_onl
   shv = _amd_load(shexp[0, tok, df], 4)
   f_init = UOp.group(*(ff_buf.after(*dep0)[sf, j].store(is_v.where(shv[j].float() * sg, z)) for j in range(4)))
   ki = UOp.range(K, 6)
-  pk, xd = probs[0, tok, ki].load().float(), _amd_load(x_down[0, tok, ki, df], 4)
+  pk, xd = (probs[0, tok, ki].load().float() if probs is not None else one), _amd_load(x_down[0, tok, ki, df], 4)
   f_done = UOp.group(*(ff_buf[sf, j].store(is_v.where(ff_buf.after(f_init, ki)[sf, j].load() + xd[j].float() * pk, z))
                        for j in range(4))).end(ki, sf)
   ff_r = ff_buf.after(f_done)
@@ -827,7 +829,7 @@ def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, 
 def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
   assert 1 <= C <= 64 and D_h % 128 == 0
   out, partial, stats = _p(0, (1, H, 1, D_h), dtypes.float32), _p(1, (1, H, C, D_h), dtypes.half), _p(2, (1, H, C, 2), dtypes.float32)
-  d_split = 2 if D_h >= 256 else 1
+  d_split = 2 if D_h % 256 == 0 else 1
   w_c = 8 if C >= 16 else 1
   d_sub = D_h // d_split
   epl = d_sub // 32

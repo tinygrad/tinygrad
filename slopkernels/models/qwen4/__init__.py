@@ -229,7 +229,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), ax=ax_sw),), ge_f, ue_f, T)
       x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
       x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
-      if x_down.ndim == 5: x_down = x_down.sum(0)
+      ep_red = x_down.ndim == 5
+      if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
       if T_pad == 1 and (sw_sh := _dual_dec(p+"ffn_gate_shexp.weight", p+"ffn_up_shexp.weight", h, shared_expert_dim, True)) is not None:
         (sh_in,) = sw_sh
       else:
@@ -240,12 +241,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       w_sg = weights[p+"ffn_gate_inp_shexp.weight"]
       w_nx = weights["output_hc_norm.weight" if last else f"blk.{i + 1}.hc_attn_norm.weight"]
       xn_next_dt = dtypes.float32 if last else h_dt
-      k_mr = QK.hc_moe_res_norm(c.num_experts_per_tok, C_hc, D, R_hc, T_pad, int(di_f.shape[-1]), last_only=last, eps=c.norm_eps,
-                                x_dt=x.dtype, xd_dt=x_down.dtype, prob_dt=probs.dtype, sh_dt=shexp.dtype, h_dt=h.dtype,
+      k_mr = QK.hc_moe_res_norm(1 if ep_red else c.num_experts_per_tok, C_hc, D, R_hc, T_pad, int(di_f.shape[-1]), last_only=last, eps=c.norm_eps,
+                                x_dt=x.dtype, xd_dt=x_down.dtype, prob_dt=None if ep_red else probs.dtype, sh_dt=shexp.dtype, h_dt=h.dtype,
                                 wsg_dt=w_sg.dtype, di_dt=di_f.dtype, wn_dt=w_nx.dtype, xn_dt=xn_next_dt)
-      if last: (xn,) = ops.run_uop(k_mr, (_alloc((1, 1, C_hc * D), xn_next_dt),), x, x_down, probs, shexp, h, w_sg, di_f, w_nx, T)
-      else: x, xn = ops.run_uop(k_mr, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, C_hc * D), xn_next_dt)),
-                                x, x_down, probs, shexp, h, w_sg, di_f, w_nx, T)
+      mr_in = (x, x_down, *(() if ep_red else (probs,)), shexp, h, w_sg, di_f, w_nx, T)
+      if last: (xn,) = ops.run_uop(k_mr, (_alloc((1, 1, C_hc * D), xn_next_dt),), *mr_in)
+      else: x, xn = ops.run_uop(k_mr, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, C_hc * D), xn_next_dt)), *mr_in)
 
     h_out, _ = _hc_mix(xn, "output_hc_down.weight", "output_hc_up.weight", 1, 1, dtypes.float32)
     lg = _lin("output.weight", h_out)[:, 0].float()
