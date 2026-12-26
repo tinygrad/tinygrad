@@ -11,5 +11,12 @@ class TestDSPVector(unittest.TestCase):
     x = [i % 101 for i in range(1152)]
     self.assertEqual((Tensor(x, dtype=dtypes.uint8).realize()[1:1025] + 1).tolist(), [v + 1 for v in x[1:1025]])
 
+@unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
+class TestDSPCompiler(unittest.TestCase):
+  def test_stack_frame(self):
+    def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
+    compile_frame(4096)
+    with self.assertRaisesRegex(RuntimeError, "stack frame size"): compile_frame(16384)
+
 if __name__ == "__main__":
   unittest.main()
