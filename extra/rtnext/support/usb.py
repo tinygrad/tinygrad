@@ -137,12 +137,12 @@ def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size a
 # *** 2. gpu -> 8051
 
 def on_pcie(b:UOp) -> bool:
-  if (p:=b.storage_base).device is None: return False
+  if (p:=b.buf_uop).device is None: return False
   return p.max_numel() * p.dtype.itemsize >= FAR_SIZE if (dev:=to_tuple(p.device)[0]).startswith("ASM24") else is_iface_usb(dev)
 
-def tlp_addr(b:UOp, idx:UOp) -> UOp:
-  dev = to_tuple(b.device)[0]
-  return b.getaddr(dev if dev.startswith("ASM24") else host_of(dev)) + idx.cast(dtypes.uint64) * b.dtype.itemsize
+def tlp_addr(p:UOp) -> UOp: # of an index
+  dev = to_tuple(p.device)[0]
+  return p.src[0].getaddr(dev if dev.startswith("ASM24") else host_of(dev)) + p.src[1].cast(dtypes.uint64) * p.dtype.itemsize
 
 def link_extern(b:UOp) -> UOp: # its symbol is near memory, or a cell with the address of far memory
   symbol = UOp.native(f"L_{b.device.replace(':', '_')}__{b.arg.name}", dtype=dtypes.uint64, fmt=True).call(inline=True)
@@ -162,20 +162,17 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.native("pwrite").call(allow_any_len=True, name="call"), lambda call: tlp_config(UOp.const(0x44, dtypes.uint8), *call.src[1:])),
   (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
-  (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
-   tlp_move(tlp_addr(dst, i), tlp_addr(src, j), n.cast(dtypes.uint32)) if on_pcie(dst) and on_pcie(src) else None),
-  (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src"), UPat.var("n")), lambda dst, i, src, n:
-   UOp.native("tlp_copy").call(tlp_addr(dst, i), src, n) if on_pcie(dst) else near_copy(dst.index(i), src, n)),
+  (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
+   tlp_move(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
+   UOp.native("tlp_copy").call(tlp_addr(dst), src, n) if on_pcie(dst) else near_copy(dst, src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("i")).store(UPat(dtype=dtypes.uint64, name="v")), lambda b, i, v: # the low half first
    b.bitcast(dtypes.uint32).index(i * 2).set(v.cast(dtypes.uint32)).index(i * 2 + 1).store((v >> 32).cast(dtypes.uint32)) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).load(dtype=dtypes.uint64), lambda b, idx:
-   sum(b.bitcast(dtypes.uint32).index(idx * 2 + i).load().cast(dtypes.uint64) << 32 * i for i in range(2)) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).store(UPat.var("val")), lambda b, idx, val:
-   UOp.native(f"tlp_w{b.dtype.itemsize}").call(tlp_addr(b, idx), val) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).load(), lambda b, idx:
-   UOp.native(f"tlp_r{b.dtype.itemsize}", dtype=b.dtype).call(tlp_addr(b, idx)) if on_pcie(b) else None),
+  (UPat.var("b").index(UPat.var("i")).load(dtype=dtypes.uint64), lambda b, i:
+   sum(b.bitcast(dtypes.uint32).index(i * 2 + half).load().cast(dtypes.uint64) << 32 * half for half in range(2)) if on_pcie(b) else None),
+  (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: UOp.native(f"tlp_w{p.dtype.itemsize}").call(tlp_addr(p), v) if on_pcie(p) else None),
+  (UPat(Ops.INDEX, name="p").load(), lambda p: UOp.native(f"tlp_r{p.dtype.itemsize}", dtype=p.dtype).call(tlp_addr(p)) if on_pcie(p) else None),
 ])
 
 # *** sdcc
