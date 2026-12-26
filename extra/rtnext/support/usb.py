@@ -25,13 +25,11 @@ def check(status:int) -> int:
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
-CTRL, MOVE = 512, 496 # bytes of a control transfer, and of a tlp_read or tlp_write in it
-CODE, ARGS, FAR_SIZE = 0x4000, 0x5E00, 0x1000
+CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # CTRL: bytes of a control transfer
 
 # *** 1. copies: vram <-> sram
 
-SRAM_SIZE, HALF, SLOT = 0x80000, 0x40000, 0x4000
-GO, READY = 0x800, 0x200C # in sys, the xdata 0xA000 of the 8051
+SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
 MEM = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
        "sys": (0x3000, 0x820000)} # bytes and address
@@ -61,7 +59,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
   words = move(dtypes.uint64, (j * 1024 + lane) * 8, ready).end(j)
   done = move(dtypes.uint8, nbytes // 8 * 8 + lane, words).barrier(arg="system").barrier()
 
-  rows = [(READY, UOp.const(0))] * out + [(GO, UOp.const(0)), (GO + 4, n + 1)]
+  rows = [(0x200C, UOp.const(0))] * out + [(GO, UOp.const(0)), (GO + 4, n + 1)]
   for off, val in rows:
     done = sys.after(done).index(UOp.const(off // 4).valid(first)).store(val.cast(dtypes.uint32)).barrier(arg="system")
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
@@ -232,9 +230,10 @@ def usb_request(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, da
 
 @uopfunc
 def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: # addr: xdata, or behind the pcie
-  i = UOp.range(ceildiv(n, MOVE), next(UOp.unique_num), dtype=dtypes.uint64)
-  off = i * MOVE
-  size = (n - off).minimum(MOVE)
+  most = CTRL - 16 # its address and size go with it
+  i = UOp.range(ceildiv(n, most), next(UOp.unique_num), dtype=dtypes.uint64)
+  off = i * most
+  size = (n - off).minimum(most)
 
   req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(link, i).index(0).set(addr + off).index(1).set(size)
   if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
@@ -276,7 +275,7 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   done = s.after(loop).index(1).load()
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
 
-  slots = ceildiv(sectors & 0x7fff, SLOT // 512)
+  slots = ceildiv(sectors & 0x7fff, 32) # of 16 KB
   s = s.after(UOp.native("sram_arm").call(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
   return s.index(1).set(0).index(0).set(following).sink(arg=KernelInfo("usb_accept", optimized=True))
 
@@ -291,7 +290,7 @@ def usb_copyin(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn s
   i = UOp.range(ceildiv(n, HALF) + 2, next(UOp.unique_num), dtype=dtypes.uint64)
   sent = i - i.minimum(1)
   before, start, end = ((x * HALF).minimum(n) for x in (sent, i, i + 1))
-  sectors, slot = ceildiv(end - start, 512), (i & 1) * HALF // SLOT
+  sectors, slot = ceildiv(end - start, 512), (i & 1) * HALF // 0x4000
   return usb_turn(link.after(i), dev, accept, 0x02, ptr + before, start - before, go=sent, chunks=sent, sectors=sectors, start=slot).end(i).sink()
 
 @uopfunc
@@ -364,7 +363,7 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code = BumpAllocator(0x10000 - CODE, base=CODE)
+    self.code = BumpAllocator(0xC000, base=0x4000)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
     check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x2100, 1, data:=(ctypes.c_ubyte * CTRL)(), CTRL, 1000))
