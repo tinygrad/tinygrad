@@ -406,4 +406,5 @@ def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
   host_run("pci_setup", pci_setup(usb_mem(node, "pci_state"), bus))
   state = PCIState.from_buffer_copy(found.host[:])
-  return {i: Buffer(node, size, options=BufferSpec(external_ptr=addr)) for i, (addr, size) in enumerate(state.bars) if size}, state.ids >> 16
+  masks = [mask & ~0xf for _, mask in state.bars]
+  return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16
