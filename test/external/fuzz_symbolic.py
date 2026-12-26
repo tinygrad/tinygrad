@@ -61,9 +61,10 @@ if __name__ == "__main__":
     solver = z3.Solver(ctx=z3.Context())
     solver.set(timeout=5000)  # some expressions take very long verify, but its very unlikely they actually return sat
     z3_expr, z3_simplified_expr, v1, v2, v3 = uops_to_z3(solver, expr, simplified_expr, u1, u2, u3)
-    check = solver.check(z3_simplified_expr != z3_expr)
-    if check == z3.unknown and DEBUG>=1:
+    solver.add(z3_simplified_expr != z3_expr)
+    if (check:=solver.check()) == z3.unknown:
       skipped += 1
+      if DEBUG < 1: continue
       print("Skipped due to timeout or interrupt:\n" +
             f"v1=Variable(\"{u1.arg[0]}\", {u1.arg[1]}, {u1.arg[2]})\n" +
             f"v2=Variable(\"{u2.arg[0]}\", {u2.arg[1]}, {u2.arg[2]})\n" +

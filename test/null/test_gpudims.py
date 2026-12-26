@@ -33,13 +33,12 @@ class TestGroupedDims(unittest.TestCase):
     primed = {s: UOp(Ops.SPECIAL, src=s.src, arg=s.arg+"_p") for s in specials}
     flat_p = flat.substitute(primed)
     solver = z3.Solver()
-    z3_flat, z3_flat_p, *z3_specials = uops_to_z3(solver, flat, flat_p, *primed.keys(), *primed.values())
+    z3_flat, z3_flat_p, *diffs = uops_to_z3(solver, flat, flat_p, *(s.ne(p) for s,p in primed.items()))
     # bounds
     self.assertEqual(solver.check(z3_flat < 0), z3.unsat, f"flat can be negative: {dims=}")
     self.assertEqual(solver.check(z3_flat >= total), z3.unsat, f"flat can be >= {total}: {dims=}")
     # injectivity: flat == flat' but inputs differ => unsat
-    inputs_differ = z3.Or(*[a != b for a,b in zip(z3_specials[:len(primed)], z3_specials[len(primed):])])
-    self.assertEqual(solver.check(z3.And(z3_flat == z3_flat_p, inputs_differ)), z3.unsat, f"not injective: {dims=}")
+    self.assertEqual(solver.check(z3.And(z3_flat == z3_flat_p, z3.Or(*diffs))), z3.unsat, f"not injective: {dims=}")
 
   def test_grouped_dims(self):
     # no-op
