@@ -234,7 +234,8 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{sizes['XSEG']} bytes of static data, {0x1C00} fit")
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
-  addr = dev.code.alloc(len(code)) # it starts over when it is full: programs share blocks
+  # the first two are memory's and stay loaded, the others share blocks: code starts over when it is full
+  addr = 0x4000 + CTRL * len(dev.images) if len(dev.images) < 2 else dev.code.alloc(len(code))
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
@@ -439,7 +440,7 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code = BumpAllocator(0xC000, base=0x4000)
+    self.code = BumpAllocator(0xC000 - 2 * CTRL, base=0x4000 + 2 * CTRL)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
     check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000))
@@ -457,10 +458,8 @@ class ASM24Device(Compiled):
   @functools.cached_property
   def memory(self) -> dict[tuple[bool, bool], UOp]: # by write and far
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    memory = {(write, far): host_link("usb_memory", usb_memory(link, self.device, write, far, *args))
-              for write in (False, True) for far in (False, True)}
-    self.code = BumpAllocator(self.code.size - self.code.ptr, base=self.code.base + self.code.ptr) # these two stay loaded
-    return memory
+    return {(write, far): host_link("usb_memory", usb_memory(link, self.device, write, far, *args))
+            for write in (False, True) for far in (False, True)}
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
