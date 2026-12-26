@@ -22,12 +22,6 @@ def check(status:int) -> int:
   if status < 0: raise RuntimeError(f"libusb error {status}: {ctypes.string_at(libusb.libusb_strerror(status)).decode()}")
   return status
 
-def usb_list() -> list:
-  check(libusb.libusb_init(None))
-  count = check(libusb.libusb_get_device_list(None, devs:=ctypes.POINTER(ctypes.POINTER(libusb.struct_libusb_device))()))
-  descs = [c.init_c_var(libusb.struct_libusb_device_descriptor, lambda x: check(libusb.libusb_get_device_descriptor(dev, x))) for dev in devs[:count]]
-  return [dev for dev, desc in zip(devs[:count], descs) if (desc.idVendor, desc.idProduct) == (0x3801, 0x0001)]
-
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
@@ -362,8 +356,8 @@ class ASM24Device(Compiled):
   renderers = [SDCCRenderer]
 
   def __init__(self, device:str=""):
-    dev = usb_list()[int(device.split(":")[1]) if ":" in device else 0]
-    handle = c.init_c_var(c.POINTER[libusb.struct_libusb_device_handle], lambda x: check(libusb.libusb_open(dev, x)))
+    check(libusb.libusb_init(None))
+    if not (handle:=libusb.libusb_open_device_with_vid_pid(None, 0x3801, 0x0001)): raise RuntimeError("no usb controller")
     check(libusb.libusb_set_configuration(handle, 1))
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")

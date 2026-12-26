@@ -15,7 +15,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc, import_module
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_run
-from extra.rtnext.support.usb import usb_list, usb_open
+from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
 from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
@@ -355,7 +355,7 @@ class USBIface(PCIIface):
   def host_paddrs(self, addr:int, size:int) -> list[int]: return list(range(addr, addr + size, 0x1000))
 
   def __init__(self, dev:AMDDevice, dev_id:int):
-    self.count, self.host = len(usb_list()), Device.canonicalize(f"ASM24:{dev_id}")
+    self.count, self.host = 1, Device.canonicalize(f"ASM24:{dev_id}")
     self.name, node = self.host, Device[self.host]
     self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
     dev.error_state = node.error_state
