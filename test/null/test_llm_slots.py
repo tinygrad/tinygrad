@@ -15,6 +15,7 @@ CONFIG = TransformerConfig(num_blocks=1, dim=8, hidden_dim=16, n_heads=2, n_kv_h
 class RecordingAdapter(ModelAdapter):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
+    self.temperature_calls:list[tuple[float,...]] = []
     self.attach_calls:list[tuple[Request,int]] = []
     self.prefill_calls:list[tuple[int,int,bool,list[int]]] = []
     self.decode_calls:list[tuple[int,...]] = []
@@ -29,6 +30,7 @@ class RecordingAdapter(ModelAdapter):
     return result
   def decode(self, reqs):
     self.decode_calls.append(tuple(req.state.id for req in reqs))
+    self.temperature_calls.append(tuple(req.temperature for req in reqs))
     return super().decode(reqs)
 
 class FixedSlotTest(unittest.TestCase):
@@ -76,6 +78,18 @@ class FixedSlotTest(unittest.TestCase):
     model.warmup()  # legacy rollout uses temperature shape (1,), which the slotted B=1 path must match
     adapter = ModelAdapter(model)
     sched = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk)
+    req = Request([1], max_tokens=2)
+    expected = self.reference(model, [1], 2)
+    sched.submit(req)
+    self.run_until_done(sched, [req])
+    self.assertIsNone(req.error)
+    self.assertEqual(req.generated, expected)
+
+  def test_legacy_warmup_with_different_prefill_chunk(self):
+    model = self.model(1)
+    model.warmup()
+    adapter = ModelAdapter(model, prefill_chunk=3)
+    sched = Scheduler(adapter, prefill_chunk=3)
     req = Request([1], max_tokens=2)
     expected = self.reference(model, [1], 2)
     sched.submit(req)
@@ -141,6 +155,45 @@ class FixedSlotTest(unittest.TestCase):
     self.assertTrue(all(replay and not tokens for _,_,replay,tokens in adapter.prefill_calls))
     self.assertEqual(sum(end-start for start,end,_,_ in adapter.prefill_calls), len(prompt)+1)
 
+  def test_cancellation_then_clean_slot_reuse(self):
+    adapter = ModelAdapter(self.model(1), prefill_chunk=2)
+    sched = Scheduler(adapter, prefill_chunk=2)
+    disconnected = [False]
+    cancelled = Request([1,2,3,4,5], disconnected=lambda:disconnected[0])
+    sched.submit(cancelled)
+    sched.step()
+    self.assertEqual(cancelled.n, 2)
+    disconnected[0] = True
+    sched.step()
+    self.assertTrue(cancelled.done)
+    self.assertIsNone(cancelled.state)
+    self.assertIsNone(adapter.slots[0].owner)
+    self.assertEqual(adapter.slots[0].tokens, [])
+
+    replacement = Request([6,7], max_tokens=2)
+    expected = self.reference(adapter.model, replacement.ids, 2)
+    sched.submit(replacement)
+    self.run_until_done(sched, [replacement])
+    self.assertIsNone(replacement.error)
+    self.assertEqual(replacement.generated, expected)
+
+  def test_batch_three_positions_and_temperature_rows(self):
+    adapter = RecordingAdapter(self.model(3), prefill_chunk=2)
+    sched = Scheduler(adapter, prefill_chunk=2)
+    prompts = [[1,2], [3,4,5], [6,7,8,9]]
+    counts = [6,4,4]
+    expected = [self.reference(adapter.model, ids, n) for ids,n in zip(prompts,counts)]
+    reqs = [Request(ids, max_tokens=n) for ids,n in zip(prompts,counts)]
+    for req in reqs: sched.submit(req)
+    self.run_until_done(sched, reqs)
+    for req,wanted in zip(reqs,expected):
+      self.assertIsNone(req.error)
+      self.assertEqual(req.generated,wanted)
+    self.assertIn(3, {len(rows) for rows in adapter.decode_calls})
+    self.assertIn(1, {len(rows) for rows in adapter.decode_calls})
+    self.assertIn((0.0,0.0,0.0), adapter.temperature_calls)
+    self.assertTrue(all(len(rows) == len(set(rows)) for rows in adapter.decode_calls))
+
   def test_slot_exhaustion_invalidation_and_lru(self):
     adapter = ModelAdapter(self.model(2), prefill_chunk=2)
     first, second, waiting = Request([1]), Request([2]), Request([3])
@@ -154,7 +207,7 @@ class FixedSlotTest(unittest.TestCase):
     # An invalid idle slot is used before a valid LRU slot.
     first_id = first.state.id
     adapter.release(first, keep=False)
-    self.assertEqual((adapter.slots[first_id].n, adapter.slots[first_id].tokens), (0, []))
+    self.assertEqual((len(adapter.slots[first_id].tokens), adapter.slots[first_id].tokens), (0, []))
     self.assertTrue(adapter.attach(waiting))
     self.assertEqual((waiting.state.id, waiting.n), (first_id, 0))
     adapter.release(waiting, keep=False)
@@ -174,6 +227,23 @@ class FixedSlotTest(unittest.TestCase):
     self.assertTrue(adapter.attach(miss))
     self.assertEqual((miss.state.id, miss.n), (oldest_id, 0))
     self.assertEqual(adapter.slots[newest_id].tokens, [5])
+
+  def test_default_scheduler_chunk_and_exclusive_model_ownership(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model)
+    sched = Scheduler(adapter)  # the adapter owns its chunk default; Scheduler must use it
+    req = Request(list(range(1, 41)), max_tokens=1)
+    expected = self.reference(model, req.ids, 1)
+    sched.submit(req)
+    self.run_until_done(sched, [req])
+    self.assertIsNone(req.error)
+    self.assertEqual(req.generated, expected)
+    self.assertEqual(sched.prefill_chunk, adapter.prefill_chunk)
+
+    with self.assertRaisesRegex(RuntimeError, "owns the cache slots"):
+      next(model.generate([1]))
+    with self.assertRaisesRegex(AssertionError, "already owns"):
+      ModelAdapter(model)
 
   def test_configuration_validation(self):
     with self.assertRaisesRegex(AssertionError, "max_slots"):

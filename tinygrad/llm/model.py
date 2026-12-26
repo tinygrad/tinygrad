@@ -1293,9 +1293,11 @@ class Transformer:
       assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     if self.config.max_slots:
-      jits, B = (self.prefill_jits if resolve(tokens.shape[1] != 1) else self.rollout_jits), tokens.shape[0]
-      if B not in jits: jits[B] = TinyJit(self.forward)
-      return jits[B](tokens.contiguous(), temperature, *positions, *slots)
+      prefill = resolve(tokens.shape[1] != 1)
+      jits, B = (self.prefill_jits if prefill else self.rollout_jits), tokens.shape[0]
+      key = (B, tokens.max_shape[1]) if prefill else B  # prefill's padded token extent is part of the graph signature
+      if key not in jits: jits[key] = TinyJit(self.forward)
+      return jits[key](tokens.contiguous(), temperature, *positions, *slots)
     jit = self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit
     return jit(tokens.contiguous(), temperature, *positions)
   @property
@@ -1624,6 +1626,7 @@ class Transformer:
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+    if getattr(self, "_adapter_attached", False): raise RuntimeError("generate() cannot be used while a ModelAdapter owns the cache slots")
     if chunk_size is None: chunk_size = _default_chunk_size(self.config, self.token_embd.weight.device)
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)

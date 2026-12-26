@@ -44,7 +44,7 @@ def test_slots_replay(config):
         np.testing.assert_allclose(block.cache_kv[:, slot, :, :end].numpy(), reference.cache_kv[:, 0, :, :end].numpy(), atol=2e-5, rtol=2e-5)
       if block.indexer:
         np.testing.assert_allclose(block.indexer.cache_kg[slot, :end].numpy(), reference.indexer.cache_kg[0, :end].numpy(), atol=2e-5, rtol=2e-5)
-  assert model.prefill_jits[2].cnt == 3 and model.prefill_jits[2].captured is not None
+  assert model.prefill_jits[(2, 2)].cnt == 3 and model.prefill_jits[(2, 2)].captured is not None
   assert model.rollout_jits[2].cnt == 5 and model.rollout_jits[2].captured is not None
 
 
