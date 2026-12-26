@@ -5,21 +5,22 @@ from typing import Any, Callable
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
-from tinygrad.runtime.autogen import libc, pci
+from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
 from tinygrad.codegen.hcq2 import get_time_ms
-from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep
+from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pci_cfg
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
-PCI_IDS = {0x744c: "gfx1100", 0x7550: "gfx1201", 0x7551: "gfx1201", 0x7590: "gfx1200", 0x75a0: "gfx950"}
+PCI_IDS = {0x744c: "gfx1100", 0x7480: "gfx1102", 0x7550: "gfx1201", 0x7551: "gfx1201", 0x7590: "gfx1200", 0x75a0: "gfx950"}
 
 VERSIONS:dict[str, dict[str, tuple[int, int, int]]] = {
   "gfx950": dict(gc=(9,5,0), sdma=(4,4,4), mp=(13,0,12), nbio=(7,9,1), hdp=(4,4,2), mmhub=(1,8,1), osssys=(4,4,2)),
   "gfx1100": dict(gc=(11,0,0), sdma=(6,0,0), mp=(13,0,0), nbio=(4,3,0), hdp=(6,0,0), mmhub=(3,0,0), osssys=(6,0,0)),
+  "gfx1102": dict(gc=(11,0,2), sdma=(6,0,2), mp=(13,0,7), nbio=(4,3,1), hdp=(6,0,1), mmhub=(3,0,2), osssys=(6,0,2)),
   "gfx1200": dict(gc=(12,0,0), sdma=(7,0,0), mp=(14,0,2), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0)),
   "gfx1201": dict(gc=(12,0,1), sdma=(7,0,1), mp=(14,0,3), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0))}
 
@@ -70,7 +71,7 @@ SMU_TABLE, MQDS = 0x97000, 0x9b000
 # To determine if the GPU is in the third state, AM uses regSCRATCH_REG7 as a flag.
 # To determine if the previous AM session finalized correctly, AM uses regSCRATCH_REG6 as a flag.
 @uopfunc
-def am_init(s:UOp, arch:str) -> UOp:
+def am_init_state(s:UOp, arch:str) -> UOp:
   gc = ip_for(arch, "gc")
   s = s.after(gmc_init_state(s, arch))
 
@@ -81,12 +82,22 @@ def am_init(s:UOp, arch:str) -> UOp:
   # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
   clean = UOp.const(True) if arch == "gfx950" else fini.eq(0) & fault.eq(0) & s.cfield(State.force_reset).load().eq(0)
   partial = ver.eq(VERSION) & clean
-  s = s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64)))
+  return s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64))).sink()
 
-  # A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these. It ends at the first block that fails
-  for init_hw in [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]:
-    s = UOp.cond(s.cfield(State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch), s)
-  for init_hw in [gfx_init_hw, sdma_init_hw, am_late_init]: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch), s)
+# The blocks of a boot, a program and its args each: a host with no room for all of them runs one at a time
+# A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps the first ones
+def am_init_blocks(arch:str) -> tuple[list[tuple], list[tuple]]:
+  full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
+  return full, [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
+
+@uopfunc
+def am_init(s:UOp, arch:str) -> UOp:
+  s, (full, rest) = s.after(am_init_state(s, arch)), am_init_blocks(arch)
+  partial = s.cfield(State.partial).load().ne(0)
+
+  # It ends at the first block that fails
+  for init_hw, *args in full: s = UOp.cond(s.cfield(State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch, *args), s)
+  for init_hw, *args in rest: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch, *args), s)
   return s.sink()
 
 @uopfunc
@@ -154,15 +165,10 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
 
 # **** access
 
-def RCFG(s:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the config space, pwrite writes val
-  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  word = word.after(word.after(s).index(0).store(UOp.const(val, dtypes.uint32)))
-  fd, count, offset = s.cfield(State.cfg).load().cast(dtypes.int32), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)
-  s = s.after(UOp.ccall(fn, fd, word.index(0), count, offset))
-  return s, word.after(s).index(0).load()
+def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return pci_cfg(s, s.cfield(State.cfg).load(), off, size)
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
-  return RCFG(RCFG(s, off, size, libc.pwrite, val)[0], off, size)[0]
+  return RCFG(pci_cfg(s, s.cfield(State.cfg).load(), off, size, val)[0], off, size)[0]
 
 # registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
@@ -411,20 +417,20 @@ def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x10
 # the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
-def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
+def gmc_init_pages(iface:Any, host_size=HOST_SIZE) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: 4KB each
   state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch == "gfx950" else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
 
   # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
-  gbs, vram_gbs = HOST_SIZE >> 30, ceildiv(state.vram_size, 1 << 30)
-  tables = phys.alloc((3 + gbs + gbs * 512) * 0x1000)
+  gbs, mbs, vram_gbs = ceildiv(host_size, 1 << 30), host_size >> 21, ceildiv(state.vram_size, 1 << 30)
+  tables = phys.alloc((3 + gbs + mbs) * 0x1000)
   pdb0, ptb = tables + 3 * 0x1000, tables + (3 + gbs) * 0x1000
   parts = [[pte(am.AMDGPU_VM_PDB1, i << 30, align=1 << 30, uncached=uncached) for i in range(vram_gbs)] for uncached in (False, True)]
   parts += [[pte(am.AMDGPU_VM_PDB1, pdb0 + i * 0x1000, table=True) for i in range(gbs)]]
   words = array.array('Q', [x for part in parts for x in part + [0] * (512 - len(part))])
-  words.extend(pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(gbs * 512))
-  mem[tables:ptb + gbs * 512 * 0x1000] = words.tobytes() + bytes(gbs * 512 * 0x1000)
+  words.extend([pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(mbs)] + [0] * (gbs * 512 - mbs))
+  mem[tables:ptb + mbs * 0x1000] = words.tobytes() + bytes(mbs * 0x1000)
   for i, va in enumerate((*VRAM, HOST)): mem.view(ROOT_PT, 0x1000, fmt='Q')[va >> 39] = pte(am.AMDGPU_VM_PDB2, tables + i * 0x1000, table=True)
   return phys, ptb
 
@@ -862,23 +868,28 @@ def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) ->
   status = PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.status.offset
   return wait_cond(s, lambda s: mem_load(s, vram_for(s), status // 4), value=0, timeout_ms=0, err=f"psp command {cmd.cmd_id:#x} failed")
 
+def psp_init_blocks(arch:str) -> list[tuple]:
+  # The toc gives the tmr size, SMU fw should be loaded before TMR
+  blocks:list[tuple] = [(psp_init_ring,)]
+  if am.PSP_FW_TYPE_PSP_TOC in fw_sos(arch): blocks += [(psp_load_toc,)]
+  if arch != "gfx950": blocks += [(psp_load_ip_fw, am.GFX_FW_TYPE_SMU, fw_smu(arch))]
+  if not arch.startswith("gfx12"): blocks += [(psp_setup_tmr,)]
+
+  # Firmware of the other blocks, then the rlc starts with it
+  blocks += [(psp_load_ip_fw, fw_type, blob) for fw_types, blob in fw_ips(arch) for fw_type in fw_types]
+  if arch == "gfx950": return blocks + [(psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, fw_sos(arch)[am.PSP_FW_TYPE_PSP_RL])]
+  return blocks + [(psp_autoload_rlc,)]
+
 @uopfunc
-def psp_init_hw(s:UOp, arch:str) -> UOp:
+def psp_init_ring(s:UOp, arch:str) -> UOp:
   # Start the sos, unless it runs
   s = mem_copy(s, vram_for(s), PSP_FENCE, bytes(am.PSP_FENCE_BUFFER_SIZE))
   s, alive = psp_sos_alive(s, arch)
   s = UOp.cond(alive.logical_not(), lambda s: psp_load_sos(s, arch), s)
-  s = s.after(psp_ring_create(s, arch))
+  return psp_ring_create(s, arch).sink()
 
-  # The toc gives the tmr size, SMU fw should be loaded before TMR
-  if am.PSP_FW_TYPE_PSP_TOC in fw_sos(arch): s = s.after(psp_load_toc(s, arch))
-  if arch != "gfx950": s = s.after(psp_load_ip_fw(s, arch, am.GFX_FW_TYPE_SMU, fw_smu(arch)))
-  if not arch.startswith("gfx12"): s = s.after(psp_setup_tmr(s, arch))
-
-  # Firmware of the other blocks, then the rlc starts with it
-  for fw_types, blob in fw_ips(arch):
-    for fw_type in fw_types: s = s.after(psp_load_ip_fw(s, arch, fw_type, blob))
-  if arch == "gfx950": return psp_load_ip_fw(s, arch, am.GFX_FW_TYPE_REG_LIST, fw_sos(arch)[am.PSP_FW_TYPE_PSP_RL]).sink()
+@uopfunc
+def psp_autoload_rlc(s:UOp, arch:str) -> UOp:
   return psp_ring_submit(s, arch, am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_AUTOLOAD_RLC)).sink()
 
 @uopfunc

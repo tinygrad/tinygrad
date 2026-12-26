@@ -1,11 +1,15 @@
 from __future__ import annotations
-import os, mmap, array
-from tinygrad.uop.ops import UOp
-from tinygrad.dtype import dtypes
+import os, mmap, array, ctypes
+from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
+from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import round_up
-from tinygrad.codegen.hcq2 import patch
-from tinygrad.runtime.autogen import libc
+from tinygrad.helpers import round_up, ceildiv, to_tuple
+from tinygrad.codegen.hcq2 import patch, make_submit, queue_param
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.renderer import Estimates
+from tinygrad.runtime.autogen import libc, pci
+from tinygrad.runtime.support import c
 
 # *** uops helpers
 
@@ -41,6 +45,60 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
+def pci_cfg(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int|None=None) -> tuple[UOp, UOp]:
+  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  word = word.after(s).index(0).set(UOp.const(0 if val is None else val, dtypes.uint32))
+  fn = libc.pread if val is None else libc.pwrite
+  s = s.after(UOp.ccall(fn, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
+  return s, word.after(s).index(0).load()
+
+class PCIState(c.Struct): # bars: address, and what it reads after all ones
+  _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]
+
+@uopfunc
+def pci_setup(state:UOp, bus:int) -> UOp:
+  # The bridges pass on memory from 256 MB, and prefetchable memory from 32 GB
+  enable = pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER
+  bridge = UOp.range(bus, next(UOp.unique_num), dtype=dtypes.int)
+  buses = (bridge.cast(dtypes.uint32) + 1) * 256 + (bus << 16)
+  s = state.after(bridge)
+  for off, size, val in ((pci.PCI_PRIMARY_BUS, 4, buses), (pci.PCI_MEMORY_BASE, 4, 0xffff1000), (pci.PCI_PREF_MEMORY_BASE, 4, 0xffff0000),
+                         (pci.PCI_PREF_BASE_UPPER32, 4, 8), (pci.PCI_PREF_LIMIT_UPPER32, 4, 0xffffffff), (pci.PCI_COMMAND, 1, enable)):
+    s, _ = pci_cfg(s, bridge, off, size, val)
+  state = state.after(UOp(Ops.NOOP).after(s).end(bridge))
+
+  # A resizable bar gets its largest size, before the bars get their addresses
+  loop = UOp.loop(next(UOp.unique_num), state.cfield(PCIState.cap).set(0x100))
+  s, hdr = pci_cfg(state.after(loop), bus, cap:=state.after(loop).cfield(PCIState.cap).load(), 4)
+  def resize(s:UOp) -> UOp:
+    s, sizes = pci_cfg(s, bus, cap + pci.PCI_REBAR_CAP, 4)
+    s, ctrl = pci_cfg(s, bus, cap + pci.PCI_REBAR_CTRL, 4)
+    size = (i:=UOp.range(28, next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint32) # bit 4 + size: it can be 1 MB << size
+    largest = ((sizes >> (size + 4)) & 1).ne(0).where(size, 0).reduce(i, arg=Ops.MAX)
+    ctrl = (ctrl & ~pci.PCI_REBAR_CTRL_BAR_SIZE) | (largest << pci.PCI_REBAR_CTRL_BAR_SHIFT)
+    return pci_cfg(s, bus, cap + pci.PCI_REBAR_CTRL, 4, ctrl)[0]
+  s = UOp.cond(pci.PCI_EXT_CAP_ID(hdr).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, s)
+  following = hdr.eq(0xffffffff).where(0, pci.PCI_EXT_CAP_NEXT(hdr))
+  state = state.after(s.cfield(PCIState.cap).store(following).backedge(loop, following.ne(0)))
+
+  # A bar has a window of its own: 64 GB if it is prefetchable, else 256 MB
+  loop = UOp.loop(next(UOp.unique_num), state.cfield(PCIState.bar).set(0))
+  i = state.after(loop).cfield(PCIState.bar).load()
+  s, bar = pci_cfg(state.after(loop), bus, i * 4 + pci.PCI_BASE_ADDRESS_0, 4)
+  wide, pref = [(bar & flag).ne(0) for flag in (pci.PCI_BASE_ADDRESS_MEM_TYPE_64, pci.PCI_BASE_ADDRESS_MEM_PREFETCH)]
+  def assign(s:UOp, half:int, addr:UOp) -> UOp:
+    reg = (i + half) * 4 + pci.PCI_BASE_ADDRESS_0
+    s, mask = pci_cfg(pci_cfg(s, bus, reg, 4, 0xffffffff)[0], bus, reg, 4)
+    s, _ = pci_cfg(s, bus, reg, 4, addr)
+    return mem_store(mem_store(s, s, i * 4 + half, addr), s, i * 4 + half + 2, mask)
+  s = assign(s, 0, pref.where(0, (i + 1) << 28))
+  s = UOp.cond(wide, lambda s: assign(s, 1, pref.where((i + 1) << 4, 0)), s)
+  following = i + 1 + wide.cast(dtypes.uint32) # the upper half of a wide bar is not a bar
+  state = state.after(s.cfield(PCIState.bar).store(following).backedge(loop, following < 6))
+
+  s, ids = pci_cfg(pci_cfg(state, bus, pci.PCI_COMMAND, 1, enable)[0], bus, pci.PCI_VENDOR_ID, 4)
+  return s.cfield(PCIState.ids).set(ids).sink()
+
 # *** host
 
 def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this machine's memory are, from now on
@@ -48,3 +106,12 @@ def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this mac
   with open("/proc/self/pagemap", "rb") as pagemap:
     pagemap.seek(vaddr // 0x1000 * 8)
     return [(x & ((1 << 55) - 1)) * 0x1000 for x in array.array('Q', pagemap.read(size // 0x1000 * 8))]
+
+def host_link(name:str, body:UOp) -> UOp: # it runs on the host whose memory it uses
+  call = UOp.sink(body, arg=KernelInfo(f"run_{name}", optimized=True)).call()
+  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
+    submit = make_submit(call, q=queue_param(host, "RUN"), deps=())
+    call = UOp.sink(submit, arg=KernelInfo(f"submit_{name}", estimates=Estimates(), optimized=True)).call()
+  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True))
+
+def host_run(name:str, body:UOp): run_linear(host_link(name, body), update_stats=False)
