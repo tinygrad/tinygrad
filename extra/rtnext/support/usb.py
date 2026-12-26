@@ -138,7 +138,7 @@ def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size a
 def on_pcie(b:UOp) -> bool:
   if (p:=b.storage_base).device is None: return False
   if not (dev:=to_tuple(p.device)[0]).startswith("ASM24"): return is_iface_usb(dev)
-  return p.max_numel() * p.dtype.itemsize >= FAR_SIZE if p.op is Ops.ALLOC else p.arg.volatile
+  return p.max_numel() * p.dtype.itemsize >= FAR_SIZE
 
 def tlp_addr(b:UOp, idx:UOp) -> UOp:
   dev = to_tuple(b.device)[0]
