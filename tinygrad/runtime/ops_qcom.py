@@ -286,6 +286,12 @@ class KGSLIface:
   count, submit_ioctl = 1, kgsl.IOCTL_KGSL_GPU_COMMAND
 
   def __init__(self, dev:QCOMDevice, device_id:int):
+    if (off:=os.getenv("QCOM_OFFLINE", "").upper()):
+      if off != "KGSL": raise RuntimeError("QCOM_OFFLINE is not KGSL")
+      self.offline, self.fd, self.ctx, self.chip_id = True, type("_Fd", (), {"fd": -1})(), 0, 0x06030002
+      self._offline_va = 0x10000000
+      return
+    self.offline = False
     self.fd = FileIOInterface('/dev/kgsl-3d0', os.O_RDWR)
 
     flags = kgsl.KGSL_CONTEXT_PREAMBLE | kgsl.KGSL_CONTEXT_PWR_CONSTRAINT | kgsl.KGSL_CONTEXT_NO_FAULT_TOLERANCE | kgsl.KGSL_CONTEXT_NO_GMEM_ALLOC \
@@ -302,6 +308,12 @@ class KGSLIface:
     self.chip_id = info.chip_id
 
   def alloc(self, size:int, flags:int=0, uncached=False, fill_zeroes=False) -> BufferStorage:
+    if self.offline:
+      bosz = round_up(max(size, 1), 0x1000)
+      buf = mmap.mmap(-1, bosz, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+      va_addr = self._offline_va
+      self._offline_va += bosz
+      return BufferStorage(va_addr, (buf, True), MMIOInterface(mv_address(memoryview(buf)), size, fmt='B'))
     flags |= flag("KGSL_MEMALIGN", alignment_hint:=12) | kgsl.KGSL_MEMFLAGS_USE_CPU_MAP
     if uncached: flags |= flag("KGSL_CACHEMODE", kgsl.KGSL_CACHEMODE_UNCACHED)
 
@@ -322,6 +334,9 @@ class KGSLIface:
       raise RuntimeError("Failed to map external pointer to GPU memory") from e
 
   def free(self, storage:BufferStorage):
+    if self.offline:
+      storage.meta[0].close()
+      return
     if storage.meta[0] is None: return # external (gpu) ptr
     if not storage.meta[1]: kgsl.IOCTL_KGSL_SHAREDMEM_FREE(self.fd, gpuaddr=storage.meta[0].gpuaddr) # external (cpu) ptr
     else:
@@ -334,6 +349,7 @@ class KGSLIface:
     return cstruct(kgsl.struct_kgsl_gpu_command, cmdlist=obj.getaddr(host_of()), cmdsize=obj.nbytes(), numcmds=1, context_id=ctx)
 
   def sleep(self, tm:int): # wait for the last queued command
+    if self.offline: return
     ts = kgsl.IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID(self.fd, context_id=self.ctx, type=kgsl.KGSL_TIMESTAMP_QUEUED).timestamp
     with contextlib.suppress(OSError, RuntimeError):
       kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID(self.fd, context_id=self.ctx, timestamp=ts, timeout=tm)
@@ -342,6 +358,12 @@ class MSMIface:
   count, submit_ioctl = 1, msm_drm.DRM_IOCTL_MSM_GEM_SUBMIT
 
   def __init__(self, dev:QCOMDevice, device_id:int):
+    if (off:=os.getenv("QCOM_OFFLINE", "").upper()):
+      if off != "MSM": raise RuntimeError("QCOM_OFFLINE is not MSM")
+      self.offline, self.dev, self.fd, self.ctx, self.bind_queue, self.chip_id = True, dev, type("_Fd", (), {"fd": -1})(), 0, 0, 0x06030002
+      self.va_allocator = TLSFAllocator(1 << 38, base=0x10000000)
+      return
+    self.offline = False
     self.dev, self.fd = dev, FileIOInterface('/dev/dri/renderD128', os.O_RDWR)
     drv = ctypes.create_string_buffer(8)
     msm_drm.DRM_IOCTL_VERSION(self.fd, name_len=len(drv), name=drv) # the render node can belong to any drm driver
@@ -356,6 +378,11 @@ class MSMIface:
   def _param(self, param:int) -> int: return msm_drm.DRM_IOCTL_MSM_GET_PARAM(self.fd, pipe=msm_drm.MSM_PIPE_3D0, param=param).value
 
   def alloc(self, size:int) -> BufferStorage:
+    if self.offline:
+      bosz = round_up(max(size, 1), 0x1000)
+      buf = mmap.mmap(-1, bosz, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+      va_addr = self.va_allocator.alloc(bosz)
+      return BufferStorage(va_addr, (buf, bosz), MMIOInterface(mv_address(memoryview(buf)), size, fmt='B'))
     gem = msm_drm.DRM_IOCTL_MSM_GEM_NEW(self.fd, size=round_up(size, 0x1000), flags=msm_drm.MSM_BO_WC | msm_drm.MSM_BO_NO_SHARE)
     va_addr = self.va_allocator.alloc(gem.size)
     bind_op = msm_drm.struct_drm_msm_vm_bind_op(op=msm_drm.MSM_VM_BIND_OP_MAP, handle=gem.handle, iova=va_addr, range=gem.size)
@@ -368,6 +395,10 @@ class MSMIface:
     return BufferStorage(va_addr, gem, MMIOInterface(cpu_addr, size, fmt='B'))
 
   def free(self, storage:BufferStorage):
+    if self.offline:
+      self.va_allocator.free(storage.buf)
+      storage.meta[0].close()
+      return
     unmap_op = msm_drm.struct_drm_msm_vm_bind_op(op=msm_drm.MSM_VM_BIND_OP_UNMAP, iova=storage.buf, range=storage.meta.size)
     msm_drm.DRM_IOCTL_MSM_VM_BIND(self.fd, nr_ops=1, queue_id=self.bind_queue, op=unmap_op) # binds run in order: a map of this va waits for it
     self.va_allocator.free(storage.buf)
@@ -380,6 +411,7 @@ class MSMIface:
     return cstruct(msm_drm.struct_drm_msm_gem_submit, flags=msm_drm.MSM_PIPE_3D0, nr_cmds=1, cmds=cmd.getaddr(host_of()), queueid=ctx)
 
   def sleep(self, tm:int): # the timeout is absolute monotonic time
+    if self.offline: return
     fence = self.dev.timeline.host.view(fmt='Q')[1] # the queue numbers its submits from 1, so does the timeline: a batch is one submit
     deadline = msm_drm.struct_drm_msm_timespec(*divmod(time.monotonic_ns() + tm * 1000000, 1000000000))
     with contextlib.suppress(OSError, RuntimeError): msm_drm.DRM_IOCTL_MSM_WAIT_FENCE(self.fd, fence=fence, timeout=deadline, queueid=self.ctx)
@@ -415,6 +447,7 @@ class QCOMDevice(Compiled):
                            to_name(self.device, "stack"): lambda b: self._ensure_stack_size(b.max_numel())}
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
+    if getattr(self.iface, "offline", False): return
     if sig[0] < value: self.iface.sleep(int(timeout or self.wait_timeout_ms))
     super()._wait_signal(sig, value, timeout)
 
