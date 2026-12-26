@@ -10,6 +10,10 @@ from test.helpers import replace_opts
 class TestFloat4(unittest.TestCase):
   @staticmethod
   def count_float4(uops: list[UOp], n=4):
+    if any(u.op is Ops.CALL and isinstance(u.body.arg.code, tuple) for u in uops):
+      ops = [getattr(u.body.arg.code[1], "op_name", "") for u in uops
+             if u.op is Ops.CALL and isinstance(u.body.arg.code, tuple) and len(u.body.arg.code) == 2]
+      return (ops.count("GLOBAL_LOAD_B128"), ops.count("GLOBAL_STORE_B128"))
     return (len([uop for uop in uops if uop.op is Ops.LOAD and uop.dtype == dtypes.float and uop.shape == (4,)]),
             len([uop for uop in uops if uop.op is Ops.STORE and uop.src[1].dtype == dtypes.float and uop.shape == (4,)]))
 

@@ -10,6 +10,7 @@ from tinygrad.helpers import getenv, round_up, data64_le, PROFILE, ProfileEvent,
 from tinygrad.helpers import ceildiv, pluralize, ContextVar, VIZ, DEV
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
+from tinygrad.renderer.amd.rdna3 import RDNA3Renderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
@@ -811,7 +812,7 @@ class USBIface(PCIIface):
 def _mock(iface, name=None): return type(name or f"MOCK{iface.__name__}", (iface,), {})
 
 class AMDDevice(Compiled):
-  renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
+  renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer, RDNA3Renderer]
   timestamp_divider = 100.0  # AMD GPU clock: ticks/us
   sleep_timeout_ms = 200
   max_scratch_psize = 0
