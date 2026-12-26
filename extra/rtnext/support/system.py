@@ -68,8 +68,7 @@ def pci_setup(state:UOp, bus:int) -> UOp:
   state = state.after(UOp(Ops.NOOP).after(s).end(bridge))
 
   # A resizable bar gets its largest size, before the bars get their addresses
-  state = state.cfield(PCIState.cap).set(0x100)
-  loop = UOp.loop(next(UOp.unique_num), state)
+  loop = UOp.loop(next(UOp.unique_num), state.cfield(PCIState.cap).set(0x100))
   s, hdr = pci_cfg(state.after(loop), bus, cap:=state.after(loop).cfield(PCIState.cap).load(), 4)
   def resize(s:UOp) -> UOp:
     s, sizes = pci_cfg(s, bus, cap + pci.PCI_REBAR_CAP, 4)

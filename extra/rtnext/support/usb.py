@@ -372,8 +372,8 @@ class ASM24Device(Compiled):
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
     check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x2100, 1, data:=(ctypes.c_ubyte * CTRL)(), CTRL, 1000))
-    text = bytes(data)[:bytes(data).index(0)] # the calls of the firmware, as flags of the linker
-    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", text.decode())}
+    # the calls of the firmware are in it as flags of the linker
+    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", bytes(data).decode("latin1"))}
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
