@@ -318,6 +318,8 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink().call(name="call"), usb_take_copies),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
+  (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
+   lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
   (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
    lambda accept, call, q: UOp.native("usb_copy").call(call.src[1], UOp(Ops.GETADDR, src=(accept,), arg=q.device), *call.src[2:])),
 ])
