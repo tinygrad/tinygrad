@@ -174,14 +174,16 @@ def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
 
   return {**dev.calls, **addrs, **{sym: dev.cells[addr]._buf for sym, addr in far.items()}}
 
-def link_object(obj:bytes, addr:int, symbols:dict[str, int]) -> bytes:
-  rel = obj.decode()
+def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
+  if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
+  rel, symbols = obj.decode(), usb_symbols(dev, prg)
   sizes = {name: int(size, 16) for name, size in re.findall(r"^A (\w+) size (\w+)", rel, re.M)}
   externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
   if sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{sizes['XSEG']} bytes of static data, {0x1C00} fit")
 
+  code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
+  addr = dev.code.alloc(len(code)) # it starts over when it is full: programs share blocks
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
-  code = bytearray(sizes["CSEG"] + sizes["CONST"])
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
     line = bytearray.fromhex(text) # the offset in 3 bytes, then the code
@@ -193,17 +195,9 @@ def link_object(obj:bytes, addr:int, symbols:dict[str, int]) -> bytes:
       line[at:end] = {0: (hi, lo), 0x101: (lo,), 0x181: (hi,), 0x509: ((lo - 0x20) * 8 + (hi & 7),)}[mode & ~0x22] # word, low, high, bit
     start = bases[areas[int(area.replace(" ", ""), 16)]] - addr + int.from_bytes(line[:3], "big")
     code[start:start + len(line) - 3] = line[3:]
-  return bytes(code)
 
-def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
-  if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
-  rel, symbols = obj.decode(), usb_symbols(dev, prg)
-
-  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), CTRL)
-  addr = dev.code.alloc(size) # it starts over when it is full: programs share blocks
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
-
-  image = struct.pack('<3Q', size, addr, entry) + link_object(obj, addr, symbols).ljust(size, b"\0")
+  image = struct.pack('<3Q', len(code), addr, entry) + code
   return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
