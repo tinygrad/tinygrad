@@ -1,12 +1,13 @@
 from __future__ import annotations
 import os, mmap, array, ctypes
-from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
+from tinygrad.uop.ops import Ops, UOp, KernelInfo, graph_rewrite, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import round_up, ceildiv
-from tinygrad.codegen.hcq2 import patch
+from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
+from tinygrad.helpers import round_up, ceildiv, to_tuple
+from tinygrad.codegen.hcq2 import patch, submit_on
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.support import c
 
@@ -116,6 +117,9 @@ def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this mac
 
 def host_link(name:str, body:UOp) -> UOp: # it runs on the host whose memory it uses
   call = UOp.sink(body, arg=KernelInfo(f"run_{name}", optimized=True)).call()
+  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
+    submit = graph_rewrite(submit_on(call, host, "COMPUTE:0"), Compiled.pm_encode, name="encode")
+    call = UOp.sink(submit, arg=KernelInfo(f"submit_{name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True))
 
 def host_run(name:str, body:UOp): run_linear(host_link(name, body), update_stats=False)

@@ -2,8 +2,8 @@ from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, flatten, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
-from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, NODES, ProfileProgramEvent, is_iface_usb, host_of, last_host
+from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
+from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
 from tinygrad.dtype import dtypes, AddrSpace, truncate
@@ -54,7 +54,6 @@ def get_enqueue_dev(call:UOp) -> str|None:
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
   # a copy pushes from its src if it can, a kernel runs on its first buffer's device
   bufs, able = (call.src[2:0:-1], HCQ_DEVS - UVM_DEVS) if call.body.op is Ops.STORE else (get_call_arg_uops(call)[:1], HCQ_DEVS)
-  if call.body.op is Ops.STORE and any(b.op is Ops.EXTERN and b.arg.name for b in bufs): able |= NODES # what the host itself links
   return next((d for b in bufs if (d:=Device.canonicalize(to_tuple(b.device)[0])).split(":")[0] in able), None)
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
@@ -174,7 +173,7 @@ def split_rdma(dst:UOp, src:UOp) -> UOp|None:
 
 def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
-  if any(d.startswith(("RDMA", *NODES)) for d in devs): return None # over the nic or the link of a host
+  if any(d.startswith("RDMA") for d in devs): return None # over the nic
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
@@ -222,11 +221,6 @@ class DepsTracker:
       else: self.ranges[key] = [r for r in self.ranges[key] if r[:3] != (start, end, False) or self.queue_of[r[3]] != self.queue_of[tag]]
       self.ranges[key].append((start, end, is_write, tag))
     return dedup(waits)
-
-def submit_program(call:UOp) -> UOp|None: # what runs on another host is submitted by this machine
-  if (dev:=Device.canonicalize(to_tuple(call.device or host_of())[0])).split(":")[0] not in NODES or call.arg.hcq is not None: return None
-  return UOp.sink(submit_on(call, dev, "COMPUTE:0"), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True)).call(hcq=HCQInfo((dev,)))
-pm_submit_programs = PatternMatcher([(UPat(Ops.CALL, src=(UPat((Ops.SINK, Ops.PROGRAM)),), allow_any_len=True, name="call"), submit_program)])
 
 def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, it submits them without the host
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
@@ -326,22 +320,18 @@ def merge_batch(batch:list[tuple[UOp, str, str]], profile:bool) -> UOp: # (call,
   return sink.call(*(slots.values() if profile else ()), hcq=info)
 
 def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the batches of a run are one call: no batch waits alone
-  copies, gpus = partition(run, lambda b: b[0][1].split(":")[0] in NODES)
-  calls, bodies = [merge_batch(b, profile) for b in gpus], defaultdict[str, list[UOp]](list)
-  for b, c in zip(gpus, calls): bodies[host_of(b[0][1])] += c.body.src
+  calls, bodies = [merge_batch(b, profile) for b in run], defaultdict[str, list[UOp]](list)
+  for b, c in zip(run, calls): bodies[host_of(b[0][1])] += c.body.src
 
   # the body of a host is one call on that host, farthest first, until the host is this machine
   while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
     call = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
     bodies[host_of(host)].append(submit_on(call, host, "COMPUTE:0"))
-
-  # the kernels are submitted, now the copies of the hosts
-  submits, info = bodies.popitem()[1], sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
-  for c, dev, queue in flatten(copies): submits = [make_submit(c, q=queue_param(dev, queue), deps=tuple(submits))]
-  return calls[0].replace(src=(UOp.sink(*submits, arg=calls[0].body.arg), *flatten(c.src[1:] for c in calls)), arg=replace(calls[0].arg, hcq=info))
+  sink, info = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg), sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
+  return calls[0].replace(src=(sink, *[a for c in calls for a in c.src[1:]]), arg=replace(calls[0].arg, hcq=info))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
-  l = graph_rewrite(enqueue(l, profile), pm_submit_programs, walk=True, name="submit programs")
+  l = enqueue(l, profile)
   if VIZ: graph_rewrite(l, PatternMatcher([]), name="View Queue Programs")
   return l
 

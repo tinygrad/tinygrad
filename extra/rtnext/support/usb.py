@@ -1,11 +1,11 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re
 from dataclasses import replace
-from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import unwrap, flatten, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on, copy_bytes
+from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -79,10 +79,11 @@ def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
     i = UOp.range(dst.nbytes(), 0, AxisType.WEAK)
     return call.replace(src=(to.index(i).store(frm.index(i).load()).end(i).sink(arg=KernelInfo()), dst, src))
 
-  out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), dst.nbytes()
+  out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), UOp.const(dst.nbytes(), dtypes.uint64)
+  vram, host = (src, dst) if out else (dst, src)
+  submit = submit_on(usb_accept(node).call(usb_host(node, "usb_link"), host.getaddr(host_of()), nbytes, UOp.const(out)), node, "COPY:0")
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
-  kernel = usb_copy_kernel(dev, out).call((src if out else dst).bitcast(dtypes.uint8), sram, sys, UOp.const(nbytes, dtypes.uint64))
-  return UOp(Ops.LINEAR, src=(kernel, copy_bytes(dst, sram, nbytes) if out else copy_bytes(sram, src, nbytes)))
+  return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, submit)
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
 # *** 2. gpu -> 8051
@@ -319,24 +320,24 @@ def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn 
   turn = usb_turn(link.after(i), dev, accept, 0x81, stage, sectors * 512, chunks=i, sectors=sectors.ne(0).where(sectors | 0x8000, 0), following=i + 1)
   return UOp(Ops.NOOP).after(UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)).end(i).sink()
 
+def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
+  lines = flatten(u.src for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK)
+  copies = [c.src[-1] for c in lines if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.CALL]
+  return call.replace(src=(call.body, *copies)) if copies else None
+
 def usb_submit(call:UOp, q:UOp) -> UOp:
   rows = layout_args(get_call_kernel_args(call, call.body, (q.device,)))
   size = max((o + w.dtype.itemsize for o, w in rows), default=1)
   req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="usb_args"), rows, bytes(size))
-  return UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
-
-def usb_copy_submit(s:UOp, dst:UOp, src:UOp, q:UOp) -> UOp:
-  out, host = (True, dst) if src.device == q.device else (False, src)
-  link, accept = usb_host(q.device, "usb_link").after(*s.src[1:]), submit_on(usb_accept(q.device).call(), q.device, q.arg.name)
-  return UOp.native("usb_copy").call(link, accept, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64), UOp.const(out))
+  ran = UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
+  for copy in [a for a in call.src[1:] if a.op is Ops.CALL]: ran = copy.replace(src=(copy.body, copy.src[1].after(ran), *copy.src[2:]))
+  return ran
 
 Compiled.pm_encode += PatternMatcher([
+  (UPat.sink().call(name="call"), usb_take_copies),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
-  (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
-   .after(allow_any_len=True, name="s"), usb_copy_submit),
-  # the program that accepts a copy -> its address
-  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
-   lambda accept, q: UOp(Ops.GETADDR, src=(accept,), arg=q.device)),
+  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
+   lambda accept, call, q: UOp.native("usb_copy").call(call.src[1], UOp(Ops.GETADDR, src=(accept,), arg=q.device), *call.src[2:])),
 ])
 Compiled.pm_lower["CPU"] += PatternMatcher([
   (UPat.native("usb_exec").call(UPat.var("link"), UPat.var("image"), UPat.var("req")), usb_exec),
