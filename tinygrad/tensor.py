@@ -47,7 +47,7 @@ pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),
   (UPat(Ops.ALLOC, name="b"), canonicalize_alloc),
   (UPat(Ops.CALL, name="c"), export_call),
-  (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), name="x"), lambda x: x.src[0]),
+  (UPat((Ops.DETACH, Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD), name="x"), lambda x: x.src[0]),
 ])
 
 # *** all in scope Tensors are here. this gets relevant UOps ***
@@ -202,7 +202,7 @@ class Tensor(Mixin):
     # The outputs and the ALLOCs beneath their wrappers get bound storage, so all aliases share storage and call dependencies.
     bases = {x.base for x in sink.src}
     for x in list(bases):
-      while x.op in {Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD}: x = x.src[0].base
+      while x.op in {Ops.STAGE, Ops.DETACH, Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD}: x = x.src[0].base
       if (b:=x.storage_base).op is Ops.ALLOC: bases.add(b)
 
     # Rebuild in dependency order: replacement values already reference the other outputs' storage.
@@ -213,7 +213,7 @@ class Tensor(Mixin):
       elif x in bases and u.needs_storage():
         # unwrap the rebuilt output to the compute; a STAGE means a contiguous view was requested
         src, contiguous = u, False
-        while src.op in {Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD}:
+        while src.op in {Ops.STAGE, Ops.DETACH, Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD}:
           contiguous |= src.op is Ops.STAGE
           src = src.src[0]
         if src.is_virtual or src.on_disk() or 0 in src.shape or src.has_buffer_identity(after_ok=True): u = src

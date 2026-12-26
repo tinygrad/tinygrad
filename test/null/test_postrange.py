@@ -15,6 +15,20 @@ class TestReductionAxes(unittest.TestCase):
     inp, out = UOp.param(0, dtypes.float, (size, size)), UOp.param(1, dtypes.float, (size,))
     return self.scheduler(out[i].store(inp[i, r].reduce(r, arg=Ops.ADD)).end(i).sink(arg=KernelInfo())), i, r
 
+  def test_cuda_parallel_sums(self):
+    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+    from tinygrad.renderer import Renderer
+    for width in (1024, 2048):
+      i, r, s = (UOp.range(n, j, AxisType.WEAK) for j,n in enumerate((32, 1024, width)))
+      x, y, out = (UOp.param(j, dtypes.float, (n,)) for j,n in enumerate((32*1024, 32*width, 32)))
+      sums = x[i*1024+r].reduce(r, arg=Ops.ADD) + y[i*width+s].reduce(s, arg=Ops.ADD)
+      k = Scheduler(out[i].store(sums).end(i).sink(arg=KernelInfo()), Renderer(Target("CUDA")))
+      k.convert_weak_to_global()
+      k = hand_coded_optimizations(k)
+      a, b = k.reduceops
+      self.assertEqual(a.src[1:] == b.src[1:], width == 1024)
+      if width == 1024: self.assertEqual(k.full_shape[k.axes_of(AxisType.LOCAL)[0]], 128)
+
   def test_weak_reduction_membership(self):
     k, i, r = self.reduction()
     self.assertIs(i.axis_type, AxisType.WEAK)

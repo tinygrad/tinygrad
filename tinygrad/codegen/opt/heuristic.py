@@ -4,6 +4,7 @@ from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOB
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.codegen.simplify import pure_ops
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -77,11 +78,25 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             if MV_ROWS_PER_THREAD > 1: k.apply_opt(Opt(OptOps.SPLIT, global_idx, (MV_ROWS_PER_THREAD, AxisType.UPCAST)))
             return k
 
+  # share a loop for independent sums so both are distributed across the same threads
+  if k.ren.target.device == "CUDA" and len(reds:=k.reduceops) == 2 and len(k.ast.src) == 1 and k.ast.src[0].op is Ops.END:
+    a, b = reds
+    if all(r.arg == (Ops.ADD, 0) and len(r.src) == 2 and r.src[1].axis_type is AxisType.WEAK for r in reds) and \
+       a.src[1] is not b.src[1] and a.src[1].src == b.src[1].src and a.ranges == b.ranges and \
+       all(u.op in pure_ops for r in reds for u in r.backward_slice) and not k.reduce_ranges.intersection(k.ast.src[0].ended_ranges):
+      k.ast = k.ast.substitute({b:b.substitute({b.src[1]:a.src[1]})})
+
   # are we grouping? (requires local shape support)
   if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
     for axis in k.axes_of(AxisType.WEAK, reduce=True)[:3]:
       try:
-        k.apply_opt(Opt(OptOps.SPLIT, axis, (16, AxisType.LOCAL, True)))
+        # wider contiguous rows benefit from coalesced reads across a cuda thread block
+        r = k.rngs[axis]
+        if k.ren.target.device == "CUDA" and len(k.rngs) == 2 and axis == 1 and k.rngs[0].axis_type is AxisType.GLOBAL and \
+           isinstance(width:=k.full_shape[axis], int) and width >= 512 and width % 128 == 0 and \
+           all(len(b.src) == 2 and (r not in b.src[1].ranges or r in b.src[1].split_uop(Ops.ADD)) for b in k.bufs):
+          k.apply_opt(Opt(OptOps.SPLIT, axis, (128, AxisType.LOCAL)))
+        else: k.apply_opt(Opt(OptOps.SPLIT, axis, (16, AxisType.LOCAL, True)))
         break
       except KernelOptError: pass
 

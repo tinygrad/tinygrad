@@ -61,6 +61,34 @@ def partial_store_gradient(ctx:UOp, dest:UOp, view:UOp):
   mask = compute_gradient(view, grad.const_like(1), {dest})[dest]
   return mask.cast(dtypes.bool).where(0, ctx), grad
 
+def softmax_gradient(ctx:UOp, ret:UOp):
+  axis, log = ret.arg
+  if len(ret.src) == 4:
+    _, x, target, valid = ret.src
+    e = (x - x.max(axis, keepdim=True).detach()).exp()
+    rest = target.where(0, e).sum(axis, keepdim=True)
+    # Form p_target - 1 directly from the non-target mass.
+    scale = valid.where(ctx, 0).unsqueeze(axis) / e.sum(axis, keepdim=True)
+    return None, target.where(-rest, e) * scale, None, None
+  p, x = ret.src
+  acc = sum_acc_dtype(p.dtype)
+  ctx = ctx.cast(acc)
+  if not log and ctx.op is Ops.CAST and ctx.src[0].op is Ops.EXPAND and not ctx.src[0].src[0].shape:
+    ctx = ctx.src[0].src[0].cast(acc).expand(ctx.shape)
+  if log:
+    # for a dominant class, compute both small residuals directly instead of subtracting rounded totals
+    e = (x - x.max(axis, keepdim=True).detach()).cast(acc).exp()
+    prob = e * e.sum(axis, keepdim=True).reciprocal()
+    dominant = prob > 0.5
+    tail = dominant.where(0, prob).sum(axis, keepdim=True)
+    others = dominant.where(0, ctx).sum(axis, keepdim=True)
+    return None, dominant.where(ctx*tail - prob*others, ctx - prob*ctx.sum(axis, keepdim=True)).cast(x.dtype)
+  # center the incoming gradient at the largest probability to avoid subtracting nearly equal values.
+  center = ctx.src[0] if ctx.op is Ops.EXPAND and not ctx.src[0].shape else \
+    x.eq(x.max(axis, keepdim=True)).where(ctx, -math.inf).max(axis, keepdim=True)
+  h = ctx - center
+  return None, (p * (h - (p*h).sum(axis, keepdim=True))).cast(x.dtype)
+
 # ctx is grad_output
 pm_gradient = PatternMatcher([
   (UPat(Ops.CAST, name="ret"), lambda ctx, ret: (ctx.cast(ret.src[0].dtype),)),
@@ -78,6 +106,7 @@ pm_gradient = PatternMatcher([
   (UPat(Ops.MUL, name="ret"), lambda ctx, ret: (ret.src[1]*ctx, ret.src[0]*ctx)),
   (UPat(Ops.WHERE, name="ret"), lambda ctx, ret: (None, ret.src[0].where(ctx, ctx.const_like(0)), ret.src[0].where(ctx.const_like(0), ctx))),
   (UPat(Ops.REDUCE, name="ret"), lambda ctx, ret: reduce_gradient(ctx, ret, ret.arg[0])),
+  (UPat(Ops.SOFTMAX_BACKWARD, name="ret"), softmax_gradient),
   (UPat(Ops.CONTIGUOUS_BACKWARD), lambda ctx: (ctx.contiguous(),)),
   (UPat(Ops.STAGE), lambda ctx: (ctx,)),
   (UPat(Ops.RESHAPE, name="ret"), lambda ctx, ret: (ctx.reshape(ret.src[0].shape), None)),

@@ -6,12 +6,13 @@ from tinygrad.mixin.movement import MovementMixin
 from tinygrad.mixin.reduce import ReduceMixin
 from tinygrad.uop import Ops, GroupOp
 from tinygrad.uop.ops import _broadcast_shape, resolve, smax, smin, identity_element, to_max_shape
-from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, sum_acc_dtype, to_dtype, commit_int
+from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, least_upper_float, sum_acc_dtype
+from tinygrad.dtype import to_dtype, commit_int
 from tinygrad.helpers import all_int, argfix, ceildiv, flatten, flat_to_grouped, fully_flatten, get_shape, make_tuple, merge_dicts, prod
 from tinygrad.helpers import canonicalize_device, resolve_pool_pads, round_up, IMAGE, FLOAT16, WINO
 
 if TYPE_CHECKING:
-  from tinygrad.uop.ops import sint
+  from tinygrad.uop.ops import UOp, sint
 
 ReductionStr = Literal["mean", "sum", "none"]
 
@@ -679,12 +680,6 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     m = (mx:=self.max(axis=axis, keepdim=True).detach()).isfinite().where(mx, 0)
     return (self - m).exp().sum(axis=axis, keepdim=keepdim).log() + (m if keepdim else m.squeeze(axis))
 
-  def _softmax(self, axis, dtype:DTypeLike|None=None) -> tuple[Self, Self, Self]:
-    m = self - self.max(axis=axis, keepdim=True).detach()
-    if dtype is not None: m = m.cast(dtype)
-    e = m.exp()
-    return m, e, e.sum(axis=axis, keepdim=True)
-
   def softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
     Applies the softmax function to the tensor along the specified axis.
@@ -705,8 +700,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.softmax(axis=0).numpy())
     ```
     """
-    _, e, ss = self._softmax(axis, dtype)
-    return e * ss.reciprocal()
+    if axis is None: return self.flatten().softmax(-1, dtype).reshape(self.shape)
+    return self._softmax_output(axis, dtype, False)
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -728,8 +723,25 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.log_softmax(axis=0).numpy())
     ```
     """
-    m, _, ss = self._softmax(axis, dtype)
-    return m - ss.log()
+    return self._softmax_output(axis, dtype, True)
+
+  def _softmax_output(self, axis, dtype, log:bool) -> Self:
+    out_dtype = least_upper_float(self.dtype if dtype is None else to_dtype(dtype))
+    acc = least_upper_dtype(self.dtype, out_dtype, dtypes.float32)
+    if self.dtype == dtypes.float32 and isinstance(self.device, str) and self.device.split(":")[0] in ("CPU", "CUDA", "NV"):
+      acc = dtypes.float64
+    # widen before subtracting and round only the final result
+    x = self.cast(acc)
+    mx = self.max(axis, keepdim=True)
+    m = x - mx.cast(acc)
+    e, mask = m.exp(), self.eq(mx)
+    n = mask.cast(acc).sum(axis, keepdim=True)
+    tail = mask.where(0, e).sum(axis, keepdim=True)
+    # reserve one maximum for log1p so small tails survive rounding
+    out = m - (n - 1 + tail).log1p() if log else e / (n + tail)
+    if self.ndim and isinstance(axis, int) and self.shape[axis] != 0:
+      out = self._wrap_uop(out._uop.alu(Ops.SOFTMAX_BACKWARD, x._uop, arg=(axis, log)))
+    return out.cast(out_dtype)
 
   def softmin(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -1729,6 +1741,16 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     if reduction == "mean": return self.mean()
     raise ValueError(f"{reduction=} must be one of {get_args(ReductionStr)}")
 
+  @staticmethod
+  def _binary_crossentropy_backward(grad:UOp, call:UOp) -> tuple[UOp, UOp]:
+    p, y = call.src[1:3]
+    # match pytorch bce by clamping the prediction gradient's denominator.
+    dtype = least_upper_dtype(p.dtype, dtypes.float32)
+    x, target = p.cast(dtype), y.cast(dtype)
+    prediction_grad = (grad * (x-target) / (x*(1-x)).clamp(min_=1e-12)).cast(p.dtype)
+    target_grad = grad * ((1-p).log() - p.log())
+    return prediction_grad, target_grad
+
   def binary_crossentropy(self, Y:Self, reduction:ReductionStr="mean") -> Self:
     """
     Computes the binary cross-entropy loss between `self` and `Y`.
@@ -1741,7 +1763,10 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.binary_crossentropy(Y).item())
     ```
     """
-    return (-Y*self.log() - (1-Y)*(1-self).log())._do_reduction(reduction)
+    p, y = self._uop.param_like(0), Y._uop.param_like(1)
+    loss = -y*p.log().clamp(min_=-100) - (1-y)*(1-p).log().clamp(min_=-100)
+    loss = loss.call_with_output(self._uop, Y._uop, grad_fxn=OpMixin._binary_crossentropy_backward)
+    return self._wrap_uop(loss)._do_reduction(reduction)
 
   def binary_crossentropy_logits(self, Y:Self, reduction:ReductionStr="mean", pos_weight:Self|None=None) -> Self:
     """
@@ -1757,6 +1782,18 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     """
     log_p, log_1_minus_p = self.logsigmoid(), (-self).logsigmoid()
     return (-((1 if pos_weight is None else pos_weight) * Y * log_p + (1-Y) * log_1_minus_p))._do_reduction(reduction)
+
+  def _hard_label_loss(self, labels:Self, axis:int, acc:DType=dtypes.float32) -> Self:
+    target = labels.unsqueeze(axis)._one_hot_along_dim(self.shape[axis], axis)
+    valid = (labels >= 0) & (labels < self.shape[axis])
+    x = self.cast(acc)
+    shifted = x - x.max(axis, keepdim=True).detach()
+    selected = target.where(shifted, 0).sum(axis)
+    rest = target.where(0, shifted.exp()).sum(axis)
+    # When the target is maximal, adding its unit mass before taking log would erase small losses.
+    loss = selected.eq(0).where(rest.log1p(), (rest + selected.exp()).log() - selected)
+    loss = valid.where(loss, 0)
+    return self._wrap_uop(loss._uop.alu(Ops.SOFTMAX_BACKWARD, x._uop, target._uop, valid._uop, arg=(axis, True))).cast(self.dtype)
 
   def sparse_categorical_crossentropy(self, Y:Self, ignore_index:int=-1, label_smoothing=0.0, reduction:ReductionStr="mean") -> Self:
     """
@@ -1776,8 +1813,13 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     assert 0.0 <= label_smoothing <= 1.0, "label_smoothing must be in [0.0, 1.0]"
     if Y.device is not None and self.device is not None and Y.device != self.device:
       raise RuntimeError(f"expected Y and self on the same device, {Y.device=}, {self.device=}")
-    log_probs = self.log_softmax()
     loss_mask = Y.ne(ignore_index)
+    if not label_smoothing and self.dtype == dtypes.float32 and self.shape[:-1] == Y.shape and self.shape[-1] and not IMAGE:
+      loss = loss_mask.where(self._hard_label_loss(Y, -1), 0)
+      return loss.sum() / loss_mask.sum() if reduction == "mean" else loss._do_reduction(reduction)
+    log_probs = self.log_softmax()
+    # avoid fusing log_softmax into the loss reduction on rusticl image buffers
+    if IMAGE and isinstance(self.device, str) and self.device.split(":")[0] == "CL": log_probs = log_probs.contiguous()
     y = Y.unsqueeze(-1)._one_hot_along_dim(self.shape[-1], dim=-1)
     loss = (log_probs * y).sum(-1)
     if label_smoothing > 0: loss = (1 - label_smoothing) * loss + label_smoothing * log_probs.mean(-1)
@@ -1807,6 +1849,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     classes_dim = 0 if self.ndim == 1 else 1
     if self.shape != Y.shape:
       if self.shape[:classes_dim] + self.shape[classes_dim+1:] != Y.shape: raise RuntimeError(f"shape mismatch: {self.shape=}, {Y.shape=}")
+      if not label_smoothing and self.dtype == dtypes.float32 and self.shape[classes_dim] and not IMAGE:
+        return self._hard_label_loss(Y, classes_dim)._do_reduction(reduction)
       Y = Y.unsqueeze(classes_dim)._one_hot_along_dim(num_classes=self.shape[classes_dim], dim=classes_dim)
     if label_smoothing > 0: Y = (1 - label_smoothing)*Y + label_smoothing / int(Y.shape[classes_dim])
     return -self.log_softmax(classes_dim).mul(Y).sum(classes_dim)._do_reduction(reduction)

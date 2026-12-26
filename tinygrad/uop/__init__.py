@@ -78,7 +78,7 @@ class Ops(FastEnum):
   # ** 6 -- ops that don't exist in programs **
 
   # ops that adjust the behavior of the scheduler
-  CONTIGUOUS_BACKWARD = auto(); DETACH = auto()
+  SOFTMAX_BACKWARD = auto(); CONTIGUOUS_BACKWARD = auto(); DETACH = auto()
 
   # buffer ops
   STAGE = auto(); COPY = auto(); MSELECT = auto(); MSTACK = auto(); NATIVE = auto()
@@ -114,8 +114,8 @@ class GroupOp:
   ShapeChanging = Movement | {Ops.MAP, Ops.REDUCE}
 
   # ops with the dtype of their first src, and ops with the promoted dtype of their srcs. the other ops are in dtype_from_uop
-  PassthroughDType = {Ops.LOAD, Ops.MAP, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.CONTIGUOUS_BACKWARD, Ops.COPY, Ops.STAGE, Ops.DETACH,
-                      Ops.MSTACK, Ops.MSELECT, Ops.ALLREDUCE, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
+  PassthroughDType = {Ops.LOAD, Ops.MAP, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.SOFTMAX_BACKWARD, Ops.CONTIGUOUS_BACKWARD, Ops.COPY, Ops.STAGE,
+                      Ops.DETACH, Ops.MSTACK, Ops.MSELECT, Ops.ALLREDUCE, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
 
   # ops that may have a side effect each time they run
   Effect = {Ops.STORE, Ops.CALL, Ops.BARRIER}

@@ -970,6 +970,11 @@ class TestOps(TensorTestCase):
     helper_test_op([(5,7)], torch.log, Tensor.log)
     helper_test_op(None, torch.log, Tensor.log, vals=[[math.inf, -math.inf, math.nan]])
     helper_test_op([()], torch.log, Tensor.log)
+  def test_log1p(self):
+    # sample both sides of the float32 taylor cutoff (~0.02628).
+    vals = np.array([-0.99, -0.1, -0.0263, -0.0262, -1e-5, -1e-9, 0., 1e-9, 1e-5, 0.0262, 0.0263, 0.1, 1., 5.], dtype=np.float32)
+    helper_test_op(None, torch.log1p, Tensor.log1p, vals=[vals], atol=0, rtol=5e-6, grad_atol=0, grad_rtol=1e-5)
+    helper_test_op(None, torch.log1p, Tensor.log1p, vals=[[-1., -2., math.inf, -math.inf, math.nan]], forward_only=True)
   def test_log10(self):
     helper_test_op([(5,7)], torch.log10, Tensor.log10)
     helper_test_op(None, torch.log10, Tensor.log10, vals=[[math.inf, -math.inf, math.nan]])
@@ -1561,6 +1566,54 @@ class TestOps(TensorTestCase):
     helper_test_op([(45)], torch.nn.Softmax(dim=0), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
     helper_test_op([()], torch.nn.Softmax(dim=0), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
     helper_test_op([()], torch.nn.Softmax(dim=-1), Tensor.softmax, atol=1e-7, grad_atol=1e-7)
+  def test_softmax_collapse(self):
+    # float32 rounds 1 + 2*exp(-18) to 1. compare tiny values with zero absolute tolerance.
+    x = Tensor([[9., -9., -9.], [-9., 9., -9.]], dtype=dtypes.float32)
+    tail = math.exp(-18)
+    loss = math.log1p(2*tail)
+    grad = np.array([[-2, 1, 1], [1, -2, 1]]) * tail / (1+2*tail)
+    ce = x.cross_entropy(Tensor([0, 1]), reduction="none")
+    for out, value, g in ((ce, loss, grad), (x.log_softmax().diagonal(), -loss, -grad),
+                          (x.softmax().diagonal(), math.exp(-loss), -grad * math.exp(-loss))):
+      dx = out.sum().gradient(x)[0]
+      if COMPILE_ONLY:
+        Tensor.realize(out, dx)
+        continue
+      np.testing.assert_allclose(out.numpy(), value, rtol=2e-6, atol=0)
+      np.testing.assert_allclose(dx.numpy(), g, rtol=2e-6, atol=0)
+
+  def test_log_softmax_weighted_gradient(self):
+    rng = np.random.default_rng(1)
+    logits, weights = (rng.normal(size=(16, 1024)).astype(np.float32) for _ in range(2))
+    logits[0, 0], weights[0] = 32, 0
+    weights[0, 0] = 1
+    logits[1, :2] = 8
+    x = Tensor(logits)
+    grad = (x.log_softmax() * Tensor(weights)).sum().gradient(x)[0]
+    if COMPILE_ONLY:
+      grad.realize()
+      return
+    e = np.exp(logits.astype(np.float64) - logits.max(-1, keepdims=True))
+    p = e / e.sum(-1, keepdims=True)
+    ref = weights - p * weights.sum(-1, keepdims=True, dtype=np.float64)
+    ref[0, 0] = p[0, 1:].sum()
+    got = grad.numpy()
+    np.testing.assert_allclose(got[0], ref[0], atol=0, rtol=1e-5)
+    np.testing.assert_allclose(got[1:], ref[1:], atol=2e-6, rtol=1e-5)
+
+  def test_softmax_weighted_gradient(self):
+    x = Tensor([[2., 2., 0.], [0., 20., 0.]])
+    weights = Tensor([[1., 3., -2.], [2., 1., 3.]])
+    p = x.softmax()
+    summed, weighted = p.sum().gradient(x)[0], (p * weights).sum().gradient(x)[0]
+    if COMPILE_ONLY:
+      Tensor.realize(summed, weighted)
+      return
+    np.testing.assert_array_equal(summed.numpy(), np.zeros(x.shape))
+    ref = torch.tensor(x.numpy(), dtype=torch.float64, device="cpu", requires_grad=True)
+    (ref.softmax(-1) * torch.tensor(weights.numpy(), device="cpu")).sum().backward()
+    np.testing.assert_allclose(weighted.numpy(), ref.grad.numpy(), rtol=2e-6, atol=0)
+
   def test_softmax_other_axis(self):
     helper_test_op([(3,4,5)], lambda x: x.softmax(0), atol=1e-7, grad_atol=2e-7)
     helper_test_op([(3,4,5)], lambda x: x.softmax(1), atol=1e-7, grad_atol=2e-7)
@@ -2617,6 +2670,15 @@ class TestOps(TensorTestCase):
                                          lambda x,y: x.sigmoid().binary_crossentropy(y.clip(0,1), **kwargs))
       helper_test_op([(4,10), (4,10)], lambda x,y: torch.nn.functional.binary_cross_entropy_with_logits(x, y.clip(0,1), **kwargs),
                                          lambda x,y: x.binary_crossentropy_logits(y.clip(0,1), **kwargs))
+  def test_binary_crossentropy_boundaries(self):
+    predictions = np.array([[0., 1., 0., 1.], [0., 1., 1e-15, 1.-1e-7]], dtype=np.float32)
+    targets = np.array([[0., 1., 1., 0.], [.5, .5, 1., 0.]], dtype=np.float32)
+    for reduction in ("none", "sum", "mean"):
+      with self.subTest(reduction=reduction):
+        helper_test_op(None,
+                       lambda x,y: torch.nn.functional.binary_cross_entropy(x, y, reduction=reduction),
+                       lambda x,y: x.binary_crossentropy(y, reduction=reduction), vals=[predictions, targets])
+
   def test_binary_crossentropy_logits_pos_weights(self):
     pos_weight = [0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
     helper_test_op([(4,10), (4,10)], lambda x,y: torch.nn.functional.binary_cross_entropy_with_logits(x,y.clip(0,1),
@@ -2635,6 +2697,17 @@ class TestOps(TensorTestCase):
                               lambda x: x.cross_entropy(Tensor(classes)))
     self.helper_test_exception([(4,10), (4,1)], lambda x,y: torch.nn.functional.cross_entropy(x, y),
                                                   lambda x,y: x.cross_entropy(y), expected=(AssertionError, RuntimeError))
+
+  def test_hard_cross_entropy_residual(self):
+    x = Tensor([[40., 0., 0.], [2., 2., 0.], [1., 0., 3.]])
+    y = Tensor([0, 1, -1])
+    for loss in (x.cross_entropy(y, reduction="none"), x.sparse_categorical_crossentropy(y, reduction="none")):
+      grad = (loss * Tensor([2., -1., 3.])).sum().gradient(x)[0]
+      loss.realize(grad)
+      if COMPILE_ONLY: continue
+      t, u = math.exp(-40), math.exp(-2)
+      np.testing.assert_allclose(loss.numpy(), [math.log1p(2*t), math.log(2+u), 0], rtol=2e-6, atol=0)
+      np.testing.assert_allclose(grad.numpy(), [[-4*t, 2*t, 2*t], [-1/(2+u), (1+u)/(2+u), -u/(2+u)], [0, 0, 0]], rtol=2e-6, atol=0)
 
   def test_cross_entropy_reductions(self):
     for r in ("mean", "sum", "none"):

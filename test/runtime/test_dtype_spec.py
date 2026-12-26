@@ -202,6 +202,26 @@ class TestAutoCastType(unittest.TestCase):
     t = Tensor([[0.0, 1.0]], dtype=dtypes.half).expand(35000, 2).contiguous()
     np.testing.assert_allclose(t.var().numpy(), 0.25, rtol=1e-3)
 
+  def test_softmax_precision(self):
+    # choose a gap that keeps the tail representable in the output dtype
+    for dt in dtypes.floats:
+      if dt == dtypes.double and dt not in supported_dtypes: continue
+      gap = {dtypes.half:9, dtypes.bfloat16:20, dtypes.float:40, dtypes.double:60}.get(dt, 3)
+      tail = math.exp(-gap)
+      x = Tensor([[float(gap), 0., 0.]], dtype=dt)
+      for log in (False, True):
+        with self.subTest(dtype=dt, log=log):
+          y = x.log_softmax() if log else x.softmax()
+          dx = y[0, 0].gradient(x)[0]
+          denom = 1 + 2*tail
+          ref = -math.log1p(2*tail) if log else 1/denom
+          grad = tail / (denom if log else denom**2)
+          read = dtypes.double if dt == dtypes.double else dtypes.float
+          tol = max(2.**-dtypes.finfo(dt)[1], 1e-13 if dt == dtypes.double else 1e-5)
+          self.assertEqual(y.dtype, dt)
+          np.testing.assert_allclose(y.cast(read).numpy()[0, 0], ref, rtol=tol, atol=0)
+          np.testing.assert_allclose(dx.cast(read).numpy()[0], [2*grad, -grad, -grad], rtol=tol, atol=0)
+
   @unittest.skipUnless(dtypes.half in supported_dtypes, "need half")
   def test_softmax_dtype(self):
     data = [1, 2, 3]
