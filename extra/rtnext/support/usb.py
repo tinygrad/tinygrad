@@ -90,12 +90,12 @@ def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the on
     s, now = mem_load(s, words, clock)
     return mem_store(s, words, clock, now + 1)
   s = UOp.cond((XDATA.after(ms).index(0xCC11).load() & 3).ne(1), tick, ms)
-  return ms.index(0).store(mem_load(s, words, clock)[1].cast(dtypes.uint64)).sink()
+  return ms.index(0).store(mem_load(s, words, clock)[1]).sink()
 
 @uopfunc
 def timer_sleep(ms:UOp) -> UOp:
   loop = UOp.loop(next(UOp.unique_num), start:=get_time_ms(ms))
-  return (now:=get_time_ms(loop)).backedge(loop, now - start < ms.cast(dtypes.uint64)).sink()
+  return (now:=get_time_ms(loop)).backedge(loop, now - start < ms).sink()
 
 @uopfunc
 def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
@@ -149,8 +149,6 @@ def link_address(g:UOp) -> UOp|None:
 
 Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: timer_ms(ms)),
-  (UPat(Ops.INDEX, dtypes.uint64, name="now") - UPat(Ops.INDEX, dtypes.uint64, name="start") < UPat.var("ms"), lambda now, start, ms:
-   now.cast(dtypes.uint32) - start.cast(dtypes.uint32) < ms.cast(dtypes.uint32)), # 64 bits of time do not fit the stack
   (UPat.native("usleep").call(UPat.var("us")), lambda us: timer_sleep(UOp.const(ceildiv(us.without_after.val, 1000), dtypes.uint32).after(us))),
   (UPat.native("pread").call(allow_any_len=True, name="call"), lambda call: tlp_config(UOp.const(0x04, dtypes.uint8), *call.src[1:])),
   (UPat.native("pwrite").call(allow_any_len=True, name="call"), lambda call: tlp_config(UOp.const(0x44, dtypes.uint8), *call.src[1:])),
