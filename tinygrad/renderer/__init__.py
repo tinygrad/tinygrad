@@ -72,6 +72,7 @@ class Estimates:
     lds: sint = 0
     mem: dict[tuple[UOp, Ops], sint] = {}
     mults: sint = 1
+    threads: sint = 1
     mult_stack: list[sint] = []
     # ALUs used for indexing don't count as flops. the toposort stops at END/BACKEDGE so loop bodies still count
     idxs = [s for u in uops if u.op in {Ops.INDEX, Ops.SHRINK} for s in u.src[1:]] if ignore_indexing else []
@@ -82,17 +83,17 @@ class Estimates:
         while len(buf.src) and buf.op not in GroupOp.Defines: buf = buf.src[0]
         if buf.op is Ops.PARAM:
           # u.src[0] is INDEX, cap at buffer size for re-reads (e.g. matmul)
-          accessed = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults
+          accessed = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults * threads
           mem[(buf, u.op)] = smin(accessed, buf.max_numel() * buf.dtype.itemsize)
       if u.op is Ops.RANGE:
         mult_stack.append(mults)
         if u.dtype is not dtypes.void:  # unbounded loop, unknown trip count
           bound = u.src[0].without_after.simplify()
           mults *= bound.vmax if bound.ranges else bound.ssimplify()
-          # SPECIAL are already counted in mults
+          # SPECIAL are already counted in threads
           mults = mults.substitute({x:x.const_like(0) for x in mults.toposort() if x.op is Ops.SPECIAL}) if isinstance(mults, UOp) else mults
       elif u.op in {Ops.END, Ops.BACKEDGE}: mults = mult_stack.pop(-1)
-      elif u.op is Ops.SPECIAL: mults *= cast(sint, u.src[0].ssimplify()) # NOTE: we don't push to the mult_stack here, you can't end these
+      elif u.op is Ops.SPECIAL: threads *= cast(sint, u.src[0].ssimplify())
       elif u.op is Ops.LOAD and u.src[0].addrspace != AddrSpace.REG:
         lds += u.max_numel() * u.dtype.itemsize * mults
       elif u.op is Ops.STORE and u.src[0].addrspace != AddrSpace.REG:
@@ -101,7 +102,7 @@ class Estimates:
         flops += (mults * (2 if u.op is Ops.MULACC else 1)) * u.max_numel()
       elif u.op is Ops.WMMA and u not in excluded:
         flops += 2 * prod(u.arg[0]) // u.arg[2] * mults
-    return Estimates(flops, lds, sum(mem.values())).simplify()
+    return Estimates(flops * threads, lds * threads, sum(mem.values())).simplify()
 
 class Renderer:
   target: Target
