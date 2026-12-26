@@ -31,10 +31,10 @@ def _spy_logits(vocab_size:int):
   return patch.object(qwen4_mod, "sample", _s), buf
 
 def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_ple:bool=True, n_heads:int=2, n_kv:int=1, E:int=20, K_e:int=4):
-  D, C_hc, R_hc, H, H_kv, D_h, R_d = 64, 4, 16, n_heads, n_kv, 64, 32
+  D, C_hc, R_hc, H, H_kv, D_h, R_d = 64, 4, 32, n_heads, n_kv, 128, 32
   H_k, H_v, D_k, D_v, K_c = 1, 2, 32, 32, 4
   H_e, H_sh = 32, 32
-  I_h, I_d, kp = 2, 32, 4
+  I_h, I_d, kp = 2, 64, 4
   V, PV, n_blk = 60, 64, 2
   qd, vd = H_k * D_k, H_v * D_v
   conv_ch = 2 * qd + vd
