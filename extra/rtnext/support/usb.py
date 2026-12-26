@@ -192,6 +192,8 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: # nothing runs the initializers of a loaded program
      f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
+    (UPat.var("x") * UPat.cvar("c").or_casted(), lambda ctx,x,c: # by shifts: a product is a call into the library of sdcc
+     f"({'-' * (c.val < 0)}({'+'.join(f'({ctx[x]}<<{i})' for i in range(64) if abs(c.val) >> i & 1)}))"),
   ]) + base_rewrite
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
