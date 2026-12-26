@@ -2698,6 +2698,17 @@ class TestOps(TensorTestCase):
     self.helper_test_exception([(4,10), (4,1)], lambda x,y: torch.nn.functional.cross_entropy(x, y),
                                                   lambda x,y: x.cross_entropy(y), expected=(AssertionError, RuntimeError))
 
+  def test_hard_cross_entropy_residual(self):
+    x = Tensor([[40., 0., 0.], [2., 2., 0.], [1., 0., 3.]])
+    y = Tensor([0, 1, -1])
+    for loss in (x.cross_entropy(y, reduction="none"), x.sparse_categorical_crossentropy(y, reduction="none")):
+      grad = (loss * Tensor([2., -1., 3.])).sum().gradient(x)[0]
+      loss.realize(grad)
+      if COMPILE_ONLY: continue
+      t, u = math.exp(-40), math.exp(-2)
+      np.testing.assert_allclose(loss.numpy(), [math.log1p(2*t), math.log(2+u), 0], rtol=2e-6, atol=0)
+      np.testing.assert_allclose(grad.numpy(), [[-4*t, 2*t, 2*t], [-1/(2+u), (1+u)/(2+u), -u/(2+u)], [0, 0, 0]], rtol=2e-6, atol=0)
+
   def test_cross_entropy_reductions(self):
     for r in ("mean", "sum", "none"):
       helper_test_op([(4,10), (4,10)], lambda x,y: torch.nn.functional.cross_entropy(x, y, reduction=r),

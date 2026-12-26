@@ -63,6 +63,13 @@ def partial_store_gradient(ctx:UOp, dest:UOp, view:UOp):
 
 def softmax_gradient(ctx:UOp, ret:UOp):
   axis, log = ret.arg
+  if len(ret.src) == 4:
+    _, x, target, valid = ret.src
+    e = (x - x.max(axis, keepdim=True).detach()).exp()
+    rest = target.where(0, e).sum(axis, keepdim=True)
+    # Form p_target - 1 directly from the non-target mass.
+    scale = valid.where(ctx, 0).unsqueeze(axis) / e.sum(axis, keepdim=True)
+    return None, target.where(-rest, e) * scale, None, None
   p, x = ret.src
   acc = sum_acc_dtype(p.dtype)
   ctx = ctx.cast(acc)

@@ -1783,6 +1783,18 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     log_p, log_1_minus_p = self.logsigmoid(), (-self).logsigmoid()
     return (-((1 if pos_weight is None else pos_weight) * Y * log_p + (1-Y) * log_1_minus_p))._do_reduction(reduction)
 
+  def _hard_label_loss(self, labels:Self, axis:int, acc:DType=dtypes.float32) -> Self:
+    target = labels.unsqueeze(axis)._one_hot_along_dim(self.shape[axis], axis)
+    valid = (labels >= 0) & (labels < self.shape[axis])
+    x = self.cast(acc)
+    shifted = x - x.max(axis, keepdim=True).detach()
+    selected = target.where(shifted, 0).sum(axis)
+    rest = target.where(0, shifted.exp()).sum(axis)
+    # When the target is maximal, adding its unit mass before taking log would erase small losses.
+    loss = selected.eq(0).where(rest.log1p(), (rest + selected.exp()).log() - selected)
+    loss = valid.where(loss, 0)
+    return self._wrap_uop(loss._uop.alu(Ops.SOFTMAX_BACKWARD, x._uop, target._uop, valid._uop, arg=(axis, True))).cast(self.dtype)
+
   def sparse_categorical_crossentropy(self, Y:Self, ignore_index:int=-1, label_smoothing=0.0, reduction:ReductionStr="mean") -> Self:
     """
     Computes the sparse categorical cross-entropy loss between `self` and `Y`.
@@ -1801,10 +1813,13 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     assert 0.0 <= label_smoothing <= 1.0, "label_smoothing must be in [0.0, 1.0]"
     if Y.device is not None and self.device is not None and Y.device != self.device:
       raise RuntimeError(f"expected Y and self on the same device, {Y.device=}, {self.device=}")
+    loss_mask = Y.ne(ignore_index)
+    if not label_smoothing and self.dtype == dtypes.float32 and self.shape[:-1] == Y.shape and self.shape[-1] and not IMAGE:
+      loss = loss_mask.where(self._hard_label_loss(Y, -1), 0)
+      return loss.sum() / loss_mask.sum() if reduction == "mean" else loss._do_reduction(reduction)
     log_probs = self.log_softmax()
     # avoid fusing log_softmax into the loss reduction on rusticl image buffers
     if IMAGE and isinstance(self.device, str) and self.device.split(":")[0] == "CL": log_probs = log_probs.contiguous()
-    loss_mask = Y.ne(ignore_index)
     y = Y.unsqueeze(-1)._one_hot_along_dim(self.shape[-1], dim=-1)
     loss = (log_probs * y).sum(-1)
     if label_smoothing > 0: loss = (1 - label_smoothing) * loss + label_smoothing * log_probs.mean(-1)
@@ -1834,6 +1849,8 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     classes_dim = 0 if self.ndim == 1 else 1
     if self.shape != Y.shape:
       if self.shape[:classes_dim] + self.shape[classes_dim+1:] != Y.shape: raise RuntimeError(f"shape mismatch: {self.shape=}, {Y.shape=}")
+      if not label_smoothing and self.dtype == dtypes.float32 and self.shape[classes_dim] and not IMAGE:
+        return self._hard_label_loss(Y, classes_dim)._do_reduction(reduction)
       Y = Y.unsqueeze(classes_dim)._one_hot_along_dim(num_classes=self.shape[classes_dim], dim=classes_dim)
     if label_smoothing > 0: Y = (1 - label_smoothing)*Y + label_smoothing / int(Y.shape[classes_dim])
     return -self.log_softmax(classes_dim).mul(Y).sum(classes_dim)._do_reduction(reduction)
