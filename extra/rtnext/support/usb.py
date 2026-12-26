@@ -396,10 +396,8 @@ class USBMMIOInterface(MMIOInterface):
     st, vals = (k.start or 0, v) if isinstance(k, slice) else (k, [v])
     data, skip = bytes(vals) if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals), (self.addr + st * self.el_sz) % 4
     whole = self.view(st * self.el_sz - skip, round_up(skip + len(data), 4), 'B')
-    if len(data) < len(whole): # the rest of its first and last dword stays
-      old = whole[:]
-      data = old[:skip] + data + old[skip + len(data):]
-    self.access(True, whole.addr, memoryview(bytearray(data)))
+    old = whole[:] if len(data) < len(whole) else b"" # the rest of its first and last dword stays
+    self.access(True, whole.addr, memoryview(bytearray(old[:skip] + data + old[skip + len(data):])))
 
   def view(self, offset:int=0, size:int|None=None, fmt=None) -> USBMMIOInterface:
     return USBMMIOInterface(self.dev, self.addr + offset, (self.nbytes - offset) if size is None else size, fmt or self.fmt)
