@@ -186,7 +186,7 @@ class SDCCCompiler(Compiler):
       return pathlib.Path(d, "p.rel").read_bytes()
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
-  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51"), " "
+  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51_xstack"), " "
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([ # a pointer is 2 bytes
@@ -198,7 +198,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
-  def _render(self, uops:list[UOp]): # wide values are static: they do not fit the stack
+  def _render(self, uops:list[UOp]): # wide values are static, and load by halves: they do not fit the stack
     name, kernel, bufs = super()._render(uops)
     half = "(__xdata unsigned long*)"
     halves = rf"static \1 \2; {{ __xdata unsigned long* p = {half}\3; ({half}&\2)[0] = p[0]; ({half}&\2)[1] = p[1]; }}"
@@ -414,10 +414,12 @@ class USBMMIOInterface(MMIOInterface):
 
   def __setitem__(self, k, v):
     st, vals = (k.start or 0, v) if isinstance(k, slice) else (k, [v])
-    data = bytes(vals) if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals)
-    if (addr:=self.addr + st * self.el_sz) % 4 or len(data) % 4: # the rest of its first and last dword
-      data = bytes(self.read(addr & ~3, addr % 4)) + data + bytes(self.read(addr + len(data), -(addr + len(data)) % 4))
-    self.access(True, addr & ~3, memoryview(bytearray(data)))
+    data, addr = bytearray(vals if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals)), self.addr + st * self.el_sz
+    if (skip:=addr % 4) or len(data) % 4: # the rest of its first and last dword stays
+      whole = bytearray(self.read(addr - skip, round_up(skip + len(data), 4)))
+      whole[skip:skip + len(data)] = data
+      addr, data = addr - skip, whole
+    self.access(True, addr, memoryview(data))
 
   def view(self, offset:int=0, size:int|None=None, fmt=None) -> USBMMIOInterface:
     return USBMMIOInterface(self.dev, self.addr + offset, (self.nbytes - offset) if size is None else size, fmt or self.fmt)
