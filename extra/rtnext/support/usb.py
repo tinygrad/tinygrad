@@ -1,11 +1,12 @@
 from __future__ import annotations
-import ctypes, struct, tempfile, pathlib, re
+import ctypes, struct, tempfile, pathlib, re, functools
 from dataclasses import replace
 from tinygrad.helpers import unwrap, flatten, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
+from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, lower_call, submit_on
+from tinygrad.codegen import to_program
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -31,7 +32,7 @@ CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # CTRL: bytes of a control transfer
 
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
-MEM = {"args": (20, ARGS), "words": (8, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
+MEM = {"args": (20, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
        "sys": (0x3000, 0x820000)} # bytes and address
 
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((MEM[name][0] // dt.itemsize,), dt, node, name)
@@ -78,6 +79,77 @@ def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, submit)
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
+# *** usb lib
+
+XDATA = UOp.param(0, dtypes.uint8, 0x10000, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(0x10000), UOp.const(0, dtypes.uint64)))
+
+def xdata_set(s:UOp, *rows:tuple[int, UOp|int]) -> UOp:
+  for reg, val in rows: s = s.after(XDATA.after(s).index(reg).store(UOp.const(val, dtypes.uint8)))
+  return s
+
+@uopfunc
+def sram_arm(sectors:UOp, slots:UOp, start:UOp) -> UOp: # for a bulk transfer
+  rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
+                                    (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
+  return UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), sectors).sink()
+
+@uopfunc
+def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran ou
+  def clock(s:UOp) -> UOp: return XDATA.bitcast(dtypes.uint32).after(s).index((0xA000 + GO + 8) // 4)
+  def tick(s:UOp) -> UOp:
+    s = xdata_set(s, (0xCC11, 4), (0xCC11, 2), (0xCC10, XDATA.after(s).index(0xCC10).load() & 0xf8 | 4), (0xCC12, 0), (0xCC13, 2), (0xCC11, 1))
+    return s.after(clock(s).store(clock(s).load() + 1))
+  s = UOp.cond((XDATA.after(ms).index(0xCC11).load() & 3).ne(1), tick, ms)
+  return ms.index(0).store(clock(s).load().cast(dtypes.uint64)).sink()
+
+@uopfunc
+def timer_sleep(ms:UOp) -> UOp:
+  loop = UOp.loop(next(UOp.unique_num), start:=get_time_ms(ms))
+  return (now:=get_time_ms(loop)).backedge(loop, now - start < ms.cast(dtypes.uint64)).sink()
+
+@uopfunc
+def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
+  i = UOp.range(n.cast(dtypes.uint16), next(UOp.unique_num), dtype=dtypes.uint16)
+  return dst.bitcast(dtypes.uint8).index(i).store(src.bitcast(dtypes.uint8).index(i).load()).end(i).sink()
+
+@uopfunc
+def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords, 256 bytes at a time
+  off = 256 * (i:=UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32))
+  block, size = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG), (n - off).minimum(256).cast(dtypes.uint64)
+  read = UOp.native("tlp_fetch").call(src + off.cast(dtypes.uint64), block.after(i).index(0), size)
+  return UOp.native("tlp_copy").call(dst + off.cast(dtypes.uint64), block.after(read).index(0), size).end(i).sink()
+
+@uopfunc
+def tlp_request(fmt:UOp, addr:UOp, addr_hi:UOp, word:UOp, n:UOp) -> UOp: # n bytes of a dword, a read that fails is all ones
+  skip, shift = addr.cast(dtypes.uint8) & 3, (addr & 3) * 8
+  s = xdata_set(word, (0xB210, fmt), (0xB217, ((UOp.const(1, dtypes.uint8) << n) - 1) << skip))
+  for reg, val in ((0xB218, addr & ~3), (0xB21C, addr_hi), (0xB220, word.index(0).load().cast(dtypes.uint32) << shift)):
+    s = xdata_set(s, *[(reg + i, val >> (24 - 8 * i)) for i in range(4)])
+
+  loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(xdata_set(s, (0xB296, 7), (0xB254, 0x0F))))
+  status = XDATA.after(loop).index(0xB296).load() & 3
+  s = s.after(status.backedge(loop, status.eq(0) & fmt.ne(0x60) & (get_time_ms(status) - begin < 100))) # 0x60: no answer comes
+  val = sum(XDATA.after(s).index(0xB220 + i).load().cast(dtypes.uint32) << (24 - 8 * i) for i in range(4))
+  val = (XDATA.after(s).index(0xB296).load() & 3).eq(2).where(val, 0xffffffff)
+  val = (val >> shift) & (UOp.const(0xffffffff, dtypes.uint32) >> (32 - n.cast(dtypes.uint32) * 8))
+  return UOp.cond((fmt & 0x40).eq(0), lambda s: s.after(word.after(s).index(0).store(val.cast(word.dtype))), s).sink()
+
+def tlp_access(dev:str, write:bool) -> UOp: # the program of usb_memory: below 64 KB is xdata, a read starts at a whole dword
+  addr, n = [XDATA.bitcast(dtypes.uint64).index(ARGS // 8 + i).load() for i in range(2)]
+  n, skip, near = n.cast(dtypes.uint16), addr.cast(dtypes.uint16) & 3, addr < 0x10000
+  data, at = XDATA.index(ARGS + 16 + (0 if write else skip)), XDATA.index(addr.cast(dtypes.uint16))
+  s = n.after(near_copy(at if write else data, data if write else at, near.where(n, 0)))
+  if write: # whole dwords, then bytes
+    whole = (near | skip.ne(0)).where(0, n & 0xfffc)
+    i = whole + UOp.range(near.where(0, n - whole), next(UOp.unique_num), dtype=dtypes.uint16)
+    lo, hi = (addr + i).cast(dtypes.uint32), (addr >> 32).cast(dtypes.uint32)
+    s = s.after(UOp.native("tlp_copy").call(addr.after(s), data, whole.cast(dtypes.uint64)))
+    s = s.after(tlp_request(UOp.const(0x60, dtypes.uint8).after(s), lo, hi, XDATA.index(ARGS + 16 + i), UOp.const(1, dtypes.uint8)).end(*i.ranges))
+  else:
+    s = s.after(UOp.native("tlp_fetch").call(addr.after(s) - skip, XDATA.index(ARGS + 16), near.where(0, skip + n).cast(dtypes.uint64)))
+  call = UOp.sink(s, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call()
+  return UOp(Ops.GETADDR, src=(to_program(unwrap(lower_call(call, dev)).without_after.body, Device.renderer_for(dev, True)),), arg=dev)
+
 # *** 2. gpu -> 8051
 
 def on_pcie(b:UOp) -> bool:
@@ -99,13 +171,19 @@ def link_address(g:UOp) -> UOp|None:
   return UOp.native(f"(*(__xdata unsigned long long*){{}}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(link_extern(b), inline=True)
 
 Compiled.pm_lower["ASM24"] = PatternMatcher([
-  (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: UOp.native("do_get_time_ms").call(ms.index(0))),
+  (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: timer_ms(ms)),
+  (UPat(Ops.INDEX, dtypes.uint64, name="now") - UPat(Ops.INDEX, dtypes.uint64, name="start") < UPat.var("ms"), lambda now, start, ms:
+   now.cast(dtypes.uint32) - start.cast(dtypes.uint32) < ms.cast(dtypes.uint32)), # 64 bits of time do not fit the stack
+  (UPat.native("usleep").call(UPat.var("us")), lambda us: timer_sleep(UOp.const(ceildiv(us.without_after.val, 1000), dtypes.uint32).after(us))),
+  (UPat(Ops.NATIVE, name="fn").call(UPat.var("bus"), UPat.var("word"), UPat.var("n"), UPat.var("off")), lambda fn, bus, word, n, off:
+   tlp_request(bus.ne(0).cast(dtypes.uint8) + {"pread": 0x04, "pwrite": 0x44}[fn.arg.code], bus.cast(dtypes.uint32) << 24 | off.cast(dtypes.uint32),
+               UOp.const(0, dtypes.uint32), word, n.cast(dtypes.uint8)) if fn.arg.code in ("pread", "pwrite") else None),
   (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
-   UOp.native("tlp_move").call(tlp_addr(dst, i), tlp_addr(src, j), n) if on_pcie(dst) and on_pcie(src) else None),
+   tlp_move(tlp_addr(dst, i), tlp_addr(src, j), n.cast(dtypes.uint32)) if on_pcie(dst) and on_pcie(src) else None),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src"), UPat.var("n")), lambda dst, i, src, n:
-   UOp.native("tlp_copy").call(tlp_addr(dst, i), src, n) if on_pcie(dst) else None),
+   UOp.native("tlp_copy").call(tlp_addr(dst, i), src, n) if on_pcie(dst) else near_copy(dst.index(i), src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).store(UPat.var("val")), lambda b, idx, val:
@@ -118,8 +196,8 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
-    # The stack is 190 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
+    # The stack is 155 bytes, no pass may spill
+    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c11 --nogcse --noinvariant --noinduction -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
@@ -134,12 +212,17 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: # nothing runs the initializers of a loaded program
      f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
+    (UPat.var("x") * UPat.cvar("y").or_casted(), lambda ctx,x,y: # a shift, there is no multiplication of a long
+     f"(-({ctx[x]}*{-y.val % (1 << 32)}ul))" if x.dtype in (dtypes.i32, dtypes.u32) and y.val % (1 << 32) >> 31 else None),
   ]) + base_rewrite
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
   def _render(self, uops:list[UOp]): # wide values are static: they do not fit the stack
     name, kernel, bufs = super()._render(uops)
+    half = "(__xdata unsigned long*)"
+    halves = rf"static \1 \2; {{ __xdata unsigned long* p = {half}\3; ({half}&\2)[0] = p[0]; ({half}&\2)[1] = p[1]; }}"
+    kernel = [re.sub(r"\b((?:unsigned )?long long) (\w+) = \(\*(\(.*\))\);$", halves, line) for line in kernel]
     return name, [re.sub(r"^(\s*)(for \()?((?:unsigned )?long(?: long)?) (\w+) = ", r"\1static \3 \4; \2\4 = ", line) for line in kernel], bufs
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     symbols = {u.src[1].body.arg.code for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
@@ -230,19 +313,18 @@ def usb_request(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, da
 
 @uopfunc
 def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: # addr: xdata, or behind the pcie
-  most = CTRL - 16 # its address and size go with it
+  most = CTRL - 32 # its address and size go with it
   i = UOp.range(ceildiv(n, most), next(UOp.unique_num), dtype=dtypes.uint64)
   off = i * most
   size = (n - off).minimum(most)
 
   req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(link, i).index(0).set(addr + off).index(1).set(size)
   if write: req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
-  fn = UOp.extern((), dtypes.uint64, None, to_name(dev, "tlp_write" if write else "tlp_read"))
-  done = usb_wait(link.after(usb_request(link.after(i), dev, RUN, fn, ARGS, req.index(0), size + 16)), dev)
+  done = usb_wait(link.after(usb_run(link.after(i), dev, tlp_access(dev, write), req, size + 16)), dev)
 
   # What it read is in its args
   if not write:
-    done = usb_wait(link.after(usb_request(link.after(done), dev, READ, ARGS + 16, 0, ptr + off, size)), dev)
+    done = usb_wait(link.after(usb_request(link.after(done), dev, READ, (addr & 3) + ARGS + 16, 0, ptr + off, size)), dev)
     done = UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_request").after(done).index(8), size)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
@@ -276,7 +358,7 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
 
   slots = ceildiv(sectors & 0x7fff, 32) # of 16 KB
-  s = s.after(UOp.native("sram_arm").call(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
+  s = s.after(sram_arm(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
   return s.index(1).set(0).index(0).set(following).sink(arg=KernelInfo("usb_accept", optimized=True))
 
 def usb_turn(link:UOp, dev:str, accept:UOp, endpoint:int, ptr:UOp, size:UOp, chunks, sectors, go=0, start=0, following=0) -> UOp:
@@ -340,13 +422,13 @@ class USBMMIOInterface(MMIOInterface):
 
   def __getitem__(self, k):
     st, en, _ = (k if isinstance(k, slice) else slice(k, k + 1)).indices(len(self))
-    self.access(self.dev.mem_read, st, data:=memoryview(bytearray((en - st) * self.el_sz)))
+    self.access(self.dev.memory[False], st, data:=memoryview(bytearray((en - st) * self.el_sz)))
     vals = bytes(data) if self.fmt == 'B' else data.cast(self.fmt).tolist()
     return vals if isinstance(k, slice) else vals[0]
 
   def __setitem__(self, k, v):
     st, vals = (k.start or 0, v) if isinstance(k, slice) else (k, [v])
-    self.access(self.dev.mem_write, st, memoryview(bytearray(vals if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals))))
+    self.access(self.dev.memory[True], st, memoryview(bytearray(vals if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals))))
 
   def view(self, offset:int=0, size:int|None=None, fmt=None) -> USBMMIOInterface:
     return USBMMIOInterface(self.dev, self.addr + offset, (self.nbytes - offset) if size is None else size, fmt or self.fmt)
@@ -366,9 +448,8 @@ class ASM24Device(Compiled):
     self.code = BumpAllocator(0xC000, base=0x4000)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
-    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x2100, 1, data:=(ctypes.c_ubyte * CTRL)(), CTRL, 1000))
-    # the calls of the firmware are in it as flags of the linker
-    self.calls = {name: int(addr, 16) for name, addr in re.findall(r"-Wl-g_(\w+)=(\w+)", bytes(data).decode("latin1"))}
+    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 18)(), 18, 1000))
+    self.calls = dict(zip(("tlp_r4", "tlp_r8", "tlp_w4", "tlp_w8", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">9H", data)))
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
@@ -376,11 +457,13 @@ class ASM24Device(Compiled):
       xfer = libusb.libusb_alloc_transfer(0).contents
       xfer.dev_handle, xfer.type, xfer.timeout, xfer.flags = handle, kind, 30000, libusb.LIBUSB_TRANSFER_SHORT_NOT_OK
       bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
-    Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in {**self.calls, **bufs}.items()}
+    Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in bufs.items()}
     self.error_state = bufs["usb_link"].view(8, 0)
 
+  @functools.cached_property
+  def memory(self) -> list[UOp]: # to read, to write
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    self.mem_read, self.mem_write = [host_link("usb_memory", usb_memory(link, self.device, write, *args)) for write in (False, True)]
+    return [host_link("usb_memory", usb_memory(link, self.device, write, *args)) for write in (False, True)]
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
