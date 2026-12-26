@@ -168,6 +168,12 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    UOp.native("tlp_copy").call(tlp_addr(dst, i), src, n) if on_pcie(dst) else near_copy(dst.index(i), src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
+  (UPat.var("b").index(UPat.var("idx")).store(UPat(dtype=dtypes.uint64, name="val")), lambda b, idx, val: # the low half first
+   (w:=b.bitcast(dtypes.uint32)).after(w.index(idx * 2).store(val.cast(dtypes.uint32))).index(idx * 2 + 1).store((val >> 32).cast(dtypes.uint32))
+   if on_pcie(b) else None),
+  (UPat.var("b").index(UPat.var("idx")).load(dtype=dtypes.uint64), lambda b, idx:
+   (w:=b.bitcast(dtypes.uint32)).index(idx * 2).load().cast(dtypes.uint64) | w.index(idx * 2 + 1).load().cast(dtypes.uint64) << 32
+   if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).store(UPat.var("val")), lambda b, idx, val:
    UOp.native(f"tlp_w{b.dtype.itemsize}").call(tlp_addr(b, idx), val) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).load(), lambda b, idx:
@@ -439,8 +445,8 @@ class ASM24Device(Compiled):
     self.code = BumpAllocator(0xC000, base=0x4000)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
-    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 18)(), 18, 1000))
-    self.calls = dict(zip(("tlp_r4", "tlp_r8", "tlp_w4", "tlp_w8", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">9H", data)))
+    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000))
+    self.calls = dict(zip(("tlp_r4", "tlp_w4", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">7H", data)))
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), HOST[name], initial_value=bytes(HOST[name])) for name in ("usb_request", "usb_stage", "usb_link")}
