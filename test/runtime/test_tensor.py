@@ -396,6 +396,12 @@ class TestTinygrad(unittest.TestCase):
     t = Tensor.empty(v:=UOp.variable("v", 1, 10).bind(4), 3)
     assert t.shrink(((0, v), None)) is t and t.reshape(v, 3) is t
 
+  def test_unaligned_view_input(self):
+      x = Tensor.arange(16).float().clone().realize()
+      for s in range(5):
+          v = x[s:s+8]
+          self.assertEqual((v.contiguous() + v).tolist(), [2.0 * i for i in range(s, s+8)])
+
 @unittest.skip("this test is just flaky, sync issue")
 class TestMoveTensor(unittest.TestCase):
   d0, d1 = f"{Device.DEFAULT}:0", f"{Device.DEFAULT}:1"
