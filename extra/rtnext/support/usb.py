@@ -432,8 +432,7 @@ class ASM24Device(Compiled):
     codes = [libusb.libusb_set_configuration(handle, 1), libusb.libusb_claim_interface(handle, 0),
              libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000)]
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
-    newest = max(p.stat().st_mtime_ns for p in pathlib.Path(__file__).parents[1].rglob("*.py")) # the disk cache knows the files of tinygrad only
-    super().__init__(device, ASM24Allocator(self), None, arch="mcs51", props={"src": newest})
+    super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
