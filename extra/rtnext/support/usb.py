@@ -32,7 +32,7 @@ CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # CTRL: bytes of a control transfer
 
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
-MEM = {"args": (20, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
+MEM = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
        "sys": (0x3000, 0x820000)} # bytes and address
 
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((MEM[name][0] // dt.itemsize,), dt, node, name)
@@ -116,9 +116,9 @@ def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords, 256 bytes at a 
   return UOp.native("tlp_copy").call(dst + off, block.index(0), size).end(i).sink()
 
 @uopfunc
-def tlp_config(fmt:UOp, bus:UOp, off:UOp, word:UOp, n:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
-  dwords = ((0xB218, bus << 24 | off), (0xB21C, UOp.const(0, dtypes.uint32)), (0xB220, word.index(0).load()))
-  s = xdata_set(word, (0xB210, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, (UOp.const(1, dtypes.uint8) << n) - 1),
+def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
+  dwords = ((0xB218, bus.cast(dtypes.uint32) << 24 | off.cast(dtypes.uint32)), (0xB21C, UOp.const(0, dtypes.uint32)), (0xB220, word.index(0).load()))
+  s = xdata_set(word, (0xB210, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, (UOp.const(1, dtypes.uint8) << n.cast(dtypes.uint8)) - 1),
                 *[(reg + i, val >> (24 - 8 * i)) for reg, val in dwords for i in range(4)], (0xB296, 7), (0xB254, 0x0F))
 
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
@@ -128,8 +128,8 @@ def tlp_config(fmt:UOp, bus:UOp, off:UOp, word:UOp, n:UOp) -> UOp: # the first n
   return word.after(s).index(0).store((XDATA.after(s).index(0xB296).load() & 3).eq(2).where(val, 0xffffffff)).sink()
 
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
-  addr, n = [XDATA.bitcast(dtypes.uint64).index(ARGS // 8 + i).load() for i in range(2)]
-  moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(addr, XDATA.index(ARGS + 16), n)
+  args = usb_mem(dev, "args", dtypes.uint64)
+  moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load())
   call = UOp.sink(moved, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call()
   return UOp(Ops.GETADDR, src=(to_program(unwrap(lower_call(call, dev)).without_after.body, Device.renderer_for(dev, True)),), arg=dev)
 
@@ -159,8 +159,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    now.cast(dtypes.uint32) - start.cast(dtypes.uint32) < ms.cast(dtypes.uint32)), # 64 bits of time do not fit the stack
   (UPat.native("usleep").call(UPat.var("us")), lambda us: timer_sleep(UOp.const(ceildiv(us.without_after.val, 1000), dtypes.uint32).after(us))),
   (UPat(Ops.NATIVE, name="fn").call(UPat.var("bus"), UPat.var("word"), UPat.var("n"), UPat.var("off")), lambda fn, bus, word, n, off:
-   tlp_config(UOp.const({"pread": 0x04, "pwrite": 0x44}[fn.arg.code], dtypes.uint8), bus.cast(dtypes.uint32), off.cast(dtypes.uint32), word,
-              n.cast(dtypes.uint8)) if fn.arg.code in ("pread", "pwrite") else None),
+   tlp_config(UOp.const(fmt, dtypes.uint8), bus, word, n, off) if (fmt:={"pread": 0x04, "pwrite": 0x44}.get(fn.arg.code)) else None),
   (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
