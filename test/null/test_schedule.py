@@ -298,6 +298,14 @@ class TestSchedule(unittest.TestCase):
     out = a-a.mean(axis=0, keepdim=True)
     check_schedule(out, 2)
 
+  def test_reduce_pad_not_recomputed(self):
+    x = Tensor.empty(1, 64).realize()
+    w = Tensor.empty(64, 256).realize()
+    cache = Tensor.empty(256, 256).realize()
+    check_schedule(cache.cat(x @ w, dim=0), 2)
+    check_schedule(cache.cat(Tensor.empty(1, 256).realize() + 1, dim=0), 1)
+    check_schedule(Tensor.empty(32, 32).realize().cat(x @ Tensor.empty(64, 32).realize(), dim=0), 1)
+
   def test_broadcast_full_sum_keepdim(self):
     a = Tensor.empty(8, 8)
     check_schedule(a + a.sum(keepdim=True), 1)  # like a + a.sum(), keepdim doesn't change fusion
