@@ -135,7 +135,7 @@ def tlp_addr(p:UOp) -> UOp: # of an index
   return p.src[0].getaddr(dev if dev.startswith("ASM24") else host_of(dev)) + p.src[1].cast(dtypes.uint64) * p.dtype.itemsize
 
 def link_extern(b:UOp) -> UOp: # its symbol is near memory, or a cell with the address of far memory
-  symbol = UOp.native(f"L_{b.device.replace(':', '_')}__{b.arg.name}", dtype=dtypes.uint64, fmt=True).call(inline=True)
+  symbol = UOp.native(to_name(b.device, b.arg.name), dtype=dtypes.uint64, fmt=True).call(inline=True)
   return b.replace(op=Ops.REFPARAM, src=(b.src[0], symbol))
 
 def link_address(g:UOp) -> UOp|None:
@@ -197,9 +197,8 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   def render_extern(self, call:UOp) -> str:
     return f"extern {self.render_type(call)} {call.body.arg.code}({', '.join(map(self.render_type, call.src[1:]))});"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    symbols = {u.src[1].body.arg.code for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
-    externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(symbols)]
-    return super().render_kernel(function_name, kernel, bufs, uops, externs + (prefix or []))
+    linked = {f"extern __xdata unsigned char {u.src[1].body.arg.code}[];" for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
+    return super().render_kernel(function_name, kernel, bufs, uops, sorted(linked) + (prefix or []))
 
 # *** programs
 
