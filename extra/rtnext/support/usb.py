@@ -13,7 +13,7 @@ from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
-from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run
+from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run, mem_load, mem_store
 
 Device.get_class(host_of()) # the host's rules register first: these go in front of them
 
@@ -88,19 +88,14 @@ def xdata_set(s:UOp, *rows:tuple[int, UOp|int]) -> UOp:
   return s
 
 @uopfunc
-def sram_arm(sectors:UOp, slots:UOp, start:UOp) -> UOp: # for a bulk transfer
-  rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
-                                    (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
-  return UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), sectors).sink()
-
-@uopfunc
-def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran ou
-  def clock(s:UOp) -> UOp: return XDATA.bitcast(dtypes.uint32).after(s).index((0xA000 + GO + 8) // 4)
+def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran out
+  words, clock = XDATA.bitcast(dtypes.uint32), (0xA000 + GO + 8) // 4
   def tick(s:UOp) -> UOp:
     s = xdata_set(s, (0xCC11, 4), (0xCC11, 2), (0xCC10, XDATA.after(s).index(0xCC10).load() & 0xf8 | 4), (0xCC12, 0), (0xCC13, 2), (0xCC11, 1))
-    return s.after(clock(s).store(clock(s).load() + 1))
+    s, now = mem_load(s, words, clock)
+    return mem_store(s, words, clock, now + 1)
   s = UOp.cond((XDATA.after(ms).index(0xCC11).load() & 3).ne(1), tick, ms)
-  return ms.index(0).store(clock(s).load().cast(dtypes.uint64)).sink()
+  return ms.index(0).store(mem_load(s, words, clock)[1].cast(dtypes.uint64)).sink()
 
 @uopfunc
 def timer_sleep(ms:UOp) -> UOp:
@@ -114,18 +109,19 @@ def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
 
 @uopfunc
 def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords, 256 bytes at a time
-  off = 256 * (i:=UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32))
-  block, size = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG), (n - off).minimum(256).cast(dtypes.uint64)
-  read = UOp.native("tlp_fetch").call(src + off.cast(dtypes.uint64), block.after(i).index(0), size)
-  return UOp.native("tlp_copy").call(dst + off.cast(dtypes.uint64), block.after(read).index(0), size).end(i).sink()
+  i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
+  off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint64)
+  block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
+  block = block.after(UOp.native("tlp_fetch").call(src + off, block.index(0), size))
+  return UOp.native("tlp_copy").call(dst + off, block.index(0), size).end(i).sink()
 
 @uopfunc
 def tlp_config(fmt:UOp, bus:UOp, off:UOp, word:UOp, n:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
-  s = xdata_set(word, (0xB210, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, (UOp.const(1, dtypes.uint8) << n) - 1))
-  for reg, val in ((0xB218, bus << 24 | off), (0xB21C, UOp.const(0, dtypes.uint32)), (0xB220, word.index(0).load())):
-    s = xdata_set(s, *[(reg + i, val >> (24 - 8 * i)) for i in range(4)])
+  dwords = ((0xB218, bus << 24 | off), (0xB21C, UOp.const(0, dtypes.uint32)), (0xB220, word.index(0).load()))
+  s = xdata_set(word, (0xB210, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, (UOp.const(1, dtypes.uint8) << n) - 1),
+                *[(reg + i, val >> (24 - 8 * i)) for reg, val in dwords for i in range(4)], (0xB296, 7), (0xB254, 0x0F))
 
-  loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(xdata_set(s, (0xB296, 7), (0xB254, 0x0F))))
+  loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   status = XDATA.after(loop).index(0xB296).load() & 3
   s = s.after(status.backedge(loop, status.eq(0) & (get_time_ms(status) - begin < 100)))
   val = sum(XDATA.after(s).index(0xB220 + i).load().cast(dtypes.uint32) << (24 - 8 * i) for i in range(4))
@@ -199,8 +195,6 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: # nothing runs the initializers of a loaded program
      f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
-    (UPat.var("x") * UPat.cvar("y").or_casted(), lambda ctx,x,y: # a shift, there is no multiplication of a long
-     f"(-({ctx[x]}*{-y.val % (1 << 32)}ul))" if x.dtype in (dtypes.i32, dtypes.u32) and y.val % (1 << 32) >> 31 else None),
   ]) + base_rewrite
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
@@ -345,7 +339,9 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
 
   slots = ceildiv(sectors & 0x7fff, 32) # of 16 KB
-  s = s.after(sram_arm(sectors.cast(dtypes.uint16).after(s), slots.cast(dtypes.uint8).after(s), start.cast(dtypes.uint8).after(s)))
+  rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
+                                    (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
+  s = UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), s)
   return s.index(1).set(0).index(0).set(following).sink(arg=KernelInfo("usb_accept", optimized=True))
 
 def usb_turn(link:UOp, dev:str, accept:UOp, endpoint:int, ptr:UOp, size:UOp, chunks, sectors, go=0, start=0, following=0) -> UOp:
