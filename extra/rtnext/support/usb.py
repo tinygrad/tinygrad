@@ -158,8 +158,8 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat(Ops.INDEX, dtypes.uint64, name="now") - UPat(Ops.INDEX, dtypes.uint64, name="start") < UPat.var("ms"), lambda now, start, ms:
    now.cast(dtypes.uint32) - start.cast(dtypes.uint32) < ms.cast(dtypes.uint32)), # 64 bits of time do not fit the stack
   (UPat.native("usleep").call(UPat.var("us")), lambda us: timer_sleep(UOp.const(ceildiv(us.without_after.val, 1000), dtypes.uint32).after(us))),
-  (UPat(Ops.NATIVE, name="fn").call(UPat.var("bus"), UPat.var("word"), UPat.var("n"), UPat.var("off")), lambda fn, bus, word, n, off:
-   tlp_config(UOp.const(fmt, dtypes.uint8), bus, word, n, off) if (fmt:={"pread": 0x04, "pwrite": 0x44}.get(fn.arg.code)) else None),
+  (UPat.native("pread").call(allow_any_len=True, name="call"), lambda call: tlp_config(UOp.const(0x04, dtypes.uint8), *call.src[1:])),
+  (UPat.native("pwrite").call(allow_any_len=True, name="call"), lambda call: tlp_config(UOp.const(0x44, dtypes.uint8), *call.src[1:])),
   (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
@@ -168,12 +168,10 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    UOp.native("tlp_copy").call(tlp_addr(dst, i), src, n) if on_pcie(dst) else near_copy(dst.index(i), src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).store(UPat(dtype=dtypes.uint64, name="val")), lambda b, idx, val: # the low half first
-   (w:=b.bitcast(dtypes.uint32)).after(w.index(idx * 2).store(val.cast(dtypes.uint32))).index(idx * 2 + 1).store((val >> 32).cast(dtypes.uint32))
-   if on_pcie(b) else None),
+  (UPat.var("b").index(UPat.var("i")).store(UPat(dtype=dtypes.uint64, name="v")), lambda b, i, v: # the low half first
+   b.bitcast(dtypes.uint32).index(i * 2).set(v.cast(dtypes.uint32)).index(i * 2 + 1).store((v >> 32).cast(dtypes.uint32)) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).load(dtype=dtypes.uint64), lambda b, idx:
-   (w:=b.bitcast(dtypes.uint32)).index(idx * 2).load().cast(dtypes.uint64) | w.index(idx * 2 + 1).load().cast(dtypes.uint64) << 32
-   if on_pcie(b) else None),
+   sum(b.bitcast(dtypes.uint32).index(idx * 2 + i).load().cast(dtypes.uint64) << 32 * i for i in range(2)) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).store(UPat.var("val")), lambda b, idx, val:
    UOp.native(f"tlp_w{b.dtype.itemsize}").call(tlp_addr(b, idx), val) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).load(), lambda b, idx:
