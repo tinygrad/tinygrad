@@ -5,8 +5,7 @@ from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_ad
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, lower_call, submit_on
-from tinygrad.codegen import to_program
+from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -121,8 +120,8 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
   moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load())
-  call = UOp.sink(moved, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call()
-  return UOp(Ops.GETADDR, src=(to_program(unwrap(lower_call(call, dev)).without_after.body, Device.renderer_for(dev, True)),), arg=dev)
+  submit = submit_on(UOp.sink(moved, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call(), dev, "COMPUTE:0")
+  return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
 
 # *** 2. gpu -> 8051
 
