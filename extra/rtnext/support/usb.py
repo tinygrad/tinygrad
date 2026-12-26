@@ -31,8 +31,8 @@ def usb_list() -> list:
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
-CODE, PAGE = 0x4000, 1024
-ARGS, FAR_SIZE = 0x5E00, 0x1000
+CTRL, MOVE = 512, 496 # bytes of a control transfer, and of a tlp_read or tlp_write in it
+CODE, ARGS, FAR_SIZE = 0x4000, 0x5E00, 0x1000
 
 # *** 1. copies: vram <-> sram
 
@@ -195,16 +195,15 @@ def link_object(obj:bytes, addr:int, symbols:dict[str, int]) -> bytes:
   return bytes(code)
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
-  if (key:=(dev.generation, obj:=prg.src[3].arg)) in dev.images: return dev.images[key]
+  if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
   rel, symbols = obj.decode(), usb_symbols(dev, prg)
 
-  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), PAGE)
-  addr = dev.code.alloc(size)
-  dev.generation += addr == CODE # it started over
+  size = round_up(sum(int(area, 16) for area in re.findall(r"^A \w+ size (\w+) flags 20", rel, re.M)), CTRL)
+  addr = dev.code.alloc(size) # it starts over when it is full: programs share blocks
   entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
 
-  image = struct.pack('<4Q', dev.generation, size, addr, entry) + link_object(obj, addr, symbols).ljust(size, b"\0")
-  return dev.images.setdefault((dev.generation, obj), Buffer(host_of(), len(image), initial_value=image))
+  image = struct.pack('<3Q', size, addr, entry) + link_object(obj, addr, symbols).ljust(size, b"\0")
+  return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
 def link_program(g:UOp, prg:UOp) -> UOp|None:
   if not g.arg.startswith("ASM24"): return None
@@ -213,12 +212,8 @@ Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR,
 
 # *** 3. 8051 -> host
 
-class Link(c.Struct): # what the 8051 has loaded: a bit for each PAGE
-  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "generation", "loaded")]
-
-CTRL, MOVE = 512, 496 # bytes of a control transfer, and of a tlp_read or tlp_write in it
-
-HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": ctypes.sizeof(Link)}
+# usb_link: the image in each block of code ram. block 0 is the firmware: its word is the error
+HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": 0x10000 // CTRL * 8}
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern((HOST[name],), dtypes.uint8, host_of(), to_name(dev, name))
 
@@ -229,7 +224,7 @@ def usb_start(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UOp) -> UOp
     xfer = usb_host(dev, name).after(link).cfield(t.endpoint).set(endpoint).cfield(t.buffer).set(data).cfield(t.length).set(n.cast(dtypes.uint32))
     rc = UOp.ccall(libusb.libusb_submit_transfer, xfer.index(0))
     return link.after(xfer.after(rc).cfield(t.status).store((rc < 0).where(1, 0xff).cast(dtypes.uint32)))
-  return UOp.cond(link.cfield(Link.err).load().eq(0) & n.ne(0), submit, link).sink()
+  return UOp.cond(link.bitcast(dtypes.uint64).index(0).load().eq(0) & n.ne(0), submit, link).sink()
 
 @uopfunc
 def usb_wait(link:UOp, dev:str) -> UOp:
@@ -243,7 +238,7 @@ def usb_wait(link:UOp, dev:str) -> UOp:
   looked = UOp(Ops.NOOP).after(run.after(events, look).cfield(status).load()).end(look)
 
   err = run.after(looked).cfield(status).load() | bulk.after(looked).cfield(status).load() # 0xff: one is in flight
-  seen = link.after(looked).cfield(Link.err).store(err.cast(dtypes.uint64))
+  seen = link.after(looked).bitcast(dtypes.uint64).index(0).store(err.cast(dtypes.uint64))
   return link.after(seen.backedge(loop, err.eq(0xff))).sink()
 
 def usb_request(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, data:UOp, n:UOp) -> UOp:
@@ -271,17 +266,15 @@ def usb_memory(link:UOp, dev:str, write:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: 
 
 @uopfunc
 def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UOp:
-  head = UOp.param(0, dtypes.uint64, 4).replace(op=Ops.REFPARAM, src=(UOp.const(4), image))
-  generation, nbytes, addr, entry = [head.index(i).load() for i in range(4)]
+  head = UOp.param(0, dtypes.uint64, 3).replace(op=Ops.REFPARAM, src=(UOp.const(3), image))
+  nbytes, addr, entry = [head.index(i).load() for i in range(3)]
 
-  bit = UOp.const(1, dtypes.uint64) << (addr - CODE) // PAGE
-  loaded = link.cfield(Link.generation).load().eq(generation).where(link.cfield(Link.loaded).load(), 0)
+  off = CTRL * (block:=UOp.range(nbytes // CTRL, next(UOp.unique_num), dtype=dtypes.uint64))
+  owner = link.after(block).bitcast(dtypes.uint64).index((addr + off) // CTRL)
   def load(link:UOp) -> UOp:
-    off = CTRL * (block:=UOp.range(nbytes // CTRL, next(UOp.unique_num), dtype=dtypes.uint64))
-    sent = usb_request(link.after(block), dev, LOAD, addr + off, 1, image + 32 + off, UOp.const(CTRL, dtypes.uint64))
-    return link.after(usb_wait(link.after(sent), dev).end(block))
-  link = UOp.cond((loaded & bit).eq(0), load, link)
-  link = link.cfield(Link.generation).set(generation).cfield(Link.loaded).set(loaded | bit)
+    link = link.after(owner.store(image))
+    return usb_wait(link.after(usb_request(link, dev, LOAD, addr + off, 1, image + 24 + off, UOp.const(CTRL, dtypes.uint64))), dev)
+  link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
 def usb_exec(link:UOp, image:UOp, req:UOp) -> UOp:
@@ -387,8 +380,8 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code, self.generation = BumpAllocator(0x10000 - CODE, base=CODE), 0
-    self.images, self.cells = dict[tuple, Buffer](), dict[int, Buffer]()
+    self.code = BumpAllocator(0x10000 - CODE, base=CODE)
+    self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
     check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x2100, 1, data:=(ctypes.c_ubyte * CTRL)(), CTRL, 1000))
     text = bytes(data)[:bytes(data).index(0)] # the calls of the firmware, as flags of the linker
