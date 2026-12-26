@@ -117,9 +117,10 @@ class DSPCompiler(Compiler):
     if not self.mock: os.unlink(self.link_ld.name)
 
   def compile(self, src:str) -> bytes:
+    # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
     # TODO: remove file write. sadly clang doesn't like the use of /dev/stdout here
     with tempfile.NamedTemporaryFile(delete=True) as f:
-      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -fno-stack-protector -x c -fPIC " +
+      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -Wframe-larger-than=14336 -fno-stack-protector -x c -fPIC " +
              f"-ffreestanding -nostdlib - -o {f.name}", input=src.encode())
       return pathlib.Path(f.name).read_bytes()
 
