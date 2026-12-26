@@ -364,7 +364,6 @@ class ASM24Device(Compiled):
   def __init__(self, device:str=""):
     dev = usb_list()[int(device.split(":")[1]) if ":" in device else 0]
     handle = c.init_c_var(c.POINTER[libusb.struct_libusb_device_handle], lambda x: check(libusb.libusb_open(dev, x)))
-    if check(libusb.libusb_kernel_driver_active(handle, 0)): check(libusb.libusb_detach_kernel_driver(handle, 0))
     check(libusb.libusb_set_configuration(handle, 1))
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
