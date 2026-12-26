@@ -196,14 +196,14 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
-  def render(self, uops:list[UOp]) -> str: # a wide value is static: it does not fit the stack
-    return re.sub(r"^ *((?:\w+ )*long) (\w+) = ", r"static \1 \2; \2 = ", super().render(uops), flags=re.M)
+  def render_local(self, u:UOp, val:str) -> str: # a wide value is static: it does not fit the stack
+    return f"static {self.render_type(u)} {self[u]}; {self[u]} = {val}" if u.dtype.itemsize >= 4 else super().render_local(u, val)
+  def render_extern(self, call:UOp) -> str:
+    return f"extern {self.render_type(call)} {call.body.arg.code}({', '.join(map(self.render_type, call.src[1:]))});"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     symbols = {u.src[1].body.arg.code for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
     externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(symbols)]
-    natives = {u.body.arg.code: u for u in uops if u.op is Ops.CALL and u.body.op is Ops.NATIVE and not u.body.arg.fmt}
-    externs += [f"extern {self.render_dtype(u.dtype)} {fn}({', '.join(map(self.render_type, u.src[1:]))});" for fn, u in natives.items()]
-    return super().render_kernel(function_name, kernel, bufs, uops, externs + [x for x in prefix or [] if not x.startswith("extern")])
+    return super().render_kernel(function_name, kernel, bufs, uops, externs + (prefix or []))
 
 # *** programs
 
