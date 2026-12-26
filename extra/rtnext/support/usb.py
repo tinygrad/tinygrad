@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re, functools
 from dataclasses import replace
-from tinygrad.helpers import unwrap, flatten, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
@@ -350,8 +350,7 @@ def usb_copies(link:UOp, dev:str, out:bool, accept:UOp, ptr:UOp, n:UOp) -> UOp:
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
 def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
-  lines = flatten(u.src for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK)
-  copies = [c.src[-1] for c in lines if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.CALL]
+  copies = [u.src[-1] for u in call.body.toposort(enter_calls=True) if u.op is Ops.CALL and u.body.op is Ops.PROGRAM and u.src[-1].op is Ops.CALL]
   return call.replace(src=(call.body, *copies)) if copies else None
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
