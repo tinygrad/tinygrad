@@ -20,7 +20,7 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
-CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # CTRL: bytes of a control transfer
+CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
 PINNED = {"tlp_read": 0x4000, "tlp_write": 0x4000 + CTRL} # programs that stay loaded, a block each
 
 # *** 1. copies: vram <-> sram
@@ -28,7 +28,7 @@ PINNED = {"tlp_read": 0x4000, "tlp_write": 0x4000 + CTRL} # programs that stay l
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
 MEM = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
-       "sys": (0x3000, 0x820000)} # bytes and address
+       "sys": (0x3000, 0x820000)} # bytes and address. words: the turn the gpu may take, the turn it took, the ms clock
 
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((MEM[name][0] // dt.itemsize,), dt, node, name)
 
