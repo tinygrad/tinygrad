@@ -1351,8 +1351,8 @@ class TestSchedule(unittest.TestCase):
     x = Tensor.randn(4, 12, 64, 64, dtype=dtypes.half).realize()
     out = x.softmax(dtype=dtypes.float)
     linear, _ = check_schedule(out, 3)
-    # max reduction stays in input dtype (no numerical loss), upcast happens after subtracting max
-    self.assertEqual(linear.src[0].src[1].dtype, dtypes.half)
+    # low-precision inputs are upcast to float before max/subtraction/normalization
+    self.assertEqual(linear.src[0].src[1].dtype, dtypes.float)
     self.assertEqual(linear.src[1].src[1].dtype, dtypes.float)
     self.assertEqual(linear.src[2].src[1].dtype, dtypes.float)
 
