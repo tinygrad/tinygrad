@@ -107,6 +107,12 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     result = (node_val + node_val2).numpy()
     self.assertEqual(result.tolist(), [1, 1])
 
+  def test_pad_fill_keeps_dtype(self):
+    t = Tensor([2], dtype=dtypes.int32).realize()
+    self.assertEqual(t.cat(t).pad(((0, 1),), value=1).shrink(((2, 3),)).reshape(1, 1).expand((3, 1)).pad(((1, 0), (0, 1)), value=5).min().item(), 1)
+    u = Tensor([2], dtype=dtypes.uint8).realize()
+    self.assertEqual((-u.cat(u).pad((0, 1), value=3)[2:]).maximum(7).tolist(), [253])
+
 # contiguous + reduce can support ranges?
 
 if __name__ == '__main__':
