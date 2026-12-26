@@ -97,11 +97,6 @@ def tlp_addr(b:UOp, idx:UOp) -> UOp:
   dev = to_tuple(b.device)[0]
   return b.getaddr(dev if dev.startswith("ASM24") else host_of(dev)) + idx.cast(dtypes.uint64) * b.dtype.itemsize
 
-def link_args(call:UOp) -> UOp|None: # an arg costs the 8051 stack and code
-  args = {i: a.without_after for i, a in enumerate(call.src[1:]) if a.storage_base.op in (Ops.REFPARAM, Ops.EXTERN)}
-  params = {u: args[u.arg.slot] for u in call.body.toposort() if u.op is Ops.PARAM and u.arg.slot in args}
-  return call.replace(src=(call.body.substitute(params), *call.src[1:])) if params else None
-
 def link_extern(b:UOp) -> UOp: # its symbol is near memory, or a cell with the address of far memory
   symbol = UOp.native(f"L_{b.device.replace(':', '_')}__{b.arg.name}", dtype=dtypes.uint64, fmt=True).call(inline=True)
   return b.replace(op=Ops.REFPARAM, src=(b.src[0], symbol))
@@ -113,7 +108,6 @@ def link_address(g:UOp) -> UOp|None:
 
 Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: UOp.native("do_get_time_ms").call(ms.index(0))),
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args),
   (UPat(Ops.EXTERN, name="b"), lambda b: None if on_pcie(b) else link_extern(b)),
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat.var("dst").index(UPat.var("i")), UPat.var("src").index(UPat.var("j")), UPat.var("n")), lambda dst, i, src, j, n:
