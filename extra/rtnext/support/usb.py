@@ -169,7 +169,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     # The stack is 155 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c11 --nogcse --noinvariant --fomit-frame-pointer -Dinline="
+    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c23 --nogcse --noinvariant --fomit-frame-pointer -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
@@ -177,8 +177,7 @@ class SDCCCompiler(Compiler):
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51_nofp"), " "
-  type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
-              dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
+  type_map = {**CStyleLanguage.type_map, dtypes.i32: "long", dtypes.u32: "unsigned long", dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([
     (UPat(Ops.RANGE, src=(UPat(dtype=dtypes.bool, name="c").cast().or_after(),)), lambda ctx,c: f"if ({ctx[c]}) {{"),
     (UPat(Ops.LOAD, dtypes.uint64, src=(UPat(Ops.INDEX, name="i"),), name="x"), lambda ctx,x,i: # by halves: 8 bytes do not fit the stack
