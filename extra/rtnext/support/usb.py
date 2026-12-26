@@ -393,32 +393,34 @@ Compiled.pm_lower["CPU"] += PatternMatcher([
 
 # *** memory
 
+@functools.cache
+def usb_access(dev:str, write:bool, far:bool) -> UOp:
+  args = [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
+  return host_link("usb_memory", usb_memory(usb_host(dev, "usb_link"), dev, write, far, *args))
+
 class USBMMIOInterface(MMIOInterface):
   def __init__(self, dev:ASM24Device, addr:int, nbytes:int, fmt='B'): # pylint: disable=super-init-not-called
     self.dev, self.addr, self.nbytes, self.fmt, self.el_sz = dev, addr, nbytes, fmt, struct.calcsize(fmt)
 
   def access(self, write:bool, addr:int, data:memoryview):
-    run_linear(self.dev.memory[write, addr >= 0x10000], {"addr": addr, "ptr": mv_address(data), "n": len(data)}, update_stats=False)
+    run_linear(usb_access(self.dev.device, write, addr >= 0x10000), {"addr": addr, "ptr": mv_address(data), "n": len(data)}, update_stats=False)
     if self.dev.error_state.host.view(fmt='Q')[0]: raise RuntimeError(f"{self.dev.device}: a usb transfer failed")
-
-  def read(self, addr:int, n:int) -> memoryview: # by whole dwords
-    self.access(False, addr & ~3, data:=memoryview(bytearray(round_up(addr % 4 + n, 4))))
-    return data[addr % 4:addr % 4 + n]
 
   def __getitem__(self, k):
     st, en, _ = (k if isinstance(k, slice) else slice(k, k + 1)).indices(len(self))
-    data = self.read(self.addr + st * self.el_sz, (en - st) * self.el_sz)
-    vals = bytes(data) if self.fmt == 'B' else data.cast(self.fmt).tolist()
+    skip, n = (addr:=self.addr + st * self.el_sz) % 4, (en - st) * self.el_sz
+    self.access(False, addr - skip, data:=memoryview(bytearray(round_up(skip + n, 4)))) # by whole dwords
+    vals = bytes(data[skip:skip + n]) if self.fmt == 'B' else data[skip:skip + n].cast(self.fmt).tolist()
     return vals if isinstance(k, slice) else vals[0]
 
   def __setitem__(self, k, v):
     st, vals = (k.start or 0, v) if isinstance(k, slice) else (k, [v])
-    data, addr = bytearray(vals if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals)), self.addr + st * self.el_sz
-    if (skip:=addr % 4) or len(data) % 4: # the rest of its first and last dword stays
-      whole = bytearray(self.read(addr - skip, round_up(skip + len(data), 4)))
-      whole[skip:skip + len(data)] = data
-      addr, data = addr - skip, whole
-    self.access(True, addr, memoryview(data))
+    data, skip = bytes(vals) if self.fmt == 'B' else struct.pack(f'<{len(vals)}{self.fmt}', *vals), (self.addr + st * self.el_sz) % 4
+    whole = self.view(st * self.el_sz - skip, round_up(skip + len(data), 4), 'B')
+    if len(data) < len(whole): # the rest of its first and last dword stays
+      old = whole[:]
+      data = old[:skip] + data + old[skip + len(data):]
+    self.access(True, whole.addr, memoryview(bytearray(data)))
 
   def view(self, offset:int=0, size:int|None=None, fmt=None) -> USBMMIOInterface:
     return USBMMIOInterface(self.dev, self.addr + offset, (self.nbytes - offset) if size is None else size, fmt or self.fmt)
@@ -449,12 +451,6 @@ class ASM24Device(Compiled):
       bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
     Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in bufs.items()}
     self.error_state = bufs["usb_link"].view(8, 0)
-
-  @functools.cached_property
-  def memory(self) -> dict[tuple[bool, bool], UOp]: # by write and far
-    link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    return {(write, far): host_link("usb_memory", usb_memory(link, self.device, write, far, *args))
-            for write in (False, True) for far in (False, True)}
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
