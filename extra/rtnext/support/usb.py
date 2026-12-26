@@ -116,19 +116,19 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    UOp.native(f"tlp_r{b.dtype.itemsize}", dtype=b.dtype).call(tlp_addr(b, idx)) if on_pcie(b) else None),
 ])
 
-# *** sdcc: the stack is 190 bytes, no pass may spill
-
-SDCC = "sdcc -mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
+# *** sdcc
 
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
+    # The stack is 190 bytes, no pass may spill
+    flags = "-mmcs51 --model-large --stack-auto --xstack --opt-code-size --std-c11 --nogcse --noinvariant --noinduction -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
-      system(f"{SDCC} -c p.c -o p.rel", cwd=d)
+      system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
       return pathlib.Path(d, "p.rel").read_bytes()
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
-  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler(f"compile_{SDCC}"), " "
+  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51"), " "
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([ # a pointer is 2 bytes
