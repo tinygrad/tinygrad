@@ -319,9 +319,9 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
 
 def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
-  go, chunks, sectors, start, following = [args.index(i).load() for i in range(5)]
+  chunks, sectors, start = [args.index(i).load() for i in range(3)]
 
-  s = s.index(0).set(go)
+  s = s.index(0).set(chunks)
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   done = s.after(loop).index(1).load()
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
@@ -330,29 +330,26 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
                                     (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
   s = UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), s)
-  return s.index(1).set(0).index(0).set(following).sink(arg=KernelInfo("usb_accept", optimized=True))
-
-def usb_turn(link:UOp, dev:str, accept:UOp, endpoint:int, ptr:UOp, size:UOp, chunks, sectors, go=0, start=0, following=0) -> UOp:
-  req = UOp.placeholder((5,), dtypes.uint32, addrspace=AddrSpace.REG).after(link)
-  req = req.after(*[req.index(i).store(UOp.const(arg, dtypes.uint32)) for i, arg in enumerate((go, chunks, sectors, start, following))])
-  link = link.after(usb_run(link, dev, accept, req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
-  return usb_wait(link.after(usb_start(link, dev, "usb_bulk", endpoint, ptr, size)), dev)
+  return s.index(1).set(0).index(0).set((sectors >> 15).ne(0).where(chunks + 1, 0)).sink(arg=KernelInfo("usb_accept", optimized=True))
 
 @uopfunc
-def usb_copyin(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn sends a half and starts the gpu on the one before
-  i = UOp.range(ceildiv(n, HALF) + 2, next(UOp.unique_num), dtype=dtypes.uint64)
-  sent = i - i.minimum(1)
-  before, start, end = ((x * HALF).minimum(n) for x in (sent, i, i + 1))
-  sectors, slot = ceildiv(end - start, 512), (i & 1) * HALF // 0x4000
-  return usb_turn(link.after(i), dev, accept, 0x02, ptr + before, start - before, go=sent, chunks=sent, sectors=sectors, start=slot).end(i).sink()
-
-@uopfunc
-def usb_copyout(link:UOp, dev:str, accept:UOp, ptr:UOp, n:UOp) -> UOp: # a turn starts the gpu on a window and takes it
-  i = UOp.range(ceildiv(n, SRAM_SIZE) + 1, next(UOp.unique_num), dtype=dtypes.uint64)
-  start, end = ((x * SRAM_SIZE).minimum(n) for x in (i, i + 1))
+def usb_copies(link:UOp, dev:str, out:bool, accept:UOp, ptr:UOp, n:UOp) -> UOp:
+  # a turn of a copy out starts the gpu on a window and takes it, one of a copy in sends a half and starts the gpu on the one before
+  win = SRAM_SIZE if out else HALF
+  i = UOp.range(ceildiv(n, win) + (1 if out else 2), next(UOp.unique_num), dtype=dtypes.uint64)
+  sent = i if out else i - i.minimum(1)
+  before, start, end = ((x * win).minimum(n) for x in (sent, i, i + 1))
   sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
-  turn = usb_turn(link.after(i), dev, accept, 0x81, stage, sectors * 512, chunks=i, sectors=sectors.ne(0).where(sectors | 0x8000, 0), following=i + 1)
-  return UOp(Ops.NOOP).after(UOp.ccall(libc.memcpy, ptr + start, stage.after(turn), end - start)).end(i).sink()
+
+  words = (sent, sectors.ne(0).where(sectors | 0x8000 * out, 0), start % SRAM_SIZE // 0x4000)
+  req = UOp.placeholder((3,), dtypes.uint32, addrspace=AddrSpace.REG).after(link, i)
+  req = req.after(*[req.index(k).store(word.cast(dtypes.uint32)) for k, word in enumerate(words)])
+  link = link.after(usb_run(link.after(i), dev, accept, req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
+
+  endpoint, data, size = (0x81, stage, sectors * 512) if out else (0x02, ptr + before, start - before)
+  done = usb_wait(link.after(usb_start(link, dev, "usb_bulk", endpoint, data, size)), dev)
+  if out: done = UOp.ccall(libc.memcpy, ptr + start, stage.after(done), end - start)
+  return UOp(Ops.NOOP).after(done).end(i).sink()
 
 def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
   lines = flatten(u.src for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK)
@@ -384,7 +381,7 @@ Compiled.pm_encode += PatternMatcher([
 ])
 Compiled.pm_lower["CPU"] += PatternMatcher([
   (UPat.native("usb_copy").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n"), UPat.cvar("out")),
-   lambda link, accept, ptr, n, out: (usb_copyout if out.val else usb_copyin)(link, accept.arg, accept, ptr, n)),
+   lambda link, accept, ptr, n, out: usb_copies(link, accept.arg, bool(out.val), accept, ptr, n)),
 ])
 
 # *** memory
