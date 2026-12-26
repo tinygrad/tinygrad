@@ -153,7 +153,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    tlp_move(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
    UOp.native("tlp_copy").call(tlp_addr(dst), src, n) if on_pcie(dst) else near_copy(dst, src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
-   UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)]) if on_pcie(b) else None),
+   UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
    UOp.native("tlp_copy").call(tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
                                UOp.const(8, dtypes.uint64)) if on_pcie(p) else None),
