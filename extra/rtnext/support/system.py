@@ -107,11 +107,11 @@ def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this mac
     pagemap.seek(vaddr // 0x1000 * 8)
     return [(x & ((1 << 55) - 1)) * 0x1000 for x in array.array('Q', pagemap.read(size // 0x1000 * 8))]
 
-def host_link(name:str, body:UOp) -> UOp: # it runs on the host whose memory it uses
-  call = UOp.sink(body, arg=KernelInfo(f"run_{name}", optimized=True)).call()
+def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses
+  call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
   if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
     submit = make_submit(call, q=queue_param(host, "RUN"), deps=())
-    call = UOp.sink(submit, arg=KernelInfo(f"submit_{name}", estimates=Estimates(), optimized=True)).call()
+    call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True))
 
-def host_run(name:str, body:UOp): run_linear(host_link(name, body), update_stats=False)
+def host_run(fn:UOp): run_linear(host_link(fn), update_stats=False)

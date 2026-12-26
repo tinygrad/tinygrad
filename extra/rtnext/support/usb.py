@@ -15,7 +15,7 @@ from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOIn
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
 from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run, mem_load, mem_store
 
-Device.get_class(host_of()) # the host's rules register first: these go in front of them
+Device.get_class(host_of()) # brings the stock usb rules: these go in front of them
 
 # *** firmware
 
@@ -385,7 +385,7 @@ Compiled.pm_lower["CPU"] += PatternMatcher([
 @functools.cache
 def usb_access(dev:str, write:bool, far:bool) -> UOp:
   args = [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-  return host_link("usb_memory", usb_memory(usb_host(dev, "usb_link"), dev, write, far, *args))
+  return host_link(usb_memory(usb_host(dev, "usb_link"), dev, write, far, *args))
 
 class USBMMIOInterface(MMIOInterface):
   def __init__(self, dev:ASM24Device, addr:int, nbytes:int, fmt='B'): # pylint: disable=super-init-not-called
@@ -457,7 +457,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
-  host_run("pci_setup", pci_setup(usb_mem(node, "pci_state"), bus))
+  host_run(pci_setup(usb_mem(node, "pci_state"), bus))
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16
