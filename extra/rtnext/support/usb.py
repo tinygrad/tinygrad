@@ -185,18 +185,21 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     # The stack is 155 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c11 --nogcse --noinvariant --noinduction -Dinline="
+    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c11 --nogcse --noinvariant --fomit-frame-pointer -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
       return pathlib.Path(d, "p.rel").read_bytes()
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
-  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51_xstack"), " "
+  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51_nofp"), " "
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
-  string_rewrite = PatternMatcher([ # a pointer is 2 bytes
-    (UPat(Ops.REFPARAM, src=(UPat(), UPat(Ops.LOAD, name="v")), name="x"), lambda ctx,x,v: f"(({ctx.param_type(x)})*(__xdata unsigned*)&{ctx[v]})"),
+  string_rewrite = PatternMatcher([
+    (UPat(Ops.RANGE, src=(UPat(dtype=dtypes.bool, name="c").cast().or_after(),)), lambda ctx,c: f"if ({ctx[c]}) {{"),
+    (UPat(Ops.LOAD, dtypes.uint64, src=(UPat(Ops.INDEX, name="i"),), name="x"), lambda ctx,x,i: # by halves: 8 bytes do not fit the stack
+     f"((__xdata unsigned long*){ctx[i]})[0]; ((__xdata unsigned long*)&{ctx[x]})[1] = ((__xdata unsigned long*){ctx[i]})[1]"
+     if i.addrspace is AddrSpace.GLOBAL else None),
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: # nothing runs the initializers of a loaded program
      f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
@@ -204,12 +207,8 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
-  def _render(self, uops:list[UOp]): # wide values are static, and load by halves: they do not fit the stack
-    name, kernel, bufs = super()._render(uops)
-    half = "(__xdata unsigned long*)"
-    halves = rf"static \1 \2; {{ __xdata unsigned long* p = {half}\3; ({half}&\2)[0] = p[0]; ({half}&\2)[1] = p[1]; }}"
-    kernel = [re.sub(r"\b((?:unsigned )?long long) (\w+) = \(\*(\(.*\))\);$", halves, line) for line in kernel]
-    return name, [re.sub(r"^(\s*)(for \()?((?:unsigned )?long(?: long)?) (\w+) = ", r"\1static \3 \4; \2\4 = ", line) for line in kernel], bufs
+  def render(self, uops:list[UOp]) -> str: # a wide value is static: it does not fit the stack
+    return re.sub(r"^ *((?:\w+ )*long) (\w+) = ", r"static \1 \2; \2 = ", super().render(uops), flags=re.M)
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     symbols = {u.src[1].body.arg.code for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
     externs = [f"extern __xdata unsigned char {sym}[];" for sym in sorted(symbols)]
