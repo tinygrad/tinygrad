@@ -220,12 +220,12 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
     line = bytearray.fromhex(text) # the offset in 3 bytes, then the code
-    for escape, *fields in reversed(re.findall(r" (?:F(.) )?(..) (..) (.. ..)", relocs)): # from the last: a byte is 3 before it is linked
-      mode, at, index = (int(field.replace(" ", ""), 16) for field in (escape + fields[0], *fields[1:]))
+    for fields in reversed(re.findall(r" (F. ..|..) (..) (.. ..)", relocs)): # from the last: a byte is 3 before it is linked
+      mode, at, index = (int(field.replace(" ", ""), 16) for field in fields)
       end = at + (3 if mode & 0x100 else 2)
       value = int.from_bytes(line[at:end], "big") + (externs[index] if mode & 2 else bases[areas[index]])
       hi, lo = value >> 8 & 0xFF, value & 0xFF
-      line[at:end] = {0: (hi, lo), 0x101: (lo,), 0x181: (hi,), 0x509: ((lo - 0x20) * 8 + (hi & 7),)}[mode & ~0x22] # word, low, high, bit
+      line[at:end] = {0: (hi, lo), 0xF101: (lo,), 0xF181: (hi,), 0xF509: ((lo - 0x20) * 8 + (hi & 7),)}[mode & ~0x22] # word, low, high, bit
     start = bases[areas[int(area.replace(" ", ""), 16)]] - addr + int.from_bytes(line[:3], "big")
     code[start:start + len(line) - 3] = line[3:]
 
