@@ -245,10 +245,8 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   image = struct.pack('<3Q', len(code), addr, entry) + code
   return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
-def link_program(g:UOp, prg:UOp) -> UOp|None:
-  if not g.arg.startswith("ASM24"): return None
-  return UOp.const(usb_image(Device[g.arg], prg).host.addr, dtypes.uint64)
-Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), link_program)]) + Compiled.pm_link
+Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), lambda g, prg:
+  UOp.const(usb_image(Device[g.arg], prg).host.addr, dtypes.uint64) if g.arg.startswith("ASM24") else None)]) + Compiled.pm_link
 
 # *** 3. 8051 -> host
 
