@@ -306,7 +306,7 @@ def amd_sdma_push(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
 # the gpu of a pci device: am boots it, python and the programs of am share its state
 
 class PCIIface:
-  host_size, host_paddrs = HOST_SIZE, staticmethod(host_paddrs)
+  host_size, host_paddrs, copy = HOST_SIZE, staticmethod(host_paddrs), 1
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     gpus = pci_list(0x1002, tuple(PCI_IDS))
@@ -350,7 +350,7 @@ class PCIIface:
 # the gpu behind a usb controller: am runs on the 8051, a block at a time
 
 class USBIface(PCIIface):
-  host_size = 2 << 20
+  host_size, copy = 2 << 20, 0 # kernels copy, its sdma is not used
 
   def host_paddrs(self, addr:int, size:int) -> list[int]: return list(range(addr, addr + size, 0x1000))
 
@@ -428,7 +428,7 @@ class AMDDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch))
+    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch), props={"copy": self.iface.copy})
 
     # the ring and its pointers are made when a program first links them
     names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(len(ips_for(arch, "sdma")))])

@@ -61,11 +61,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
 
 def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
-  if not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
-  if dst.device == src.device:
-    to, frm = [UOp.param(i, dtypes.uint8, dst.nbytes(), dev) for i in range(2)]
-    i = UOp.range(dst.nbytes(), 0, AxisType.WEAK)
-    return call.replace(src=(to.index(i).store(frm.index(i).load()).end(i).sink(arg=KernelInfo()), dst, src))
+  if dst.device == src.device or not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
 
   out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), UOp.const(dst.nbytes(), dtypes.uint64)
   vram, host = (src, dst) if out else (dst, src)
