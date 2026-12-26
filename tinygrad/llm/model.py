@@ -1626,7 +1626,6 @@ class Transformer:
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
-    if getattr(self, "_adapter_attached", False): raise RuntimeError("generate() cannot be used while a ModelAdapter owns the cache slots")
     if chunk_size is None: chunk_size = _default_chunk_size(self.config, self.token_embd.weight.device)
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)

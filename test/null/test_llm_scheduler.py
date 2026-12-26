@@ -409,44 +409,23 @@ class SchedulerExecutionTest(unittest.TestCase):
     self.assertEqual(collect(req), [])
     self.assertTrue(sched.idle)
 
-  def test_duplicate_submit_is_rejected_before_second_attach(self):
-    adapter, sched = self.make(slots=1)
-    req = Request([1], max_tokens=1)
-    sched.submit(req)
-    with self.assertRaisesRegex(ValueError, "already been submitted"):
-      sched.submit(req)
-    run_until(sched, [req])
-    self.assertIsNone(req.error)
-    self.assertEqual(len(adapter.attach_calls), 1)
-    self.assertEqual(collect(req), [req.generated[0]])
-
-  def test_failed_release_is_retried_before_model_work(self):
-    class FlakyAdapter(FakeFixedSlotAdapter):
-      def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.failures = 1
-      def release(self, req, *, keep):
-        if self.failures:
-          self.failures -= 1
-          raise RuntimeError("release failed before unlocking")
-        return super().release(req, keep=keep)
-    adapter, sched = FlakyAdapter(slots=1), Scheduler(FlakyAdapter(slots=1))
+  def test_failed_release_is_fatal_and_terminal(self):
+    class FailingAdapter(FakeFixedSlotAdapter):
+      def release(self, req, *, keep): raise RuntimeError("release failed before unlocking")
+    adapter, sched = FailingAdapter(slots=1), Scheduler(FailingAdapter(slots=1))
     adapter = sched.adapter
     req = Request([1], max_tokens=1)
     sched.submit(req)
-    sched.step()
+    with self.assertRaisesRegex(RuntimeError, "release failed before unlocking"):
+      sched.step()
     self.assertTrue(req.done)
     self.assertIsInstance(req.error, RuntimeError)
     self.assertTrue(req._owned)
-    self.assertIn(req, sched.cleaning)
     self.assertFalse(sched.idle)
     self.assertEqual(collect(req), [req.generated[0]])
-    sched.step()
-    self.assertFalse(req._owned)
-    self.assertEqual(sched.cleaning, [])
-    self.assertTrue(sched.idle)
-    self.assertEqual(adapter.free_slots, [0])
-    self.assertEqual(len(adapter.release_calls), 1)
+    with self.assertRaisesRegex(RuntimeError, "release failed before unlocking"):
+      sched.step()
+    self.assertEqual(len(adapter.attach_calls), 1)
 
   def test_cancellation_during_chunked_prefill_releases_uncached(self):
     adapter, sched = self.make(slots=1, prefill_chunk=2)

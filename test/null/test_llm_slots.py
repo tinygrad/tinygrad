@@ -228,7 +228,7 @@ class FixedSlotTest(unittest.TestCase):
     self.assertEqual((miss.state.id, miss.n), (oldest_id, 0))
     self.assertEqual(adapter.slots[newest_id].tokens, [5])
 
-  def test_default_scheduler_chunk_and_exclusive_model_ownership(self):
+  def test_default_scheduler_chunk(self):
     model = self.model(1)
     adapter = ModelAdapter(model)
     sched = Scheduler(adapter)  # the adapter owns its chunk default; Scheduler must use it
@@ -239,11 +239,6 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIsNone(req.error)
     self.assertEqual(req.generated, expected)
     self.assertEqual(sched.prefill_chunk, adapter.prefill_chunk)
-
-    with self.assertRaisesRegex(RuntimeError, "owns the cache slots"):
-      next(model.generate([1]))
-    with self.assertRaisesRegex(AssertionError, "already owns"):
-      ModelAdapter(model)
 
   def test_configuration_validation(self):
     with self.assertRaisesRegex(AssertionError, "max_slots"):

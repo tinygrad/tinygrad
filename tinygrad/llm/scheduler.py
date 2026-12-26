@@ -28,7 +28,6 @@ class Request:
     self.out: queue.Queue[int|None] = queue.Queue()
     self.done = False
     self._owned = False  # set immediately after every successful attach; never inferred from opaque state
-    self._submitted = False
 
   @property
   def prefill_target(self) -> int:
@@ -45,16 +44,14 @@ class Scheduler:
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
-    self.cleaning: list[Request] = []
+    self.failed: Exception|None = None
 
   @property
   def idle(self) -> bool:
-    return self.waiting.empty() and not (self.pending or self.filling or self.decoding or self.cleaning)
+    return self.failed is None and self.waiting.empty() and not (self.pending or self.filling or self.decoding)
 
   def submit(self, req:Request) -> None:
     if req.done: return
-    if req._submitted: raise ValueError("request has already been submitted")
-    req._submitted = True
     req.history = req.ids + req.generated  # resynchronize a caller-prepared resume exactly once
     if not req.ids:
       self._finish(req, keep=False, error=ValueError("prompt must contain at least one token"))
@@ -74,9 +71,10 @@ class Scheduler:
       try: self.adapter.release(req, keep=keep)
       except Exception as e:
         if req.error is None: req.error = e
-        self.cleaning.append(req)  # release is retried before any further model work
+        self.failed = e
       else: req._owned = False
     req.out.put(None)
+    if self.failed is not None: raise self.failed
 
   def _cancel_disconnected(self) -> bool:
     cancelled = False
@@ -131,19 +129,11 @@ class Scheduler:
           self._finish(req, keep=True, reason="length")
           return
     except Exception as e:
+      if e is self.failed: raise
       self._finish(req, keep=False, error=e)
 
-  def _retry_cleanup(self) -> None:
-    for req in list(self.cleaning):
-      try: self.adapter.release(req, keep=False)
-      except Exception: pass
-      else:
-        req._owned = False
-        self.cleaning.remove(req)
-
   def step(self) -> bool:
-    self._retry_cleanup()
-    if self.cleaning: return False
+    if self.failed is not None: raise self.failed
     while True:
       try: req = self.waiting.get_nowait()
       except queue.Empty: break
@@ -204,10 +194,10 @@ class SlotState:
   last_used: int = 0
 
 class ModelAdapter:
+  """Own one model's execution and cache metadata; do not mix with generate() or another adapter."""
   def __init__(self, model:Transformer, prefill_chunk:int|None=None):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
-    assert not getattr(model, "_adapter_attached", False), "a ModelAdapter already owns this model's cache slots"
     self.model = model
     self.max_context = model.config.max_context
     self.prefill_chunk = (_default_chunk_size(model.config, model.token_embd.weight.device)
@@ -216,7 +206,6 @@ class ModelAdapter:
     self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
     self._clock = 0
-    model._adapter_attached = True
 
   def _touch(self, state:SlotState) -> None:
     self._clock += 1
