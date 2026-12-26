@@ -6,7 +6,8 @@ from tinygrad.mixin.movement import MovementMixin
 from tinygrad.mixin.reduce import ReduceMixin
 from tinygrad.uop import Ops, GroupOp
 from tinygrad.uop.ops import _broadcast_shape, resolve, smax, smin, identity_element, to_max_shape
-from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, sum_acc_dtype, to_dtype, commit_int
+from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, least_upper_float, sum_acc_dtype
+from tinygrad.dtype import to_dtype, commit_int
 from tinygrad.helpers import all_int, argfix, ceildiv, flatten, flat_to_grouped, fully_flatten, get_shape, make_tuple, merge_dicts, prod
 from tinygrad.helpers import canonicalize_device, resolve_pool_pads, round_up, IMAGE, FLOAT16, WINO
 
@@ -700,9 +701,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ```
     """
     if axis is None: return self.flatten().softmax(-1, dtype).reshape(self.shape)
-    p = self.log_softmax(axis, dtype).exp()
-    if not self.ndim or not isinstance(axis, int) or self.shape[axis] == 0: return p
-    return self._wrap_uop(p._uop.alu(Ops.SOFTMAX_BACKWARD, self._uop, arg=axis))
+    return self._softmax_output(axis, dtype, False)
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -724,18 +723,25 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.log_softmax(axis=0).numpy())
     ```
     """
+    return self._softmax_output(axis, dtype, True)
+
+  def _softmax_output(self, axis, dtype, log:bool) -> Self:
+    out_dtype = least_upper_float(self.dtype if dtype is None else to_dtype(dtype))
+    acc = least_upper_dtype(self.dtype, out_dtype, dtypes.float32)
+    if self.dtype == dtypes.float32 and isinstance(self.device, str) and self.device.split(":")[0] in ("CPU", "CUDA", "NV"):
+      acc = dtypes.float64
+    # widen before subtracting and round only the final result
+    x = self.cast(acc)
     mx = self.max(axis, keepdim=True)
-    m = self - mx
-    if dtype is not None: m = m.cast(dtype)
-    e = m.exp()
-    mask, acc = self.eq(mx), sum_acc_dtype(e.dtype)
+    m = x - mx.cast(acc)
+    e, mask = m.exp(), self.eq(mx)
     n = mask.cast(acc).sum(axis, keepdim=True)
-    tail = mask.where(0, e).sum(axis, keepdim=True, dtype=acc)
-    # reserve one maximum for log1p so small tails survive rounding (arxiv:2610.31642, eq. 5).
-    s = n - 1 + tail
-    # s < 1 guarantees a unique maximum. keep mx attached so its gradient includes the other classes.
-    shifted = (mask & (s < 1) & mx.isfinite()).where(0, m)
-    return shifted - s.log1p().cast(e.dtype)
+    tail = mask.where(0, e).sum(axis, keepdim=True)
+    # reserve one maximum for log1p so small tails survive rounding
+    out = m - (n - 1 + tail).log1p() if log else e / (n + tail)
+    if self.ndim and isinstance(axis, int) and self.shape[axis] != 0:
+      out = self._wrap_uop(out._uop.alu(Ops.SOFTMAX_BACKWARD, x._uop, arg=(axis, log)))
+    return out.cast(out_dtype)
 
   def softmin(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """

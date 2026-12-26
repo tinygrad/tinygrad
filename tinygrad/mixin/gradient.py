@@ -62,10 +62,23 @@ def partial_store_gradient(ctx:UOp, dest:UOp, view:UOp):
   return mask.cast(dtypes.bool).where(0, ctx), grad
 
 def softmax_gradient(ctx:UOp, ret:UOp):
+  axis, log = ret.arg
   p, x = ret.src
-  axis = ret.arg
+  acc = sum_acc_dtype(p.dtype)
+  ctx = ctx.cast(acc)
+  if not log and ctx.op is Ops.CAST and ctx.src[0].op is Ops.EXPAND and not ctx.src[0].src[0].shape:
+    ctx = ctx.src[0].src[0].cast(acc).expand(ctx.shape)
+  if log:
+    # for a dominant class, compute both small residuals directly instead of subtracting rounded totals
+    e = (x - x.max(axis, keepdim=True).detach()).cast(acc).exp()
+    prob = e * e.sum(axis, keepdim=True).reciprocal()
+    dominant = prob > 0.5
+    tail = dominant.where(0, prob).sum(axis, keepdim=True)
+    others = dominant.where(0, ctx).sum(axis, keepdim=True)
+    return None, dominant.where(ctx*tail - prob*others, ctx - prob*ctx.sum(axis, keepdim=True)).cast(x.dtype)
   # center the incoming gradient at the largest probability to avoid subtracting nearly equal values.
-  center = ctx.src[0] if ctx.op is Ops.EXPAND and not ctx.src[0].shape else ctx.gather(axis, x.argmax(axis, keepdim=True))
+  center = ctx.src[0] if ctx.op is Ops.EXPAND and not ctx.src[0].shape else \
+    x.eq(x.max(axis, keepdim=True)).where(ctx, -math.inf).max(axis, keepdim=True)
   h = ctx - center
   return None, (p * (h - (p*h).sum(axis, keepdim=True))).cast(x.dtype)
 

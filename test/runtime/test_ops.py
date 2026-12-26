@@ -1582,6 +1582,25 @@ class TestOps(TensorTestCase):
       np.testing.assert_allclose(out.numpy(), value, rtol=2e-6, atol=0)
       np.testing.assert_allclose(dx.numpy(), g, rtol=2e-6, atol=0)
 
+  def test_log_softmax_weighted_gradient(self):
+    rng = np.random.default_rng(1)
+    logits, weights = (rng.normal(size=(16, 1024)).astype(np.float32) for _ in range(2))
+    logits[0, 0], weights[0] = 32, 0
+    weights[0, 0] = 1
+    logits[1, :2] = 8
+    x = Tensor(logits)
+    grad = (x.log_softmax() * Tensor(weights)).sum().gradient(x)[0]
+    if COMPILE_ONLY:
+      grad.realize()
+      return
+    e = np.exp(logits.astype(np.float64) - logits.max(-1, keepdims=True))
+    p = e / e.sum(-1, keepdims=True)
+    ref = weights - p * weights.sum(-1, keepdims=True, dtype=np.float64)
+    ref[0, 0] = p[0, 1:].sum()
+    got = grad.numpy()
+    np.testing.assert_allclose(got[0], ref[0], atol=0, rtol=1e-5)
+    np.testing.assert_allclose(got[1:], ref[1:], atol=2e-6, rtol=1e-5)
+
   def test_softmax_weighted_gradient(self):
     x = Tensor([[2., 2., 0.], [0., 20., 0.]])
     weights = Tensor([[1., 3., -2.], [2., 1., 3.]])
