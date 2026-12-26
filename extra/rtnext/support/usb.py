@@ -27,6 +27,7 @@ def check(status:int) -> int:
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # CTRL: bytes of a control transfer
+PINNED = {"tlp_read": 0x4000, "tlp_write": 0x4000 + CTRL} # programs that stay loaded, a block each
 
 # *** 1. copies: vram <-> sram
 
@@ -233,8 +234,7 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{sizes['XSEG']} bytes of static data, {0x1C00} fit")
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
-  # the first two are memory's and stay loaded, the others share blocks: code starts over when it is full
-  addr = 0x4000 + CTRL * len(dev.images) if len(dev.images) < 2 else dev.code.alloc(len(code))
+  addr = PINNED.get(prg.src[0].arg.name) or dev.code.alloc(len(code)) # code starts over when it is full
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
@@ -439,7 +439,7 @@ class ASM24Device(Compiled):
     check(libusb.libusb_claim_interface(handle, 0))
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
-    self.code = BumpAllocator(0xC000 - 2 * CTRL, base=0x4000 + 2 * CTRL)
+    self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
 
     check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000))
