@@ -98,7 +98,7 @@ def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
   return dst.bitcast(dtypes.uint8).index(i).store(src.bitcast(dtypes.uint8).index(i).load()).end(i).sink()
 
 @uopfunc
-def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords, 256 bytes at a time
+def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
   i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
   off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint64)
   block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
@@ -348,7 +348,7 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
   req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(dev), name="usb_args"), rows, bytes(size))
 
   n, at = UOp.const(size, dtypes.uint64), ARGS
-  if size > CTRL: # more than a request holds
+  if size > CTRL:
     at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
     link, n = link.after(usb_memory(link, dev, True, size >= FAR_SIZE, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
 
@@ -364,7 +364,7 @@ Compiled.pm_encode += PatternMatcher([
   (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
    lambda accept, call, q: UOp.native("usb_copy").call(call.src[1], UOp(Ops.GETADDR, src=(accept,), arg=q.device), *call.src[2:])),
 ])
-Compiled.pm_lower["CPU"] += PatternMatcher([
+Compiled.pm_lower["CPU"] += PatternMatcher([ # not in pm_encode: the submit on the 8051 lifts the calls in its args
   (UPat.native("usb_copy").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n"), UPat.cvar("out")),
    lambda link, accept, ptr, n, out: usb_copies(link, accept.arg, bool(out.val), accept, ptr, n)),
 ])
@@ -387,7 +387,7 @@ class USBMMIOInterface(MMIOInterface):
   def __getitem__(self, k):
     st, en, _ = (k if isinstance(k, slice) else slice(k, k + 1)).indices(len(self))
     skip, n = (addr:=self.addr + st * self.el_sz) % 4, (en - st) * self.el_sz
-    self.access(False, addr - skip, data:=memoryview(bytearray(round_up(skip + n, 4)))) # by whole dwords
+    self.access(False, addr - skip, data:=memoryview(bytearray(round_up(skip + n, 4))))
     vals = bytes(data[skip:skip + n]) if self.fmt == 'B' else data[skip:skip + n].cast(self.fmt).tolist()
     return vals if isinstance(k, slice) else vals[0]
 
@@ -428,7 +428,7 @@ class ASM24Device(Compiled):
     self.error_state = bufs["usb_link"].view(8, 0)
 
   @functools.cache
-  def cell(self, addr:int) -> Buffer: return Buffer(self.device, 8, initial_value=struct.pack('<Q', addr)) # holds the address of far memory
+  def cell(self, addr:int) -> Buffer: return Buffer(self.device, 8, initial_value=struct.pack('<Q', addr))
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
