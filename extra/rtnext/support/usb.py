@@ -17,12 +17,6 @@ from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run
 
 Device.get_class(host_of()) # the host's rules register first: these go in front of them
 
-# *** libusb
-
-def check(status:int) -> int:
-  if status < 0: raise RuntimeError(f"libusb error {status}: {ctypes.string_at(libusb.libusb_strerror(status)).decode()}")
-  return status
-
 # *** firmware
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
@@ -431,16 +425,15 @@ class ASM24Device(Compiled):
   renderers = [SDCCRenderer]
 
   def __init__(self, device:str=""):
-    check(libusb.libusb_init(None))
+    libusb.libusb_init(None)
     if not (handle:=libusb.libusb_open_device_with_vid_pid(None, 0x3801, 0x0001)): raise RuntimeError("no usb controller")
-    check(libusb.libusb_set_configuration(handle, 1))
-    check(libusb.libusb_claim_interface(handle, 0))
+    codes = [libusb.libusb_set_configuration(handle, 1), libusb.libusb_claim_interface(handle, 0),
+             libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000)]
+    if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
     self.images, self.cells = dict[bytes, Buffer](), dict[int, Buffer]()
-
-    check(libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000))
     self.calls = dict(zip(("tlp_r4", "tlp_w4", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">7H", data)))
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
