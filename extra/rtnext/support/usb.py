@@ -324,13 +324,6 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
   link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
-def usb_exec(link:UOp, image:UOp, req:UOp) -> UOp:
-  dev, n, at = image.arg, UOp.const(req.max_numel(), dtypes.uint64), ARGS
-  if req.max_numel() > CTRL:
-    at = UOp.alloc((req.max_numel(),), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
-    link, n = link.after(usb_memory(link, dev, True, req.max_numel() >= FAR_SIZE, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
-  return usb_wait(link.after(usb_run(link, dev, image, req, n, at)), dev)
-
 def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
   go, chunks, sectors, start, following = [args.index(i).load() for i in range(5)]
@@ -374,10 +367,17 @@ def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is fo
   return call.replace(src=(call.body, *copies)) if copies else None
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
-  rows = layout_args(get_call_kernel_args(call, call.body, (q.device,)))
+  dev, link = q.device, usb_host(q.device, "usb_link")
+  rows = layout_args(get_call_kernel_args(call, call.body, (dev,)))
   size = max((o + w.dtype.itemsize for o, w in rows), default=1)
-  req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="usb_args"), rows, bytes(size))
-  ran = UOp.native("usb_exec").call(usb_host(q.device, "usb_link"), UOp(Ops.GETADDR, src=(call.body,), arg=q.device), req)
+  req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(dev), name="usb_args"), rows, bytes(size))
+
+  n, at = UOp.const(size, dtypes.uint64), ARGS
+  if size > CTRL: # more than a request holds
+    at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
+    link, n = link.after(usb_memory(link, dev, True, size >= FAR_SIZE, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
+
+  ran = usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
   for copy in [a for a in call.src[1:] if a.op is Ops.CALL]: ran = copy.replace(src=(copy.body, copy.src[1].after(ran), *copy.src[2:]))
   return ran
 
@@ -390,7 +390,6 @@ Compiled.pm_encode += PatternMatcher([
    lambda accept, call, q: UOp.native("usb_copy").call(call.src[1], UOp(Ops.GETADDR, src=(accept,), arg=q.device), *call.src[2:])),
 ])
 Compiled.pm_lower["CPU"] += PatternMatcher([
-  (UPat.native("usb_exec").call(UPat.var("link"), UPat.var("image"), UPat.var("req")), usb_exec),
   (UPat.native("usb_copy").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n"), UPat.cvar("out")),
    lambda link, accept, ptr, n, out: (usb_copyout if out.val else usb_copyin)(link, accept.arg, accept, ptr, n)),
 ])
