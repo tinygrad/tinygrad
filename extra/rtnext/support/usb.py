@@ -463,7 +463,9 @@ class ASM24Device(Compiled):
   @functools.cached_property
   def memory(self) -> list[UOp]: # to read, to write
     link, args = usb_host(self.device, "usb_link"), [UOp.variable(name, 0, 1 << 48, dtypes.uint64) for name in ("addr", "ptr", "n")]
-    return [host_link("usb_memory", usb_memory(link, self.device, write, *args)) for write in (False, True)]
+    memory = [host_link("usb_memory", usb_memory(link, self.device, write, *args)) for write in (False, True)]
+    self.code = BumpAllocator(self.code.size - self.code.ptr, base=self.code.base + self.code.ptr) # these two stay loaded
+    return memory
 
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
