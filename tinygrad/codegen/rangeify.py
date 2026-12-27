@@ -179,7 +179,15 @@ def remove_invariant_axes(ind, st, x):
   varying = [r if r in x.ranges else UOp.const(0) for r in st.src[1:]]
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
+def add_stage_ranges(st:UOp) -> UOp|None:
+  # a global STAGE can be its own kernel, so it has a dim for every range open in it, except DEVICE
+  # ranges are already pushed here, so the open ones are those the stage depends on
+  if st.arg is None or st.arg.addrspace is not AddrSpace.GLOBAL: return None
+  outer = [r for r in st.ranges if r.axis_type is not AxisType.DEVICE]
+  return st.replace(src=(st.src[0], *outer, *st.src[1:])).index(*outer) if outer else None
+
 pm_simplify_graph = PatternMatcher([
+  (UPat(Ops.STAGE, name="st"), add_stage_ranges),
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
   (UPat(GroupOp.Defines, name="x", src=(UPat(Ops.STACK, src=()),)), lambda x: x.replace(src=(UOp.const(1),)) if kernel_boundary(x) else None),
