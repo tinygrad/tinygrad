@@ -194,7 +194,6 @@ class SlotState:
   last_used: int = 0
 
 class ModelAdapter:
-  """Own one model's execution and cache metadata; do not mix with generate() or another adapter."""
   def __init__(self, model:Transformer, prefill_chunk:int|None=None):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
