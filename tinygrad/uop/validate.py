@@ -15,6 +15,7 @@ class Z3Context(NamedTuple):
   values: dict[UOp, z3.ExprRef]
   bv: z3.BitVecSortRef
   bits: int|None # if something can be undefined, the bits of a weakint. vmin/vmax can't be used then
+  defined: list[tuple[UOp, z3.BoolRef]] # when are the ops that can be undefined not undefined
   race: RaceContext|None = None
 
 z3_ops = {**python_alu, Ops.WHERE: z3.If, Ops.MAX: lambda a,b: z3.If(a<b, b, a), Ops.TRUNCDIV: lambda a,b: a/b, Ops.TRUNCMOD: z3.SRem,
@@ -39,13 +40,24 @@ def z3_alu(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   if x.op in (Ops.SHL, Ops.SHR): ok += [0 <= src[1], src[1] < min(x.dtype.bitsize, ctx.bits)]
   lo, hi = (-1<<ctx.bits-1, (1<<ctx.bits-1)-1) if x.dtype == dtypes.weakint else (x.dtype.min, x.dtype.max)
   if x.op in can_overflow and not dtypes.is_unsigned(x.dtype): ok += [lo <= ret, ret <= hi]
+  if not ok: return ret
+  ctx.defined.append((x, z3.And(ok)))
   # an undefined result can be anything
-  return z3.If(z3.And(ok), ret, create_bounded(f"undefined{len(ctx.values)}", lo, hi, ctx)) if ok else ret
+  return z3.If(z3.And(ok), ret, create_undefined(x, lo, hi, ctx))
 
 def create_bounded(name:str, vmin:int|z3.ExprRef, vmax:int|z3.ExprRef, ctx:Z3Context) -> z3.ExprRef:
   s = z3.BitVec(name, ctx.bv)
   ctx.solver.add(vmin <= s, s <= vmax)
   return s
+def create_function(name:str, inputs:list[UOp], bounds:tuple[int|float, int|float]|None, ctx:Z3Context) -> z3.ExprRef:
+  args = [ctx.values[u] for u in inputs]
+  value = z3.Function(f"{name}{len(ctx.values)}", *(a.sort() for a in args), z3.BoolSort(ctx.solver.ctx) if bounds is None else ctx.bv)(*args)
+  # Keep the bound inside the expression, so it also holds after substitution and under ForAll.
+  return value if bounds is None else z3.If(z3.And(bounds[0] <= value, value <= bounds[1]), value, z3.BitVecVal(bounds[0], ctx.bv))
+def create_undefined(x:UOp, vmin:int, vmax:int, ctx:Z3Context) -> z3.ExprRef:
+  if ctx.race is None: return create_bounded(f"undefined{len(ctx.values)}", vmin, vmax, ctx)
+  # each thread and loop iteration has its own value. a loop bound or group count can come before the ids
+  return create_function("undefined", [u for u in (*ctx.race.thread_ids, *x.ranges) if u in ctx.values], (vmin, vmax), ctx)
 def create_var(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   name = x.expr if x.op is Ops.PARAM else f"{x.op.name.lower()}{len(ctx.values)}"
   return z3.Bool(name, ctx=ctx.solver.ctx) if x.dtype == dtypes.bool else create_bounded(name, x.vmin, x.vmax, ctx)
@@ -78,7 +90,7 @@ z3_renderer = PatternMatcher([
   (UPat(GroupOp.ALU, name="x"), z3_alu),
 ])
 
-def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None) -> dict[UOp, z3.ExprRef]:
+def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None, all_defined:bool=False) -> Z3Context:
   pm = z3_race_renderer if race is not None else z3_renderer
   # gate on upstream memory addressing, but keep INDEX as an unknown LOAD
   lst = list(UOp.sink(*uops).toposort(gate=lambda x: x.op not in {Ops.SHRINK, Ops.ALLOC, Ops.BUFFER}
@@ -86,16 +98,16 @@ def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None) -> dict[U
   # one bit for the sign and one to spare for size-1 and a-a%b
   width = 2 + max((int(v).bit_length() for u in lst if u.arg is not Invalid for v in (u.vmin, u.vmax)), default=0)
   # if something can be undefined, make space to compute every result exactly
-  bits = max([width]+[u.dtype.bitsize for u in lst if u.dtype in dtypes.ints]) if any(maybe_undefined(u) for u in lst) else None
-  ctx = Z3Context(solver, {}, z3.BitVecSort(width if bits is None else 2*bits+2, ctx=solver.ctx), bits, race)
+  bits = max([width]+[u.dtype.bitsize for u in lst if u.dtype in dtypes.ints]) if not all_defined and any(maybe_undefined(u) for u in lst) else None
+  ctx = Z3Context(solver, {}, z3.BitVecSort(width if bits is None else 2*bits+2, ctx=solver.ctx), bits, [], race)
   for u in lst:
     if (z3_rewritten:=pm.rewrite(u, ctx=ctx)) is None: raise NotImplementedError(f"{u.op} is not supported by z3")
     ctx.values[u] = z3_wrap(u, z3_rewritten, ctx)
   assert all(u in ctx.values for u in uops), "UOp failed to rewrite to z3!"
-  return ctx.values
+  return ctx
 
 def uops_to_z3(solver:z3.Solver, *uops:UOp) -> list[z3.ExprRef]:
-  values = render_z3(solver, *uops)
+  values = render_z3(solver, *uops).values
   return [values[u] for u in uops]
 
 # z3 prints bitvectors as unsigned
@@ -118,7 +130,7 @@ def validate_index_with_z3(sz:int, idx:UOp, gate:UOp) -> bool:
 
 # *** data races: two different threads access overlapping bytes without ordering and at least one writes
 
-RACE_TIMEOUT_MS = 60_000
+RACE_TIMEOUT_MS = 300_000
 
 def uniform_register_loads(ops:Iterable[UOp], local_ids:list[UOp]) -> set[UOp]:
   """A register stays uniform if it starts uniform and every update is uniform, including its gate and loop bounds."""
@@ -177,11 +189,7 @@ def z3_call(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   elif x in uniform_loads: inputs = [*group_ids, *x.ranges]
   else: inputs = [*thread_ids, *x.ranges]
 
-  args = [ctx.values[u] for u in inputs]
-  result_sort = z3.BoolSort(ctx.solver.ctx) if x.dtype == dtypes.bool else ctx.bv
-  value = z3.Function(f"{x.op.name.lower()}{len(ctx.values)}", *(arg.sort() for arg in args), result_sort)(*args)
-  # Keep the bound inside the expression, so it also holds after substitution and under ForAll.
-  if x.dtype != dtypes.bool: value = z3.If(z3.And(x.vmin <= value, value <= x.vmax), value, z3.BitVecVal(x.vmin, ctx.bv))
+  value = create_function(x.op.name.lower(), inputs, None if x.dtype == dtypes.bool else (x.vmin, x.vmax), ctx)
   if x.op is Ops.LOAD and len(x.src) == 3:
     _, fallback, gate = x.src
     return z3.If(ctx.values[gate], value, ctx.values[fallback])
@@ -249,7 +257,16 @@ def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
   ctx = z3.Context()
   base = z3.Solver(ctx=ctx)
   uniform_loads = uniform_register_loads(ops, local_ids)
-  z3map = render_z3(base, *thread_ids, warp, *ranges, *inputs, race=RaceContext(thread_ids, group_ids, barrier_loops, uniform_loads))
+  render = functools.partial(render_z3, race=RaceContext(thread_ids, group_ids, barrier_loops, uniform_loads))
+  rendered = render(base, *thread_ids, warp, *ranges, *inputs)
+  z3map = rendered.values
+  # vmin/vmax are wider than needed. If z3 can prove that nothing is undefined, render again without the undefined values.
+  if rendered.defined:
+    base.set(timeout=10_000)
+    base.add(z3.Or([z3.And(z3.Not(ok), *(z3.And(z3map[r] >= 0, z3map[r] < z3map[r.src[0]]) for r in x.ranges)) for x,ok in rendered.defined]))
+    proved = base.check() == z3.unsat
+    base = z3.Solver(ctx=ctx)
+    z3map = render(base, *thread_ids, warp, *ranges, *inputs, all_defined=proved).values
   # Give each access its own thread IDs and loop counters (r@1 and r@2).
   # Both thread mappings leave barrier counters (r@k) unchanged so the accesses refer to the same barrier occurrence.
   map_to_t1, map_to_t2 = (make_substitution((z3map[u] for u in thread_ids+ranges), suffix) for suffix in ("1", "2"))

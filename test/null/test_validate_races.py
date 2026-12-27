@@ -9,7 +9,7 @@ from tinygrad.helpers import Context, Target
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CUDARenderer, HIPRenderer, OpenCLRenderer
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, PatternMatcher, UOp
-from tinygrad.uop.validate import access_size, validate_races
+from tinygrad.uop.validate import access_size, maybe_undefined, validate_races
 
 def buf(slot:int, size:int=64) -> UOp: return UOp.param(slot, dtypes.int, size)
 def lds(size:int, slot:int=0) -> UOp: return UOp.placeholder((size,), dtypes.int, slot, AddrSpace.LOCAL)
@@ -71,6 +71,26 @@ class TestValidateRaces(unittest.TestCase):
     # Lanes 0-3 can write 0-7. The fallback sends lanes 4-7 to either 8-11 or 4-7.
     validate_races(kernel(1))
     with self.assertRaisesRegex(RuntimeError, "possible data race"): validate_races(kernel(0))
+
+  # an undefined index can be anything, and different for every thread
+  def test_undefined_index(self):
+    t, z = UOp.special(8, "gidx0"), UOp.variable("z", 0, 1, dtypes.int)
+    a = UOp.variable("a", 126, 127, dtypes.int8)
+    x = (a+1).cast(dtypes.int) - 127 # a+1 can overflow, but vmin/vmax say that x is in [0, 1]
+    def validate(idx, gate=None):
+      validate_races(buf(0)[idx].store(num(t), *(() if gate is None else (gate,))).sink(arg=KernelInfo(name="undefined")))
+    five = UOp.const(5, dtypes.int)
+    for idx, defined in ((five.alu(Ops.TRUNCDIV, z)+t, z > 0), (x+t, a < 127), (five.alu(Ops.TRUNCMOD, x+1)+t*8, a < 127)):
+      with self.assertRaisesRegex(RuntimeError, "possible data race"): validate(idx)
+      validate(idx, defined)
+    validate(z*8+t)
+
+  def test_overflow_looser_bounds(self):
+    # vmin/vmax say that this can overflow, but it's at most 98
+    t = UOp.special(8, "gidx0").cast(dtypes.int8)
+    idx = t*14 - t*13 + t*13
+    self.assertTrue(maybe_undefined(idx))
+    validate_races(buf(0, 128)[idx].store(1).sink(arg=KernelInfo(name="loose")))
 
   # loads as functions of their address
   def test_uniform_load_of_written_buffer(self):
