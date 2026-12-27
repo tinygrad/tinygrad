@@ -12,25 +12,32 @@ class Z3Context(NamedTuple):
   solver: z3.Solver
   values: dict[UOp, z3.ExprRef]
   bv: z3.BitVecSortRef
+  bits: int|None # if something can be undefined, the bits of a weakint. vmin/vmax can't be used then
 
-# Z3 defines division by zero and out-of-range shifts. Leave their results unconstrained.
-def undefined_if(cond:z3.BoolRef, x:z3.ExprRef) -> z3.ExprRef: return z3.If(cond, z3.FreshConst(x.sort(), "undefined"), x)
+z3_ops = {**python_alu, Ops.WHERE: z3.If, Ops.MAX: lambda a,b: z3.If(a<b, b, a), Ops.TRUNCDIV: lambda a,b: a/b, Ops.TRUNCMOD: z3.SRem,
+          Ops.DIV: lambda a,b: (a-a%b)/b, Ops.MOD: lambda a,b: a%b}
+z3_unsigned = {Ops.TRUNCDIV: z3.UDiv, Ops.TRUNCMOD: z3.URem, Ops.DIV: z3.UDiv, Ops.MOD: z3.URem}
+z3_bool = {**python_alu, Ops.WHERE: z3.If, Ops.ADD: z3.Or, Ops.MAX: z3.Or, Ops.MUL: z3.And, Ops.SUB: z3.Xor,
+           Ops.CMPLT: lambda a,b: z3.And(z3.Not(a), b)}
+can_overflow = (Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.SHL, Ops.DIV, Ops.TRUNCDIV)
 
-z3_ops = {**python_alu, Ops.WHERE: z3.If, Ops.MAX: lambda a,b: z3.If(a<b, b, a)}
-# Bitvector / truncates and % has the sign of the divisor. Subtract the remainder first for floor division.
-z3_divmod = {Ops.TRUNCDIV: (lambda a,b: a/b, z3.UDiv), Ops.TRUNCMOD: (z3.SRem, z3.URem),
-             Ops.DIV: (lambda a,b: (a-a%b)/b, z3.UDiv), Ops.MOD: (lambda a,b: a%b, z3.URem)}
-def z3_alu(x:UOp, *src:z3.ExprRef) -> z3.ExprRef:
-  if x.op in z3_divmod:
-    # Unsigned division is faster and equivalent when both inputs are nonnegative.
-    signed, unsigned = z3_divmod[x.op]
-    a, b = x.src
-    ret = (unsigned if a.vmin >= 0 and b.vmin >= 0 else signed)(*src)
-    return undefined_if(src[1] == 0, ret) if b.vmin <= 0 <= b.vmax else ret
-  ret = z3_ops[x.op](*src)
-  if x.op in (Ops.SHL, Ops.SHR) and ((count:=x.src[1]).vmin < 0 or count.vmax >= x.dtype.bitsize):
-    return undefined_if(z3.Or(src[1] < 0, src[1] > min(count.vmax, x.dtype.bitsize-1)), ret)
-  return ret
+# the first undefined op has sources with correct vmin/vmax, so if this is False for all UOps nothing is undefined
+def maybe_undefined(x:UOp) -> bool:
+  if x.op in z3_unsigned and x.src[1].vmin <= 0 <= x.src[1].vmax: return True
+  if x.op in (Ops.SHL, Ops.SHR) and not 0 <= x.src[1].vmin <= x.src[1].vmax < x.dtype.bitsize: return True
+  return x.op in can_overflow and x.dtype in dtypes.sints and not x.dtype.min < x.vmin <= x.vmax < x.dtype.max
+
+def z3_alu(x:UOp, ctx:Z3Context) -> z3.ExprRef:
+  src = [ctx.values[s] for s in x.src]
+  if x.src[-1].dtype == dtypes.bool: return z3_bool[x.op](*src)
+  if ctx.bits is None: return (z3_unsigned if x.op in z3_unsigned and all(s.vmin >= 0 for s in x.src) else z3_ops)[x.op](*src)
+  ret, ok = z3_ops[x.op](*src), []
+  if x.op in z3_unsigned: ok.append(src[1] != 0)
+  if x.op in (Ops.SHL, Ops.SHR): ok += [0 <= src[1], src[1] < min(x.dtype.bitsize, ctx.bits)]
+  lo, hi = (-1<<ctx.bits-1, (1<<ctx.bits-1)-1) if x.dtype == dtypes.weakint else (x.dtype.min, x.dtype.max)
+  if x.op in can_overflow and not dtypes.is_unsigned(x.dtype): ok += [lo <= ret, ret <= hi]
+  # an undefined result can be anything
+  return z3.If(z3.And(ok), ret, create_bounded(f"undefined{len(ctx.values)}", lo, hi, ctx)) if ok else ret
 
 def create_bounded(name:str, vmin:int|z3.ExprRef, vmax:int|z3.ExprRef, ctx:Z3Context) -> z3.ExprRef:
   s = z3.BitVec(name, ctx.bv)
@@ -44,8 +51,9 @@ def z3_cast(c:UOp, x:z3.ExprRef, bv:z3.BitVecSortRef) -> z3.ExprRef:
   if (c.src[0].dtype == dtypes.bool) == (c.dtype == dtypes.bool): return x
   return x != 0 if c.dtype == dtypes.bool else z3.If(x, z3.BitVecVal(1, bv), 0)
 # Wrap full-range results to the dtype. Preserve wider bounds when signed overflow is explicit.
-def z3_wrap(u:UOp, x:z3.ExprRef) -> z3.ExprRef:
-  if u.op not in GroupOp.Elementwise or u.dtype not in dtypes.ints or (u.vmin, u.vmax) != (u.dtype.min, u.dtype.max): return x
+def z3_wrap(u:UOp, x:z3.ExprRef, ctx:Z3Context) -> z3.ExprRef:
+  if u.op not in GroupOp.Elementwise or u.dtype not in dtypes.ints: return x
+  if ctx.bits is None and (u.vmin, u.vmax) != (u.dtype.min, u.dtype.max): return x
   bits = u.dtype.bitsize
   return (z3.ZeroExt if dtypes.is_unsigned(u.dtype) else z3.SignExt)(x.size()-bits, z3.Extract(bits-1, 0, x))
 
@@ -64,7 +72,7 @@ z3_renderer = PatternMatcher([
   (UPat(Ops.CONST, arg=Invalid), lambda ctx: z3.BitVec("Invalid", ctx.bv)),
   (UPat(Ops.CONST, name="x"), lambda x,ctx: z3.BoolVal(x.val, ctx=ctx.solver.ctx) if x.dtype == dtypes.bool else z3.BitVecVal(x.val, ctx.bv)),
   (UPat((Ops.CAST, Ops.BITCAST), src=(UPat.var("x"),), name="c"), lambda c,x,ctx: z3_cast(c, ctx.values[x], ctx.bv)),
-  (UPat(GroupOp.ALU, name="x"), lambda x,ctx: z3_alu(x, *(ctx.values[s] for s in x.src))),
+  (UPat(GroupOp.ALU, name="x"), z3_alu),
 ])
 
 def uops_to_z3(solver:z3.Solver, *uops: UOp) -> list[z3.ExprRef]:
@@ -73,10 +81,12 @@ def uops_to_z3(solver:z3.Solver, *uops: UOp) -> list[z3.ExprRef]:
                                       and (x.dtype in dtypes.ints+(dtypes.bool, dtypes.weakint) or x.op is Ops.SINK)))[:-1]
   # one bit for the sign and one to spare for size-1 and a-a%b
   width = 2 + max((int(v).bit_length() for u in lst if u.arg is not Invalid for v in (u.vmin, u.vmax)), default=0)
-  ctx = Z3Context(solver, {}, z3.BitVecSort(width, ctx=solver.ctx))
+  # if something can be undefined, make space to compute every result exactly
+  bits = max([width]+[u.dtype.bitsize for u in lst if u.dtype in dtypes.ints]) if any(maybe_undefined(u) for u in lst) else None
+  ctx = Z3Context(solver, {}, z3.BitVecSort(width if bits is None else 2*bits+2, ctx=solver.ctx), bits)
   for u in lst:
     if (z3_rewritten:=z3_renderer.rewrite(u, ctx=ctx)) is None: raise NotImplementedError(f"{u.op} is not supported by z3")
-    ctx.values[u] = z3_wrap(u, z3_rewritten)
+    ctx.values[u] = z3_wrap(u, z3_rewritten, ctx)
   assert all(u in ctx.values for u in uops), "UOp failed to rewrite to z3!"
   return [ctx.values[u] for u in uops]
 

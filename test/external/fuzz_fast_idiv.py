@@ -22,10 +22,10 @@ if __name__ == "__main__":
 
     solver = z3.Solver()
     solver.set(timeout=5000)  # 64 bit multiplications can take very long to verify
-    z3_expr, x =uops_to_z3(solver, expr, u)
+    z3_expr, x, z3_d = uops_to_z3(solver, expr, u, UOp.const(d))
 
-    solver.add(z3_expr != x/d)
+    solver.add(z3_expr != x/z3_d)
     if (check:=solver.check()) == z3.unknown: skipped += 1
     elif check == z3.sat:
-      assert False, f"Failed: {expr.render()} != x//{d} at x={solver.model()}\nx={u}\nd={d}\n{z3_expr=}\n{x/d=}"
+      assert False, f"Failed: {expr.render()} != x//{d} at x={solver.model()}\nx={u}\nd={d}\n{z3_expr=}\n{x/z3_d=}"
   print(f"Skipped {skipped} expressions due to timeout")
