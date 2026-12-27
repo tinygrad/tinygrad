@@ -276,7 +276,7 @@ def usb_mem_access(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n
   at, size, done = addr + off, (n - off).minimum(most), link.after(i)
 
   if far:
-    done = usb_wait(link.after(usb_call(done, dev, tlp_access(dev, write, at, size), ptr + off, size)), dev)
+    done = usb_wait(link.after(usb_call(done, dev, tlp_access(dev, write, at, size), usb_host(dev, "usb_args"), ptr + off, size)), dev)
     at = UOp.const(ARGS + 16, dtypes.uint64)
 
   if not far or not write: # what a program read is in its args
@@ -297,11 +297,17 @@ def usb_run_program(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARG
   link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_start_control(link, dev, RUN, entry, at, req.index(0), n).sink()
 
-def usb_call(link:UOp, dev:str, call:UOp, data:UOp|None=None, n:UOp|int=0) -> UOp: # a function on the 8051, data goes behind its args
-  size = sum(arg.dtype.itemsize for arg in call.src[1:])
-  req = patch(usb_host(dev, "usb_args").after(link), layout_args(call.src[1:]))
+def usb_call(link:UOp, dev:str, call:UOp, req:UOp, data:UOp|None=None, n:UOp|int=0) -> UOp: # on the 8051, req gets its args and the data
+  rows = layout_args(call.src[1:])
+  size = max((o + w.dtype.itemsize for o, w in rows), default=1)
+  req = patch(req.after(link), rows)
   if data is not None: req = req.after(UOp.ccall(libc.memcpy, req.index(size), data, n))
-  return usb_run_program(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, UOp.const(size + n, dtypes.uint64))
+
+  n, at = UOp.const(size + n, dtypes.uint64), ARGS
+  if size > CTRL:
+    at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
+    link, n = link.after(usb_mem_access(link, dev, True, False, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
+  return usb_run_program(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)
 
 @functools.cache
 @uopfunc
@@ -327,7 +333,7 @@ def usb_copy_windows(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
 
   args = [arg.cast(dtypes.uint32) for arg in (sent, sectors | 0x8000 * out, start % SRAM_SIZE // 0x4000)]
-  link = link.after(usb_call(link.after(i), dev, usb_start_window(dev, *args))) # a bulk in flight holds up a run
+  link = link.after(usb_call(link.after(i), dev, usb_start_window(dev, *args), usb_host(dev, "usb_args"))) # a bulk in flight holds up a run
 
   endpoint, data, size = (0x81, stage, sectors * 512) if out else (0x02, ptr + before, start - before)
   done = usb_wait(link.after(usb_start_transfer(link, dev, "usb_bulk", endpoint, data, size)), dev)
@@ -336,16 +342,9 @@ def usb_copy_windows(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
   dev, link = q.device, usb_host(q.device, "usb_link")
-  rows = layout_args(get_call_kernel_args(call, call.body, (dev,)))
-  size = max((o + w.dtype.itemsize for o, w in rows), default=1)
-  req = patch(UOp.alloc((size,), dtypes.uint8, device=host_of(dev), name="usb_args"), rows, bytes(size))
-
-  n, at = UOp.const(size, dtypes.uint64), ARGS
-  if size > CTRL:
-    at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
-    link, n = link.after(usb_mem_access(link, dev, True, False, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
-
-  return usb_wait(link.after(usb_run_program(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
+  args = get_call_kernel_args(call, call.body, (dev,))
+  req = UOp.alloc((max(len(args), 1) * 8,), dtypes.uint8, device=host_of(dev), name="usb_args")
+  return usb_wait(link.after(usb_call(link, dev, call.body.call(*args), req)), dev)
 
 def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp: # in turns with its kernel, which runs already
   link, host = usb_host(q.device, "usb_link").after(*s.src[1:]), dst if (out:=src.device == q.device) else src
