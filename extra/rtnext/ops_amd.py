@@ -390,7 +390,7 @@ class USBIface(PCIIface):
 class AMDAllocator(Allocator['AMDDevice']):
   def __init__(self, dev:AMDDevice):
     super().__init__(dev)
-    dev.iface.vram, self.host_ptes = gmc_init_pages(dev.iface, dev.iface.host_size)
+    dev.iface.vram, self.host_ptes = gmc_init_pages(dev.iface)
     self.window = TLSFAllocator(dev.iface.host_size, base=HOST, block_size=0x1000)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
