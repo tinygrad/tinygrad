@@ -98,7 +98,10 @@ class DSPAllocator(Allocator['DSPDevice']):
 
 class DSPCompiler(Compiler):
   def __init__(self, mock:bool=False):
-    self.args = f"{'-static' if mock else '-shared'} --target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
+    # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
+    # https://github.com/llvm/llvm-project/issues/157597
+    link_args = "-static" if mock else "-shared -Wl,-z,separate-code,-z,max-page-size=4096"
+    self.args = f"{link_args} --target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
     super().__init__(None if mock else "compile_dsp")
 
   def compile(self, src:str) -> bytes:
