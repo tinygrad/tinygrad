@@ -199,14 +199,14 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 
 FW_SYMS = {"spx": 0x18, "bpx": 0x19, "bp": 0x1A, "tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29} # fixed in its crt0.s
 
-def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
+def link_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
   addrs = {sym: resolve_extern(LinkCtx([]), u.replace(op=Ops.EXTERN, src=u.src[:1])).getaddr(dev.device).val for sym, u in linked.items()}
   return FW_SYMS | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
 
-def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
+def link_program(dev:ASM24Device, prg:UOp) -> Buffer:
   if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
-  rel, symbols = obj.decode(), usb_symbols(dev, prg)
+  rel, symbols = obj.decode(), link_symbols(dev, prg)
   sizes = {name: int(size, 16) for name, size in re.findall(r"^A (\w+) size (\w+)", rel, re.M)}
   externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
 
@@ -231,7 +231,7 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), lambda g, prg:
-  UOp.const(usb_image(Device[g.arg], prg).host.addr, dtypes.uint64) if g.arg.startswith("ASM24") else None)]) + Compiled.pm_link
+  UOp.const(link_program(Device[g.arg], prg).host.addr, dtypes.uint64) if g.arg.startswith("ASM24") else None)]) + Compiled.pm_link
 
 # *** 3. 8051 -> host
 
