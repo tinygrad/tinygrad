@@ -51,14 +51,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   sw_lim = float(c.swiglu_limit or 0.0)
 
   # CDNA3 uses O(S+K_sel) sparse MFMA attention + fused MFMA indexer scores -> large prefill chunks fit easily at 64k.
-  default_cs: tuple[int, ...] = ((64, 256, 1024, 2048) if c.max_context >= 2048 else (64, 256, 1024) if c.max_context >= 1024
+  default_cs: tuple[int, ...] = ((64, 256) if c.max_context > 262144 else (64, 256, 1024, 2048) if c.max_context >= 2048
+                                 else (64, 256, 1024) if c.max_context >= 1024
                                  else (64, 256) if c.max_context >= 512 else (32,) if c.max_context >= 32 else ()) if is_cdna else (
     (32,) if c.max_context >= 32 else ())
   cs_list, _, _ = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
   max_cs = max(cs_list, default=1)
   ring_n = min(round_up(max(2 * S, S + max_cs), 64), c.max_context)
   ring = ring_n if ring_n < c.max_context else 0
-  flen = round_up(c.max_context + max_cs, max_r) + 2 * max_r
+  flen = round_up(c.max_context, max_r)
 
   packed = packed_weights(weights)
   moe_packed = {k: fp for k, w in weights.items() if w.ndim == 3 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
@@ -241,6 +242,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         return ops.compressed_attn(q, kw, kp, p_idx, sinks, frq, pos, sw=S, ratio=ratio, rope_dim=c.rope_dim)
       use_idx = ratio > 0 and p_idx is not None
       kp_in = kw if kp is None else kp
+      if int(kp_in.shape[1]) > (1 << 20) or int(frq.shape[0]) > (1 << 20): return None
       p_in = p_idx[:, 0, 0].contiguous() if use_idx and p_idx is not None else Tensor.zeros(1, 1, dtype=dtypes.int32, device=dev)
       C_sp = min(4 if ratio == 0 else 16, max(1, (128 if ratio == 0 else 256) // (h_loc // 16)))
       kern = unwrap(get_kernel("cdna_compressed_attn")).specialize(
@@ -266,7 +268,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   for i in c.kv_source_layers:
     r = c.compress_ratios[i]
     if r > 1: pool_kg[i] = Tensor.zeros(1, r, 2, c.head_dim, device=dev)
-    n_p = round_up(ceildiv(c.max_context + max_cs, r) + 2, 64)
+    n_p = round_up(ceildiv(c.max_context, r) + (ceildiv(max_cs, r) + 1 if r > 1 else 0), 64)
     pool_caches[i] = Tensor.zeros(1, n_p, c.head_dim, dtype=dtypes.half, device=dev)
     idx_k_caches[i] = Tensor.zeros(1, n_p, c.indexer_head_dim, dtype=dtypes.half, device=dev)
 
@@ -375,7 +377,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       pre = own
 
       frq = frq_comp if r else frq_swa
-      freqs_pad = frq[pos:pos + T_pad]
+      freqs_pad = frq[pos:pos + 1] if T_pad == 1 else frq[(Tensor(pos) + Tensor.arange(T_pad).to(dev)).clamp(max_=flen - 1)]
       if r and i in kv_sources:
         if r > 1:
           n_p = ceildiv(T_pad + r - 1, r)
@@ -390,7 +392,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           groups = kg[:, off:off + n_p * r].reshape(1, n_p, r, 2, c.head_dim)
           new_pools = rmsnorm((groups[..., 1, :].softmax(2) * groups[..., 0, :]).sum(2), weights[p + "attn_compressor_norm.weight"], c.norm_eps)
           first_p = pos // r
-          rot_p = frq_comp[::r][first_p:first_p + n_p]
+          frq_r = frq_comp[::r]
+          rot_p = (frq_r[first_p:first_p + 1] if T_pad == 1 else
+                   frq_r[(Tensor(first_p) + Tensor.arange(n_p).to(dev)).clamp(max_=int(frq_r.shape[0]) - 1)])
           pools = _update_1d(pool_caches[i], apply_rope_last(new_pools.unsqueeze(1), rot_p).squeeze(1), first_p)
           ik_raw = rmsnorm(_lin(p + "indexer.attn_k.weight", new_pools).float(), weights[p + "indexer.k_norm.weight"], c.norm_eps)
           index_k = _update_1d(idx_k_caches[i], apply_rope_last(ik_raw.unsqueeze(1), rot_p).squeeze(1), first_p)
@@ -423,7 +427,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           scores = (sc * wp).sum(2).unsqueeze(1)
           scores = ((Tensor.arange(n_p).to(dev) + 1) * r <= q_pos + 1).where(scores, -math.inf)
           if cand is not None: scores = cand.where(scores, -math.inf)
-        if (p_i := ops.topk_indices(scores, c.indexer_top_k)) is not None:
+        if n_p <= (1 << 20) and (p_i := ops.topk_indices(scores, c.indexer_top_k)) is not None:
           picked_idx = p_i
           picked_mask = None if is_cdna else _idx_to_bool_scatter(p_i, n_p)
         else:
@@ -434,7 +438,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           blocks = scores.pad((0, -n_p % bs), value=-math.inf).reshape(1, 1, T_pad, -1, bs).max(-1)
           nb = int(blocks.shape[-1])
           blocks = (Tensor.arange(nb).to(dev) == ((q_pos + 1) // r - 1) // bs).where(math.inf, blocks)
-          if (cb := ops.topk_indices(blocks, min(tkb, nb))) is not None:
+          if nb <= (1 << 20) and (cb := ops.topk_indices(blocks, min(tkb, nb))) is not None:
             if is_cdna and nb <= 32768:
               k_cs = DK.cdna_cand_scatter(T_pad, n_p, bs, min(tkb, nb))
               (cand,) = ops.run_uop(k_cs, (_alloc((1, 1, T_pad, n_p), dtypes.bool),), cb.cast(dtypes.int32).contiguous(), T)
