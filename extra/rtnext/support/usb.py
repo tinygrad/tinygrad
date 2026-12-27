@@ -19,15 +19,12 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
-FW_SYMS = {"spx": 0x18, "bpx": 0x19, "bp": 0x1A, "tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29} # fixed in its crt0.s
 
 # *** 1. copies: vram <-> sram
 
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
-
 ASM24_MEM_SEGS = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
-                  "sram": (SRAM_SIZE, 0x200000), "sys": (0x3000, 0x820000)} # bytes, address. words: turn for the gpu, turn it took, ms clock
-
+                  "sram": (SRAM_SIZE, 0x200000), "sys": (0x3000, 0x820000)}
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((ASM24_MEM_SEGS[name][0] // dt.itemsize,), dt, node, name)
 
 def usb_copy_kernel(dev:str, out:bool) -> UOp:
@@ -201,6 +198,8 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     return super().render_kernel(function_name, kernel, bufs, uops, sorted(linked) + externs + (prefix or []))
 
 # *** programs
+
+FW_SYMS = {"spx": 0x18, "bpx": 0x19, "bp": 0x1A, "tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29} # fixed in its crt0.s
 
 def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
