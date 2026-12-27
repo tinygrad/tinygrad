@@ -344,6 +344,7 @@ class Compiled:
   wait_timeout_ms: float = 30000.0
   sleep_timeout_ms: int|None = None
   can_recover:bool = False
+  is_usb:bool = False
 
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])

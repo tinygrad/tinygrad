@@ -358,7 +358,7 @@ class USBIface(PCIIface):
     self.count, self.host = 1, Device.canonicalize(f"ASM24:{dev_id}")
     self.name, node = self.host, Device[self.host]
     self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
-    dev.error_state = node.error_state
+    dev.is_usb, dev.error_state = True, node.error_state
     self.arch = DEV.target("AMD").arch or PCI_IDS[pci_id]
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
