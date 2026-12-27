@@ -115,7 +115,8 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
   status = XDATA.after(loop).index(0xB296).load() & 3
   s = s.after(status.backedge(loop, status.eq(0) & (get_time_ms(status) - begin < 100)))
   val = sum(XDATA.after(s).index(0xB220 + i).load().cast(dtypes.uint32) << (24 - 8 * i) for i in range(4))
-  return word.after(s).index(0).store((XDATA.after(s).index(0xB296).load() & 3).eq(2).where(val, 0xffffffff)).sink()
+  answered = (XDATA.after(s).index(0xB296).load() & 3).eq(2) & (XDATA.after(s).index(0xB22A).load() & 0xE0).eq(0)
+  return word.after(s).index(0).store(answered.where(val, 0xffffffff)).sink()
 
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
