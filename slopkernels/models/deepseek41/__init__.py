@@ -439,7 +439,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           nb = int(blocks.shape[-1])
           blocks = (Tensor.arange(nb).to(dev) == ((q_pos + 1) // r - 1) // bs).where(math.inf, blocks)
           if nb <= (1 << 20) and (cb := ops.topk_indices(blocks, min(tkb, nb))) is not None:
-            if is_cdna and nb <= 32768:
+            if is_cdna:
               k_cs = DK.cdna_cand_scatter(T_pad, n_p, bs, min(tkb, nb))
               (cand,) = ops.run_uop(k_cs, (_alloc((1, 1, T_pad, n_p), dtypes.bool),), cb.cast(dtypes.int32).contiguous(), T)
             else:

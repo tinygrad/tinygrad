@@ -1021,9 +1021,11 @@ def cdna_moe_prob_sum(D:int, K:int, T_pad:int, ndev:int, loc_e:int, xd_dt:DType,
 
 @functools.cache
 def cdna_cand_scatter(T_pad:int, N_p:int, bs:int, tkb:int) -> UOp:
-  # Wave64 LDS block-to-pool bool scatter for DeepSeek-V4.1 candidate masks (0 atomics, 0 slow E_* compile).
+  # Wave64 tiled LDS block-to-pool bool scatter for DeepSeek-V4.1 candidate masks (0 atomics, any nb incl. 1M ctx).
   nb = (N_p + bs - 1) // bs
-  assert nb <= 32768
+  TB = min(nb, 32768)
+  n_bt = (nb + TB - 1) // TB
+  tile_p = min(N_p, TB * bs)
   out = _p(0, (1, 1, T_pad, N_p), dtypes.bool)
   cb = _p(1, (1, 1, T_pad, tkb), dtypes.int32)
   vtok = _v(2, "vtok")
@@ -1032,24 +1034,29 @@ def cdna_cand_scatter(T_pad:int, N_p:int, bs:int, tkb:int) -> UOp:
   wave = UOp.range(4, 1, AxisType.LOCAL)
   lane = UOp.range(64, -1, AxisType.WARP)
   tid, ok_tok = wave * 64 + lane, tok < vtok
-  b_lds = UOp.alloc((nb,), dtypes.uint8, addrspace=AddrSpace.LOCAL)
+  b_lds = UOp.alloc((TB,), dtypes.uint8, addrspace=AddrSpace.LOCAL)
 
-  c_it = UOp.range((nb + 255) // 256, 3)
+  bt = UOp.range(n_bt, 6)
+  b0, p0 = bt * TB, bt * (TB * bs)
+
+  c_it = UOp.range((TB + 255) // 256, 3)
   ci = tid + c_it * 256
-  c_done = b_lds[ci.minimum(nb - 1).valid(ci < nb)].store(UOp.const(0, dtypes.uint8)).end(c_it).barrier()
+  c_done = b_lds.after(bt)[ci.minimum(TB - 1).valid(ci < TB)].store(UOp.const(0, dtypes.uint8)).end(c_it).barrier()
 
   s_it = UOp.range((tkb + 255) // 256, 4)
   si = tid + s_it * 256
   ok_s = ok_tok & (si < tkb)
-  bi = cb[0, 0, tok, si.minimum(tkb - 1)].load().cast(dtypes.weakint)
-  ok_b = ok_s & (bi >= 0) & (bi < nb)
-  s_done = b_lds.after(c_done)[bi.maximum(0).minimum(nb - 1).valid(ok_b)].store(UOp.const(1, dtypes.uint8)).end(s_it).barrier()
+  bi_raw = cb[0, 0, tok, si.minimum(tkb - 1)].load().cast(dtypes.weakint)
+  bi = bi_raw - b0
+  ok_b = ok_s & (bi_raw >= b0) & (bi_raw < nb) & (bi < TB)
+  s_done = b_lds.after(c_done)[bi.maximum(0).minimum(TB - 1).valid(ok_b)].store(UOp.const(1, dtypes.uint8)).end(s_it).barrier()
 
   br = b_lds.after(s_done)
-  p_it = UOp.range((N_p + 255) // 256, 5)
+  p_it = UOp.range((tile_p + 255) // 256, 5)
   pi = tid + p_it * 256
-  ok_p = pi < N_p
-  p_s = pi.minimum(N_p - 1)
-  val = ok_tok & br[p_s // bs].load().ne(0)
-  st = out[0, 0, tok, p_s.valid(ok_p)].store(val).end(p_it)
-  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="cdna_cand_scatter", opts_to_apply=()))
+  gp = p0 + pi
+  ok_p = (pi < tile_p) & (gp < N_p)
+  val = ok_tok & br[(pi // bs).minimum(TB - 1)].load().ne(0)
+  st = out[0, 0, tok, gp.minimum(N_p - 1).valid(ok_p)].store(val).end(p_it)
+  if n_bt > 1: st = st.barrier()
+  return st.end(bt, lane, wave, tok).sink(arg=KernelInfo(name="cdna_cand_scatter", opts_to_apply=()))
