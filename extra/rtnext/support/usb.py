@@ -27,7 +27,7 @@ ASM24_MEM_SEGS = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (
                   "sram": (SRAM_SIZE, 0x200000), "sys": (0x3000, 0x820000)}
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((ASM24_MEM_SEGS[name][0] // dt.itemsize,), dt, node, name)
 
-def usb_copy_kernel(dev:str, out:bool) -> UOp:
+def usb_create_copy_kernel(dev:str, out:bool) -> UOp:
   vram, sram = UOp.param(0, dtypes.uint8, 1 << 40, dev), UOp.param(1, dtypes.uint8, SRAM_SIZE, dev)
   sys = UOp.param(2, dtypes.uint32, ASM24_MEM_SEGS["sys"][0] // 4, dev, volatile=True)
   size = UOp.param(3, dtypes.uint64, addrspace=AddrSpace.ALU)
@@ -62,7 +62,7 @@ def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   vram, host = (src, dst) if out else (dst, src)
   copy = UOp.native("usb_copy").call(host.getaddr(host_of()), nbytes, UOp.const(out)) # the submit of the kernel runs it
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
-  return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, copy)
+  return usb_create_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, copy)
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
 # *** usb lib
