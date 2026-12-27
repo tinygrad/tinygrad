@@ -1,7 +1,7 @@
 from __future__ import annotations
 import queue
 from dataclasses import dataclass, field
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING, cast
 from tinygrad import Tensor, UOp, dtypes
 
 if TYPE_CHECKING:
@@ -272,7 +272,7 @@ class ModelAdapter:
     positions = tuple(req.n for req in reqs)
     temperature = Tensor([reqs[0].temperature] if len(reqs) == 1 else [[req.temperature] for req in reqs])
     out = self.model(tokens, positions, temperature, cache_slots=tuple(state.id for state in states)).realize()
-    decoded = [int(t) for t in out.flatten().tolist()]
+    decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
     assert len(decoded) == len(reqs)
     results = []
     for req, state, token in zip(reqs, states, decoded):

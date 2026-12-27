@@ -1,7 +1,7 @@
 from __future__ import annotations
 import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Any, Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
@@ -1053,10 +1053,12 @@ class CompressedAttentionBlock(FFNBlock):
     (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), (
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools=pools, q_a=q_a), (
       mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=(), pools:Tensor|None=None,
+                 q_a:Tensor|None=None) -> Tensor:
+    assert not cache_slots, "cache slots are not supported for compressed attention"
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
     assert not self.ring or x.max_shape[1] + S <= self.ring, "chunk too big for the SWA ring cache"
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
@@ -1302,8 +1304,8 @@ class Transformer(LLMRunner):
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     if self.config.max_slots:
       prefill = resolve(tokens.shape[1] != 1)
-      jits, B = (self.prefill_jits if prefill else self.rollout_jits), tokens.shape[0]
-      key = (B, tokens.max_shape[1]) if prefill else B  # prefill's padded token extent is part of the graph signature
+      jits, B = (self.prefill_jits if prefill else self.rollout_jits), int(tokens.shape[0])
+      key:Any = (B, int(tokens.max_shape[1])) if prefill else B  # prefill's padded token extent is part of the graph signature
       if key not in jits: jits[key] = TinyJit(self.forward)
       return jits[key](tokens.contiguous(), temperature, *positions, *slots)
     jit = self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit
