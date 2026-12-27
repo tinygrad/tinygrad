@@ -454,8 +454,9 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ell = "".join(c for c in string.ascii_letters if c not in formula)
     ells = [ell[len(ell)-(x.ndim-len(s)+3):] if "..." in s else "" for s, x in zip(inputs, xs)]
     inputs, rhs = [s.replace("...", e) for s, e in zip(inputs, ells)], rhs.replace("...", max(ells, key=len))
-    # check sizes
-    sz = merge_dicts([{c:n} for s, x in zip(inputs, xs) for c, n in zip(s, x.shape, strict=True)])
+    # check sizes (exact within each operand, broadcastable across operands)
+    per_op = [merge_dicts([{c:n} for c, n in zip(s, x.shape, strict=True)]) for s, x in zip(inputs, xs)]
+    sz = {c:1 for d in per_op for c in d} | merge_dicts([{c:n} for d in per_op for c, n in d.items() if not (isinstance(n, int) and n == 1)])
     if not set(rhs) <= set(sz): raise ValueError(f"output letters {rhs} must appear in the inputs {inputs}")
     # trace: take diagonal when letter repeats in single input, the diagonal is the last axis
     for i, (s, x) in enumerate(zip(inputs, xs)):
@@ -466,7 +467,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
       inputs[i], xs[i] = s, x
     # align all tensors to output letters then summed letters, multiply, sum
     alpha = rhs + "".join(sorted(c for c in sz if c not in rhs))
-    xs = [x.permute([s.index(c) for c in alpha if c in s]).reshape([sz[c] if c in s else 1 for c in alpha]) for s, x in zip(inputs, xs)]
+    xs = [x.permute([s.index(c) for c in alpha if c in s]).reshape([d.get(c, 1) for c in alpha]) for s, x, d in zip(inputs, xs, per_op)]
     return cls.uprod(*xs).sum(list(range(len(rhs), len(alpha))), dtype=dtype)
 
   def gradient(self, *targets:Self, gradient:Self|None=None) -> list[Self]:

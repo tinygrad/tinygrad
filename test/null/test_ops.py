@@ -61,6 +61,11 @@ class TestOps(TensorTestCase):
                 lambda a, b: Tensor.einsum('pqrs,tuqvr->pstuv', [a, b]), expected=RuntimeError)
     # repeated letter with different sizes
     self.helper_test_exception([(3,4)], lambda a: torch.einsum('ii->i', a), lambda a: Tensor.einsum('ii->i', a), expected=RuntimeError)
+    self.helper_test_exception([(1,4)], lambda a: torch.einsum('ii->i', a), lambda a: Tensor.einsum('ii->i', a), expected=RuntimeError)
+    self.helper_test_exception([(1,4), (4,)], lambda a, b: torch.einsum('ii,i->i', a, b),
+                lambda a, b: Tensor.einsum('ii,i->i', a, b), expected=RuntimeError)
+    self.helper_test_exception([(1,), (2,), (3,)], lambda a, b, c: torch.einsum('i,i,i->i', a, b, c),
+                lambda a, b, c: Tensor.einsum('i,i,i->i', a, b, c), expected=RuntimeError)
     # number of letters doesn't match ndim
     self.helper_test_exception([(3,4,5)], lambda a: torch.einsum('ij->ij', a), lambda a: Tensor.einsum('ij->ij', a),
                 expected=(ValueError, RuntimeError))

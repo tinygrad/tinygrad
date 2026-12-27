@@ -1253,6 +1253,24 @@ class TestOps(TensorTestCase):
     self.helper_test_exception([(2, 3, 4), (2, 3, 4)], lambda a, b: torch.einsum('i...j,ji...->...', [a, b]),
                 lambda a, b: Tensor.einsum('i...j,ji...->...', [a, b]), expected=RuntimeError)
 
+  def test_einsum_broadcast(self):
+    helper_test_op([(1, 2, 3), (4, 3, 5)], lambda a, b: torch.einsum('...ij,...jk->...ik', a, b),
+               lambda a, b: Tensor.einsum('...ij,...jk->...ik', a, b))
+    helper_test_op([(2, 1, 3, 4), (1, 3, 4, 2)], lambda a, b: torch.einsum('...ij,...jk->...ik', a, b),
+               lambda a, b: Tensor.einsum('...ij,...jk->...ik', a, b))
+    helper_test_op([(2, 1, 4), (4, 2, 3)], lambda a, b: torch.einsum('i...j,ji...->...', a, b),
+               lambda a, b: Tensor.einsum('i...j,ji...->...', a, b))
+    helper_test_op([(1, 2, 3), (4, 3, 5)], lambda a, b: torch.einsum('...ij,...jk->ik', a, b),
+               lambda a, b: Tensor.einsum('...ij,...jk->ik', a, b))
+    helper_test_op([(1, 2, 3), (4, 3, 5)], lambda a, b: torch.einsum('bij,bjk->bik', a, b),
+               lambda a, b: Tensor.einsum('bij,bjk->bik', a, b))
+    helper_test_op([(2, 1), (4, 5)], lambda a, b: torch.einsum('ij,jk->ik', a, b),
+               lambda a, b: Tensor.einsum('ij,jk->ik', a, b))
+    helper_test_op([(1, 1), (4,)], lambda a, b: torch.einsum('ii,i->i', a, b),
+               lambda a, b: Tensor.einsum('ii,i->i', a, b))
+    helper_test_op([(0, 2, 3), (1, 3, 5)], lambda a, b: torch.einsum('...ij,...jk->...ik', a, b),
+               lambda a, b: Tensor.einsum('...ij,...jk->...ik', a, b), forward_only=True)
+
   def test_einsum_trace(self):
     # inner product
     helper_test_op([(5,), (5,)], lambda a, b: torch.einsum('i,i', a, b), lambda a, b: Tensor.einsum('i,i', a, b))
