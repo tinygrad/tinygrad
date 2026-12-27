@@ -208,7 +208,6 @@ class CStyleLanguage(Renderer):
   def render_access(self, u:UOp): return f"*{self.render_ptr(u)}"
   def render_cast(self, u:UOp, val:str) -> str: return f"({self.render_type(u)})({val})"
   def render_local(self, u:UOp, val:str) -> str: return f"{self.render_type(u)} {self[u]} = {val}"
-  def render_extern(self, call:UOp) -> str: return f"extern void {call.body.arg.code}();"
 
   # LEGACY
   def render_dtype(self, dt:DType, mutable=True) -> str:
@@ -277,13 +276,13 @@ class CStyleLanguage(Renderer):
     return (name, kernel, list(bufs.values()))
   def param_type(self, p:UOp): return "volatile "*p.arg.volatile + self._render_dtype(p.dtype, 1, p.addrspace, True, p.addrspace != AddrSpace.ALU)
   def render(self, uops:list[UOp]) -> str:
-    bodies = {u.body:u for u in UOp.sink(*uops).toposort(enter_calls=bool(self.inline_prefix)) if u.op is Ops.CALL
-                   and not (u.body.op is Ops.NATIVE and (u.body.arg.fmt or u.body.arg.code is None))}
+    bodies = dedup(u.body for u in UOp.sink(*uops).toposort(enter_calls=bool(self.inline_prefix)) if u.op is Ops.CALL
+                   and not (u.body.op is Ops.NATIVE and (u.body.arg.fmt or u.body.arg.code is None)))
     inlines = {b:self._render(list(b.src)) for b in bodies if b.op is Ops.LINEAR}
-    prefix = [self.render_extern(call) if b.op is Ops.NATIVE else
+    prefix = [f"extern void {b.arg.code}();" if b.op is Ops.NATIVE else
               f"extern void {b.src[0].arg.function_name}({', '.join(self.param_type(p) for p in b.arg.params)});" if b.op is Ops.PROGRAM else
               f"static inline {self.inline_prefix} void {b.arg}({', '.join(f'{self.param_type(p)} {n}' for n,(p,_) in inlines[b][2])}) {{\n" +
-              '\n'.join(inlines[b][1]) + "\n}" for b,call in bodies.items()]
+              '\n'.join(inlines[b][1]) + "\n}" for b in bodies]
     return self.render_kernel(*self._render(uops), uops+[u for b in inlines for u in b.src], prefix or None)
 
 class ClangRenderer(CStyleLanguage):
