@@ -438,7 +438,6 @@ class ASM24Allocator(Allocator[ASM24Device]):
 
   def _free(self, storage:BufferStorage, options:BufferSpec): storage.meta[0].free(storage.buf - storage.meta[1])
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
