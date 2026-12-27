@@ -339,7 +339,8 @@ def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
 def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
-  copies = [u.src[-1] for u in call.body.toposort(enter_calls=True) if u.op is Ops.CALL and u.body.op is Ops.PROGRAM and u.src[-1].op is Ops.CALL]
+  cmds = [c for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK for c in u.src] # a copy can be in a submit twice
+  copies = [c.src[-1] for c in cmds if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.CALL]
   return call.replace(src=(call.body, *copies)) if copies else None
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
