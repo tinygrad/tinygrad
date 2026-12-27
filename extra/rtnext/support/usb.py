@@ -19,7 +19,6 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
-PINNED = {"tlp_read": 0x4000, "tlp_write": 0x4000 + CTRL} # programs that stay loaded, a block each
 FIRMWARE = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29, "spx": 0x18, "bpx": 0x19, "bp": 0x1A} # what programs link with
 
 # *** 1. copies: vram <-> sram
@@ -216,7 +215,7 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
   if len(code) > dev.code.size or sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{len(code)} bytes of code or {sizes['XSEG']} of data do not fit")
-  addr = PINNED.get(prg.src[0].arg.name) or dev.code.alloc(len(code)) # code starts over when it is full
+  addr = dev.code.alloc(len(code)) # code starts over when it is full
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
@@ -414,7 +413,7 @@ class ASM24Device(Compiled):
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.handle = handle
-    self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
+    self.code = BumpAllocator(0xC000, base=0x4000)
     self.images = dict[bytes, Buffer]()
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
