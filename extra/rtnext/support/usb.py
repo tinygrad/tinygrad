@@ -60,7 +60,7 @@ def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
 
   out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), UOp.const(dst.nbytes(), dtypes.uint64)
   vram, host = (src, dst) if out else (dst, src)
-  copy = UOp.native("usb_copy").call(host.getaddr(host_of()), nbytes, UOp.const(out)) # the submit of the kernel runs it
+  copy = UOp.stack(host.getaddr(host_of()), nbytes, UOp.const(out, dtypes.uint64)) # not for the kernel: its submit moves this over usb
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
   return usb_create_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, copy)
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
@@ -338,7 +338,7 @@ def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
 
 def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
   cmds = [c for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK for c in u.src] # a copy can be in a submit twice
-  copies = [c.src[-1] for c in cmds if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.CALL]
+  copies = [c.src[-1] for c in cmds if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.STACK]
   return call.replace(src=(call.body, *copies)) if copies else None
 
 def usb_submit(call:UOp, q:UOp) -> UOp:
@@ -353,7 +353,7 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
     link, n = link.after(usb_memory(link, dev, True, False, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
 
   ran = usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
-  for ptr, nbytes, out in [a.src[1:] for a in call.src[1:] if a.op is Ops.CALL]: ran = usb_copies(link.after(ran), dev, bool(out.val), ptr, nbytes)
+  for ptr, nbytes, out in [a.src for a in call.src[1:] if a.op is Ops.STACK]: ran = usb_copies(link.after(ran), dev, bool(out.val), ptr, nbytes)
   return ran
 
 Compiled.pm_encode += PatternMatcher([
