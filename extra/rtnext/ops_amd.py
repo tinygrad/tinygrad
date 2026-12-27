@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, cast
 import array, ctypes, struct, functools
 from dataclasses import dataclass
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
@@ -362,9 +362,9 @@ class USBIface(PCIIface):
     self.arch = DEV.target("AMD").arch or PCI_IDS[pci_id]
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
-    self.node_state = Buffer(self.host, sz)
-    linked = {"am_state": self.node_state, "am_vram": self.bars[0], "am_mmio": self.bars[5]}
+    linked = {"am_vram": self.bars[0], "am_mmio": self.bars[5]}
     Compiled.link_bufs |= {to_name(self.host, name): buf for name, buf in linked.items()}
+    self.node_state = cast(Buffer, Compiled.link_bufs.setdefault(to_name(self.host, "am_state"), Buffer(self.host, sz))) # programs stay linked to it
 
     # the 8051 has no room for the firmware of the gpu: it is in vram, past what a boot uses
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
