@@ -5,7 +5,7 @@ from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_ad
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, NativeInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
+from tinygrad.codegen.hcq2 import patch, copy_bytes, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -58,11 +58,11 @@ def usb_create_copy_kernel(dev:str, out:bool) -> UOp:
 def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if dst.device == src.device or not is_iface_usb(dev:=unwrap(get_enqueue_dev(call))): return None
 
-  out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), UOp.const(dst.nbytes(), dtypes.uint64)
-  vram, host = (src, dst) if out else (dst, src)
-  copy = UOp.stack(host.getaddr(host_of()), nbytes, UOp.const(out, dtypes.uint64)) # not for the kernel: its submit moves this over usb
+  out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), dst.nbytes()
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
-  return usb_create_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, copy)
+  vram, copy = (src, copy_bytes(dst, sram, nbytes)) if out else (dst, copy_bytes(sram, src, nbytes))
+  kernel = usb_create_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, UOp.const(nbytes, dtypes.uint64))
+  return UOp(Ops.LINEAR, src=(kernel, copy))
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
 # *** usb lib
@@ -341,11 +341,6 @@ def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   if out: done = UOp.ccall(libc.memcpy, ptr + start, stage.after(done), end - start)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
-def usb_take_copies(call:UOp) -> UOp|None: # the last arg of a copy kernel is for this machine
-  cmds = [c for u in call.body.toposort(enter_calls=True) if u.op is Ops.SINK for c in u.src] # a copy can be in a submit twice
-  copies = [c.src[-1] for c in cmds if c.op is Ops.CALL and c.body.op is Ops.PROGRAM and c.src[-1].op is Ops.STACK]
-  return call.replace(src=(call.body, *copies)) if copies else None
-
 def usb_submit(call:UOp, q:UOp) -> UOp:
   dev, link = q.device, usb_host(q.device, "usb_link")
   rows = layout_args(get_call_kernel_args(call, call.body, (dev,)))
@@ -357,15 +352,18 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
     at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
     link, n = link.after(usb_memory(link, dev, True, False, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
 
-  ran = usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
-  for ptr, nbytes, out in [a.src for a in call.src[1:] if a.op is Ops.STACK]: ran = usb_copies(link.after(ran), dev, bool(out.val), ptr, nbytes)
-  return ran
+  return usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
+
+def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp: # in turns with its kernel, which runs already
+  link, host = usb_host(q.device, "usb_link").after(*s.src[1:]), dst if (out:=src.device == q.device) else src
+  return usb_copies(link, q.device, out, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64))
 
 Compiled.pm_encode += PatternMatcher([
-  (UPat.sink().call(name="call"), usb_take_copies),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
   (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
+  (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
+   .after(allow_any_len=True, name="s"), usb_copy_submit),
 ])
 
 # *** memory

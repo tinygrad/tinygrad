@@ -2,7 +2,7 @@ from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
+from tinygrad.helpers import dedup, flatten, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
@@ -234,8 +234,13 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
+  # a copy with the controller of a gpu goes in the run of the gpu
+  devs = [get_enqueue_dev(c) for c in l.src]
+  nodes = {h for d in devs if d and (h:=host_of(d)).split(":")[0] not in HCQ_DEVS | HOST_DEVS}
+  devs = [d or next((b.device for b in get_call_arg_uops(c) if b.device in nodes), None) for c, d in zip(l.src, devs)]
+
   srcs:list[UOp] = []
-  for host, grp in itertools.groupby(((c, get_enqueue_dev(c)) for c in l.src), key=lambda e: e[1] and last_host(e[1])):
+  for host, grp in itertools.groupby(zip(l.src, devs), key=lambda e: e[1] and last_host(e[1])):
     if host is None: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
@@ -320,6 +325,7 @@ def merge_batch(batch:list[tuple[UOp, str, str]], profile:bool) -> UOp: # (call,
   return sink.call(*(slots.values() if profile else ()), hcq=info)
 
 def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the batches of a run are one call: no batch waits alone
+  run, copies = partition(run, lambda b: b[0][1].split(":")[0] in HCQ_DEVS)
   calls, bodies = [merge_batch(b, profile) for b in run], defaultdict[str, list[UOp]](list)
   for b, c in zip(run, calls): bodies[host_of(b[0][1])] += c.body.src
 
@@ -327,7 +333,11 @@ def merge_run(run:list[list[tuple[UOp, str, str]]], profile:bool) -> UOp: # the 
   while (host:=next((h for h in bodies if h not in map(host_of, bodies)), None)) is not None:
     call = UOp.sink(*bodies.pop(host), arg=calls[0].body.arg).call()
     bodies[host_of(host)].append(submit_on(call, host, "COMPUTE:0"))
-  sink, info = UOp.sink(*bodies.popitem()[1], arg=calls[0].body.arg), sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
+
+  # a copy of a controller moves in step with its kernel: it only waits for the submit
+  body = bodies.popitem()[1]
+  for c, dev, queue in flatten(copies): body = [make_submit(c, q=queue_param(dev, queue), deps=tuple(body))]
+  sink, info = UOp.sink(*body, arg=calls[0].body.arg), sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq)
   return calls[0].replace(src=(sink, *[a for c in calls for a in c.src[1:]]), arg=replace(calls[0].arg, hcq=info))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
