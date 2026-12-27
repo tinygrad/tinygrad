@@ -231,13 +231,19 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       self.scheduler = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk, is_end=tok.is_end)
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     self._wake, self._stopping = threading.Event(), False
+    self._submit_lock = threading.Lock()
     super().__init__(server_address, Handler)
 
   def submit(self, req:Request):
-    if self.scheduler is not None:
-      self.scheduler.submit(req)
-      self._wake.set()
-    else: self.waiting.put(req)
+    with self._submit_lock:
+      if self._stopping:
+        req.done = True
+        req.error = RuntimeError("server stopped")
+        req.out.put(None)
+      elif self.scheduler is not None:
+        self.scheduler.submit(req)
+        self._wake.set()
+      else: self.waiting.put(req)
 
   def serve_forever(self, poll_interval:float=0.5):
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
@@ -260,8 +266,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
   def shutdown(self):
-    # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
-    self._stopping = True
+    with self._submit_lock: self._stopping = True
     self._wake.set()
     super().shutdown()
     self.waiting.put(None)
@@ -273,6 +278,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     prompt_tokens = len(req.ids)
     st = pt = time.perf_counter()
     try:
+      if req.max_tokens == 0:
+        req.finish_reason = "length"
+        finished = True
+        return
       for next_id in self.model.generate(req.ids, temperature=req.temperature):
         if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
         if self.tok.is_end(next_id): break

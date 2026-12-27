@@ -4,6 +4,7 @@ import itertools
 import json
 import queue
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -135,8 +136,7 @@ class TestLLMServerSlots(unittest.TestCase):
 
     repeated = self.chat(server, prompt, 2)
     cached = repeated["usage"]["prompt_tokens_details"]["cached_tokens"]
-    self.assertGreater(cached, 0)
-    self.assertLessEqual(cached, len(prompt))
+    self.assertEqual(cached, len(prompt) - 1)
     self.assertEqual(submitted[-1].cached_tokens, cached)
 
     different = self.chat(server, [20,21,22], 2)
@@ -152,6 +152,18 @@ class TestLLMServerSlots(unittest.TestCase):
     self.assert_tokens(response, expected)
     self.assertEqual(response["usage"]["prompt_tokens"], len(prompt))
 
+  def test_zero_max_tokens_matches_in_both_modes(self):
+    for slots in (0, 2):
+      with self.subTest(slots=slots):
+        server, _ = self.start_server(self.make_model(slots))
+        response = self.chat(server, [1,2,3], 0)
+        choice = response["choices"][0]
+        self.assertIsNone(choice["message"]["content"])
+        self.assertEqual(choice["finish_reason"], "length")
+        self.assertEqual(response["usage"]["completion_tokens"], 0)
+        self.assertEqual(response["usage"]["prompt_tokens"], 3)
+        self.assertEqual(response["usage"]["total_tokens"], 3)
+        self.assertEqual(response["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
   def test_legacy_model_remains_serial_without_slots(self):
     model = self.make_model(0)
     server, _ = self.start_server(model)
@@ -223,6 +235,9 @@ class TestLLMServerSlots(unittest.TestCase):
 
     shutdown_thread = threading.Thread(target=server.shutdown, daemon=True)
     shutdown_thread.start()
+    deadline = time.monotonic() + 10
+    while not server._stopping and time.monotonic() < deadline: time.sleep(0.001)
+    self.assertTrue(server._stopping, "shutdown did not begin before decode was released")
     release_decode.set()
     server_thread.join(10)
     shutdown_thread.join(10)
@@ -231,6 +246,8 @@ class TestLLMServerSlots(unittest.TestCase):
 
     for req in requests:
       self.assertTrue(req.done)
+      self.assertIsInstance(req.error, RuntimeError)
+      self.assertEqual(str(req.error), "scheduler stopped")
       items = []
       while True:
         try: items.append(req.out.get_nowait())
@@ -238,5 +255,19 @@ class TestLLMServerSlots(unittest.TestCase):
       self.assertEqual(items.count(None), 1, "each pending/active request must receive exactly one terminator")
       self.assertIsNone(items[-1], "no output may follow the terminator")
 
+  def test_late_submit_after_shutdown_terminates_in_both_modes(self):
+    for slots in (0, 2):
+      with self.subTest(slots=slots):
+        server, server_thread = self.start_server(self.make_model(slots))
+        server.shutdown()
+        server_thread.join(10)
+        self.assertFalse(server_thread.is_alive())
+        req = Request([1,2,3])
+        server.submit(req)
+        self.assertTrue(req.done)
+        self.assertIsInstance(req.error, RuntimeError)
+        self.assertEqual(str(req.error), "server stopped")
+        self.assertIsNone(req.out.get_nowait())
+        with self.assertRaises(queue.Empty): req.out.get_nowait()
 
 if __name__ == "__main__": unittest.main()
