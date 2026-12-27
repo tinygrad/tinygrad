@@ -19,7 +19,7 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
-FIRMWARE = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29, "spx": 0x18, "bpx": 0x19, "bp": 0x1A} # what programs link with
+FIRMWARE_SYMBOLS = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29, "spx": 0x18, "bpx": 0x19, "bp": 0x1A} # fixed in its crt0.s
 
 # *** 1. copies: vram <-> sram
 
@@ -205,7 +205,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
   addrs = {sym: resolve_extern(LinkCtx([]), u.replace(op=Ops.EXTERN, src=u.src[:1])).getaddr(dev.device).val for sym, u in linked.items()}
-  return FIRMWARE | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
+  return FIRMWARE_SYMBOLS | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
