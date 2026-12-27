@@ -117,14 +117,14 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
   answered = (xdata_get(s, 0xB296) & 3).eq(2) & (xdata_get(s, 0xB22A) & 0xE0).eq(0)
   return word.after(s).index(0).store(answered.where(xdata_get(s, 0xB220, 4), 0xffffffff)).sink()
 
-def usb_program(dev:str, name:str, body:UOp) -> UOp: # its image
+def usb_create_program(dev:str, name:str, body:UOp) -> UOp: # compiled for the 8051, the address of its image
   submit = submit_on(UOp.sink(body, arg=KernelInfo(name, optimized=True)).call(), dev, "COMPUTE:0")
   return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
 
-def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
+def usb_create_access_program(dev:str, write:bool) -> UOp: # of gpu memory, its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
-  moved = fw_call("tlp_copy" if write else "tlp_fetch", args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
-  return usb_program(dev, "tlp_write" if write else "tlp_read", moved)
+  access = fw_call("tlp_copy" if write else "tlp_fetch", args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
+  return usb_create_program(dev, "tlp_write" if write else "tlp_read", access)
 
 # *** 2. gpu -> 8051
 
@@ -286,7 +286,8 @@ def usb_memory(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp
   if far:
     req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(done).index(0).set(at).index(1).set(size)
     req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
-    at, done = UOp.const(ARGS + 16, dtypes.uint64), usb_wait(link.after(usb_run(done, dev, tlp_program(dev, write), req, size + 16)), dev)
+    at, program = UOp.const(ARGS + 16, dtypes.uint64), usb_create_access_program(dev, write)
+    done = usb_wait(link.after(usb_run(done, dev, program, req, size + 16)), dev)
 
   if not far or not write: # what a program read is in its args
     done = usb_wait(usb_request(link.after(done), dev, LOAD if write else READ, at, 0, ptr + off, size), dev)
@@ -319,7 +320,7 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   rows = ((0xC42A, 1, 0), (0xC422, 2, 512), (0xC414, 1, start | 0x80), (0xC415, 1, start + slots), (0xC426, 2, sectors & 0x7fff),
           (0xC412, 1, 3 - (sectors >> 15)), (0xC429, 1, start))
   s = UOp.cond((sectors & 0x7fff).ne(0), lambda s: xdata_set(s, *rows), s)
-  return usb_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)))
+  return usb_create_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)))
 
 @uopfunc
 def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
