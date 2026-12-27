@@ -117,14 +117,9 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
   answered = (xdata_get(s, 0xB296) & 3).eq(2) & (xdata_get(s, 0xB22A) & 0xE0).eq(0)
   return word.after(s).index(0).store(answered.where(xdata_get(s, 0xB220, 4), 0xffffffff)).sink()
 
-def usb_create_program(dev:str, name:str, body:UOp) -> UOp: # compiled for the 8051, the address of its image
-  submit = submit_on(UOp.sink(body, arg=KernelInfo(name, optimized=True)).call(), dev, "COMPUTE:0")
-  return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
-
-def usb_create_access_program(dev:str, write:bool) -> UOp: # of gpu memory, its args are an address, a size and the data
-  args = usb_mem(dev, "args", dtypes.uint64)
-  access = fw_call("tlp_copy" if write else "tlp_fetch", args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
-  return usb_create_program(dev, "tlp_write" if write else "tlp_read", access)
+@uopfunc
+def tlp_access(dev:str, write:bool, addr:UOp, n:UOp) -> UOp: # of gpu memory, the data is behind its args
+  return fw_call("tlp_copy" if write else "tlp_fetch", addr, usb_mem(dev, "args", dtypes.uint64).index(2), n.cast(dtypes.uint16)).sink()
 
 # *** 2. gpu -> 8051
 
@@ -242,7 +237,7 @@ Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR,
 # *** 3. 8051 -> host
 
 # usb_link: the image in each block of code ram. block 0 is the firmware: its word is the error
-HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_stage": SRAM_SIZE, "usb_link": 0x10000 // CTRL * 8}
+HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_args": CTRL, "usb_stage": SRAM_SIZE, "usb_link": 0x10000 // CTRL * 8}
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern((HOST[name],), dtypes.uint8, host_of(), to_name(dev, name))
 
@@ -284,10 +279,8 @@ def usb_memory(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp
   at, size, done = addr + off, (n - off).minimum(most), link.after(i)
 
   if far:
-    req = UOp.placeholder((CTRL // 8,), dtypes.uint64, addrspace=AddrSpace.REG).after(done).index(0).set(at).index(1).set(size)
-    req = req.after(UOp.ccall(libc.memcpy, req.index(2), ptr + off, size))
-    at, program = UOp.const(ARGS + 16, dtypes.uint64), usb_create_access_program(dev, write)
-    done = usb_wait(link.after(usb_run(done, dev, program, req, size + 16)), dev)
+    done = usb_wait(link.after(usb_call(done, dev, tlp_access(dev, write, at, size), ptr + off, size)), dev)
+    at = UOp.const(ARGS + 16, dtypes.uint64)
 
   if not far or not write: # what a program read is in its args
     done = usb_wait(usb_request(link.after(done), dev, LOAD if write else READ, at, 0, ptr + off, size), dev)
@@ -306,12 +299,16 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
   link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
-@functools.cache
-def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
-  args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
-  chunks, sectors, start = [args.index(i).load() for i in range(3)]
+def usb_call(link:UOp, dev:str, call:UOp, data:UOp|None=None, n:UOp|int=0) -> UOp: # a function on the 8051, data goes behind its args
+  size = sum(arg.dtype.itemsize for arg in call.src[1:])
+  req = patch(usb_host(dev, "usb_args").after(link), layout_args(call.src[1:]))
+  if data is not None: req = req.after(UOp.ccall(libc.memcpy, req.index(size), data, n))
+  return usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, UOp.const(size + n, dtypes.uint64))
 
-  s = s.index(0).set((sectors < 0x8000).where(chunks, 0))
+@functools.cache
+@uopfunc
+def usb_accept(dev:str, chunks:UOp, sectors:UOp, start:UOp) -> UOp: # bit 15 of the sectors is a copy to the host
+  s = usb_mem(dev, "words").index(0).set((sectors < 0x8000).where(chunks, 0))
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   done = s.after(loop).index(1).load()
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
@@ -320,21 +317,19 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   rows = ((0xC42A, 1, 0), (0xC422, 2, 512), (0xC414, 1, start | 0x80), (0xC415, 1, start + slots), (0xC426, 2, sectors & 0x7fff),
           (0xC412, 1, 3 - (sectors >> 15)), (0xC429, 1, start))
   s = UOp.cond((sectors & 0x7fff).ne(0), lambda s: xdata_set(s, *rows), s)
-  return usb_create_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)))
+  return s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)).sink()
 
 @uopfunc
 def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   # a turn of a copy out starts the gpu on a window and takes it, one of a copy in sends a half and starts the gpu on the one before
   win = SRAM_SIZE if out else HALF
-  i = UOp.range(ceildiv(n, win) + (1 if out else 2), next(UOp.unique_num), dtype=dtypes.uint64)
+  i = UOp.range(ceildiv(n, win) + (1 if out else 2), 0, dtype=dtypes.uint64)
   sent = i if out else i - i.minimum(1)
   before, start, end = ((x * win).minimum(n) for x in (sent, i, i + 1))
   sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
 
-  words = (sent, sectors | 0x8000 * out, start % SRAM_SIZE // 0x4000)
-  req = UOp.placeholder((3,), dtypes.uint32, addrspace=AddrSpace.REG).after(link, i)
-  req = req.after(*[req.index(k).store(word.cast(dtypes.uint32)) for k, word in enumerate(words)])
-  link = link.after(usb_run(link.after(i), dev, usb_accept(dev), req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
+  args = [arg.cast(dtypes.uint32) for arg in (sent, sectors | 0x8000 * out, start % SRAM_SIZE // 0x4000)]
+  link = link.after(usb_call(link.after(i), dev, usb_accept(dev, *args))) # a bulk in flight holds up a run
 
   endpoint, data, size = (0x81, stage, sectors * 512) if out else (0x02, ptr + before, start - before)
   done = usb_wait(link.after(usb_start(link, dev, "usb_bulk", endpoint, data, size)), dev)
@@ -359,6 +354,8 @@ def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp: # in turns with its 
   return usb_copies(link, q.device, out, host.getaddr(host_of()), UOp.const(host.nbytes(), dtypes.uint64))
 
 Compiled.pm_encode += PatternMatcher([
+  (UPat(Ops.SINK, name="fn").f(Ops.GETADDR, name="g"), lambda fn, g: # the address of a function is that of its program
+   g.replace(src=(submit_on(fn.call(), g.arg, "COMPUTE:0").body.src[0].body,))),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
   (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
