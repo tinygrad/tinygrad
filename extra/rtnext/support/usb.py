@@ -352,7 +352,7 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
   n, at = UOp.const(size, dtypes.uint64), ARGS
   if size > CTRL:
     at = UOp.alloc((size,), dtypes.uint8, device=dev, name="usb_args").getaddr(dev)
-    link, n = link.after(usb_memory(link, dev, True, size >= FAR_SIZE, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
+    link, n = link.after(usb_memory(link, dev, True, False, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
 
   ran = usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
   for ptr, nbytes, out in [a.src[1:] for a in call.src[1:] if a.op is Ops.CALL]: ran = usb_copies(link.after(ran), dev, bool(out.val), ptr, nbytes)
