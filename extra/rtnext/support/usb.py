@@ -5,7 +5,7 @@ from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_ad
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, NativeInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
-from tinygrad.codegen.hcq2 import patch, copy_bytes, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
+from tinygrad.codegen.hcq2 import patch, copy_bytes, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, compile_on, submit_on
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
@@ -352,7 +352,7 @@ def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp: # in turns with its 
 
 Compiled.pm_encode += PatternMatcher([
   (UPat(Ops.SINK, name="fn").f(Ops.GETADDR, name="g"), lambda fn, g: # the address of a function is that of its program
-   g.replace(src=(submit_on(fn.call(), g.arg, "COMPUTE:0").body.src[0].body,))),
+   g.replace(src=(compile_on(fn.call(), g.arg)[0].body,))),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
   (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),

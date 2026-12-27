@@ -461,9 +461,12 @@ def lower_call(call:UOp, device:str="CPU") -> UOp|None:
   # link patches wait after the call
   return lifted.after(*dedup(lt_patches))
 
-def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program, the link patches wait after its submit
+def compile_on(call:UOp, dev:str) -> tuple[UOp, tuple[UOp, ...]]: # the call of its program, and the link patches it waits for
   encoded = graph_rewrite(call, Compiled.pm_encode+pm_skip_links, bottom_up=True, enter_calls=True, name=f"encode {dev}")
   lowered = unwrap(lower_call(encoded, dev))
   fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
-  program = to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:])
+  return to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:]), patches
+
+def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program
+  program, patches = compile_on(call, dev)
   return make_submit(program, q=queue_param(dev, queue), deps=patches)
