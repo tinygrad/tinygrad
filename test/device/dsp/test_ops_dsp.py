@@ -21,6 +21,15 @@ class TestDSPCompiler(unittest.TestCase):
         return x
       self.assertEqual(f(Tensor([1, 2, 3, 4]).realize()).tolist(), [f(x) for x in [1, 2, 3, 4]], n)
 
+  def test_int_division(self):
+    for dt in dtypes.ints:
+      vals = [v for v in (dt.min, -7, -1, 0, 1, 3, 100, dt.max) if v >= dt.min]
+      # dt.min // -1 doesn't fit in dt
+      pairs = [(a, b) for a in vals for b in vals if b != 0 and (a, b) != (dt.min, -1)]
+      a, b = [Tensor(x, dtype=dt).realize() for x in zip(*pairs)]
+      self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
+      self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
+
   def test_stack_frame(self):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
     compile_frame(4096)

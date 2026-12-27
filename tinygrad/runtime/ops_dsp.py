@@ -263,7 +263,14 @@ static int write(int fd, void* buf, int len) {{ return syscall(fd, (long)buf, le
 static int exit(int ret) {{ return syscall(ret, 0, 0, 0, 0, 0, 93); }}
 static unsigned int inscount(void) {{ unsigned int ret; __asm__ volatile(".word 0x6a15c000; %0 = R0" : "=r" (ret) : : "r0"); return ret; }}
 static void *mmap2(void *addr, unsigned int length, int prot, int flags, int fd, unsigned long offset) {{
-return (void*)syscall((long)addr, length, prot, flags, fd, offset, 222); }}'''
+return (void*)syscall((long)addr, length, prot, flags, fd, offset, 222); }}
+/* clang calls these to divide integers by a variable, the device's loader supplies them */
+__attribute__((noinline)) static unsigned long long udiv(unsigned long long a, unsigned long long b) {
+unsigned long long q = 0; for (int i = 63; i >= 0; i--) if (a>>i >= b) { a -= b<<i; q |= 1ull<<i; } return q; }
+#define DIVMOD(T, u, s) T __hexagon_##u##div##s(T a, T b) { \\
+unsigned long long q = udiv(a < 0 ? 0ull-a : a, b < 0 ? 0ull-b : b); return (a < 0) != (b < 0) ? -q : q; } \\
+T __hexagon_##u##mod##s(T a, T b) { return a - __hexagon_##u##div##s(a, b)*b; }
+DIVMOD(int,,si3) DIVMOD(unsigned int,u,si3) DIVMOD(long long,,di3) DIVMOD(unsigned long long,u,di3)'''
 
 class MockDSPProgram(Program[DSPDevice]):
   def __init__(self, dev:DSPDevice, obj:TinyELF, links=None): self.lib, self.signature = obj.lib, obj.signature
