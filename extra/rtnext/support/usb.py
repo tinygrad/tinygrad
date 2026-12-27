@@ -190,8 +190,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
   def _render_dtype(self, *args, **kwargs) -> str:
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
-  def render_local(self, u:UOp, val:str) -> str: # a wide value is static: it does not fit the stack
-    return f"static {self.render_type(u)} {self[u]}; {self[u]} = {val}" if u.dtype.itemsize >= 4 else super().render_local(u, val)
+  def render_local(self, u:UOp, val:str) -> str: return f"static {self.render_type(u)} {self[u]}; {self[u]} = {val}" # the stack is small
   def render_extern(self, call:UOp) -> str:
     return f"extern {self.render_type(call)} {call.body.arg.code}({', '.join(map(self.render_type, call.src[1:]))});"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
