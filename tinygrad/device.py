@@ -289,7 +289,7 @@ class Allocator(Generic[DeviceType]):
   def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
   def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
-  def _offset(self, buf, size:int, offset:int): raise NotImplementedError("need offset")
+  def _offset(self, buf, size:int, offset:int): return buf + offset
 
 class HostAllocator(Allocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
@@ -316,7 +316,6 @@ class HostAllocator(Allocator):
     theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
     if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 # **************** for Compiled Devices ****************
 
