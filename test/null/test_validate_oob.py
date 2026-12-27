@@ -350,6 +350,14 @@ class TestUndefined(unittest.TestCase):
     self._check(128, x << 7, x < 1)
     self._check(128, x << n, (x < 2) & (n < 7))
 
+  def test_gate_with_different_ops(self):
+    # the PTX renderer changes a*2 to a<<1 and a*2+1 to a MULACC, the gate still has to hold for the index
+    a = UOp.variable("a", dtypes.int32.min, dtypes.int32.max, dtypes.int32)
+    shl, mulacc = a.alu(Ops.SHL, UOp.const(1, dtypes.uint32)), a.alu(Ops.MULACC, a.const_like(2), a.const_like(1))
+    self.assertTrue(validate_index_with_z3(8, mulacc, (shl > -2) & (shl < 7)))
+    self.assertFalse(validate_index_with_z3(8, mulacc, (shl > -2) & (shl < 9)))
+    self.assertFalse(validate_index_with_z3(8, mulacc, shl < 7))
+
   def test_unsigned_wraps(self):
     u = UOp.variable("u", 254, 255, dtypes.uint8)
     self.assertTrue(validate_index_with_z3(1, (u+1) & 7, u >= 255))

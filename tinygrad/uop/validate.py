@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Callable, Iterable, NamedTuple
 import functools
-from tinygrad.uop.ops import PatternMatcher, UPat, GroupOp, Ops, UOp, python_alu, range_str
+from tinygrad.uop.ops import PatternMatcher, UPat, GroupOp, Ops, UOp, graph_rewrite, python_alu, range_str
 from tinygrad.dtype import dtypes, Invalid, AddrSpace
 from tinygrad.helpers import cpu_profile, is_image_shape, partition
 import z3
@@ -106,8 +106,14 @@ def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None, all_defin
   assert all(u in ctx.values for u in uops), "UOp failed to rewrite to z3!"
   return ctx
 
+# renderers can use different ops for the same math in the gate and the index. undo that, so an overflow has the same undefined value in both
+pm_undo_late_rewrites = PatternMatcher([
+  (UPat(Ops.MULACC, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b+c),
+  (UPat(Ops.SHL, src=(UPat.var("x"), UPat.var("c"))), lambda x,c: x*x.const_like(1<<c.vmin) if 0 <= c.vmin == c.vmax < x.dtype.bitsize-1 else None),
+])
+
 def uops_to_z3(solver:z3.Solver, *uops:UOp) -> list[z3.ExprRef]:
-  values = render_z3(solver, *uops).values
+  values = render_z3(solver, *(uops:=graph_rewrite(UOp.sink(*uops), pm_undo_late_rewrites).src)).values
   return [values[u] for u in uops]
 
 # z3 prints bitvectors as unsigned
