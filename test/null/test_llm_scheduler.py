@@ -396,6 +396,37 @@ class SchedulerExecutionTest(unittest.TestCase):
     self.assertEqual(adapter.release_calls, [])
     self.assertFalse(sched.step())
 
+  def test_callback_error_finishes_and_releases_request(self):
+    adapter, sched = self.make(slots=1)
+    def boom(_): raise RuntimeError("is_end failed")
+    sched.is_end = boom
+    req = Request([1])
+    sched.submit(req)
+    sched.step()
+    self.assertTrue(req.done)
+    self.assertIsInstance(req.error, RuntimeError)
+    self.assertNotIn(req, adapter.active)
+    self.assertEqual(collect(req), [])
+    self.assertTrue(sched.idle)
+
+  def test_failed_release_is_fatal_and_terminal(self):
+    class FailingAdapter(FakeFixedSlotAdapter):
+      def release(self, req, *, keep): raise RuntimeError("release failed before unlocking")
+    adapter, sched = FailingAdapter(slots=1), Scheduler(FailingAdapter(slots=1))
+    adapter = sched.adapter
+    req = Request([1], max_tokens=1)
+    sched.submit(req)
+    with self.assertRaisesRegex(RuntimeError, "release failed before unlocking"):
+      sched.step()
+    self.assertTrue(req.done)
+    self.assertIsInstance(req.error, RuntimeError)
+    self.assertTrue(req._owned)
+    self.assertFalse(sched.idle)
+    self.assertEqual(collect(req), [req.generated[0]])
+    with self.assertRaisesRegex(RuntimeError, "release failed before unlocking"):
+      sched.step()
+    self.assertEqual(len(adapter.attach_calls), 1)
+
   def test_cancellation_during_chunked_prefill_releases_uncached(self):
     adapter, sched = self.make(slots=1, prefill_chunk=2)
     disconnected = [False]
