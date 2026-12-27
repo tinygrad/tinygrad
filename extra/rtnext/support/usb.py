@@ -93,11 +93,6 @@ def timer_sleep(ms:UOp) -> UOp:
   return (now:=get_time_ms(loop)).backedge(loop, now - start < ms).sink()
 
 @uopfunc
-def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
-  i = UOp.range(n.cast(dtypes.uint16), next(UOp.unique_num), dtype=dtypes.uint16)
-  return dst.bitcast(dtypes.uint8).index(i).store(src.bitcast(dtypes.uint8).index(i).load()).end(i).sink()
-
-@uopfunc
 def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
   i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
   off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint16)
@@ -152,7 +147,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
    tlp_move(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
-   UOp.native("tlp_copy").call(tlp_addr(dst), src, n.cast(dtypes.uint16)) if on_pcie(dst) else near_copy(dst, src, n)),
+   UOp.native("tlp_copy").call(tlp_addr(dst), src, n.cast(dtypes.uint16))),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first

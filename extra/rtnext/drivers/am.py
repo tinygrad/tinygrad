@@ -1,5 +1,5 @@
 from __future__ import annotations
-import array, ctypes, functools
+import array, ctypes, functools, zlib
 from dataclasses import replace
 from typing import Any, Callable
 from tinygrad.uop.ops import UOp, uopfunc
@@ -45,7 +45,9 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(c.Struct):
   _fields_ = [(name, ctypes.c_uint64) for name in ("err", "ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")] + [("err_msg", ctypes.c_char * 64)]
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
+
+ERRORS:dict[int, str] = {} # by State.err
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
@@ -204,8 +206,8 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
 
   # The first error stays, the waits after it do not wait
   failed = miss.after(s).index(0).load() & s.cfield(State.err).load().eq(0)
-  msg = err.encode().ljust(State.err_msg.size, b"\0")
-  return UOp.cond(failed, lambda s: mem_copy(s.after(s.cfield(State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
+  ERRORS[code:=zlib.crc32(err.encode())] = err
+  return UOp.cond(failed, lambda s: s.after(s.cfield(State.err).store(code)), s)
 
 def wait_reg(s:UOp, reg:AMDReg, mask:int, value:int, **kwargs) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)

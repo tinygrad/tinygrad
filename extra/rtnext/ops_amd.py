@@ -16,7 +16,7 @@ from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc, import_module
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_run
 from extra.rtnext.support.usb import usb_open
-from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
+from extra.rtnext.drivers.am import PCI_IDS, ERRORS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
 from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
 
@@ -330,7 +330,7 @@ class PCIIface:
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
     host_run(fn(state_for(self.host_dev), self.arch, *args))
     err, self.state.err = self.state.err, 0
-    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
+    if err: raise RuntimeError(f"am {self.name}: {ERRORS[err]}")
 
   def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer|None, idx:int) -> Buffer: # its doorbell. sdma has no eop
     args = (ring._buf, ring.nbytes, gart._buf + rptr, gart._buf + wptr)
@@ -382,7 +382,7 @@ class USBIface(PCIIface):
     host_run(fn(state_for(self.host), self.arch, *args))
     ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
     err, self.state.err = self.state.err, 0
-    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
+    if err: raise RuntimeError(f"am {self.name}: {ERRORS[err]}")
 
 # *****************
 # the device: its memory is planned here
