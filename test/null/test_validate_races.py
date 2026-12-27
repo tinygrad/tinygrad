@@ -273,6 +273,34 @@ class TestValidateRaces(unittest.TestCase):
     st_u = l.after(ru)[t].store(num(t)).barrier()
     self.check(buf(0)[g*8+t].store(l.after(st_u)[7-t].load()).barrier().end(ru).end(t, g))
 
+  def test_barrier_register_update(self):
+    # Like amd_indexer_topk, every lane updates its private loop condition from the same shared reduction.
+    t, l, p = self.t, lds(8), UOp.range(4, 2)
+    reg = UOp.placeholder((1,), dtypes.int, 1, AddrSpace.REG)
+    def kernel(initial, varying=False):
+      rem = reg.after(reg[0].store(initial), p)[0].load()
+      active = UOp.range(rem.ne(0).cast(dtypes.weakint), 3)
+      ready = l.after(active)[t].store(num(t)).barrier()
+      r = UOp.range(8, 4)
+      result = l.after(ready)[r].load().reduce(r, arg=(Ops.MAX, 0))
+      update = reg.after(ready)[0].store(num(t) if varying else result)
+      return update.end(active).barrier().end(p).end(t)
+    self.check(kernel(1))
+    self.assertRace(kernel(num(t)), "barrier divergence")
+    self.assertRace(kernel(1, varying=True), "barrier divergence")
+
+  def test_barrier_register_initialization(self):
+    t, reg = self.t, UOp.placeholder((2,), dtypes.int, 1, AddrSpace.REG)
+    def kernel(init):
+      active = UOp.range(reg.after(init)[0].load().ne(0).cast(dtypes.weakint), 2)
+      return buf(0).after(active)[t].store(1).barrier().end(active).end(t)
+    self.check(kernel(reg[0].store(1)))
+    self.assertRace(kernel(reg[1].store(1)), "barrier divergence")
+    initialized = reg.after(reg[0].store(0))
+    self.assertRace(kernel(initialized[UOp.const(0).valid(t.eq(0))].store(1)), "barrier divergence")
+    r = UOp.range(t%2, 3)
+    self.assertRace(kernel(initialized.after(r)[0].store(1).end(r)), "barrier divergence")
+
   def test_barrier_occurrences(self):
     # Odd lanes run one extra outer iteration. It matters only if the inner barrier executes there.
     t = self.t

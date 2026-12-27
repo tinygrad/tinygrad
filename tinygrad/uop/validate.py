@@ -120,19 +120,61 @@ def validate_index_with_z3(sz:int, idx:UOp, gate:UOp) -> bool:
 
 RACE_TIMEOUT_MS = 60_000
 
+def uniform_register_loads(ops:Iterable[UOp], local_ids:list[UOp]) -> set[UOp]:
+  """A register stays uniform if it starts uniform and every update is uniform, including its gate and loop bounds."""
+  def fixed_slot(ptr:UOp) -> tuple[UOp, UOp]|None:
+    if ptr.op is Ops.INDEX and len(ptr.src) == 2 and ptr.src[0].without_after is ptr.buf_uop and ptr.src[1].vmin == ptr.src[1].vmax:
+      return ptr.buf_uop, ptr.src[1]
+    return None
+
+  users: dict[UOp, list[UOp]] = {}
+  stores: dict[tuple[UOp, UOp], list[UOp]] = {}
+  loads: set[UOp] = set()
+  varying = set(local_ids)
+  for u in ops:
+    if u.op in (Ops.CONST, Ops.PARAM, Ops.BUFFER, Ops.SPECIAL): continue
+    if u.op is Ops.CALL: varying.update(s.buf_uop for s in u.src[1:] if s.addrspace is AddrSpace.REG)
+    if u.op not in GroupOp.Elementwise | {Ops.RANGE, Ops.AFTER, Ops.INDEX, Ops.LOAD, Ops.STORE}:
+      varying.add(u)
+      continue
+    # AFTER's extra sources order the computation but don't contribute to its value.
+    for s in u.src[:1] if u.op is Ops.AFTER else u.src: users.setdefault(s, []).append(u)
+    if u.op not in (Ops.LOAD, Ops.STORE) or (ptr:=u.src[0]).addrspace is not AddrSpace.REG: continue
+    if u.op is Ops.LOAD: loads.add(u)
+    else:
+      # Close the loop from stores back to all reads, including those in the next iteration.
+      users.setdefault(u, []).append(ptr.buf_uop)
+      for r in u.ranges: users.setdefault(r, []).append(u)
+      if len(u.src) == 2 and (slot:=fixed_slot(ptr)) is not None: stores.setdefault(slot, []).append(u)
+
+  def mark_varying(pending:list[UOp]):
+    while pending:
+      varying.add(u:=pending.pop())
+      pending.extend(users.pop(u, []))
+
+  mark_varying(list(varying))
+  # For remaining loads, require a preceding unconditional store to the same slot in an enclosing scope.
+  for load in loads - varying:
+    if (slot:=fixed_slot(load.src[0])) is None or not any(s.ranges.keys() <= load.ranges.keys() and s in load.backward_slice
+                                                        for s in stores.get(slot, [])):
+      mark_varying([load])
+  return loads - varying
+
 class RaceContext(NamedTuple):
   thread_ids: list[UOp]
   group_ids: list[UOp]
   barrier_loops: set[UOp]
+  uniform_loads: set[UOp]
 
 def z3_call(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   """Give each unknown value its own function. Equal arguments force equal results across threads."""
   assert ctx.race is not None
-  thread_ids, group_ids, barrier_loops = ctx.race
+  thread_ids, group_ids, barrier_loops, uniform_loads = ctx.race
   # Loads at the same index share a value. Local memory can be reused across workgroups and barrier iterations.
   if x.op is Ops.LOAD and (index:=x.src[0]).op is Ops.INDEX and index.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL):
     inputs = list(index.src[1:])
     if index.addrspace is AddrSpace.LOCAL: inputs += [*group_ids, *(r for r in x.ranges if r in barrier_loops)]
+  elif x in uniform_loads: inputs = [*group_ids, *x.ranges]
   else: inputs = [*thread_ids, *x.ranges]
 
   args = [ctx.values[u] for u in inputs]
@@ -206,7 +248,8 @@ def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
   inputs = [x for u,s in span.items() for x in (*s, *u.src[2:])]
   ctx = z3.Context()
   base = z3.Solver(ctx=ctx)
-  z3map = render_z3(base, *thread_ids, warp, *ranges, *inputs, race=RaceContext(thread_ids, group_ids, barrier_loops))
+  uniform_loads = uniform_register_loads(ops, local_ids)
+  z3map = render_z3(base, *thread_ids, warp, *ranges, *inputs, race=RaceContext(thread_ids, group_ids, barrier_loops, uniform_loads))
   # Give each access its own thread IDs and loop counters (r@1 and r@2).
   # Both thread mappings leave barrier counters (r@k) unchanged so the accesses refer to the same barrier occurrence.
   map_to_t1, map_to_t2 = (make_substitution((z3map[u] for u in thread_ids+ranges), suffix) for suffix in ("1", "2"))
