@@ -243,7 +243,7 @@ class FixedSlotTest(unittest.TestCase):
   def test_configuration_validation(self):
     with self.assertRaisesRegex(AssertionError, "max_slots"):
       ModelAdapter(Transformer(CONFIG))
-    recurrent = SimpleNamespace(config=SimpleNamespace(max_slots=1), has_recurrent_block=True)
+    recurrent = SimpleNamespace(config=SimpleNamespace(max_slots=1), recurrent=True)
     with self.assertRaisesRegex(AssertionError, "recurrent"):
       ModelAdapter(recurrent)
 
