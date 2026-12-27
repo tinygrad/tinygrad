@@ -13,6 +13,14 @@ class TestDSPVector(unittest.TestCase):
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPCompiler(unittest.TestCase):
+  def test_load_code_size(self):
+    # each kernel has a bit more code than the last, so the code ends at different places in a page
+    for n in range(0, 128, 8):
+      def f(x):
+        for i in range(n): x = (x ^ i) + 1
+        return x
+      self.assertEqual(f(Tensor([1, 2, 3, 4]).realize()).tolist(), [f(x) for x in [1, 2, 3, 4]], n)
+
   def test_stack_frame(self):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
     compile_frame(4096)
