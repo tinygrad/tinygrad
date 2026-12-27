@@ -98,23 +98,8 @@ class DSPAllocator(Allocator['DSPDevice']):
 
 class DSPCompiler(Compiler):
   def __init__(self, mock:bool=False):
-    self.mock, compiler_args = mock, "--target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
-    if mock: self.args = f"-static {compiler_args}"
-    else:
-      # Generate link script to pass into clang. Aligning all used sections to 4k fixes invoke problem.
-      sections = ['text', 'rela.plt', 'rela.dyn', 'plt', 'data', 'bss', 'hash', 'dynamic',
-                  'got', 'got.plt', 'dynsym', 'dynstr', 'symtab', 'shstrtab', 'strtab']
-      sections_link = '\n'.join([f'.{n} : ALIGN(4096) {{ *(.{n}) }}' for n in sections])
-      with tempfile.NamedTemporaryFile(delete=False) as self.link_ld:
-        self.link_ld.write(f"SECTIONS {{ . = 0x0; {sections_link}\n /DISCARD/ : {{ *(.note .note.* .gnu.hash .comment) }} }}".encode())
-        self.link_ld.flush()
-
-      self.args = f"-shared {compiler_args} -T{self.link_ld.name}"
-
+    self.args = f"{'-static' if mock else '-shared'} --target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
     super().__init__(None if mock else "compile_dsp")
-
-  def __del__(self):
-    if not self.mock: os.unlink(self.link_ld.name)
 
   def compile(self, src:str) -> bytes:
     # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
