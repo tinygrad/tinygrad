@@ -274,7 +274,6 @@ class ModelAdapter:
     positions = tuple(req.n for req in reqs)
     temperature = Tensor([reqs[0].temperature] if len(reqs) == 1 else [[req.temperature] for req in reqs])
     out = self.model(tokens, positions, temperature, cache_slots=tuple(state.id for state in states)).realize()
-    # A single host transfer preserves input-row order and avoids one synchronization per request.
     decoded = [int(t) for t in out.flatten().tolist()]
     assert len(decoded) == len(reqs)
     results = []
