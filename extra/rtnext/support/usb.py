@@ -167,14 +167,14 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     # The stack is 155 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c23 --nogcse --noinvariant --fomit-frame-pointer -Dinline="
+    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c23 --nogcse --noinvariant -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
       return pathlib.Path(d, "p.rel").read_bytes()
 
 class SDCCRenderer(CStyleLanguage): # an int is 16 bits
-  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_mcs51_nofp"), " "
+  packed_args, supports_float4, compiler, inline_prefix = True, False, SDCCCompiler("compile_sdcc"), " "
   type_map = {**CStyleLanguage.type_map, dtypes.i32: "long", dtypes.u32: "unsigned long", dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   string_rewrite = PatternMatcher([
     (UPat(Ops.RANGE, src=(UPat(dtype=dtypes.bool, name="c").cast().or_after(),)), lambda ctx,c: f"if ({ctx[c]}) {{"),
