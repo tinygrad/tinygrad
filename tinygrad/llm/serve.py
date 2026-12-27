@@ -5,6 +5,7 @@ from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter
 
 DSML = "\uff5cDSML\uff5c"  # the DeepSeek tool call tags, between fullwidth bars
 
@@ -126,14 +127,6 @@ class StreamRouter:
       if found: self.mode, self.buf = ("undecided", self.buf) if self.start_content else ("tool", self.end_content + self.buf)
     if self.mode == "undecided": yield from self.route("", final)
 
-class Request:
-  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0, log_prefix:str=""):
-    self.ids, self.disconnected, self.max_tokens, self.temperature, self.log_prefix = ids, disconnected, max_tokens, temperature, log_prefix
-    self.finish_reason = "stop"
-    self.cached_tokens = 0
-    self.error: Exception|None = None
-    self.out: queue.Queue[int|None] = queue.Queue()
-
 class Handler(VizHandler):
   server: LLMServer
   def log_request(self, code='-', size='-'): pass
@@ -148,14 +141,14 @@ class Handler(VizHandler):
     out: list[int] = []
     def usage():
       return {"prompt_tokens": prompt_tokens, "completion_tokens": len(out), "total_tokens": prompt_tokens + len(out),
-              "prompt_tokens_details": {"cached_tokens": req.cached_tokens}}
+              "prompt_tokens_details": {"cached_tokens": req.cached_tokens or 0}}
     def chunk(d:dict, finish_reason:str|None=None):
       ret = {"choices": [{"index":0, "delta":d, "finish_reason":finish_reason}], **tmpl}
       if continuous_usage: ret["usage"] = usage()
       return ret
     dec = tok.stream_decoder()
     router = StreamRouter(tok._special_tokens, reasoning)
-    self.server.waiting.put(req)
+    self.server.submit(req)
     yield chunk({"role":"assistant", "content":""})
     while (next_id := req.out.get()) is not None:
       out.append(next_id)
@@ -232,12 +225,30 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+    self.scheduler = None
+    if isinstance(model, Transformer) and model.config.max_slots > 0:
+      adapter = ModelAdapter(model)
+      self.scheduler = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk, is_end=tok.is_end)
     self.waiting: queue.Queue[Request|None] = queue.Queue()
+    self._wake, self._stopping = threading.Event(), False
     super().__init__(server_address, Handler)
+
+  def submit(self, req:Request):
+    if self.scheduler is not None:
+      self.scheduler.submit(req)
+      self._wake.set()
+    else: self.waiting.put(req)
 
   def serve_forever(self, poll_interval:float=0.5):
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
     threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True, name="HTTPServer").start()
+    if self.scheduler is not None:
+      while not self._stopping:
+        if not self.scheduler.step():
+          self._wake.wait(0.2)
+          self._wake.clear()
+      self.scheduler.cancel_all()
+      return
     while (req := self.waiting.get()) is not None:
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
@@ -250,6 +261,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
   def shutdown(self):
     # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
+    self._stopping = True
+    self._wake.set()
     super().shutdown()
     self.waiting.put(None)
 
