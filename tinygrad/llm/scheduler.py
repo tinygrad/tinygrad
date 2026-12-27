@@ -3,7 +3,6 @@ import queue
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import Tensor, UOp, dtypes
-from tinygrad.llm.model import _default_chunk_size
 
 if TYPE_CHECKING:
   from tinygrad.llm.model import Transformer
@@ -198,9 +197,8 @@ class ModelAdapter:
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
-    self.max_context = model.config.max_context
-    self.prefill_chunk = (_default_chunk_size(model.config, model.token_embd.weight.device)
-                          if prefill_chunk is None else prefill_chunk)
+    self.max_context = model.max_context
+    self.prefill_chunk = (model._buckets[-1] if model._buckets else 1) if prefill_chunk is None else prefill_chunk
     assert self.prefill_chunk > 0, "prefill_chunk must be positive"
     self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
