@@ -308,7 +308,7 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
   chunks, sectors, start = [args.index(i).load() for i in range(3)]
 
-  s = s.index(0).set(chunks)
+  s = s.index(0).set((sectors < 0x8000).where(chunks, 0))
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   done = s.after(loop).index(1).load()
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
@@ -316,8 +316,8 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   slots = ceildiv(sectors & 0x7fff, 32) # of 16 KB
   rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
                                     (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
-  s = UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), s)
-  return usb_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors >> 15).ne(0).where(chunks + 1, 0)))
+  s = UOp.cond((sectors & 0x7fff).ne(0), lambda s: xdata_set(s, *rows), s)
+  return usb_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)))
 
 @uopfunc
 def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
@@ -328,7 +328,7 @@ def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   before, start, end = ((x * win).minimum(n) for x in (sent, i, i + 1))
   sectors, stage = ceildiv(end - start, 512), usb_host(dev, "usb_stage").getaddr(host_of())
 
-  words = (sent, sectors.ne(0).where(sectors | 0x8000 * out, 0), start % SRAM_SIZE // 0x4000)
+  words = (sent, sectors | 0x8000 * out, start % SRAM_SIZE // 0x4000)
   req = UOp.placeholder((3,), dtypes.uint32, addrspace=AddrSpace.REG).after(link, i)
   req = req.after(*[req.index(k).store(word.cast(dtypes.uint32)) for k, word in enumerate(words)])
   link = link.after(usb_run(link.after(i), dev, usb_accept(dev), req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
