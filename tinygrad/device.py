@@ -343,7 +343,7 @@ class Compiled:
   wait_timeout_ms: float = 30000.0
   sleep_timeout_ms: int|None = None
   can_recover:bool = False
-  is_usb:bool = False
+  error_state:Buffer|None = None # not 0 after a failure
 
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])
@@ -373,12 +373,9 @@ class Compiled:
   def timeline(self) -> Buffer: # [the signal, the value the last submitted batch signals]
     return Buffer(self.device, 16, options=BufferSpec(host=True, uncached=True, cpu_access=True), initial_value=bytes(16))
 
-  @functools.cached_property
-  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
-
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     timeout = timeout if timeout is not None and self.can_recover else None
-    st, done, err = time.perf_counter(), sig[0], self.error_state.host.view(fmt='q')
+    st, done, err = time.perf_counter(), sig[0], self.error_state.host.view(fmt='q') if self.error_state is not None else [0]
     while done < value and not err[0]:
       if done != (done:=sig[0]): st = time.perf_counter()
       elif (elapsed:=time.perf_counter() - st) > (timeout or self.wait_timeout_ms) / 1000: raise RuntimeError(f"{self.device} signal wait timed out")

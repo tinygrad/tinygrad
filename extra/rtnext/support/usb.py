@@ -419,7 +419,7 @@ class ASM24Device(Compiled):
       xfer.dev_handle, xfer.type, xfer.timeout, xfer.flags = handle, kind, 30000, libusb.LIBUSB_TRANSFER_SHORT_NOT_OK
       bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
     Compiled.link_bufs |= {to_name(self.device, name): owned for name, owned in bufs.items()}
-    self.error_state = bufs["usb_link"].view(8, 0)
+    self.error_state:Buffer = bufs["usb_link"].view(8, 0)
 
   @functools.cache
   def addr_cell(self, addr:int) -> Buffer: return Buffer(self.device, 8, initial_value=struct.pack('<Q', addr))

@@ -138,7 +138,7 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
   ets = exec_kernel(ctx, call, ast, device=last_host(info.device[0]))
   for d in info.device:
-    if (dev:=Device[d]).is_usb and dev.error_state.host.view(fmt='Q')[0]: dev.synchronize()
+    if (dev:=Device[d]).error_state is not None and dev.error_state.host.view(fmt='Q')[0]: dev.synchronize()
   if not (ctx.wait or PROFILE): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:
