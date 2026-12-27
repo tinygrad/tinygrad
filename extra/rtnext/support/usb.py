@@ -54,7 +54,7 @@ def usb_copy_kernel(dev:str, out:bool) -> UOp:
   words = move(dtypes.uint64, (j * 1024 + lane) * 8, ready).end(j)
   done = move(dtypes.uint8, nbytes // 8 * 8 + lane, words).barrier(arg="system").barrier()
 
-  rows = [(0x200C, UOp.const(0))] * out + [(GO, UOp.const(0)), (GO + 4, n + 1)]
+  rows = [(0x200C, UOp.const(0))] * out + [(GO, UOp.const(0)), (GO + 4, n + 1)] # 0x200C: the sram can be sent
   for off, val in rows:
     done = sys.after(done).index(UOp.const(off // 4).valid(first)).store(val.cast(dtypes.uint32)).barrier(arg="system")
   return done.barrier().end(n, lane).sink(arg=KernelInfo("usb_copyout" if out else "usb_copyin", opts_to_apply=()))
