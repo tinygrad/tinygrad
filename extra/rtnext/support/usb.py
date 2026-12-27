@@ -101,8 +101,8 @@ def tlp_memcpy(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
   i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
   off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint16)
   block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
-  block = block.after(fw_call("tlp_fetch", src + off, block.index(0), size))
-  return fw_call("tlp_copy", dst + off, block.index(0), size).end(i).sink()
+  block = block.after(fw_call("tlp_read", src + off, block.index(0), size))
+  return fw_call("tlp_write", dst + off, block.index(0), size).end(i).sink()
 
 @uopfunc
 def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
@@ -118,7 +118,7 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
 
 @uopfunc
 def tlp_access(dev:str, write:bool, addr:UOp, n:UOp) -> UOp: # of gpu memory, the data is behind its args
-  return fw_call("tlp_copy" if write else "tlp_fetch", addr, usb_mem(dev, "args", dtypes.uint64).index(2), n.cast(dtypes.uint16)).sink()
+  return fw_call("tlp_write" if write else "tlp_read", addr, usb_mem(dev, "args", dtypes.uint64).index(2), n.cast(dtypes.uint16)).sink()
 
 # *** 2. gpu -> 8051
 
@@ -148,14 +148,14 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat(Ops.GETADDR, name="g"), symbol_address),
   (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
    tlp_memcpy(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
-   fw_call("tlp_copy", tlp_addr(dst), src, n.cast(dtypes.uint16))),
+   fw_call("tlp_write", tlp_addr(dst), src, n.cast(dtypes.uint16))),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
-   fw_call("tlp_copy", tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
+   fw_call("tlp_write", tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
            UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(dtype=dtypes.uint64), lambda p: (val:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(
-   fw_call("tlp_fetch", tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
+   fw_call("tlp_read", tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: fw_call(f"tlp_w{p.dtype.itemsize}", tlp_addr(p), v) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(), lambda p: fw_call(f"tlp_r{p.dtype.itemsize}", tlp_addr(p), dtype=p.dtype) if on_pcie(p) else None),
 ])
@@ -197,7 +197,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 
 # *** programs
 
-FW_SYMS = {"spx": 0x18, "bpx": 0x19, "bp": 0x1A, "tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29} # fixed in its crt0.s
+FW_SYMS = {"spx": 0x18, "bpx": 0x19, "bp": 0x1A, "tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_write": 0x26, "tlp_read": 0x29} # fixed in its crt0.s
 
 def link_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
