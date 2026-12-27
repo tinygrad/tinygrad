@@ -153,7 +153,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
    fw_call("tlp_copy", tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
-            UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
+           UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(dtype=dtypes.uint64), lambda p: (val:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(
    fw_call("tlp_fetch", tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: fw_call(f"tlp_w{p.dtype.itemsize}", tlp_addr(p), v) if on_pcie(p) else None),
@@ -234,7 +234,7 @@ Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR,
 # *** 3. 8051 -> host
 
 # usb_link: the image in each block of code ram. block 0 is the firmware: its word is the error
-HOST = {"usb_run": 64, "usb_bulk": 64, "usb_request": CTRL + 8, "usb_args": CTRL, "usb_stage": SRAM_SIZE, "usb_link": 0x10000 // CTRL * 8}
+HOST = {"usb_control": 64, "usb_bulk": 64, "usb_control_data": CTRL + 8, "usb_args": CTRL, "usb_stage": SRAM_SIZE, "usb_link": 0x10000 // CTRL * 8}
 
 def usb_host(dev:str, name:str) -> UOp: return UOp.extern((HOST[name],), dtypes.uint8, host_of(), to_name(dev, name))
 
@@ -249,7 +249,7 @@ def usb_start_transfer(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UO
 
 @uopfunc
 def usb_wait(link:UOp, dev:str) -> UOp:
-  run, bulk = [(xfer:=usb_host(dev, name)).replace(arg=replace(xfer.arg, volatile=True)) for name in ("usb_run", "usb_bulk")]
+  run, bulk = [(xfer:=usb_host(dev, name)).replace(arg=replace(xfer.arg, volatile=True)) for name in ("usb_control", "usb_bulk")]
   status = libusb.struct_libusb_transfer.status
 
   loop = UOp.loop(next(UOp.unique_num), link)
@@ -264,9 +264,9 @@ def usb_wait(link:UOp, dev:str) -> UOp:
 
 def usb_start_control(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, data:UOp, n:UOp) -> UOp:
   setup = UOp.const(value, dtypes.uint64) << 16 | UOp.const(index, dtypes.uint64) << 32 | n << 48 | request
-  buf = usb_host(dev, "usb_request").after(link)
+  buf = usb_host(dev, "usb_control_data").after(link)
   link = link.after(buf.bitcast(dtypes.uint64).index(0).store(setup), UOp.ccall(libc.memcpy, buf.index(8), data, n))
-  return link.after(usb_start_transfer(link, dev, "usb_run", 0, buf.without_after.getaddr(host_of()), n + 8))
+  return link.after(usb_start_transfer(link, dev, "usb_control", 0, buf.without_after.getaddr(host_of()), n + 8))
 
 @uopfunc
 def usb_mem_access(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: # far: behind the pcie, in whole dwords
@@ -281,7 +281,7 @@ def usb_mem_access(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n
 
   if not far or not write: # what a program read is in its args
     done = usb_wait(usb_start_control(link.after(done), dev, LOAD if write else READ, at, 0, ptr + off, size), dev)
-  if not write: done = UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_request").after(done).index(8), size)
+  if not write: done = UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_control_data").after(done).index(8), size)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
 @uopfunc
@@ -415,7 +415,7 @@ class ASM24Device(Compiled):
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in ASM24_MEM_SEGS.items()}
     bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in HOST.items()}
-    for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
+    for name, kind in (("usb_control", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
       xfer = libusb.libusb_alloc_transfer(0).contents
       xfer.dev_handle, xfer.type, xfer.timeout, xfer.flags = handle, kind, 30000, libusb.LIBUSB_TRANSFER_SHORT_NOT_OK
       bufs[name] = Buffer(host_of(), ctypes.sizeof(xfer), options=BufferSpec(external_ptr=ctypes.addressof(xfer)))
