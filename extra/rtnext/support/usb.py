@@ -100,7 +100,7 @@ def near_copy(dst:UOp, src:UOp, n:UOp) -> UOp:
 @uopfunc
 def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
   i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
-  off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint64)
+  off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint16)
   block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
   block = block.after(UOp.native("tlp_fetch").call(src + off, block.index(0), size))
   return UOp.native("tlp_copy").call(dst + off, block.index(0), size).end(i).sink()
@@ -119,7 +119,7 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
 
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
-  moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load())
+  moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
   submit = submit_on(UOp.sink(moved, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call(), dev, "COMPUTE:0")
   return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
 
@@ -151,14 +151,14 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
    tlp_move(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
-   UOp.native("tlp_copy").call(tlp_addr(dst), src, n) if on_pcie(dst) else near_copy(dst, src, n)),
+   UOp.native("tlp_copy").call(tlp_addr(dst), src, n.cast(dtypes.uint16)) if on_pcie(dst) else near_copy(dst, src, n)),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
    UOp.native("tlp_copy").call(tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
-                               UOp.const(8, dtypes.uint64)) if on_pcie(p) else None),
+                               UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(dtype=dtypes.uint64), lambda p: (val:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(
-   UOp.native("tlp_fetch").call(tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint64))).index(0).load() if on_pcie(p) else None),
+   UOp.native("tlp_fetch").call(tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: UOp.native(f"tlp_w{p.dtype.itemsize}").call(tlp_addr(p), v) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(), lambda p: UOp.native(f"tlp_r{p.dtype.itemsize}", dtype=p.dtype).call(tlp_addr(p)) if on_pcie(p) else None),
 ])
