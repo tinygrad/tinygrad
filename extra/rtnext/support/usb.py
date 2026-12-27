@@ -270,7 +270,7 @@ def usb_request(link:UOp, dev:str, request:int, value:UOp|int, index:UOp|int, da
   setup = UOp.const(value, dtypes.uint64) << 16 | UOp.const(index, dtypes.uint64) << 32 | n << 48 | request
   buf = usb_host(dev, "usb_request").after(link)
   link = link.after(buf.bitcast(dtypes.uint64).index(0).store(setup), UOp.ccall(libc.memcpy, buf.index(8), data, n))
-  return usb_start(link, dev, "usb_run", 0, buf.without_after.getaddr(host_of()), n + 8)
+  return link.after(usb_start(link, dev, "usb_run", 0, buf.without_after.getaddr(host_of()), n + 8))
 
 @uopfunc
 def usb_memory(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp) -> UOp: # far: behind the pcie, in whole dwords
@@ -285,7 +285,7 @@ def usb_memory(link:UOp, dev:str, write:bool, far:bool, addr:UOp, ptr:UOp, n:UOp
     at, done = UOp.const(ARGS + 16, dtypes.uint64), usb_wait(link.after(usb_run(done, dev, tlp_program(dev, write), req, size + 16)), dev)
 
   if not far or not write: # what a program read is in its args
-    done = usb_wait(link.after(usb_request(link.after(done), dev, LOAD if write else READ, at, 0, ptr + off, size)), dev)
+    done = usb_wait(usb_request(link.after(done), dev, LOAD if write else READ, at, 0, ptr + off, size), dev)
   if not write: done = UOp.ccall(libc.memcpy, ptr + off, usb_host(dev, "usb_request").after(done).index(8), size)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
@@ -297,8 +297,7 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
   off = CTRL * (block:=UOp.range(nbytes // CTRL, next(UOp.unique_num), dtype=dtypes.uint64))
   owner = link.after(block).bitcast(dtypes.uint64).index((addr + off) // CTRL)
   def load(link:UOp) -> UOp:
-    link = link.after(owner.store(image))
-    return usb_wait(link.after(usb_request(link, dev, LOAD, addr + off, 1, image + 24 + off, UOp.const(CTRL, dtypes.uint64))), dev)
+    return usb_wait(usb_request(link.after(owner.store(image)), dev, LOAD, addr + off, 1, image + 24 + off, UOp.const(CTRL, dtypes.uint64)), dev)
   link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
