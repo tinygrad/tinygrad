@@ -20,6 +20,7 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
 PINNED = {"tlp_read": 0x4000, "tlp_write": 0x4000 + CTRL} # programs that stay loaded, a block each
+FIRMWARE = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29, "spx": 0x18, "bpx": 0x19, "bp": 0x1A} # what programs link with
 
 # *** 1. copies: vram <-> sram
 
@@ -205,7 +206,7 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
   linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
   addrs = {sym: resolve_extern(LinkCtx([]), u.replace(op=Ops.EXTERN, src=u.src[:1])).getaddr(dev.device).val for sym, u in linked.items()}
-  return dev.calls | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
+  return FIRMWARE | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
@@ -408,15 +409,13 @@ class ASM24Device(Compiled):
              # a program of a killed process still runs: the clock at 0 ends its waits, a ret runs after it
              libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0xA000 + GO, 0, (ctypes.c_ubyte * 12)(), 12, 1000),
              libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0x3FFF, 1, (ctypes.c_ubyte * 1)(0x22), 1, 1000),
-             libusb.libusb_control_transfer(handle, *RUN.to_bytes(2, "little"), 0x3FFF, ARGS, None, 0, 30000),
-             libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000)]
+             libusb.libusb_control_transfer(handle, *RUN.to_bytes(2, "little"), 0x3FFF, ARGS, None, 0, 30000)]
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.handle = handle
     self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
     self.images = dict[bytes, Buffer]()
-    self.calls = dict(zip(("tlp_r4", "tlp_w4", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">7H", data)))
 
     bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
     bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in HOST.items()}
