@@ -25,11 +25,12 @@ z3_bool = {**python_alu, Ops.WHERE: z3.If, Ops.ADD: z3.Or, Ops.MAX: z3.Or, Ops.M
            Ops.CMPLT: lambda a,b: z3.And(z3.Not(a), b)}
 can_overflow = (Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.SHL, Ops.DIV, Ops.TRUNCDIV)
 
+def maybe_bad_operand(x:UOp) -> bool:
+  if x.op in z3_unsigned: return x.src[1].vmin <= 0 <= x.src[1].vmax
+  return x.op in (Ops.SHL, Ops.SHR) and not 0 <= x.src[1].vmin <= x.src[1].vmax < x.dtype.bitsize
 # the first undefined op has sources with correct vmin/vmax, so if this is False for all UOps nothing is undefined
 def maybe_undefined(x:UOp) -> bool:
-  if x.op in z3_unsigned and x.src[1].vmin <= 0 <= x.src[1].vmax: return True
-  if x.op in (Ops.SHL, Ops.SHR) and not 0 <= x.src[1].vmin <= x.src[1].vmax < x.dtype.bitsize: return True
-  return x.op in can_overflow and x.dtype in dtypes.sints and not x.dtype.min < x.vmin <= x.vmax < x.dtype.max
+  return maybe_bad_operand(x) or x.op in can_overflow and x.dtype in dtypes.sints and not x.dtype.min < x.vmin <= x.vmax < x.dtype.max
 
 def z3_alu(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   src = [ctx.values[s] for s in x.src]
@@ -43,21 +44,22 @@ def z3_alu(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   if not ok: return ret
   ctx.defined.append((x, z3.And(ok)))
   # an undefined result can be anything
-  return z3.If(z3.And(ok), ret, create_undefined(x, lo, hi, ctx))
+  return z3.If(z3.And(ok), ret, create_undefined(x, ret, lo, hi, ctx))
 
 def create_bounded(name:str, vmin:int|z3.ExprRef, vmax:int|z3.ExprRef, ctx:Z3Context) -> z3.ExprRef:
   s = z3.BitVec(name, ctx.bv)
   ctx.solver.add(vmin <= s, s <= vmax)
   return s
-def create_function(name:str, inputs:list[UOp], bounds:tuple[int|float, int|float]|None, ctx:Z3Context) -> z3.ExprRef:
-  args = [ctx.values[u] for u in inputs]
-  value = z3.Function(f"{name}{len(ctx.values)}", *(a.sort() for a in args), z3.BoolSort(ctx.solver.ctx) if bounds is None else ctx.bv)(*args)
+def create_function(name:str, args:list[z3.ExprRef], bounds:tuple[int|float, int|float]|None, ctx:Z3Context) -> z3.ExprRef:
+  value = z3.Function(name, *(a.sort() for a in args), z3.BoolSort(ctx.solver.ctx) if bounds is None else ctx.bv)(*args)
   # Keep the bound inside the expression, so it also holds after substitution and under ForAll.
   return value if bounds is None else z3.If(z3.And(bounds[0] <= value, value <= bounds[1]), value, z3.BitVecVal(bounds[0], ctx.bv))
-def create_undefined(x:UOp, vmin:int, vmax:int, ctx:Z3Context) -> z3.ExprRef:
-  if ctx.race is None: return create_bounded(f"undefined{len(ctx.values)}", vmin, vmax, ctx)
+def create_undefined(x:UOp, exact:z3.ExprRef, vmin:int, vmax:int, ctx:Z3Context) -> z3.ExprRef:
+  # the same overflow is the same value, a gate can have x<<1 where the index has x*2. dividing by 0 or shifting too far has no exact result
+  name = f"undefined{len(ctx.values)}" if maybe_bad_operand(x) else f"overflow_{x.dtype.name}"
   # each thread and loop iteration has its own value. a loop bound or group count can come before the ids
-  return create_function("undefined", [u for u in (*ctx.race.thread_ids, *x.ranges) if u in ctx.values], (vmin, vmax), ctx)
+  ids = [] if ctx.race is None else [ctx.values[u] for u in (*ctx.race.thread_ids, *x.ranges) if u in ctx.values]
+  return create_function(name, [exact, *ids], (vmin, vmax), ctx)
 def create_var(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   name = x.expr if x.op is Ops.PARAM else f"{x.op.name.lower()}{len(ctx.values)}"
   return z3.Bool(name, ctx=ctx.solver.ctx) if x.dtype == dtypes.bool else create_bounded(name, x.vmin, x.vmax, ctx)
@@ -106,14 +108,10 @@ def render_z3(solver:z3.Solver, *uops:UOp, race:RaceContext|None=None, all_defin
   assert all(u in ctx.values for u in uops), "UOp failed to rewrite to z3!"
   return ctx
 
-# renderers can use different ops for the same math in the gate and the index. undo that, so an overflow has the same undefined value in both
-pm_undo_late_rewrites = PatternMatcher([
-  (UPat(Ops.MULACC, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b+c),
-  (UPat(Ops.SHL, src=(UPat.var("x"), UPat.var("c"))), lambda x,c: x*x.const_like(1<<c.vmin) if 0 <= c.vmin == c.vmax < x.dtype.bitsize-1 else None),
-])
+pm_mulacc = PatternMatcher([(UPat(Ops.MULACC, name="x"), lambda x: x.src[0]*x.src[1] + x.src[2])])
 
 def uops_to_z3(solver:z3.Solver, *uops:UOp) -> list[z3.ExprRef]:
-  values = render_z3(solver, *(uops:=graph_rewrite(UOp.sink(*uops), pm_undo_late_rewrites).src)).values
+  values = render_z3(solver, *(uops:=graph_rewrite(UOp.sink(*uops), pm_mulacc).src)).values
   return [values[u] for u in uops]
 
 # z3 prints bitvectors as unsigned
@@ -153,7 +151,8 @@ def z3_call(x:UOp, ctx:Z3Context) -> z3.ExprRef:
     if index.addrspace is AddrSpace.LOCAL: inputs += [*group_ids, *(r for r in x.ranges if r in barrier_loops)]
   else: inputs = [*thread_ids, *x.ranges]
 
-  value = create_function(x.op.name.lower(), inputs, None if x.dtype == dtypes.bool else (x.vmin, x.vmax), ctx)
+  bounds = None if x.dtype == dtypes.bool else (x.vmin, x.vmax)
+  value = create_function(f"{x.op.name.lower()}{len(ctx.values)}", [ctx.values[u] for u in inputs], bounds, ctx)
   # a gated load is its second src when the gate is False
   return z3.If(ctx.values[x.src[2]], value, ctx.values[x.src[1]]) if x.op is Ops.LOAD and len(x.src) == 3 else value
 
@@ -184,7 +183,7 @@ def make_substitution(coords:Iterable[z3.ExprRef], suffix:str) -> Callable:
 
 def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
   """Rule out divergent barriers and conflicting memory accesses for two arbitrary threads."""
-  ops = sink.toposort()
+  ops = graph_rewrite(sink, pm_mulacc).toposort()
   if any(u.op is Ops.BACKEDGE for u in ops):
     print(f"# CHECK_RACES: skipping {sink.arg.name} (contains BACKEDGE)")
     return

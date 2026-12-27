@@ -358,6 +358,17 @@ class TestUndefined(unittest.TestCase):
     self.assertFalse(validate_index_with_z3(8, mulacc, (shl > -2) & (shl < 9)))
     self.assertFalse(validate_index_with_z3(8, mulacc, shl < 7))
 
+  def test_mulacc_overflow(self):
+    # a*2 is even, unless it overflows
+    a = UOp.variable("a", 0, 127, dtypes.int8)
+    self._check(1, a.alu(Ops.MULACC, a.const_like(2), a.const_like(0)) & 1, a < 64)
+
+  def test_undefined_values_are_unrelated(self):
+    # an overflow only depends on the exact result, but there is none when dividing by 0 or shifting too far
+    a, b, n = (UOp.variable(name, 0, vmax, dtypes.int8) for name,vmax in (("a", 3), ("b", 3), ("n", 100)))
+    for op,bad in ((Ops.SHL, n > 30), (Ops.TRUNCDIV, n < 1)):
+      self.assertFalse(validate_index_with_z3(1, (a.alu(op, n) & 1) - (b.alu(op, n) & 1), bad))
+
   def test_unsigned_wraps(self):
     u = UOp.variable("u", 254, 255, dtypes.uint8)
     self.assertTrue(validate_index_with_z3(1, (u+1) & 7, u >= 255))
