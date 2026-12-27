@@ -69,8 +69,22 @@ Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(
 
 XDATA = UOp.param(0, dtypes.uint8, 0x10000, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(0x10000), UOp.const(0, dtypes.uint64)))
 
-def xdata_set(s:UOp, *rows:tuple[int, UOp|int]) -> UOp:
-  for reg, val in rows: s = s.after(XDATA.after(s).index(reg).store(UOp.const(val, dtypes.uint8)))
+XDATA_REGS = { # address and bytes, big endian
+  "tlp_fmt": (0xB210, 1), "tlp_byte_en": (0xB217, 1), "tlp_addr": (0xB218, 4), "tlp_addr_hi": (0xB21C, 4), "tlp_data": (0xB220, 4),
+  "tlp_answer": (0xB22A, 1), "tlp_start": (0xB254, 1), "tlp_status": (0xB296, 1),
+  "dma_ctrl": (0xC412, 1), "dma_first_slot": (0xC414, 1), "dma_end_slot": (0xC415, 1), "dma_sector_size": (0xC422, 2),
+  "dma_sectors": (0xC426, 2), "dma_slot": (0xC429, 1), "dma_doorbell": (0xC42A, 1),
+  "timer_div": (0xCC10, 1), "timer_ctrl": (0xCC11, 1), "timer_ticks": (0xCC12, 2)}
+
+def xdata_get(s:UOp, name:str) -> UOp:
+  addr, size = XDATA_REGS[name]
+  vals = [XDATA.after(s).index(addr + i).load() for i in range(size)]
+  return vals[0] if size == 1 else sum(val.cast(dtypes.uint32) << 8 * (size - 1 - i) for i, val in enumerate(vals))
+
+def xdata_set(s:UOp, **regs:UOp|int) -> UOp: # in this order
+  for name, val in regs.items():
+    addr, size = XDATA_REGS[name]
+    for i in range(size): s = s.after(XDATA.after(s).index(addr + i).store(UOp.const(val >> 8 * (size - 1 - i), dtypes.uint8)))
   return s
 
 def fw_call(name:str, *args:UOp, dtype:DType=dtypes.void) -> UOp: # a function of the firmware
@@ -81,10 +95,11 @@ def fw_call(name:str, *args:UOp, dtype:DType=dtypes.void) -> UOp: # a function o
 def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran out
   words, clock = XDATA.bitcast(dtypes.uint32), (0xA000 + GO + 8) // 4
   def tick(s:UOp) -> UOp:
-    s = xdata_set(s, (0xCC11, 4), (0xCC11, 2), (0xCC10, XDATA.after(s).index(0xCC10).load() & 0xf8 | 4), (0xCC12, 0), (0xCC13, 2), (0xCC11, 1))
+    s = xdata_set(xdata_set(s, timer_ctrl=4), timer_ctrl=2)
+    s = xdata_set(s, timer_div=xdata_get(s, "timer_div") & 0xf8 | 4, timer_ticks=2, timer_ctrl=1)
     s, now = mem_load(s, words, clock)
     return mem_store(s, words, clock, now + 1)
-  s = UOp.cond((XDATA.after(ms).index(0xCC11).load() & 3).ne(1), tick, ms)
+  s = UOp.cond((xdata_get(ms, "timer_ctrl") & 3).ne(1), tick, ms)
   return ms.index(0).store(mem_load(s, words, clock)[1]).sink()
 
 @uopfunc
@@ -102,16 +117,15 @@ def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
 
 @uopfunc
 def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
-  dwords = ((0xB218, bus.cast(dtypes.uint32) << 24 | off.cast(dtypes.uint32)), (0xB21C, UOp.const(0, dtypes.uint32)), (0xB220, word.index(0).load()))
-  s = xdata_set(word, (0xB210, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, (UOp.const(1, dtypes.uint8) << n.cast(dtypes.uint8)) - 1),
-                *[(reg + i, val >> (24 - 8 * i)) for reg, val in dwords for i in range(4)], (0xB296, 7), (0xB254, 0x0F))
+  s = xdata_set(word, tlp_fmt=fmt + bus.ne(0).cast(dtypes.uint8), tlp_byte_en=(UOp.const(1, dtypes.uint8) << n.cast(dtypes.uint8)) - 1,
+                tlp_addr=bus.cast(dtypes.uint32) << 24 | off.cast(dtypes.uint32), tlp_addr_hi=0, tlp_data=word.index(0).load(),
+                tlp_status=7, tlp_start=0x0F)
 
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
-  status = XDATA.after(loop).index(0xB296).load() & 3
+  status = xdata_get(loop, "tlp_status") & 3
   s = s.after(status.backedge(loop, status.eq(0) & (get_time_ms(status) - begin < 100)))
-  val = sum(XDATA.after(s).index(0xB220 + i).load().cast(dtypes.uint32) << (24 - 8 * i) for i in range(4))
-  answered = (XDATA.after(s).index(0xB296).load() & 3).eq(2) & (XDATA.after(s).index(0xB22A).load() & 0xE0).eq(0)
-  return word.after(s).index(0).store(answered.where(val, 0xffffffff)).sink()
+  answered = (xdata_get(s, "tlp_status") & 3).eq(2) & (xdata_get(s, "tlp_answer") & 0xE0).eq(0)
+  return word.after(s).index(0).store(answered.where(xdata_get(s, "tlp_data"), 0xffffffff)).sink()
 
 def usb_program(dev:str, name:str, body:UOp) -> UOp: # its image
   submit = submit_on(UOp.sink(body, arg=KernelInfo(name, optimized=True)).call(), dev, "COMPUTE:0")
@@ -312,9 +326,10 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   s = s.after(done.backedge(loop, done.ne(chunks) & (get_time_ms(done) - begin < 40000)))
 
   slots = ceildiv(sectors & 0x7fff, 32) # of 16 KB
-  rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
-                                    (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
-  s = UOp.cond((sectors & 0x7fff).ne(0), lambda s: xdata_set(s, *rows), s)
+  def arm(s:UOp) -> UOp:
+    return xdata_set(s, dma_doorbell=0, dma_sector_size=512, dma_first_slot=start | 0x80, dma_end_slot=start + slots,
+                     dma_sectors=sectors & 0x7fff, dma_ctrl=3 - (sectors >> 15), dma_slot=start)
+  s = UOp.cond((sectors & 0x7fff).ne(0), arm, s)
   return usb_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors > 0x8000).where(chunks + 1, 0)))
 
 @uopfunc
