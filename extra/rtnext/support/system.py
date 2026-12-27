@@ -3,7 +3,7 @@ import os, mmap, array, ctypes
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import round_up, ceildiv, to_tuple
+from tinygrad.helpers import round_up, to_tuple
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear, run_linear

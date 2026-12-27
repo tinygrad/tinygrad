@@ -9,7 +9,6 @@ from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_
 from tinygrad.renderer import Compiler
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
-from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
 from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run, mem_load, mem_store
