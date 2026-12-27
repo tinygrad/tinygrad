@@ -11,7 +11,7 @@ from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
-from extra.rtnext.support.system import PCIState, pci_setup, host_link, host_run, mem_load, mem_store
+from extra.rtnext.support.system import PCIState, pci_setup, host_link, mem_load, mem_store
 
 Device.get_class(host_of()) # brings the stock usb rules: these go in front of them
 
@@ -446,7 +446,7 @@ class ASM24Allocator(Allocator[ASM24Device]):
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
-  host_run(pci_setup(usb_mem(node, "pci_state"), bus))
+  run_linear(host_link(pci_setup(usb_mem(node, "pci_state"), bus)), update_stats=False)
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16

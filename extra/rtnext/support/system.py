@@ -6,7 +6,7 @@ from tinygrad.device import Buffer, BufferSpec, host_of
 from tinygrad.helpers import round_up, to_tuple
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.engine.realize import link_linear, run_linear
+from tinygrad.engine.realize import link_linear
 from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.support import c
@@ -113,5 +113,3 @@ def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it
     submit = make_submit(call, q=queue_param(host, "RUN"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True))
-
-def host_run(fn:UOp): run_linear(host_link(fn), update_stats=False)

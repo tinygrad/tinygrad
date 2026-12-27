@@ -4,6 +4,7 @@ import array, ctypes, struct, functools
 from dataclasses import dataclass
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
+from tinygrad.engine.realize import run_linear
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv
@@ -14,7 +15,7 @@ from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_soc, import_module
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_run
+from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_link
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, ERRORS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
@@ -328,7 +329,7 @@ class PCIIface:
     self.run(am_init)
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
-    host_run(fn(state_for(self.host_dev), self.arch, *args))
+    run_linear(host_link(fn(state_for(self.host_dev), self.arch, *args)), update_stats=False)
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {ERRORS[err]}")
 
@@ -383,7 +384,7 @@ class USBIface(PCIIface):
 
   def run_program(self, program:UOp):
     self.node_state.host[:] = bytes(self.state)
-    host_run(program)
+    run_linear(host_link(program), update_stats=False)
     ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {ERRORS[err]}")
