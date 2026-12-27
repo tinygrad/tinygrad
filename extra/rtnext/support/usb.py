@@ -211,7 +211,7 @@ def link_program(dev:ASM24Device, prg:UOp) -> Buffer:
   externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
-  if len(code) > dev.code_alloc.size or sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{len(code)} bytes of code or {sizes['XSEG']} of data do not fit")
+  if len(code) > dev.code_alloc.size: raise RuntimeError(f"{len(code)} bytes of code do not fit")
   addr = dev.code_alloc.alloc(len(code)) # code starts over when it is full
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
@@ -220,14 +220,12 @@ def link_program(dev:ASM24Device, prg:UOp) -> Buffer:
     for fields in reversed(re.findall(r" (F. ..|..) (..) (.. ..)", relocs)): # from the last: a byte is 3 before it is linked
       mode, at, index = (int(field.replace(" ", ""), 16) for field in fields)
       end = at + (3 if mode & 0x100 else 2)
-      value = int.from_bytes(line[at:end], "big") + (externs[index] if mode & 2 else bases[areas[index]])
-      hi, lo = value >> 8 & 0xFF, value & 0xFF
+      hi, lo = (int.from_bytes(line[at:end], "big") + (externs[index] if mode & 2 else bases[areas[index]]) & 0xFFFF).to_bytes(2, "big")
       line[at:end] = {0: (hi, lo), 0xF101: (lo,), 0xF181: (hi,), 0xF509: ((lo - 0x20) * 8 + (hi & 7),)}[mode & ~0x22] # word, low, high, bit
     start = bases[areas[int(area.replace(" ", ""), 16)]] - addr + int.from_bytes(line[:3], "big")
     code[start:start + len(line) - 3] = line[3:]
 
-  entry = addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)
-  image = struct.pack('<3Q', len(code), addr, entry) + code
+  image = struct.pack('<3Q', len(code), addr, addr + int(re.findall(r"S _\w+ Def(\w+)", rel)[0], 16)) + code
   return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), lambda g, prg:
