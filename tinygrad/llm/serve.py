@@ -227,8 +227,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.scheduler = None
     if isinstance(model, Transformer) and model.config.max_slots > 0:
-      adapter = ModelAdapter(model)
-      self.scheduler = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk, is_end=tok.is_end)
+      self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     self._wake, self._stopping = threading.Event(), False
     self._submit_lock = threading.Lock()

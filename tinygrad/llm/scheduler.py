@@ -36,7 +36,7 @@ class Request:
 
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int|None=None, is_end:Callable[[int], bool]|None=None):
-    adapter_chunk = getattr(adapter, "prefill_chunk", 2048)
+    adapter_chunk = adapter.prefill_chunk
     if prefill_chunk is not None and prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if prefill_chunk is not None and prefill_chunk > adapter_chunk: raise ValueError("prefill_chunk exceeds adapter capacity")
     self.adapter, self.prefill_chunk, self.is_end = adapter, adapter_chunk if prefill_chunk is None else prefill_chunk, is_end or (lambda _: False)
