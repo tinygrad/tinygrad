@@ -227,7 +227,7 @@ class RPCListener(threading.Thread):
       if sc == 0x20200: pass # greating
       elif sc == 0x13050100: # open
         try: out_args[0].cast('I')[0] = TINYFD if (name:=in_args[3].tobytes()[:-1].decode()) == "tinylib" else os.open(name, os.O_RDONLY)
-        except OSError: status = 1
+        except OSError: out_args[0].cast('i')[0] = -1 # not an error status: this DSP waits forever after any, even with no outputs
       elif sc == 0x3010000:
         if (fd:=in_args[0].cast('I')[0]) != TINYFD: os.close(fd)
       elif sc == 0x9010000: # seek
