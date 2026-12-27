@@ -64,9 +64,9 @@ def usb_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
 
   out, node, nbytes = Device.canonicalize(to_tuple(src.device)[0]) == dev, host_of(dev), UOp.const(dst.nbytes(), dtypes.uint64)
   vram, host = (src, dst) if out else (dst, src)
-  submit = submit_on(usb_accept(node).call(usb_host(node, "usb_link"), host.getaddr(host_of()), nbytes, UOp.const(out)), node, "COPY:0")
+  copy = UOp.native("usb_copy").call(host.getaddr(host_of()), nbytes, UOp.const(out)) # the submit of the kernel runs it
   sram, sys = usb_mem(node, "sram", dtypes.uint8), usb_mem(node, "sys")
-  return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, submit)
+  return usb_copy_kernel(dev, out).call(vram.bitcast(dtypes.uint8), sram, sys, nbytes, copy)
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src"), name="call"), usb_copy)]) + Compiled.pm_prep
 
 # *** usb lib
@@ -113,11 +113,14 @@ def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n
   answered = (XDATA.after(s).index(0xB296).load() & 3).eq(2) & (XDATA.after(s).index(0xB22A).load() & 0xE0).eq(0)
   return word.after(s).index(0).store(answered.where(val, 0xffffffff)).sink()
 
+def usb_program(dev:str, name:str, body:UOp) -> UOp: # its image
+  submit = submit_on(UOp.sink(body, arg=KernelInfo(name, optimized=True)).call(), dev, "COMPUTE:0")
+  return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
+
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
   moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
-  submit = submit_on(UOp.sink(moved, arg=KernelInfo("tlp_write" if write else "tlp_read", optimized=True)).call(), dev, "COMPUTE:0")
-  return UOp(Ops.GETADDR, src=(submit.body.src[0].body,), arg=dev)
+  return usb_program(dev, "tlp_write" if write else "tlp_read", moved)
 
 # *** 2. gpu -> 8051
 
@@ -299,6 +302,7 @@ def usb_run(link:UOp, dev:str, image:UOp, req:UOp, n:UOp, at:UOp|int=ARGS) -> UO
   link = link.after(UOp(Ops.NOOP).after(UOp.cond(owner.load().ne(image), load, link.after(block))).end(block))
   return usb_request(link, dev, RUN, entry, at, req.index(0), n).sink()
 
+@functools.cache
 def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   args, s = usb_mem(dev, "args"), usb_mem(dev, "words")
   chunks, sectors, start = [args.index(i).load() for i in range(3)]
@@ -312,10 +316,10 @@ def usb_accept(dev:str) -> UOp: # bit 15 of the sectors is a copy to the host
   rows:list[tuple[int, UOp|int]] = [(0xC42A, 0), (0xC422, 2), (0xC423, 0), (0xC414, start | 0x80), (0xC415, start + slots),
                                     (0xC426, (sectors >> 8) & 0x7f), (0xC427, sectors), (0xC412, 3 - (sectors >> 15)), (0xC429, start)]
   s = UOp.cond(sectors.ne(0), lambda s: xdata_set(s, *rows), s)
-  return s.index(1).set(0).index(0).set((sectors >> 15).ne(0).where(chunks + 1, 0)).sink(arg=KernelInfo("usb_accept", optimized=True))
+  return usb_program(dev, "usb_accept", s.index(1).set(0).index(0).set((sectors >> 15).ne(0).where(chunks + 1, 0)))
 
 @uopfunc
-def usb_copies(link:UOp, dev:str, out:bool, accept:UOp, ptr:UOp, n:UOp) -> UOp:
+def usb_copies(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   # a turn of a copy out starts the gpu on a window and takes it, one of a copy in sends a half and starts the gpu on the one before
   win = SRAM_SIZE if out else HALF
   i = UOp.range(ceildiv(n, win) + (1 if out else 2), next(UOp.unique_num), dtype=dtypes.uint64)
@@ -326,7 +330,7 @@ def usb_copies(link:UOp, dev:str, out:bool, accept:UOp, ptr:UOp, n:UOp) -> UOp:
   words = (sent, sectors.ne(0).where(sectors | 0x8000 * out, 0), start % SRAM_SIZE // 0x4000)
   req = UOp.placeholder((3,), dtypes.uint32, addrspace=AddrSpace.REG).after(link, i)
   req = req.after(*[req.index(k).store(word.cast(dtypes.uint32)) for k, word in enumerate(words)])
-  link = link.after(usb_run(link.after(i), dev, accept, req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
+  link = link.after(usb_run(link.after(i), dev, usb_accept(dev), req, UOp.const(req.nbytes(), dtypes.uint64))) # a bulk in flight holds up a run
 
   endpoint, data, size = (0x81, stage, sectors * 512) if out else (0x02, ptr + before, start - before)
   done = usb_wait(link.after(usb_start(link, dev, "usb_bulk", endpoint, data, size)), dev)
@@ -349,7 +353,7 @@ def usb_submit(call:UOp, q:UOp) -> UOp:
     link, n = link.after(usb_memory(link, dev, True, size >= FAR_SIZE, at, req.getaddr(host_of()), n)), UOp.const(0, dtypes.uint64)
 
   ran = usb_wait(link.after(usb_run(link, dev, UOp(Ops.GETADDR, src=(call.body,), arg=dev), req, n, at)), dev)
-  for copy in [a for a in call.src[1:] if a.op is Ops.CALL]: ran = copy.replace(src=(copy.body, copy.src[1].after(ran), *copy.src[2:]))
+  for ptr, nbytes, out in [a.src[1:] for a in call.src[1:] if a.op is Ops.CALL]: ran = usb_copies(link.after(ran), dev, bool(out.val), ptr, nbytes)
   return ran
 
 Compiled.pm_encode += PatternMatcher([
@@ -357,12 +361,6 @@ Compiled.pm_encode += PatternMatcher([
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
   (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
-  (UPat.sink(UPat(Ops.PROGRAM, name="accept").call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q")),
-   lambda accept, call, q: UOp.native("usb_copy").call(call.src[1], UOp(Ops.GETADDR, src=(accept,), arg=q.device), *call.src[2:])),
-])
-Compiled.pm_lower["CPU"] += PatternMatcher([ # not in pm_encode: the submit on the 8051 lifts the calls in its args
-  (UPat.native("usb_copy").call(UPat.var("link"), UPat.var("accept"), UPat.var("ptr"), UPat.var("n"), UPat.cvar("out")),
-   lambda link, accept, ptr, n, out: usb_copies(link, accept.arg, bool(out.val), accept, ptr, n)),
 ])
 
 # *** memory
