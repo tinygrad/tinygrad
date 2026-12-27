@@ -417,8 +417,6 @@ class AMDAllocator(Allocator['AMDDevice']):
   def write_ptes(self, va:int, ptes:array.array): # one write, whatever the size
     self.dev.iface.bars[0].host.view(self.host_ptes + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
 
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
-
 @dataclass(frozen=True)
 class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; eop:Buffer|None # noqa: E702
 
