@@ -405,6 +405,10 @@ class ASM24Device(Compiled):
     libusb.libusb_init(None)
     if not (handle:=libusb.libusb_open_device_with_vid_pid(None, 0x3801, 0x0001)): raise RuntimeError("no usb controller")
     codes = [libusb.libusb_set_configuration(handle, 1), libusb.libusb_claim_interface(handle, 0),
+             # a program of a killed process still runs: the clock at 0 ends its waits, a ret runs after it
+             libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0xA000 + GO, 0, (ctypes.c_ubyte * 12)(), 12, 1000),
+             libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0x3FFF, 1, (ctypes.c_ubyte * 1)(0x22), 1, 1000),
+             libusb.libusb_control_transfer(handle, *RUN.to_bytes(2, "little"), 0x3FFF, ARGS, None, 0, 30000),
              libusb.libusb_control_transfer(handle, *READ.to_bytes(2, "little"), 0x20, 1, data:=(ctypes.c_ubyte * 14)(), 14, 1000)]
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
