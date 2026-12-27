@@ -25,13 +25,8 @@ FIRMWARE = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29,
 
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
-ASM24_MEM_SEGS = { # bytes and address
-  "args": (24, ARGS),
-  "words": (12, 0xA000 + GO), # the turn the gpu may take, the turn it took, the ms clock
-  "pci_state": (ctypes.sizeof(PCIState), None),
-  "sram": (SRAM_SIZE, 0x200000),
-  "sys": (0x3000, 0x820000),
-}
+ASM24_MEM_SEGS = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None),
+                  "sram": (SRAM_SIZE, 0x200000), "sys": (0x3000, 0x820000)} # bytes, address. words: turn for the gpu, turn it took, ms clock
 
 def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((ASM24_MEM_SEGS[name][0] // dt.itemsize,), dt, node, name)
 
