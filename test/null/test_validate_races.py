@@ -52,16 +52,16 @@ class TestValidateRaces(unittest.TestCase):
   # an index that depends on data
   def test_data_dependent_load(self):
     t, g = self.t, self.g
-    idx = buf(1)[g*8+t].load().cast(dtypes.weakint)
+    idx = buf(1)[g*8+t].load().cast(dtypes.weakint) & 63
     self.check(buf(0)[g*8+t].store(buf(2)[idx].load()).end(t, g))
     self.assertRace(buf(0)[g*8+t].store(buf(0)[idx].load()).end(t, g)) # not when that buffer is written
     self.check(buf(0)[g*8+t].store(buf(0)[g*8+t+(idx&0)].load()).end(t, g))
   def test_data_dependent_store(self):
     t, g = self.t, self.g
-    data = buf(1)[g*8+t].load().cast(dtypes.weakint)
+    data = buf(1)[g*8+t].load().cast(dtypes.weakint) & 63
     self.assertRace(buf(0)[data].store(1).end(t, g))
     self.check(UOp.param(0, dtypes.int, 256)[(g*8+t)*4 + (data&3)].store(1).end(t, g)) # every thread has its own slice
-    self.assertRace(UOp.param(0, dtypes.int, 256)[(g*8+t)*4 + (data&7)].store(1).end(t, g))
+    self.assertRace(UOp.param(0, dtypes.int, 260)[(g*8+t)*4 + (data&7)].store(1).end(t, g))
 
   def test_gated_load_index(self):
     t = UOp.special(8, "lidx0")

@@ -136,7 +136,7 @@ def validate_index_with_z3(sz:int, idx:UOp, gate:UOp) -> bool:
 
 # *** data races: two different threads access overlapping bytes without ordering and at least one writes
 
-RACE_TIMEOUT_MS = 300_000
+RACE_TIMEOUT_MS = 120_000
 
 class RaceContext(NamedTuple):
   thread_ids: list[UOp]
@@ -154,10 +154,8 @@ def z3_call(x:UOp, ctx:Z3Context) -> z3.ExprRef:
   else: inputs = [*thread_ids, *x.ranges]
 
   value = create_function(x.op.name.lower(), inputs, None if x.dtype == dtypes.bool else (x.vmin, x.vmax), ctx)
-  if x.op is Ops.LOAD and len(x.src) == 3:
-    _, fallback, gate = x.src
-    return z3.If(ctx.values[gate], value, ctx.values[fallback])
-  return value
+  # a gated load is its second src when the gate is False
+  return z3.If(ctx.values[x.src[2]], value, ctx.values[x.src[1]]) if x.op is Ops.LOAD and len(x.src) == 3 else value
 
 # Only id and parameter bounds belong to the whole kernel. Access and barrier predicates bound their own ranges.
 z3_race_renderer = PatternMatcher([
@@ -202,9 +200,7 @@ def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
   warp = UOp.const(0)
   if any(bar.arg == "warp" for bar in barriers):
     if warp_size is None or warp_size <= 0: raise RuntimeError("no proof: warp barrier requires a known warp size")
-    local_id = UOp.const(0)
-    for u in reversed(local_ids): local_id = local_id*u.src[0].cast(dtypes.weakint) + u.cast(dtypes.weakint)
-    warp = local_id//warp_size
+    warp = functools.reduce(lambda i,u: i*u.src[0].cast(dtypes.weakint) + u.cast(dtypes.weakint), reversed(local_ids), warp)//warp_size
 
   # Only buffers with a store can race. Loads used in indices or gates are still rendered as dependencies.
   buffers: dict[UOp, list[UOp]] = {}
@@ -259,8 +255,7 @@ def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
     # Can one thread reach barrier occurrence k while another in the same workgroup (or warp for a warp barrier) skips it?
     active = map_to_occurrence(z3.And([range_bounds[r] for r in bar.ranges], ctx))
     scope = same_warp if bar.arg == "warp" else same_group
-    t1_is_active, t2_is_active = map_to_t1(active), map_to_t2(active)
-    if possible(z3.And(scope, t1_is_active != t2_is_active)): raise RuntimeError("possible barrier divergence")
+    if possible(z3.And(scope, map_to_t1(active) != map_to_t2(active))): raise RuntimeError("possible barrier divergence")
     occurrence_vars = {r:map_to_occurrence(z3map[r]) for r in sorted(bar.ranges, key=lambda r: -len(r.ranges))}
     phase = z3.Function(f"phase{i}", *(k.sort() for k in occurrence_vars.values()), z3.BoolSort(ctx))
     barrier_phases[bar] = occurrence_vars, phase(*occurrence_vars.values()), active
@@ -289,8 +284,7 @@ def validate_races(sink:UOp, *, warp_size:int|None=None) -> None:
 
   # Can one thread write a byte that another thread reads or writes? Both mappings preserve the byte and phase(k).
   for buf,group in buffers.items():
-    start, _ = span[group[0]]
-    byte = z3.FreshConst(z3map[start].sort(), "byte")
+    byte = z3.FreshConst(z3map[span[group[0]][0]].sort(), "byte")
     touches_byte = {u:touches(u, byte) for u in group}
     t1_writes = map_to_t1(z3.Or([touches_byte[u] for u in group if u.op is Ops.STORE]))
     t2_accesses = map_to_t2(z3.Or(*touches_byte.values()))
