@@ -357,6 +357,13 @@ class TestCustomKernel(unittest.TestCase):
       return A[i+1].store(A[i]).end(i).sink(arg=KernelInfo())
     self.assertEqual(Tensor.custom_kernel(Tensor([1, 2, 3, 4, 5]).contiguous(), fxn=kernel)[0].tolist(), [1, 1, 1, 1, 1])
 
+  def test_plain_sink_padded_row_max(self):
+    def kernel(out:UOp, a:UOp):
+      i = UOp.range(3, 0)
+      return out[i].store(a.pad(((0, 1), (1, 0))).index(i).max()).end(i).sink()
+    a = Tensor([[-1, -2], [3, -4]]).realize()
+    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(a, fxn=kernel)[0].tolist(), [0, 3, 0])
+
   def test_range_bound_after_outer_range(self):
     def kernel(C:UOp) -> UOp:
       i = UOp.range(3, 0)
