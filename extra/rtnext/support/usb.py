@@ -25,14 +25,19 @@ FIRMWARE = {"tlp_r4": 0x20, "tlp_w4": 0x23, "tlp_copy": 0x26, "tlp_fetch": 0x29,
 
 SRAM_SIZE, HALF, GO = 0x80000, 0x40000, 0x800 # GO: in sys, the xdata 0xA000 of the 8051
 
-MEM = {"args": (24, ARGS), "words": (12, 0xA000 + GO), "pci_state": (ctypes.sizeof(PCIState), None), "sram": (SRAM_SIZE, 0x200000),
-       "sys": (0x3000, 0x820000)} # bytes and address. words: the turn the gpu may take, the turn it took, the ms clock
+ASM24_MEM_SEGS = { # bytes and address
+  "args": (24, ARGS),
+  "words": (12, 0xA000 + GO), # the turn the gpu may take, the turn it took, the ms clock
+  "pci_state": (ctypes.sizeof(PCIState), None),
+  "sram": (SRAM_SIZE, 0x200000),
+  "sys": (0x3000, 0x820000),
+}
 
-def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((MEM[name][0] // dt.itemsize,), dt, node, name)
+def usb_mem(node:str, name:str, dt:DType=dtypes.uint32) -> UOp: return UOp.extern((ASM24_MEM_SEGS[name][0] // dt.itemsize,), dt, node, name)
 
 def usb_copy_kernel(dev:str, out:bool) -> UOp:
   vram, sram = UOp.param(0, dtypes.uint8, 1 << 40, dev), UOp.param(1, dtypes.uint8, SRAM_SIZE, dev)
-  sys = UOp.param(2, dtypes.uint32, MEM["sys"][0] // 4, dev, volatile=True)
+  sys = UOp.param(2, dtypes.uint32, ASM24_MEM_SEGS["sys"][0] // 4, dev, volatile=True)
   size = UOp.param(3, dtypes.uint64, addrspace=AddrSpace.ALU)
 
   win = SRAM_SIZE if out else HALF
@@ -214,8 +219,8 @@ def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   externs = {i: symbols[name[1:]] for i, (name, kind) in enumerate(re.findall(r"^S (\S+) (Def|Ref)", rel, re.M)) if kind == "Ref"}
 
   code = bytearray(round_up(sizes["CSEG"] + sizes["CONST"], CTRL))
-  if len(code) > dev.code.size or sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{len(code)} bytes of code or {sizes['XSEG']} of data do not fit")
-  addr = dev.code.alloc(len(code)) # code starts over when it is full
+  if len(code) > dev.code_alloc.size or sizes["XSEG"] > 0x1C00: raise RuntimeError(f"{len(code)} bytes of code or {sizes['XSEG']} of data do not fit")
+  addr = dev.code_alloc.alloc(len(code)) # code starts over when it is full
   areas, bases = list(sizes), {"CSEG": addr, "CONST": addr + sizes["CSEG"], "XSEG": 0x4000, "BIT_BANK": 0x21}
 
   for text, area, relocs in re.findall(r"^T (.. .. .. .+)\nR 00 00 (.. ..)(.*)$", rel, re.M):
@@ -413,10 +418,10 @@ class ASM24Device(Compiled):
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
     self.handle = handle
-    self.code = BumpAllocator(0xC000, base=0x4000)
+    self.code_alloc = BumpAllocator(0xC000, base=0x4000)
     self.images = dict[bytes, Buffer]()
 
-    bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in MEM.items()}
+    bufs = {name: Buffer(self.device, n, options=BufferSpec(external_ptr=at)) for name, (n, at) in ASM24_MEM_SEGS.items()}
     bufs |= {name: Buffer(host_of(), n, initial_value=bytes(n)) for name, n in HOST.items()}
     for name, kind in (("usb_run", libusb.LIBUSB_TRANSFER_TYPE_CONTROL), ("usb_bulk", libusb.LIBUSB_TRANSFER_TYPE_BULK)):
       xfer = libusb.libusb_alloc_transfer(0).contents
