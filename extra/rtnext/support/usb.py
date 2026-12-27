@@ -3,7 +3,7 @@ import ctypes, struct, tempfile, pathlib, re, functools
 from dataclasses import replace
 from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, AxisType, uopfunc
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, NativeInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
 from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args, get_enqueue_dev, get_time_ms, submit_on
 from tinygrad.renderer import Compiler
@@ -77,6 +77,10 @@ def xdata_set(s:UOp, *rows:tuple[int, UOp|int]) -> UOp:
   for reg, val in rows: s = s.after(XDATA.after(s).index(reg).store(UOp.const(val, dtypes.uint8)))
   return s
 
+def tlp_call(name:str, *args:UOp, dtype:DType=dtypes.void) -> UOp: # a function of the firmware
+  symbol = UOp.native(name, dtype=dtypes.uint64, fmt=True).call(inline=True)
+  return UOp.native(None, dtype=dtype).call(symbol, *args)
+
 @uopfunc
 def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran out
   words, clock = XDATA.bitcast(dtypes.uint32), (0xA000 + GO + 8) // 4
@@ -97,8 +101,8 @@ def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
   i = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32)
   off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint16)
   block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
-  block = block.after(UOp.native("tlp_fetch").call(src + off, block.index(0), size))
-  return UOp.native("tlp_copy").call(dst + off, block.index(0), size).end(i).sink()
+  block = block.after(tlp_call("tlp_fetch", src + off, block.index(0), size))
+  return tlp_call("tlp_copy", dst + off, block.index(0), size).end(i).sink()
 
 @uopfunc
 def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
@@ -119,7 +123,7 @@ def usb_program(dev:str, name:str, body:UOp) -> UOp: # its image
 
 def tlp_program(dev:str, write:bool) -> UOp: # its args are an address, a size and the data
   args = usb_mem(dev, "args", dtypes.uint64)
-  moved = UOp.native("tlp_copy" if write else "tlp_fetch").call(args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
+  moved = tlp_call("tlp_copy" if write else "tlp_fetch", args.index(0).load(), args.index(2), args.index(1).load().cast(dtypes.uint16))
   return usb_program(dev, "tlp_write" if write else "tlp_read", moved)
 
 # *** 2. gpu -> 8051
@@ -150,16 +154,16 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat(Ops.GETADDR, name="g"), link_address),
   (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
    tlp_move(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
-   UOp.native("tlp_copy").call(tlp_addr(dst), src, n.cast(dtypes.uint16))),
+   tlp_call("tlp_copy", tlp_addr(dst), src, n.cast(dtypes.uint16))),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
   (UPat(Ops.INDEX, name="p").store(UPat(dtype=dtypes.uint64, name="v")), lambda p, v: # the low half first
-   UOp.native("tlp_copy").call(tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
-                               UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
+   tlp_call("tlp_copy", tlp_addr(p), UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG).index(0).set(v).index(0),
+            UOp.const(8, dtypes.uint16)) if on_pcie(p) else None),
   (UPat(Ops.INDEX, name="p").load(dtype=dtypes.uint64), lambda p: (val:=UOp.placeholder((1,), dtypes.uint64, addrspace=AddrSpace.REG)).after(
-   UOp.native("tlp_fetch").call(tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
-  (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: UOp.native(f"tlp_w{p.dtype.itemsize}").call(tlp_addr(p), v) if on_pcie(p) else None),
-  (UPat(Ops.INDEX, name="p").load(), lambda p: UOp.native(f"tlp_r{p.dtype.itemsize}", dtype=p.dtype).call(tlp_addr(p)) if on_pcie(p) else None),
+   tlp_call("tlp_fetch", tlp_addr(p), val.index(0), UOp.const(8, dtypes.uint16))).index(0).load() if on_pcie(p) else None),
+  (UPat(Ops.INDEX, name="p").store(UPat.var("v")), lambda p, v: tlp_call(f"tlp_w{p.dtype.itemsize}", tlp_addr(p), v) if on_pcie(p) else None),
+  (UPat(Ops.INDEX, name="p").load(), lambda p: tlp_call(f"tlp_r{p.dtype.itemsize}", tlp_addr(p), dtype=p.dtype) if on_pcie(p) else None),
 ])
 
 # *** sdcc
@@ -191,11 +195,11 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
     return f"__xdata {rendered}" if (rendered:=super()._render_dtype(*args, **kwargs)).endswith("*") else rendered
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
   def render_local(self, u:UOp, val:str) -> str: return f"static {self.render_type(u)} {self[u]}; {self[u]} = {val}" # the stack is small
-  def render_extern(self, call:UOp) -> str:
-    return f"extern {self.render_type(call)} {call.body.arg.code}({', '.join(map(self.render_type, call.src[1:]))});"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     linked = {f"extern __xdata unsigned char {u.src[1].body.arg.code}[];" for u in uops if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
-    return super().render_kernel(function_name, kernel, bufs, uops, sorted(linked) + (prefix or []))
+    calls = {u.src[1].body.arg.code: u for u in uops if u.op is Ops.CALL and u.body.arg == NativeInfo(None)}
+    externs = [f"extern {self.render_type(u)} {name}({', '.join(map(self.render_type, u.src[2:]))});" for name, u in calls.items()]
+    return super().render_kernel(function_name, kernel, bufs, uops, sorted(linked) + externs + (prefix or []))
 
 # *** programs
 
