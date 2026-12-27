@@ -204,10 +204,9 @@ class SDCCRenderer(CStyleLanguage): # an int is 16 bits
 # *** programs
 
 def usb_symbols(dev:ASM24Device, prg:UOp) -> dict[str, int]:
-  linked = [u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL]
-  externs = {u.src[1].body.arg.code: u.replace(op=Ops.EXTERN, src=u.src[:1]) for u in linked}
-  addrs = {sym: resolve_extern(LinkCtx([]), b).getaddr(dev.device).val for sym, b in externs.items()}
-  return dev.calls | {sym: dev.cell(addr)._buf if on_pcie(externs[sym]) else addr for sym, addr in addrs.items()}
+  linked = {u.src[1].body.arg.code: u for u in prg.toposort(enter_calls=True) if u.op is Ops.REFPARAM and u.src[1].op is Ops.CALL}
+  addrs = {sym: resolve_extern(LinkCtx([]), u.replace(op=Ops.EXTERN, src=u.src[:1])).getaddr(dev.device).val for sym, u in linked.items()}
+  return dev.calls | {sym: dev.cell(addr)._buf if addr >= 0x10000 else addr for sym, addr in addrs.items()}
 
 def usb_image(dev:ASM24Device, prg:UOp) -> Buffer:
   if (obj:=prg.src[3].arg) in dev.images: return dev.images[obj]
