@@ -139,7 +139,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     lengths = []
     must_divide = True
     if ctx.target.device == "DSP":
-      lengths = [128,64,32,16,8,4]
+      # clang can't build some shorter vectors, like 4 uchars from comparisons
+      lengths = [128]
       must_divide = False
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx

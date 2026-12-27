@@ -10,7 +10,6 @@ from tinygrad.runtime.autogen import libc, qcom_dsp
 if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-import
 
 class DSPRenderer(ClangRenderer):
-  buffer_suffix = " restrict __attribute__((align_value(128)))"
   kernel_typedef = "__attribute__((noinline)) void"
   packed_args = False
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
@@ -44,7 +43,7 @@ class DSPRenderer(ClangRenderer):
     msrc += ["return 0; }"]
     return '\n'.join(msrc)
 
-  def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s+(dtypes.bfloat16,)}
+  def supported_dtypes(self): return super().supported_dtypes() - {dtypes.half}
 
 def rpc_sc(method=0, ins=0, outs=0, fds=0): return (method << 24) | (ins << 16) | (outs << 8) | fds
 def rpc_prep_args(ins=None, outs=None, in_fds=None):
@@ -118,9 +117,10 @@ class DSPCompiler(Compiler):
     if not self.mock: os.unlink(self.link_ld.name)
 
   def compile(self, src:str) -> bytes:
+    # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
     # TODO: remove file write. sadly clang doesn't like the use of /dev/stdout here
     with tempfile.NamedTemporaryFile(delete=True) as f:
-      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -fno-stack-protector -x c -fPIC " +
+      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -Wframe-larger-than=14336 -fno-stack-protector -x c -fPIC " +
              f"-ffreestanding -nostdlib - -o {f.name}", input=src.encode())
       return pathlib.Path(f.name).read_bytes()
 

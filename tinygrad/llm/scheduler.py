@@ -196,7 +196,7 @@ class SlotState:
 class ModelAdapter:
   def __init__(self, model:Transformer, prefill_chunk:int|None=None):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
-    assert not model.has_recurrent_block, "fixed-slot execution does not support recurrent blocks"
+    assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
     self.max_context = model.config.max_context
     self.prefill_chunk = (_default_chunk_size(model.config, model.token_embd.weight.device)

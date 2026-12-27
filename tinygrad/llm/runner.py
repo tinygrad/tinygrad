@@ -1,18 +1,27 @@
 from __future__ import annotations
 import itertools
+from typing import Callable
 from tinygrad import Tensor, UOp
 from tinygrad.engine.jit import _TinyJit
-from tinygrad.helpers import unwrap
+from tinygrad.nn.state import get_state_dict
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
-               caches:list[Tensor]|None=None):
+               caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
-    self.sw, self.ring, self.recurrent, self.caches = sw, ring, recurrent, [t.uop for t in caches or []]
+    self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
+    self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
+
+  @property
+  def caches(self) -> list[UOp]:
+    return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
+
+  def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
+    return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
@@ -40,17 +49,27 @@ class LLMRunner:
     if start_pos == 0: self._ring_hwm = 0
     out, prompt_len = None, len(tokens)
     while len(tokens) < self.max_context:
-      n_toks = min(chunk_size, len(tokens) - start_pos)
-      cs = next((c for c in self._buckets if c >= n_toks), max_cs) if n_toks > 1 else 1
-      sp = v_start_pos.bind(start_pos)
-      if start_pos < prompt_len:
-        inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
-        if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
-      else: inp = unwrap(out)
-      self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
-      out = self.jits[cs](inp.contiguous(), temp, sp).realize()
-      start_pos += n_toks
-      if start_pos < len(tokens): continue
-      tokens.append(tok := int(out.item()))
-      self._cached_tokens = tokens[:-1]
-      yield tok
+      if self.spec_jit is not None and 0 < start_pos == len(tokens)-1 < self.max_context - self.n_draft - 1:
+        res = self.spec_jit(UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1]),
+                            UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos), temp)
+        *outs, n = map(int, res.flatten().data())
+        start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
+      else:
+        n_toks = min(chunk_size, len(tokens) - start_pos)
+        # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
+        prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+        for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+        if out is None or start_pos < prompt_len:
+          inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
+          if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+        else: inp = out
+        self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+        out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
+        start_pos += n_toks
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      for tok in step:
+        tokens.append(tok)
+        self._cached_tokens = tokens[:-1]
+        yield tok
