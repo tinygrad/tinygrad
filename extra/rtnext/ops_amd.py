@@ -9,7 +9,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
-from tinygrad.runtime.autogen import hsa, amdgpu_kd, libc
+from tinygrad.runtime.autogen import hsa, amdgpu_kd, libc, libusb
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
@@ -373,7 +373,9 @@ class USBIface(PCIIface):
     full, rest = am_init_blocks(self.arch)
     for init_hw, *args in ([] if self.state.partial else full) + rest:
       self.run(init_hw, *args)
-      if init_hw is am_reset: usb_open(self.host, cfg) # a reset takes the bars
+      if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
+        libusb.libusb_set_interface_alt_setting(node.handle, 0, 0)
+        usb_open(self.host, cfg)
 
   def run(self, fn:Callable[..., UOp], *args):
     self.node_state.host[:] = bytes(self.state)

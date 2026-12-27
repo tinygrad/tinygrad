@@ -415,6 +415,7 @@ class ASM24Device(Compiled):
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
     super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
 
+    self.handle = handle
     self.code = BumpAllocator(0xC000 - len(PINNED) * CTRL, base=0x4000 + len(PINNED) * CTRL)
     self.images = dict[bytes, Buffer]()
     self.calls = dict(zip(("tlp_r4", "tlp_w4", "tlp_copy", "tlp_fetch", "spx", "bpx", "bp"), struct.unpack(">7H", data)))
