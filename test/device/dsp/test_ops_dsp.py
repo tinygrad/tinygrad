@@ -1,5 +1,6 @@
-import unittest
+import subprocess, sys, unittest
 from tinygrad import Tensor, Device, dtypes
+from tinygrad.helpers import getenv
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPVector(unittest.TestCase):
@@ -34,6 +35,14 @@ class TestDSPCompiler(unittest.TestCase):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
     compile_frame(4096)
     with self.assertRaisesRegex(RuntimeError, "stack frame size"): compile_frame(16384)
+
+@unittest.skipIf(Device.DEFAULT != "DSP" or getenv("MOCKDSP"), "needs a real DSP")
+class TestDSPDevice(unittest.TestCase):
+  def test_missing_signature(self):
+    # the listener opens the signature file from the working directory. without one a kernel fails, it doesn't hang
+    code = "import os; from tinygrad import Tensor; os.chdir('/'); Tensor([1]).add(1).realize()"
+    ret = subprocess.run([sys.executable, "-c", code], timeout=60, capture_output=True, text=True)
+    self.assertRegex(ret.stderr, "Cannot open lib: .*signature")
 
 if __name__ == "__main__":
   unittest.main()
