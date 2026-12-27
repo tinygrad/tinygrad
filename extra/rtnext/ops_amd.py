@@ -371,15 +371,20 @@ class USBIface(PCIIface):
     self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
     self.run(am_init_state)
     full, rest = am_init_blocks(self.arch)
-    for init_hw, *args in ([] if self.state.partial else full) + rest:
+    steps = ([] if self.state.partial else full) + rest
+    for step in steps: self.program(*step) # before one compiles: that moves the numbers of the loops, and their cache keys
+    for init_hw, *args in steps:
       self.run(init_hw, *args)
       if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
         libusb.libusb_set_interface_alt_setting(node.handle, 0, 0)
         usb_open(self.host, cfg)
 
+  @functools.cache
+  def program(self, fn:Callable[..., UOp], *args) -> UOp: return fn(state_for(self.host), self.arch, *args)
+
   def run(self, fn:Callable[..., UOp], *args):
     self.node_state.host[:] = bytes(self.state)
-    host_run(fn(state_for(self.host), self.arch, *args))
+    host_run(self.program(fn, *args))
     ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"am {self.name}: {ERRORS[err]}")
