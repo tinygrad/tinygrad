@@ -443,6 +443,8 @@ class AMDDevice(Compiled):
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
 
+  def on_device_hang(self): pass # synchronize raises what failed
+
   @functools.cache
   def queue(self, name:str) -> AMDQueue:
     rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
