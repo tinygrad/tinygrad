@@ -79,8 +79,7 @@ def xdata_set(s:UOp, *rows:tuple[int, int, UOp|int]) -> UOp: # register, bytes a
   return s
 
 def fw_call(name:str, *args:UOp, dtype:DType=dtypes.void) -> UOp: # a function of the firmware
-  symbol = UOp.native(name, dtype=dtypes.uint64, fmt=True).call(inline=True)
-  return UOp.native(None, dtype=dtype).call(symbol, *args)
+  return UOp.native(None, dtype=dtype).call(UOp.native(name, dtype=dtypes.uint64, fmt=True).call(inline=True), *args)
 
 @uopfunc
 def timer_ms(ms:UOp) -> UOp: # timer 0 runs a ms at a time, a poll counts the one that ran out
@@ -109,7 +108,7 @@ def tlp_move(dst:UOp, src:UOp, n:UOp) -> UOp: # of whole dwords
 def tlp_config(fmt:UOp, bus:UOp, word:UOp, n:UOp, off:UOp) -> UOp: # the first n bytes of a dword, a read that fails is all ones
   enabled, addr = (UOp.const(1, dtypes.uint8) << n.cast(dtypes.uint8)) - 1, bus.cast(dtypes.uint32) << 24 | off.cast(dtypes.uint32)
   s = xdata_set(word, (0xB210, 1, fmt + bus.ne(0).cast(dtypes.uint8)), (0xB217, 1, enabled), (0xB218, 4, addr), (0xB21C, 4, 0),
-                (0xB220, 4, word.index(0).load()), (0xB296, 1, 7), (0xB254, 1, 0x0F))
+                      (0xB220, 4, word.index(0).load()), (0xB296, 1, 7), (0xB254, 1, 0x0F))
 
   loop = UOp.loop(next(UOp.unique_num), begin:=get_time_ms(s))
   status = xdata_get(loop, 0xB296) & 3
