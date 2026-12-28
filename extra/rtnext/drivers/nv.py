@@ -217,8 +217,7 @@ def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when
   cpuctl, alias = REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(base), base + REGS[chip]["NV_PFALCON_FALCON_CPUCTL_ALIAS"]
   s, val = RREG32(s, cpuctl)
   aliased = (val & cpuctl.mask("alias_en")).ne(0)
-  s = UOp.cond(aliased, lambda s: mem_store(s, mmio_for(s), alias // 4, cpuctl.encode(startcpu=1)), s)
-  return UOp.cond(aliased.logical_not(), lambda s: WREG32(s, cpuctl, startcpu=1), s)
+  return mem_store(s, mmio_for(s), aliased.where(alias // 4, (cpuctl.base + cpuctl.off) // 4), cpuctl.encode(startcpu=1))
 
 @uopfunc
 def falcon_dma(s:UOp, chip:str, base:int, paddr:UOp, vaddr:UOp, code:int) -> UOp: # 256 bytes of the image, to the code or the data
