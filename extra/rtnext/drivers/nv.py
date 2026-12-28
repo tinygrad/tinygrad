@@ -404,7 +404,7 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
   return s.sink()
 
-def gsp_send(iface:Any, func:int, msg:bytes): # a long message goes on in more records
+def gsp_send(iface:Any, func:int, msg:bytes):
   max_size = 16 * 0x1000 - ctypes.sizeof(nv.GSP_MSG_QUEUE_ELEMENT) - ctypes.sizeof(nv.rpc_message_header_v)
   msg, rest, seq = msg[:max_size], msg[max_size:], next(iface.rpc_seq)
   queue, write_ptr = iface.rpc.host.view(CMDQ + 0x1000, QUEUE_SIZE - 0x1000), iface.rpc.host.view(CMDQ + WRITE_PTR, 4, fmt='I')
@@ -486,7 +486,7 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
     gsp_promote_ctx(iface, parent, bufs, phys=(), virt=bufs, client=client, engine=engine)
   return obj
 
-def gsp_alloc_memory(iface:Any, paddr:int, size:int, flags:int, client:int) -> int: # memory of the bus for the gsp, the vram behind bar 1
+def gsp_alloc_memory(iface:Any, paddr:int, size:int, flags:int, client:int) -> int:
   pages = array.array('Q', range(first:=(iface.bar_addrs[1] + paddr) >> 12, first + (size >> 12)))
   args = nv.rpc_alloc_memory_v(hClient=client, hDevice=iface.device, hMemory=(obj:=next(iface.handles)), hClass=nv_gpu.NV01_MEMORY_LIST_SYSTEM)
   args.flags, args.format, args.length, args.pageCount = flags, 6, size, len(pages)
@@ -499,7 +499,7 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV
     permissions = nv_gpu.NVB0CC_CTRL_INTERNAL_PERMISSIONS_INIT_PARAMS(bAdminProfilingPermitted=1, bDevProfilingPermitted=1, bCtxProfilingPermitted=1)
     permissions.bVideoMemoryProfilingPermitted = permissions.bSysMemoryProfilingPermitted = 1
     gsp_rm_control(iface, obj, nv_gpu.NVB0CC_CTRL_CMD_INTERNAL_PERMISSIONS_INIT, permissions, client)
-  if cmd == nv_gpu.NVB0CC_CTRL_CMD_ALLOC_PMA_STREAM: # the samples, and how many bytes of them there are
+  if cmd == nv_gpu.NVB0CC_CTRL_CMD_ALLOC_PMA_STREAM:
     flags = nv_gpu.NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS << 4 | nv_gpu.NVOS02_FLAGS_MAPPING_NO_MAP << 30
     read_only = nv_gpu.NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES << 21
     params.hMemPmaBuffer = gsp_alloc_memory(iface, extra[0].meta.hMemory, extra[0].nbytes, flags, client)
