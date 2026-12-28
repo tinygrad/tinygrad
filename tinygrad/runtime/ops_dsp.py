@@ -1,12 +1,13 @@
 from __future__ import annotations
-import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, struct, subprocess, signal, time
+import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, struct, signal, time
 from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, Program
-from tinygrad.renderer import Compiler, TinyELF
+from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops
 from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, diskcache, Target, unwrap
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.runtime.support.memory import TLSFAllocator
+from tinygrad.runtime.support.compiler_cpu import ClangCompiler
 from tinygrad.runtime.autogen import libc, qcom_dsp
 if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-import
 
@@ -97,25 +98,23 @@ class DSPAllocator(Allocator['DSPDevice']):
   # only a list append, the garbage collector can call this in the middle of an alloc
   def _free(self, storage:BufferStorage, options:BufferSpec): self.freed.append(storage)
 
-class DSPCompiler(Compiler):
-  args = "--target=hexagon -mcpu=hexagonv65 -mhvx=v65 -mhvx-length=128b"
-  def __init__(self): super().__init__("compile_dsp_obj")
+@diskcache
+def link_objs(cmd:str, objs:list[bytes]) -> bytes:
+  with tempfile.TemporaryDirectory() as d:
+    for i, obj in enumerate(objs): pathlib.Path(d, f"{i}.o").write_bytes(obj)
+    system(f"{cmd} -o {d}/lib {' '.join(f'{d}/{i}.o' for i in range(len(objs)))}")
+    return pathlib.Path(d, "lib").read_bytes()
 
-  def compile(self, src:str) -> bytes:
+class DSPCompiler(ClangCompiler):
+  def __init__(self):
     # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
-    cmd = f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -Wframe-larger-than=14336 -fno-stack-protector -x c -fPIC -ffreestanding -c - -o -"
-    ret = subprocess.run(cmd.split(), input=src.encode(), capture_output=True)
-    if ret.returncode != 0: raise RuntimeError(f"clang failed\n{ret.stderr.decode()}")
-    return ret.stdout
+    super().__init__(["hexagon", "hexagonv65", "hvx=v65", "hvx-length=128b"],
+                     extra_options=["-Wall", "-Werror", "-Wframe-larger-than=14336", "-fno-stack-protector"])
 
   # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
   # https://github.com/llvm/llvm-project/issues/157597
-  @diskcache
-  def link(self, objs:list[bytes], link_args:str="-shared -Wl,-z,separate-code,-z,max-page-size=4096") -> bytes:
-    with tempfile.TemporaryDirectory() as d:
-      for i, obj in enumerate(objs): pathlib.Path(d, f"{i}.o").write_bytes(obj)
-      system(f"{getenv('CC','clang')} {self.args} {link_args} -fuse-ld=lld -nostdlib -o {d}/lib {' '.join(f'{d}/{i}.o' for i in range(len(objs)))}")
-      return pathlib.Path(d, "lib").read_bytes()
+  def link(self, objs:list[bytes], args:str="-shared -Wl,-z,separate-code,-z,max-page-size=4096") -> bytes:
+    return link_objs(f"{self.cmd[0]} --target=hexagon {' '.join(self.args)} {args} -fuse-ld=lld -nostdlib", objs)
 
   def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
 
