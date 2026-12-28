@@ -127,6 +127,19 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.END, Ops.BARRIER)],
                      [Ops.BARRIER, Ops.RANGE, Ops.RANGE, Ops.END, Ops.BARRIER, Ops.BARRIER, Ops.END])
 
+  def test_loop_local_barrier_empty_inner_loop(self):
+    # When t == 0 the inner barrier can be skipped. The outer loop still has to protect the neighbor read.
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
+      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      v = tmp.after(tmp[l].store(A[t, l]))[(l+1)%4]
+      k = UOp.range(t, 2)
+      return C[t, l, k].store(v).barrier().end(k, t, l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(8, 4, 8), Tensor.empty(8, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.END, Ops.BARRIER)],
+                     [Ops.RANGE, Ops.BARRIER, Ops.RANGE, Ops.BARRIER, Ops.END, Ops.BARRIER, Ops.END])
+
   def test_local_barrier_load_before_loop(self):
     # Reuse the same local buffer after a read. The store-only loop needs no barrier between iterations.
     def kernel(C:UOp, A:UOp) -> UOp:
