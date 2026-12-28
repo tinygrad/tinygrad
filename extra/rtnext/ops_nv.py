@@ -528,7 +528,7 @@ class NVKIface:
 
   def sleep(self, tm:int): pass
 
-class PCIIface: # the gpu of a pci device: nv boots it, python and the programs of nv share its state
+class PCIIface:
   def __init__(self, dev, dev_id):
     gpus = pci_list(0x10de, tuple(high << 8 | low for high in PCI_IDS for low in range(0x100)))
     gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
@@ -537,7 +537,6 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
     System.flock_acquire(f"nv_{self.name}.lock")
 
-    # the registers of the gpu and its state: python and the programs share them
     cfg, self.bars = pci_open(self.name)
     state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
@@ -547,7 +546,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     self.state.cfg = cfg
     nv_init(self)
 
-  def run(self, fn, *args): # a program of nv, on this gpu
+  def run(self, fn, *args):
     run_linear(host_link(fn(state_for(self.host_dev), self.chip, *args)), update_stats=False)
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"nv {self.name}: {self.state.err_msg.decode()}")
@@ -567,7 +566,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
 
   def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
 
-  def map(self, buf:Buffer) -> BufferStorage: # memory of the host or of another gpu, through its bar
+  def map(self, buf:Buffer) -> BufferStorage:
     size = round_up(buf.nbytes, 0x1000)
     if buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
     elif buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
@@ -580,7 +579,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     self.write_ptes(mapping.buf, array.array('Q', [0] * mapping.meta))
     self.window.free(mapping.buf)
 
-  def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too, next to the ones it reads
+  def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too
     self.bars[1].host.view(self.host_ptes + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
     self.run(mmu_invalidate)
 
