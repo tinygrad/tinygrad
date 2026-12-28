@@ -866,7 +866,8 @@ class AMDAllocator(Allocator['AMDDevice']):
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
-    return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size))
+    cpu_access = options.host or options.cpu_access or not self.dev.props["copy"]
+    return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size) if cpu_access else None)
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
