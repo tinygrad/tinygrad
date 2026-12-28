@@ -75,7 +75,7 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
   for i in range(16):
-    s, word = pci_cfg(s, s.cfield(State.cfg).load(), i * 4, 4)
+    s, word = pci_cfg(s, cfg, i * 4, 4)
     s = mem_store(s, s.bitcast(dtypes.uint32), State.pci_hdr.offset // 4 + i, word)
   return s.sink()
 
