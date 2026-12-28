@@ -228,30 +228,30 @@ def falcon_dma(s:UOp, chip:str, base:int, paddr:UOp, vaddr:UOp, code:int) -> UOp
 @uopfunc
 def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tuple, brom:tuple, mailbox:int|None=None) -> UOp:
   regs = REGS[chip]
-  def reg(name:str) -> NVReg: return regs[name].with_base(base)
-
   s = s.after(falcon_reset(s, chip, base))
   # target=0 is FB (not in published headers)
-  s = WREG32_FIELD(s, reg("NV_PFALCON_FBIF_TRANSCFG")[0], target=0, mem_type=regs["NV_PFALCON_FBIF_TRANSCFG_MEM_TYPE_PHYSICAL"])
+  s = WREG32_FIELD(s, regs["NV_PFALCON_FBIF_TRANSCFG"].with_base(base)[0], target=0, mem_type=regs["NV_PFALCON_FBIF_TRANSCFG_MEM_TYPE_PHYSICAL"])
 
-  cmd = reg("NV_PFALCON_FALCON_DMATRFCMD")
+  cmd = regs["NV_PFALCON_FALCON_DMATRFCMD"].with_base(base)
+  dma_base, dma_base1 = regs["NV_PFALCON_FALCON_DMATRFBASE"].with_base(base), regs["NV_PFALCON_FALCON_DMATRFBASE1"].with_base(base)
   for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
     s = wait_reg(s, cmd, "DMA does not progress", full=0)
-    s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_DMATRFBASE"), reg("NV_PFALCON_FALCON_DMATRFBASE1"), (image + off - vaddr) >> 8)
+    s = WREG32_PAIR(s, dma_base, dma_base1, (image + off - vaddr) >> 8)
     chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
     s = s.after(falcon_dma(s.after(chunk), chip, base, chunk * 256 + paddr, chunk * 256 + vaddr, code).end(chunk))
     s = wait_reg(s, cmd, "DMA does not complete", idle=1)
 
   # What the boot rom checks the signature with, and where the code starts
   pkc_off, engine_id, ucode_id = brom
-  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_PARAADDR")[0], pkc_off)
-  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_ENGIDMASK"), engine_id)
-  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_CURR_UCODE_ID"), ucode_id)
-  s = WREG32(s, reg("NV_PFALCON2_FALCON_MOD_SEL"), algo=regs["NV_PFALCON2_FALCON_MOD_SEL_ALGO_RSA3K"])
-  s = WREG32(s, reg("NV_PFALCON_FALCON_BOOTVEC"), imem[2])
-  if mailbox is not None: s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_MAILBOX0"), reg("NV_PFALCON_FALCON_MAILBOX1"), mailbox)
+  s = WREG32(s, regs["NV_PFALCON2_FALCON_BROM_PARAADDR"].with_base(base)[0], pkc_off)
+  s = WREG32(s, regs["NV_PFALCON2_FALCON_BROM_ENGIDMASK"].with_base(base), engine_id)
+  s = WREG32(s, regs["NV_PFALCON2_FALCON_BROM_CURR_UCODE_ID"].with_base(base), ucode_id)
+  s = WREG32(s, regs["NV_PFALCON2_FALCON_MOD_SEL"].with_base(base), algo=regs["NV_PFALCON2_FALCON_MOD_SEL_ALGO_RSA3K"])
+  s = WREG32(s, regs["NV_PFALCON_FALCON_BOOTVEC"].with_base(base), imem[2])
+  mailbox0, mailbox1 = regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(base), regs["NV_PFALCON_FALCON_MAILBOX1"].with_base(base)
+  if mailbox is not None: s = WREG32_PAIR(s, mailbox0, mailbox1, mailbox)
 
-  return wait_reg(falcon_start_cpu(s, chip, base), reg("NV_PFALCON_FALCON_CPUCTL"), "not halted", halted=1).sink()
+  return wait_reg(falcon_start_cpu(s, chip, base), regs["NV_PFALCON_FALCON_CPUCTL"].with_base(base), "not halted", halted=1).sink()
 
 @uopfunc
 def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, wpr_meta:int) -> UOp:
