@@ -267,10 +267,9 @@ def add_war_barrier(end:UOp):
   rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and r.vmax > 0]
   if not rngs or end.src[0].op is Ops.BARRIER: return None
   sl = end.src[0].backward_slice_with_self
-  # only stores that are inside this loop body (not in the backward slice through AFTER chains from other loops)
-  store_bufs = {x.buf_uop for x in sl if _is_local_store(x) and any(r in x.ranges for r in rngs)}
-  # a load whose buffer matches a local store's buffer is necessarily a local load
-  if not any(x.op is Ops.LOAD and x.src[0].buf_uop in store_bufs for x in sl): return None
+  # AFTER chains can reach earlier loops. Both accesses must belong to the same loop and buffer.
+  stores = {(r, x.buf_uop) for x in sl if _is_local_store(x) for r in rngs if r in x.ranges}
+  if not stores or not any((r, x.src[0].buf_uop) in stores for x in sl if x.op is Ops.LOAD for r in rngs if r in x.ranges): return None
   return end.replace(src=(UOp(Ops.BARRIER, src=(end.src[0],)),)+end.src[1:])
 
 pm_implicit_barriers = PatternMatcher([

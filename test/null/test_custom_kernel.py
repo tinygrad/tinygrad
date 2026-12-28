@@ -101,6 +101,19 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 2)
 
+  def test_local_barrier_load_before_loop(self):
+    # Reuse the same local buffer after a read. The store-only loop needs no barrier between iterations.
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
+      tmp = UOp.placeholder((4, 8), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      ready = tmp[l, 0].store(A[l, 0]).barrier()
+      read = C[l, 0].store(tmp.after(ready)[(l+1)%4, 0]).barrier()
+      fill = tmp.after(read)[l, k].store(A[l, k]).end(k).barrier()
+      return C[l, 1].store(tmp.after(fill)[(l+1)%4, 7]).end(l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(4, 2), Tensor.empty(4, 8), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual(len([u for u in uops if u.op is Ops.BARRIER]), 3)
+
   def test_local_barrier_after_ended_loop(self):
     # tmp is read after the k loop that stored it. the barrier before the read leaves no range open
     def kernel(C:UOp, A:UOp) -> UOp:
