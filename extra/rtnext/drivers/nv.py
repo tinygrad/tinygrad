@@ -71,10 +71,10 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   regs, cfg = REGS[chip], s.cfield(State.cfg).load()
   s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
   s, _ = pci_cfg(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER)
-  if chip == "gb202": s = wait_reg(s, regs["NV_THERM_I2CS_SCRATCH"], 0xffffffff, 0xff, err="gpu is not ready after the reset")
+  if chip == "gb202": s = wait_cond(s, lambda s: RREG32(s, regs["NV_THERM_I2CS_SCRATCH"]), value=0xff, err="gpu is not ready after the reset")
   else: # the boot progress is readable once its mask says so
-    s = wait_field(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
-    s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05"][0], 0xff, 0xff, err="gpu is not ready after the reset")
+    s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
+    s = wait_cond(s, lambda s: RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05"][0]), 0xff, 0xff, err="gpu is not ready after the reset")
 
   # Vram, and the header of the pci device: the gsp wants to know its ids and bars
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
@@ -139,11 +139,8 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
   msg = err.encode().ljust(State.err_msg.size, b"\0")
   return UOp.cond(failed, lambda s: mem_copy(s.after(s.cfield(State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
 
-def wait_reg(s:UOp, reg:NVReg, mask:int, value:int, **kwargs) -> UOp:
-  return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)
-
-def wait_field(s:UOp, reg:NVReg, err:str, timeout_ms=10000, **fields) -> UOp:
-  return wait_reg(s, reg, reg.mask(*fields), reg.encode(**fields), timeout_ms=timeout_ms, err=err)
+def wait_reg(s:UOp, reg:NVReg, err:str, timeout_ms=10000, **fields) -> UOp:
+  return wait_cond(s, lambda s: RREG32(s, reg), reg.mask(*fields), reg.encode(**fields), timeout_ms, err)
 
 # **** firmware and boot memory
 
@@ -213,13 +210,13 @@ def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
   hwcfg2, bcr = regs["NV_PFALCON_FALCON_HWCFG2"].with_base(base), regs["NV_PRISCV_RISCV_BCR_CTRL"].with_base(base)
   s = sleep(WREG32(s, engine, reset=1), 0.1)
   s = WREG32(s, engine, reset=0)
-  s = wait_field(s, hwcfg2, "Scrubbing not completed", mem_scrubbing=0)
+  s = wait_reg(s, hwcfg2, "Scrubbing not completed", mem_scrubbing=0)
   if riscv: return WREG32(s, bcr, core_select=1, valid=0, brfetch=1).sink()
 
   # A falcon with a riscv core has to be told which of the two runs
   def select_falcon(s:UOp) -> UOp:
     s = WREG32(s, bcr, core_select=0)
-    s = wait_field(s, bcr, "RISCV core not booted", valid=1)
+    s = wait_reg(s, bcr, "RISCV core not booted", valid=1)
     s, chip_id = RREG32(s, regs["NV_PMC_BOOT_0"])
     return WREG32(s, regs["NV_PFALCON_FALCON_RM"].with_base(base), chip_id)
   s, cfg = RREG32(s, hwcfg2)
@@ -240,7 +237,7 @@ def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when
 def falcon_dma(s:UOp, chip:str, base:int, paddr:UOp, vaddr:UOp, code:int) -> UOp: # 256 bytes of the image, to the code or the data
   regs = REGS[chip]
   cmd = regs["NV_PFALCON_FALCON_DMATRFCMD"].with_base(base)
-  s = wait_field(s, cmd, "DMA does not progress", full=0)
+  s = wait_reg(s, cmd, "DMA does not progress", full=0)
   s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFMOFFS"].with_base(base), paddr)
   s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFFBOFFS"].with_base(base), vaddr)
   return WREG32(s, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code).sink()
@@ -256,11 +253,11 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
 
   cmd = reg("NV_PFALCON_FALCON_DMATRFCMD")
   for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
-    s = wait_field(s, cmd, "DMA does not progress", full=0)
+    s = wait_reg(s, cmd, "DMA does not progress", full=0)
     s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_DMATRFBASE"), reg("NV_PFALCON_FALCON_DMATRFBASE1"), (image + off - vaddr) >> 8)
     chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
     s = s.after(falcon_dma(s.after(chunk), chip, base, chunk * 256 + paddr, chunk * 256 + vaddr, code).end(chunk))
-    s = wait_field(s, cmd, "DMA does not complete", idle=1)
+    s = wait_reg(s, cmd, "DMA does not complete", idle=1)
 
   # What the boot rom checks the signature with, and where the code starts
   pkc_off, engine_id, ucode_id = brom
@@ -271,7 +268,7 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
   s = WREG32(s, reg("NV_PFALCON_FALCON_BOOTVEC"), imem[2])
   if mailbox is not None: s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_MAILBOX0"), reg("NV_PFALCON_FALCON_MAILBOX1"), mailbox)
 
-  return wait_field(falcon_start_cpu(s, chip, base), reg("NV_PFALCON_FALCON_CPUCTL"), "not halted", halted=1).sink()
+  return wait_reg(falcon_start_cpu(s, chip, base), reg("NV_PFALCON_FALCON_CPUCTL"), "not halted", halted=1).sink()
 
 @uopfunc
 def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, wpr_meta:int) -> UOp:
@@ -285,9 +282,9 @@ def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, 
   s = s.after(falcon_reset(s, chip, GSP, riscv=True))
   s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
   s = s.after(falcon_execute_hs(s, chip, SEC2, *booter, mailbox=wpr_meta))
-  s = wait_reg(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2), 0xffffffff, 0, timeout_ms=0, err="Booter failed to execute")
+  s = wait_cond(s, lambda s: RREG32(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2)), value=0, timeout_ms=0, err="Booter failed to execute")
   s = WREG32(s, regs["NV_PFALCON_FALCON_OS"].with_base(GSP), 0x0)
-  return wait_field(s, regs["NV_PRISCV_RISCV_CPUCTL"].with_base(GSP), "GSP Core is not active", timeout_ms=0, active_stat=1).sink()
+  return wait_reg(s, regs["NV_PRISCV_RISCV_CPUCTL"].with_base(GSP), "GSP Core is not active", timeout_ms=0, active_stat=1).sink()
 
 @uopfunc
 def falcon_resume_gsp(s:UOp, chip:str, libos_args:int) -> UOp: # the gsp asks for it: sec2 starts the riscv core again
@@ -295,8 +292,9 @@ def falcon_resume_gsp(s:UOp, chip:str, libos_args:int) -> UOp: # the gsp asks fo
   s = s.after(falcon_reset(s, chip, GSP, riscv=True))
   s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
   s = falcon_start_cpu(s, chip, SEC2)
-  s = wait_field(s, regs["NV_PGC6_BSI_SECURE_SCRATCH_14"], "SEC2 didn't hand off", boot_stage_3_handoff=1)
-  return wait_reg(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2), 0xffffffff, 0, timeout_ms=0, err="Falcon SEC2 failed to execute").sink()
+  s = wait_reg(s, regs["NV_PGC6_BSI_SECURE_SCRATCH_14"], "SEC2 didn't hand off", boot_stage_3_handoff=1)
+  s = wait_cond(s, lambda s: RREG32(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2)), value=0, timeout_ms=0, err="Falcon SEC2 failed to execute")
+  return s.sink()
 
 # imem and dmem are the code and the data of an image: where they are in it, their physical and virtual address in the falcon, the size
 def falcon_fwsec_image(iface:Any) -> tuple: # the firmware in the vbios that sets up the wpr2, with its command
@@ -372,7 +370,7 @@ def fsp_boot_gsp(s:UOp, chip:str, payload:bytes) -> UOp:
   s = wait_cond(s, responded, err="fsp did not respond to the message")
   s, head = RREG32(WREG32(s, regs["NV_PFSP_EMEMC"][0], aincr=1), regs["NV_PFSP_MSGQ_HEAD"][0])
   s = WREG32(s, regs["NV_PFSP_MSGQ_TAIL"][0], head)
-  return wait_field(s, regs["NV_PFALCON_FALCON_HWCFG2"].with_base(GSP), "gsp is locked down", riscv_br_priv_lockdown=0).sink()
+  return wait_reg(s, regs["NV_PFALCON_FALCON_HWCFG2"].with_base(GSP), "gsp is locked down", riscv_br_priv_lockdown=0).sink()
 
 def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes: # the fmc, the firmware that starts the gsp, and what it gets
   bar1, sections = iface.bar_addrs[1], {sh.name: sh.content for sh in elf_loader(nv_fw(f"{iface.chip}-fmc"))[1]}
@@ -421,7 +419,7 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
     elif op == 0x3: s = sleep(s, args[0] / 1e6) # delay us
     elif op == 0x5: s = s.after(falcon_reset(s, chip, GSP))
     elif op == 0x6: s = falcon_start_cpu(s, chip, GSP)
-    elif op == 0x7: s = wait_field(s, REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP), "not halted", halted=1)
+    elif op == 0x7: s = wait_reg(s, REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP), "not halted", halted=1)
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
   return s.sink()
 
