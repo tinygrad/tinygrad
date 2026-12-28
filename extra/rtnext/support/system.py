@@ -1,10 +1,10 @@
 from __future__ import annotations
-import os, mmap, array, ctypes
+import os, mmap, array, ctypes, fcntl
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import DEV, round_up, to_tuple
+from tinygrad.helpers import DEV, round_up, to_tuple, temp
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear
@@ -50,6 +50,18 @@ def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a 
   rows = [line.split() for line in open("/proc/bus/pci/devices").read().splitlines()]
   found = [(int(row[0], 16), device) for row in rows if int(row[1][:4], 16) == vendor and (device:=int(row[1][4:], 16)) in devices]
   return [(f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found]
+
+def flock_acquire(name:str) -> int: # the process holds it until it exits
+  os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
+
+  # Avoid O_CREAT because we don't want to re-create/replace an existing file (triggers extra perms checks) when opening as non-owner.
+  if os.path.exists(lock_name:=temp(name)): lock_fd = os.open(lock_name, os.O_RDWR)
+  else: lock_fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+
+  try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except OSError: raise RuntimeError(f"Failed to acquire lock file {name}. `sudo lsof {lock_name}` may help identify the process holding the lock.")
+
+  return lock_fd
 
 def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its config space, and its bars
   # sysfs gives a device to its user: no driver on it, no functions next to it, enabled

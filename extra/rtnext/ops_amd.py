@@ -16,7 +16,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_link
+from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_link
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
@@ -759,6 +759,7 @@ class PCIIface:
     self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
     # the memory of the gpu, and its state: python and the programs share it
+    flock_acquire(f"am_{self.name}.lock")
     cfg, self.bars = pci_open(self.name)
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
