@@ -207,6 +207,10 @@ class TestCompiler(unittest.TestCase):
       self.assertEqual(MockCompiler("disabled_key").compile_cached("123"), str.encode("123"))
       self.assertIsNone(diskcache_get("disabled_key", "123"))
 
+  def test_clang_cachekey_has_options(self):
+    from tinygrad.runtime.support.compiler_cpu import ClangCompiler
+    with Context(CCACHE=1): self.assertEqual(len({ClangCompiler(["x86_64", "znver2"], extra_options=o).cachekey for o in ([], ["-g"])}), 2)
+
   def test_lvp_cachekey_has_target(self):
     from tinygrad.runtime.autogen import llvm
     from tinygrad.runtime.support.compiler_mesa import LVPCompiler

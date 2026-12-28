@@ -4,7 +4,7 @@ from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
 from tinygrad.uop.ops import Ops, UOp, KernelInfo
-from tinygrad.runtime.ops_dsp import map_src
+from tinygrad.runtime.ops_dsp import DSPCompiler, map_src
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPVector(unittest.TestCase):
@@ -42,10 +42,15 @@ class TestDSPCompiler(unittest.TestCase):
       return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src)))
     self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3]), fxn=kernel)[0].tolist(), [2, 3, 4])
 
+  def test_link_flags_in_cache_key(self):
+    lib = (c:=DSPCompiler()).link(objs:=[c.compile("int entry(void) { return 0; }")])
+    c.args.append("-s")
+    self.assertNotEqual(c.link(objs), lib)
+
   def test_stack_frame(self):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
     compile_frame(4096)
-    with self.assertRaisesRegex(RuntimeError, "stack frame size"): compile_frame(16384)
+    with self.assertRaises(subprocess.CalledProcessError): compile_frame(16384)
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPMemory(unittest.TestCase):
