@@ -31,8 +31,6 @@ class NVReg:
   off:Any # a function of the index for an array
   fields:dict[str, tuple[int, int]]
 
-  @property
-  def addr(self) -> int: return self.base + self.off
   def __getitem__(self, idx:int) -> NVReg: return replace(self, off=self.off(idx))
   def with_base(self, base:int) -> NVReg: return replace(self, base=base + self.base)
   def encode(self, **fields) -> int: return functools.reduce(int.__or__, (value << self.fields[name][0] for name, value in fields.items()), 0)
@@ -112,9 +110,9 @@ def nv_fini(iface:Any):
 
 # **** access
 
-def RREG32(s:UOp, reg:NVReg) -> tuple[UOp, UOp]: return mem_load(s, mmio_for(s), reg.addr // 4)
+def RREG32(s:UOp, reg:NVReg) -> tuple[UOp, UOp]: return mem_load(s, mmio_for(s), (reg.base + reg.off) // 4)
 
-def WREG32(s:UOp, reg:NVReg, val:UOp|int=0, **fields) -> UOp: return mem_store(s, mmio_for(s), reg.addr // 4, val | reg.encode(**fields))
+def WREG32(s:UOp, reg:NVReg, val:UOp|int=0, **fields) -> UOp: return mem_store(s, mmio_for(s), (reg.base + reg.off) // 4, val | reg.encode(**fields))
 
 def WREG32_FIELD(s:UOp, reg:NVReg, **fields) -> UOp:
   s, val = RREG32(s, reg)
