@@ -265,17 +265,19 @@ def add_raw_barrier(after:UOp):
 def add_war_barrier(end:UOp):
   # a LOCAL buffer stored and loaded in the same loop needs a barrier at the end of the loop body
   rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and r.vmax > 0]
-  if not rngs or end.src[0].op is Ops.BARRIER: return None
+  if not rngs: return None
+  # A nonempty inner loop ending in a workgroup barrier already synchronizes the outer iteration.
+  tail = end.src[0]
+  while tail.op is Ops.END and all(r.src[0].vmin > 0 for r in tail.ended_ranges): tail = tail.src[0]
+  if tail.op is Ops.BARRIER and tail.arg is None: return None
   sl = end.src[0].backward_slice_with_self
   # AFTER chains can reach earlier loops. Both accesses must belong to the same loop and buffer.
   stores = {(r, x.buf_uop) for x in sl if _is_local_store(x) for r in rngs if r in x.ranges}
   if not stores or not any((r, x.src[0].buf_uop) in stores for x in sl if x.op is Ops.LOAD for r in rngs if r in x.ranges): return None
   return end.replace(src=(UOp(Ops.BARRIER, src=(end.src[0],)),)+end.src[1:])
 
-pm_implicit_barriers = PatternMatcher([
-  (UPat(Ops.AFTER, name="after"), add_raw_barrier),
-  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
-])
+pm_raw_barriers = PatternMatcher([(UPat(Ops.AFTER, name="after"), add_raw_barrier)])
+pm_war_barriers = PatternMatcher([(UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier)])
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
@@ -379,14 +381,17 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # commit every const still bare so no renderer reads one
   sink = graph_rewrite(sink, pm_cast_const, name="cast consts", walk=True)
 
-  # add implicit barriers (stores/loads through LOCAL memory ordered by AFTER or across loop iterations need workgroup barriers)
-  sink = graph_rewrite(sink, pm_implicit_barriers, name="add implicit barriers")
+  # Order local loads before control flow adds unrelated dependencies to range bounds.
+  sink = graph_rewrite(sink, pm_raw_barriers, name="add implicit RAW barriers")
 
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
   # this was the linearizer
   sink = add_control_flow(sink)
+
+  # Loop-carried dependencies need the enclosing ranges added by control flow.
+  sink = graph_rewrite(sink, pm_war_barriers, name="add implicit WAR barriers")
 
   # put the variables in slots
   num_params = max([x.arg.slot + 1 for x in sink.toposort() if x.op is Ops.PARAM and x.arg.slot != -1], default=0)

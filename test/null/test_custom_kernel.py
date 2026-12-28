@@ -101,6 +101,32 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 2)
 
+  def test_loop_local_barrier_inner_loop_store(self):
+    # The inner loop only writes. Synchronize before the neighbor read and before the next outer iteration.
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1), UOp.range(4, 2)
+      tmp = UOp.placeholder((4, 4), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      fill = tmp[l, k].store(A[t, l, k]).end(k)
+      return C[t, l].store(tmp.after(fill)[(l+1)%4, 0]).end(t).end(l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(8, 4), Tensor.empty(8, 4, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.END, Ops.BARRIER)],
+                     [Ops.RANGE, Ops.RANGE, Ops.END, Ops.BARRIER, Ops.BARRIER, Ops.END])
+
+  def test_loop_local_barrier_indirect_outer_range(self):
+    # tmp[k] depends on t only through the reduction loop's placement inside t.
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1), UOp.range(4, 2)
+      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      ready = tmp[l].store(A[0, l, 0]).barrier()
+      v = (tmp.after(ready)[k] + A[t, l, k]).reduce(k, arg=Ops.ADD)
+      read = C[t, l].store(v).barrier()
+      return tmp.after(read)[l].store(A[t, l, 0]).end(t, l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(8, 4), Tensor.empty(8, 4, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([u.op for u in uops if u.op in (Ops.RANGE, Ops.END, Ops.BARRIER)],
+                     [Ops.BARRIER, Ops.RANGE, Ops.RANGE, Ops.END, Ops.BARRIER, Ops.BARRIER, Ops.END])
+
   def test_local_barrier_load_before_loop(self):
     # Reuse the same local buffer after a read. The store-only loop needs no barrier between iterations.
     def kernel(C:UOp, A:UOp) -> UOp:
