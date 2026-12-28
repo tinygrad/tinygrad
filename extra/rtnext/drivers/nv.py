@@ -149,8 +149,7 @@ def vram_init(iface:Any, data:bytes, align=0x1000) -> int: # memory of the drive
 
 # **** mmu
 
-# the address space never changes, one table of 512MB entries has all of it: the memory of the gsp, a window for memory of the host,
-# all of the vram, all of the vram uncached. The tables above it have one entry each
+# the address space never changes: one table of 512MB entries has all of it, the tables above it have one entry each
 GSP_RESERVED, HOST, HOST_SIZE, VRAM, VRAM_UNCACHED = 64 << 30, 96 << 30, 32 << 30, 128 << 30, 192 << 30
 
 @uopfunc
@@ -400,8 +399,7 @@ def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes: # the fmc
 
 # **** gsp
 
-# memory of the host: a page of page addresses, the queue of commands, the queue of messages. A queue is a page of headers and 63 pages of entries,
-# the read pointer of a queue is in the headers of the other one
+# host memory: a page of page addresses, then two queues, each a page of headers (with the read pointer of the other queue) and 63 of entries
 ROOT, PRIV_ROOT, QUEUE_SIZE = 0xc1000000, 0xc1e00004, 0x40000
 CMDQ, MSGQ, RPC_SIZE = 0x1000, 0x1000 + QUEUE_SIZE, 0x1000 + 2 * QUEUE_SIZE
 WRITE_PTR, READ_PTR, QUEUE_PAGES = nv.msgqTxHeader.writePtr.offset, ctypes.sizeof(nv.msgqTxHeader), QUEUE_SIZE // 0x1000 - 1
