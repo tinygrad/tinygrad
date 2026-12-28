@@ -3,7 +3,8 @@ from collections.abc import Callable
 
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops
+from tinygrad.uop.ops import AxisType, Ops
+from slopkernels.src import KernelInfo
 
 from slopkernels.src.amd import (MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
                                  _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
@@ -1271,21 +1272,28 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
     ti, tj = UOp.range(tm, rid + 4), UOp.range(tn, rid + 5)
     return acc[ti, tj, 7].store(_pin_f32(acc.after(w, r_pin)[ti, tj, 7].load(), w)).end(tj, ti, r_pin, sl_r)
 
-  # Single-buffered B_lds + 1-stage register prefetch
+  # Single-buffered B_lds + 1-stage register prefetch + lgkmcnt(0) RDNA3 barrier (0% bank conflicts!)
   fast_r3 = [q for q in qts if q in _R3_FAST_B_QUANTS]
   is_fast_r3 = UOp.const(ggml_type in _R3_FAST_B_QUANTS, dtypes.bool) if isinstance(ggml_type, int) else functools.reduce(
     lambda a, b: a | b, (ggml_type.eq(q) for q in fast_r3))
   def _load_b_all(kt_v:UOp, dep:tuple[UOp, ...], rid:int, r_id:int) -> UOp:
     rf = UOp.range(is_fast_r3.cast(dtypes.weakint), r_id)
     return _qswitch(ggml_type, [(q, load_b_reg_q(q, kt_v, (*dep, rf), rid)[0]) for q in fast_r3]).end(rf)
-  pre_ld = _load_b_all(UOp.const(0, dtypes.weakint), (), 25, 24)
+  sink_r3 = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  s0_r3 = sink_r3[0].store(UOp.const(0, dtypes.int32))
+  def _r3b(*deps:UOp, bid:int=0) -> UOp:
+    v = sink_r3.after(*deps)[0].load()
+    return sink_r3.after(*deps)[0].store(_nat(
+      f'({{{{ int _x = ({{0}}); __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_s_barrier(); _x ^ {bid}; }}}})',
+      dtypes.int32, v, inline=False))
+  pre_ld = _load_b_all(UOp.const(0, dtypes.weakint), (s0_r3,), 25, 24)
   kt = UOp.range(total_kt, 10)
   br_prev: dict[int, tuple[UOp, ...]] = {q: (UOp.group(pre_ld, kt),) for q in fast_r3}
-  st_cur = store_b_lds(UOp.const(0, dtypes.weakint), br_prev, kt, (pre_ld, kt), 44).barrier()
+  st_cur = _r3b(store_b_lds(UOp.const(0, dtypes.weakint), br_prev, kt, (pre_ld, kt), 44), bid=1)
   r_ld = UOp.range((kt + 1 < total_kt).cast(dtypes.weakint), 11)
   ld_nxt = _load_b_all((kt + 1).minimum(total_kt - 1), (st_cur, kt, r_ld), 30, 29).end(r_ld)
   pb = compute_slice(kt, B_lds.after(st_cur, kt)[0], acc.after(st_cur, kt), 0, k16_pw, 34)
-  done = pb.barrier(ld_nxt).end(kt)
+  done = _r3b(pb, ld_nxt, bid=2).end(kt)
   r_w1 = UOp.range(has_wk.logical_not().cast(dtypes.weakint), 193)
   tm_o1, tn_o1, e_o1 = UOp.range(tm, 190), UOp.range(tn, 191), UOp.range(8, 192, AxisType.UPCAST)
   om1_raw = block_m * bm + (wave_m * tm + tm_o1) * 16 + e_o1 * 2 + lg

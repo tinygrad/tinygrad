@@ -1347,6 +1347,7 @@ class KernelInfo:
   beam: int = 0
   optimized: bool = False       # the AST has been through the optimizer, skip re-optimization
   kernel: bool = True           # launched by the runtime, not called from another kernel
+  implicit_barriers: bool = True  # insert workgroup barriers for local memory dependencies
   @property
   def function_name(self): return to_function_name(self.name)
 

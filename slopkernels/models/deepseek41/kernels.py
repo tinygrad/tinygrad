@@ -2,7 +2,8 @@ from __future__ import annotations
 import functools, math
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.renderer import Estimates
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg, UOp
+from tinygrad.uop.ops import AxisType, Ops, ParamArg, UOp
+from slopkernels.src import KernelInfo
 
 from slopkernels.src.amd import (LOG2E, MFMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _ds_bpermute as _amd_bpermute, _fast_exp2,
                                  _fast_fmax, _fast_log2, _lane_xor as _amd_lane_xor, _nat, _reg)

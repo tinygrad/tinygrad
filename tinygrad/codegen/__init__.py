@@ -262,25 +262,20 @@ def add_raw_barrier(after:UOp):
   if not any(_is_local_store(x) for x in deps): return None
   return after.src[0].after(UOp(Ops.BARRIER, src=after.src[1:]))
 
-def ends_in_barrier(x:UOp) -> bool:
-  # An inner barrier covers the loop exit only if the loop runs and the barrier stays inside it.
-  while x.op is Ops.END and x.src[1].src[0].vmin > 0 and x.src[1] in x.src[0].ranges: x = x.src[0]
-  return x.op is Ops.BARRIER and x.arg is None
-
 def add_war_barrier(end:UOp):
-  # pm_split_ends has already separated the loops. BACKEDGE also evaluates a condition before repeating.
-  body, r, *cond = end.src
-  if r.axis_type not in (AxisType.WEAK, AxisType.LOOP) or r.vmax <= 0 or (not cond and ends_in_barrier(body)): return None
-  # AFTER chains can reach earlier loops. Both accesses must belong to this loop and the same buffer.
-  stores = {x.buf_uop for x in end.backward_slice if _is_local_store(x) and r in x.ranges}
-  if not stores or not any(x.op is Ops.LOAD and r in x.ranges and x.src[0].buf_uop in stores for x in end.backward_slice): return None
-  return end.replace(src=(body.barrier(*cond), r, *cond))
+  # a LOCAL buffer stored and loaded in the same loop needs a barrier at the end of the loop body
+  rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and r.vmax > 0]
+  if not rngs or end.src[0].op is Ops.BARRIER: return None
+  sl = end.src[0].backward_slice_with_self
+  # only stores that are inside this loop body (not in the backward slice through AFTER chains from other loops)
+  store_bufs = {x.buf_uop for x in sl if _is_local_store(x) and any(r in x.ranges for r in rngs)}
+  # a load whose buffer matches a local store's buffer is necessarily a local load
+  if not any(x.op is Ops.LOAD and x.src[0].buf_uop in store_bufs for x in sl): return None
+  return end.replace(src=(UOp(Ops.BARRIER, src=(end.src[0],)),)+end.src[1:])
 
-pm_raw_barriers = PatternMatcher([(UPat(Ops.AFTER, name="after"), add_raw_barrier)])
-pm_war_barriers = PatternMatcher([
+pm_implicit_barriers = PatternMatcher([
+  (UPat(Ops.AFTER, name="after"), add_raw_barrier),
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
-  # A newly inserted loop barrier can also cover the load immediately after the loop.
-  (UPat(Ops.BARRIER, src=(UPat(Ops.END, name="end"),), name="b"), lambda b,end: end if b.arg is None and ends_in_barrier(end) else None),
 ])
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
@@ -385,17 +380,14 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # commit every const still bare so no renderer reads one
   sink = graph_rewrite(sink, pm_cast_const, name="cast consts", walk=True)
 
-  # Order local loads before control flow adds unrelated dependencies to range bounds.
-  sink = graph_rewrite(sink, pm_raw_barriers, name="add implicit RAW barriers")
+  # add implicit barriers (stores/loads through LOCAL memory ordered by AFTER or across loop iterations need workgroup barriers)
+  if ast.arg.implicit_barriers: sink = graph_rewrite(sink, pm_implicit_barriers, name="add implicit barriers")
 
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
   # this was the linearizer
   sink = add_control_flow(sink)
-
-  # Loop-carried dependencies need the enclosing ranges added by control flow.
-  sink = graph_rewrite(sink, pm_war_barriers, name="add implicit WAR barriers", walk=True)
 
   # put the variables in slots
   num_params = max([x.arg.slot + 1 for x in sink.toposort() if x.op is Ops.PARAM and x.arg.slot != -1], default=0)

@@ -3,7 +3,8 @@ import functools, math
 from typing import Callable
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
+from tinygrad.uop.ops import AxisType, Ops, ParamArg
+from slopkernels.src import KernelInfo
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, _amd_byte_perm, _amd_fdot2, _amd_load, _argmax_kernel, _fast_exp2,
                                  _lane_xor, _nat, _reg, _unbind, warp_reduce)
 from slopkernels.src.amd_gguf import (_DOT_U8_QUANTS, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q8_0, _direct_group_dot_fn, _gemv_base,

@@ -2,7 +2,8 @@ from __future__ import annotations
 import functools
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops
+from tinygrad.uop.ops import AxisType, Ops
+from slopkernels.src import KernelInfo
 from slopkernels.models.kernels import _GRID_LEN, _block_sum, _dequant_group, _p, _v, _vtok
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, _amd_fdot2, _amd_load, _cvt_pk_f16, _fast_exp2, _fast_fmax,
                                  _fast_log2, _reg, _unbind, warp_reduce)
