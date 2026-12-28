@@ -137,7 +137,7 @@ def to_symbol(b:UOp) -> UOp: # its symbol is near memory, or a cell with the add
 def symbol_address(g:UOp) -> UOp|None:
   b, offset = g.src[0].buffer_view
   if b.op is not Ops.EXTERN: return None
-  return UOp.native(f"(*(__xdata unsigned long long*){{}}+{offset}ull)", dtype=dtypes.uint64, fmt=True).call(to_symbol(b), inline=True)
+  return to_symbol(b).bitcast(dtypes.uint64).index(0).load() + offset
 
 Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ms: timer_ms(ms)),
