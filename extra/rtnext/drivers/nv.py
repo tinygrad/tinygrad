@@ -2,7 +2,7 @@ from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
-from tinygrad.uop.ops import Ops, UOp, uopfunc
+from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, host_of
 from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_down, round_up
@@ -233,7 +233,7 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
     dma = WREG32(dma, regs["NV_PFALCON_FALCON_DMATRFMOFFS"].with_base(base), chunk * 256 + paddr)
     dma = WREG32(dma, regs["NV_PFALCON_FALCON_DMATRFFBOFFS"].with_base(base), chunk * 256 + vaddr)
     dma = WREG32(dma, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code)
-    s = s.after(UOp(Ops.NOOP).after(dma).end(chunk))
+    s = s.after(dma.sink().end(chunk))
     s = wait_reg(s, cmd, "DMA does not complete", idle=1)
 
   # What the boot rom checks the signature with, and where the code starts
