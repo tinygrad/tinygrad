@@ -2,10 +2,10 @@ from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator
-from tinygrad.uop.ops import UOp, uopfunc
+from tinygrad.uop.ops import Ops, UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, host_of
-from tinygrad.helpers import DEBUG, ceildiv, fetch, hi32, lo32, round_up
+from tinygrad.helpers import DEBUG, ceildiv, fetch, hi32, lo32, round_down, round_up
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
@@ -15,12 +15,21 @@ from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pc
 
 # **** gpus: a chip is the template of the programs, all of it is known when they are compiled
 
-PCI_IDS = {0x2b: "gb202", 0x2c: "gb202", 0x2d: "gb202", 0x2f: "gb202"} # by the high byte of the device id
+PCI_IDS = {0x22: "ga102", 0x24: "ga102", 0x25: "ga102", 0x26: "ad102", 0x27: "ad102", 0x28: "ad102", # by the high byte of the device id
+           0x2b: "gb202", 0x2c: "gb202", 0x2d: "gb202", 0x2f: "gb202"}
 
-# levels: what an entry of the page tables above the 512MB entries is for. classes: channel, compute, copy, decoder
-CHIPS:dict[str, dict[str, Any]] = {
-  "gb202": dict(levels=(56, 47, 38), root_entries=2, config_mirror=0x92000, classes=(nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A, nv_gpu.BLACKWELL_COMPUTE_B,
-    nv_gpu.BLACKWELL_DMA_COPY_B, nv_gpu.NVCFB0_VIDEO_DECODER))}
+# mmu: the version of its entries. levels: what an entry of the page tables above the 512MB entries is for. headers: where the registers are
+FALCON_BOOT:dict[str, Any] = dict(mmu=2, levels=(47, 38), root_entries=4, config_mirror=0x88000, headers=(("dev_mmu", "tu102"),
+  *[(name, "ga102") for name in ("dev_falcon_v4", "dev_riscv_pri", "dev_fbif_v4", "dev_falcon_second_pri", "dev_sec_pri")]))
+FSP_BOOT:dict[str, Any] = dict(mmu=3, levels=(56, 47, 38), root_entries=2, config_mirror=0x92000, headers=(("dev_therm", "gb202"),
+  *[(name, "gh100") for name in ("dev_mmu", "dev_falcon_v4", "dev_vm", "dev_fsp_pri")]))
+
+# classes: channel, compute, copy, decoder
+CHIPS = {
+  "ga102": dict(FALCON_BOOT, classes=(nv_gpu.AMPERE_CHANNEL_GPFIFO_A, nv_gpu.AMPERE_COMPUTE_B, nv_gpu.AMPERE_DMA_COPY_B, None)),
+  "ad102": dict(FALCON_BOOT, classes=(nv_gpu.AMPERE_CHANNEL_GPFIFO_A, nv_gpu.ADA_COMPUTE_A, nv_gpu.AMPERE_DMA_COPY_B, nv_gpu.NVC9B0_VIDEO_DECODER)),
+  "gb202": dict(FSP_BOOT, classes=(nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A, nv_gpu.BLACKWELL_COMPUTE_B, nv_gpu.BLACKWELL_DMA_COPY_B,
+    nv_gpu.NVCFB0_VIDEO_DECODER))}
 
 @dataclass(frozen=True)
 class NVReg:
@@ -32,12 +41,12 @@ class NVReg:
   def addr(self) -> int: return self.base + self.off
   def __getitem__(self, idx:int) -> NVReg: return replace(self, off=self.off(idx))
   def encode(self, **fields) -> int: return functools.reduce(int.__or__, (value << self.fields[name][0] for name, value in fields.items()), 0)
+  def mask(self, *names) -> int: return self.encode(**{name: (2 << (self.fields[name][1] - self.fields[name][0])) - 1 for name in names})
 
 @functools.cache
 def regs_for(chip:str) -> dict[str, Any]: # a later header overrides the ones before it
-  headers = [("dev_fb", "tu102"), ("dev_gc6_island", "ga102"), ("dev_therm", "gb202"), ("dev_mmu", "gh100"), ("dev_gsp", "ga102"),
-    ("dev_falcon_v4", "gh100"), ("dev_vm", "tu102"), ("dev_vm", "gh100"), ("dev_fsp_pri", "gh100"), ("dev_bus", "tu102")]
-  regs = {k: v for name, arch in headers for k, v in getattr(getattr(nv_regs, name), arch).items()}
+  headers = [("nv_ref", "regs"), ("dev_fb", "tu102"), ("dev_gc6_island", "ga102"), ("dev_vm", "tu102"), ("dev_gsp", "ga102"), ("dev_bus", "tu102")]
+  regs = {k: v for name, arch in (*headers, *CHIPS[chip]["headers"]) for k, v in getattr(getattr(nv_regs, name), arch).items()}
   return {k: NVReg(*v) if isinstance(v, tuple) else v for k, v in regs.items()}
 
 # **** state: what the programs know only when they run. python reads it too
@@ -67,12 +76,16 @@ def nv_set_bus_master(s:UOp, chip:str, enable:bool) -> UOp: # read back to flush
 
 @uopfunc
 def nv_wait_for_reset(s:UOp, chip:str) -> UOp:
+  regs = regs_for(chip)
   s = UOp.cond(s.cfield(State.wpr2).load().ne(0), lambda s: sleep(s, 0.1), s) # until the device can respond again
   s = s.after(nv_set_bus_master(s, chip, True))
-  s = wait_reg(s, regs_for(chip)["NV_THERM_I2CS_SCRATCH"], 0xffffffff, 0xff, err="gpu is not ready after the reset")
+  if chip == "gb202": s = wait_reg(s, regs["NV_THERM_I2CS_SCRATCH"], 0xffffffff, 0xff, err="gpu is not ready after the reset")
+  else: # the boot progress is readable once its mask says so
+    s = wait_field(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
+    s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05"][0], 0xff, 0xff, err="gpu is not ready after the reset")
 
   # Vram, and the header of the pci device: the gsp wants to know its ids and bars
-  s, vram_mb = RREG32(s, regs_for(chip)["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
+  s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
   for i in range(16):
     s, word = pci_cfg(s, s.cfield(State.cfg).load(), i * 4, 4)
@@ -91,9 +104,10 @@ def nv_init(iface:Any):
   iface.handles, iface.rpc_seq, iface.chan_runlists = itertools.count(0xcf000000), itertools.count(), {}
 
   # The gsp reads its system info and registry from the queue when it starts, bar 1 is ours again when it is done
-  libos_args, wpr_meta = gsp_init_libos_args(iface), gsp_init_wpr_meta(iface)
+  iface.libos_args, wpr_meta = gsp_init_libos_args(iface), gsp_init_wpr_meta(iface)
   gsp_send_system_info(iface)
-  iface.run(fsp_boot_gsp, fsp_cot_payload(iface, libos_args, wpr_meta))
+  if iface.chip == "gb202": iface.run(fsp_boot_gsp, fsp_cot_payload(iface, iface.libos_args, wpr_meta))
+  else: iface.run(falcon_boot_gsp, falcon_fwsec_image(iface), falcon_booter_image(iface), iface.libos_args, wpr_meta)
   gsp_wait_resp(iface, nv.NV_VGPU_MSG_EVENT_GSP_INIT_DONE)
   iface.run(gsp_unblock_bar1)
   gsp_init_golden_image(iface)
@@ -110,6 +124,12 @@ def nv_fini(iface:Any):
 def RREG32(s:UOp, reg:NVReg) -> tuple[UOp, UOp]: return mem_load(s, mmio_for(s), reg.addr // 4)
 
 def WREG32(s:UOp, reg:NVReg, val:UOp|int=0, **fields) -> UOp: return mem_store(s, mmio_for(s), reg.addr // 4, val | reg.encode(**fields))
+
+def WREG32_FIELD(s:UOp, reg:NVReg, **fields) -> UOp:
+  s, val = RREG32(s, reg)
+  return WREG32(s, reg, val & (~reg.mask(*fields) & 0xffffffff), **fields)
+
+def WREG32_PAIR(s:UOp, lo:NVReg, hi:NVReg, val:UOp|int) -> UOp: return WREG32(WREG32(s, lo, lo32(val)), hi, hi32(val))
 
 def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
   start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
@@ -128,11 +148,23 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
 def wait_reg(s:UOp, reg:NVReg, mask:int, value:int, **kwargs) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)
 
+def wait_field(s:UOp, reg:NVReg, err:str, timeout_ms=10000, **fields) -> UOp:
+  return wait_reg(s, reg, reg.mask(*fields), reg.encode(**fields), timeout_ms=timeout_ms, err=err)
+
 # **** firmware and boot memory
 
-def nv_fw(name:str, sha256:str) -> bytes:
-  url = f"https://github.com/tinygrad/open-gpu-kernel-modules/releases/download/firmware-570.190/{name}"
-  return fetch(url, subdir="fw", sha256=sha256).read_bytes()
+FW_HASHES = {
+  "ga102-gsp": "eb92d12eef04eafac12e31f50ebef097aa236cb389ac651496f8f12e38d1aadd",
+  "ga102-bootloader": "82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
+  "ad102-bootloader": "65ab2e6b6e0fca95365c4deac79a34582abcfeb15b6ae234138f22e7183118a8",
+  "gb202-bootloader": "e5e505fb453bcd618a4966464aa601e97a1ced2b1d450cab5bcb69e4043dc7f2",
+  "ga102-booter_load": "4497e3eff7e95c774b8a569d17b27c08c9650158d10b229d2be81cdcad9a085b",
+  "ad102-booter_load": "8b293e19b637c5e22c87a2428d1c71bb13e0904e8a88ac6b3c6c1f2679c6e37a",
+  "gb202-fmc": "e0950cdd16fe7045adbce11543f5b6d13146fca89e78158a9ab07d28dcbe576a"}
+
+def nv_fw(name:str) -> bytes:
+  url = f"https://github.com/tinygrad/open-gpu-kernel-modules/releases/download/firmware-570.190/{name}-570.190.bin"
+  return fetch(url, subdir="fw", sha256=FW_HASHES[name]).read_bytes()
 
 def vram_init(iface:Any, data:bytes, align=0x1000) -> int: # memory of the driver, it is never freed
   paddr = iface.vram.alloc(round_up(len(data), 0x1000), align)
@@ -150,13 +182,15 @@ GSP_RESERVED, HOST, HOST_SIZE, VRAM = 64 << 30, 96 << 30, 32 << 30, (128 << 30, 
 def mmu_invalidate(s:UOp, chip:str) -> UOp:
   reg = regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"]
   s = WREG32(s, reg, all_va=1, all_pdb=1, sys_membar=1, trigger=1)
-  return wait_reg(s, reg, reg.encode(trigger=1), 0, err="mmu invalidate timeout").sink()
+  return wait_field(s, reg, "mmu invalidate timeout", trigger=0).sink()
 
 def mmu_pte(chip:str, paddr:int, table=False, dual=False, system=False, uncached=False) -> int: # dual: 16 bytes, for big and small pages
-  regs, small = regs_for(chip), "_small" if dual else ""
-  if not table: return regs["NV_MMU_VER3_PTE"].encode(valid=1, address_sys=paddr >> 12, aperture=2 if system else 0, kind=6, pcf=int(uncached))
-  pde = regs["NV_MMU_VER3_DUAL_PDE" if dual else "NV_MMU_VER3_PDE"]
-  return pde.encode(is_pte=0, **{f"aperture{small}": 1, f"address{small}": paddr >> 12, f"pcf{small}": 0b10})
+  regs, ver, small = regs_for(chip), CHIPS[chip]["mmu"], "_small" if dual else ""
+  if not table:
+    cache = dict(pcf=int(uncached)) if ver == 3 else dict(vol=int(uncached))
+    return regs[f"NV_MMU_VER{ver}_PTE"].encode(valid=1, address_sys=paddr >> 12, aperture=2 if system else 0, kind=6, **cache)
+  fields = {f"address{small}": paddr >> 12, f"pcf{small}": 0b10} if ver == 3 else {f"address{small}_sys": paddr >> 12, "no_ats": 1}
+  return regs[f"NV_MMU_VER{ver}_{'DUAL_' if dual else ''}PDE"].encode(**{f"aperture{small}": 1}, **fields)
 
 def mmu_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
   pte, upper, vram_size = functools.partial(mmu_pte, iface.chip), len(CHIPS[iface.chip]["levels"]), iface.state.vram_size
@@ -174,6 +208,153 @@ def mmu_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and
   words += b"".join(pte(table, table=True, dual=True).to_bytes(16, "little") for table in range(ptb, end, 0x1000))
   iface.bars[1].host[0:end] = words.ljust(end, b"\0")
   return TLSFAllocator(vram_size - (64 << 20) - end, base=end, block_size=0x1000), ptb # the tail is for the falcons
+
+# **** falcon: the cores that start the gsp of ga102 and ad102. A register of a falcon is at the base of the falcon
+
+GSP, SEC2 = 0x110000, 0x840000
+
+def falcon_reg(chip:str, base:int, name:str) -> NVReg: return replace(reg:=regs_for(chip)[name], base=base + reg.base)
+
+@uopfunc
+def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
+  engine = regs_for(chip)["NV_PGSP_FALCON_ENGINE" if base == GSP else "NV_PSEC_FALCON_ENGINE"]
+  hwcfg2, bcr = [falcon_reg(chip, base, name) for name in ("NV_PFALCON_FALCON_HWCFG2", "NV_PRISCV_RISCV_BCR_CTRL")]
+  s = sleep(WREG32(s, engine, reset=1), 0.1)
+  s = WREG32(s, engine, reset=0)
+  s = wait_field(s, hwcfg2, "Scrubbing not completed", mem_scrubbing=0)
+  if riscv: return WREG32(s, bcr, core_select=1, valid=0, brfetch=1).sink()
+
+  # A falcon with a riscv core has to be told which of the two runs
+  def select_falcon(s:UOp) -> UOp:
+    s = WREG32(s, bcr, core_select=0)
+    s = wait_field(s, bcr, "RISCV core not booted", valid=1)
+    s, chip_id = RREG32(s, regs_for(chip)["NV_PMC_BOOT_0"])
+    return WREG32(s, falcon_reg(chip, base, "NV_PFALCON_FALCON_RM"), chip_id)
+  s, cfg = RREG32(s, hwcfg2)
+  return UOp.cond(cfg & hwcfg2.encode(riscv=1), select_falcon, s).sink()
+
+def falcon_disable_ctx_req(s:UOp, chip:str, base:int) -> UOp:
+  s = WREG32_FIELD(s, falcon_reg(chip, base, "NV_PFALCON_FBIF_CTL"), allow_phys_no_ctx=1)
+  return WREG32(s, falcon_reg(chip, base, "NV_PFALCON_FALCON_DMACTL"), 0x0)
+
+def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when it is on
+  s, val = RREG32(s, cpuctl:=falcon_reg(chip, base, "NV_PFALCON_FALCON_CPUCTL"))
+  alias = base + regs_for(chip)["NV_PFALCON_FALCON_CPUCTL_ALIAS"]
+  addr = (val & cpuctl.encode(alias_en=1)).ne(0).where(alias // 4, cpuctl.addr // 4)
+  return mem_store(s, mmio_for(s), addr, cpuctl.encode(startcpu=1))
+
+@uopfunc
+def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tuple, brom:tuple, mailbox:int|None=None) -> UOp:
+  regs, reg = regs_for(chip), functools.partial(falcon_reg, chip, base)
+  s = falcon_disable_ctx_req(s, chip, base)
+  # target=0 is FB (not in published headers)
+  s = WREG32_FIELD(s, reg("NV_PFALCON_FBIF_TRANSCFG")[0], target=0, mem_type=regs["NV_PFALCON_FBIF_TRANSCFG_MEM_TYPE_PHYSICAL"])
+
+  # Dma of the code and the data, 256 bytes at a time
+  cmd = reg("NV_PFALCON_FALCON_DMATRFCMD")
+  for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
+    s = wait_field(s, cmd, "DMA does not progress", full=0)
+    s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_DMATRFBASE"), reg("NV_PFALCON_FALCON_DMATRFBASE1"), (image + off - vaddr) >> 8)
+    chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
+    sent = wait_field(s.after(chunk), cmd, "DMA does not progress", full=0)
+    sent = WREG32(sent, reg("NV_PFALCON_FALCON_DMATRFMOFFS"), chunk * 256 + paddr)
+    sent = WREG32(sent, reg("NV_PFALCON_FALCON_DMATRFFBOFFS"), chunk * 256 + vaddr)
+    sent = WREG32(sent, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code)
+    s = wait_field(s.after(UOp(Ops.NOOP).after(sent).end(chunk)), cmd, "DMA does not complete", idle=1)
+
+  # What the boot rom checks the signature with, and where the code starts
+  pkc_off, engine_id, ucode_id = brom
+  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_PARAADDR")[0], pkc_off)
+  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_ENGIDMASK"), engine_id)
+  s = WREG32(s, reg("NV_PFALCON2_FALCON_BROM_CURR_UCODE_ID"), ucode_id)
+  s = WREG32(s, reg("NV_PFALCON2_FALCON_MOD_SEL"), algo=regs["NV_PFALCON2_FALCON_MOD_SEL_ALGO_RSA3K"])
+  s = WREG32(s, reg("NV_PFALCON_FALCON_BOOTVEC"), imem[2])
+  if mailbox is not None: s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_MAILBOX0"), reg("NV_PFALCON_FALCON_MAILBOX1"), mailbox)
+
+  return wait_field(falcon_start_cpu(s, chip, base), reg("NV_PFALCON_FALCON_CPUCTL"), "not halted", halted=1).sink()
+
+@uopfunc
+def falcon_boot_gsp(s:UOp, chip:str, fwsec:dict, booter:dict, libos_args:int, wpr_meta:int) -> UOp:
+  # The fwsec sets up the wpr2
+  regs = regs_for(chip)
+  s = s.after(falcon_reset(s, chip, GSP))
+  s = s.after(falcon_execute_hs(s, chip, GSP, **fwsec))
+  s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
+  s = wait_cond(s, lambda s: (s, wpr2.ne(0)), timeout_ms=0, err="WPR2 is not initialized")
+
+  # The booter, on sec2, loads the gsp there and starts it
+  s = s.after(falcon_reset(s, chip, GSP, riscv=True))
+  s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
+  s = s.after(falcon_reset(s, chip, SEC2))
+  s = s.after(falcon_execute_hs(s, chip, SEC2, **booter, mailbox=wpr_meta))
+  s = wait_reg(s, falcon_reg(chip, SEC2, "NV_PFALCON_FALCON_MAILBOX0"), 0xffffffff, 0, timeout_ms=0, err="Booter failed to execute")
+  s = WREG32(s, falcon_reg(chip, GSP, "NV_PFALCON_FALCON_OS"), 0x0)
+  return wait_field(s, falcon_reg(chip, GSP, "NV_PRISCV_RISCV_CPUCTL"), "GSP Core is not active", timeout_ms=0, active_stat=1).sink()
+
+@uopfunc
+def falcon_resume_gsp(s:UOp, chip:str, libos_args:int) -> UOp: # the gsp asks for it: sec2 starts the riscv core again
+  regs = regs_for(chip)
+  s = s.after(falcon_reset(s, chip, GSP, riscv=True))
+  s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
+  s = falcon_start_cpu(s, chip, SEC2)
+  s = wait_field(s, regs["NV_PGC6_BSI_SECURE_SCRATCH_14"], "SEC2 didn't hand off", boot_stage_3_handoff=1)
+  return wait_reg(s, falcon_reg(chip, SEC2, "NV_PFALCON_FALCON_MAILBOX0"), 0xffffffff, 0, timeout_ms=0, err="Falcon SEC2 failed to execute").sink()
+
+# imem and dmem are the code and the data of an image: where they are in it, their physical and virtual address in the falcon, the size
+def falcon_fwsec_image(iface:Any) -> dict[str, Any]: # the firmware in the vbios that sets up the wpr2, with its command
+  vbios, off, base_size = array.array('I', iface.bars[0].host.view(0x300000, 0x100000, fmt='I')[:]).tobytes(), 0, 0
+
+  # The images of the vbios are in a row. The pointers count from the extension as if it was right after the base image
+  while True:
+    pci_data = off + struct.unpack_from("<H", vbios, off + nv.OFFSETOF_PCI_EXP_ROM_PCI_DATA_STRUCT_PTR)[0]
+    code_type = vbios[pci_data + nv.OFFSETOF_PCI_DATA_STRUCT_CODE_TYPE]
+    if code_type == nv.NV_BCRT_HASH_INFO_BASE_CODE_TYPE_VBIOS_EXT: break
+    size = struct.unpack_from("<H", vbios, pci_data + nv.OFFSETOF_PCI_DATA_STRUCT_IMAGE_LEN)[0] * nv.PCI_ROM_IMAGE_BLOCK_SIZE
+    if code_type == nv.NV_BCRT_HASH_INFO_BASE_CODE_TYPE_VBIOS_BASE: base_size = size
+    off += size
+  rom = off - base_size
+
+  # The table of the falcon firmwares is one of the bit tokens
+  bit = nv.BIT_HEADER_V1_00.from_buffer_copy(vbios, bit_off:=0x1b0)
+  assert bit.Signature == 0x00544942, f"Invalid BIT header signature {bit.Signature:#x}"
+  tokens = [nv.BIT_TOKEN_V1_00.from_buffer_copy(vbios, bit_off + bit.HeaderSize + i * bit.TokenSize) for i in range(bit.TokenEntries)]
+  data_ptr = [token.DataPtr & 0xffff for token in tokens if token.TokenId == nv.BIT_TOKEN_FALCON_DATA and token.DataVersion == 2][-1]
+  table = rom + nv.BIT_DATA_FALCON_DATA_V2.from_buffer_copy(vbios, data_ptr).FalconUcodeTablePtr
+  hdr = nv.FALCON_UCODE_TABLE_HDR_V1.from_buffer_copy(vbios, table)
+  ucodes = [nv.FALCON_UCODE_TABLE_ENTRY_V1.from_buffer_copy(vbios, table + hdr.HeaderSize + i * hdr.EntrySize) for i in range(hdr.EntryCount)]
+  desc_off = rom + [ucode.DescPtr for ucode in ucodes if ucode.ApplicationID == nv.FALCON_UCODE_ENTRY_APPID_FWSEC_PROD][-1]
+
+  # The descriptor, its signatures, then the image: the code and the data
+  desc = nv.FALCON_UCODE_DESC_V3.from_buffer_copy(vbios, desc_off)
+  image_off, data = desc_off + (desc.Hdr.vDesc >> 16), desc.IMEMLoadSize
+  image = bytearray(vbios[image_off:image_off + round_up(desc.StoredSize, 256)])
+  interfaces = nv.FALCON_APPLICATION_INTERFACE_HEADER_V1.from_buffer_copy(image, first:=data + desc.InterfaceOffset)
+  entries = (nv.FALCON_APPLICATION_INTERFACE_ENTRY_V1 * interfaces.entryCount).from_buffer_copy(image, first + ctypes.sizeof(interfaces))
+  mapper_off = [entry.dmemOffset for entry in entries if entry.id == nv.FALCON_APPLICATION_INTERFACE_ENTRY_ID_DMEMMAPPER][-1]
+
+  # Patch the command (set up the frts region, 1MB before the last MB of the vram) and the last signature in
+  read_vbios = nv.FWSECLIC_READ_VBIOS_DESC(version=0x1, size=ctypes.sizeof(nv.FWSECLIC_READ_VBIOS_DESC), flags=2)
+  frts = nv.FWSECLIC_FRTS_REGION_DESC(version=0x1, size=ctypes.sizeof(nv.FWSECLIC_FRTS_REGION_DESC), frtsRegionSize=0x100, frtsRegionMediaType=2)
+  frts.frtsRegionOffset4K = (iface.state.vram_size - 0x200000) >> 12
+  cmd = bytes(nv.FWSECLIC_FRTS_CMD(readVbiosDesc=read_vbios, frtsRegionDesc=frts))
+  mapper = nv.FALCON_APPLICATION_INTERFACE_DMEM_MAPPER_V3.from_buffer(image, data + mapper_off)
+  mapper.init_cmd = 0x15
+  image[(cmd_off:=data + mapper.cmd_in_buffer_offset):cmd_off + len(cmd)] = cmd
+  image[(sig_off:=data + desc.PKCDataOffset):sig_off + 0x180] = vbios[image_off - 0x180:image_off]
+  imem, dmem = (0, desc.IMEMPhysBase, desc.IMEMVirtBase, desc.IMEMLoadSize), (data, desc.DMEMPhysBase, 0, desc.DMEMLoadSize)
+  return dict(image=vram_init(iface, image), imem=imem, dmem=dmem, brom=(desc.PKCDataOffset, desc.EngineIdMask, desc.UcodeId))
+
+def falcon_booter_image(iface:Any) -> dict[str, Any]: # the firmware that loads the gsp, with its signature
+  hdr = nv.struct_nvfw_bin_hdr.from_buffer_copy(fw:=nv_fw(f"{iface.chip}-booter_load"))
+  hs = nv.struct_nvfw_hs_header_v2.from_buffer_copy(fw, hdr.header_offset)
+  load = nv.struct_nvfw_hs_load_header_v2.from_buffer_copy(fw, hs.header_offset)
+  app = nv.struct_nvfw_hs_load_header_v2_app.from_buffer_copy(fw, hs.header_offset + ctypes.sizeof(load))
+  patch_loc, patch_sig, num_sig = [struct.unpack_from("<I", fw, off)[0] for off in (hs.patch_loc, hs.patch_sig, hs.num_sig)]
+
+  image, sig, sig_size = bytearray(fw[hdr.data_offset:hdr.data_offset + hdr.data_size]), hs.sig_prod_offset + patch_sig, hs.sig_prod_size // num_sig
+  image[patch_loc:patch_loc + sig_size] = fw[sig:sig + sig_size]
+  imem, dmem = (app.offset, 0, app.offset, app.size), (load.os_data_offset, 0, 0, load.os_data_size)
+  return dict(image=vram_init(iface, image), imem=imem, dmem=dmem, brom=(0x10, 1, 3))
 
 # **** fsp
 
@@ -194,15 +375,13 @@ def fsp_boot_gsp(s:UOp, chip:str, payload:bytes) -> UOp:
   s = wait_cond(s, responded, err="fsp did not respond to the message")
   s, head = RREG32(WREG32(s, regs["NV_PFSP_EMEMC"][0], aincr=1), regs["NV_PFSP_MSGQ_HEAD"][0])
   s = WREG32(s, regs["NV_PFSP_MSGQ_TAIL"][0], head)
-  hwcfg2 = replace(regs["NV_PFALCON_FALCON_HWCFG2"], base=0x110000)
-  return wait_reg(s, hwcfg2, hwcfg2.encode(riscv_br_priv_lockdown=1), 0, err="gsp is locked down").sink()
+  return wait_field(s, falcon_reg(chip, GSP, "NV_PFALCON_FALCON_HWCFG2"), "gsp is locked down", riscv_br_priv_lockdown=0).sink()
 
 def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes: # the fmc, the firmware that starts the gsp, and what it gets
-  fw = nv_fw(f"{iface.chip}-fmc-570.190.bin", "e0950cdd16fe7045adbce11543f5b6d13146fca89e78158a9ab07d28dcbe576a")
-  sections, bar1, sysmem = {sh.name: sh.content for sh in elf_loader(fw)[1]}, iface.bar_addrs[1], nv.GSP_DMA_TARGET_COHERENT_SYSTEM
-  boot_args = nv.GSP_ACR_BOOT_GSP_RM_PARAMS(gspRmDescOffset=wpr_meta, target=sysmem, bIsGspRmBoot=True)
+  bar1, sections = iface.bar_addrs[1], {sh.name: sh.content for sh in elf_loader(nv_fw(f"{iface.chip}-fmc"))[1]}
+  boot_args = nv.GSP_ACR_BOOT_GSP_RM_PARAMS(gspRmDescOffset=wpr_meta, target=nv.GSP_DMA_TARGET_COHERENT_SYSTEM, bIsGspRmBoot=True)
   boot_args.gspRmDescSize = ctypes.sizeof(nv.GspFwWprMeta)
-  rm_args = nv.GSP_RM_PARAMS(bootArgsOffset=libos_args, target=sysmem)
+  rm_args = nv.GSP_RM_PARAMS(bootArgsOffset=libos_args, target=nv.GSP_DMA_TARGET_COHERENT_SYSTEM)
   fmc_args = vram_init(iface, bytes(nv.GSP_FMC_BOOT_PARAMS(bootGspRmParams=boot_args, gspRmParams=rm_args)))
   cot = nv.NVDM_PAYLOAD_COT(version=0x2, size=ctypes.sizeof(nv.NVDM_PAYLOAD_COT), frtsVidmemOffset=0x1c00000, frtsVidmemSize=0x100000)
   cot.gspBootArgsSysmemOffset, cot.gspFmcSysmemOffset = bar1 + fmc_args, bar1 + vram_init(iface, sections["image"])
@@ -225,7 +404,29 @@ def gsp_kick(s:UOp, chip:str) -> UOp: return WREG32(s.after(s.barrier()), regs_f
 @uopfunc
 def gsp_unblock_bar1(s:UOp, chip:str) -> UOp: # bar 1 is the physical vram
   s = WREG32(s, regs_for(chip)["NV_PBUS_BAR1_BLOCK"], mode=0, target=0, ptr=0)
-  return WREG32(s, regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR"], mode=0, target=0, ptr=0).sink()
+  if chip == "gb202": s = WREG32(s, regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR"], mode=0, target=0, ptr=0)
+  return s.sink()
+
+@uopfunc
+def gsp_poll_reg(s:UOp, chip:str, addr:int, mask:int, value:int) -> UOp: # on its own: the sequence has a hundred of the same
+  return wait_reg(s, NVReg(0, addr, {}), mask, value, err=f"Register {addr:#x} not equal to {value:#x} after polling").sink()
+
+@uopfunc
+def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UOp: # what the gsp asks for while it boots
+  words, cpuctl = iter(cmds), falcon_reg(chip, GSP, "NV_PFALCON_FALCON_CPUCTL")
+  for op in words:
+    args = [next(words) for _ in range((2, 3, 5, 1, 2, 0, 0, 0, 0)[op])]
+    if op == 0x0: s = mem_store(s, mmio_for(s), args[0] // 4, args[1]) # reg write
+    elif op == 0x1: # reg modify
+      s, val = mem_load(s, mmio_for(s), args[0] // 4)
+      s = mem_store(s, mmio_for(s), args[0] // 4, (val & (~args[2] & 0xffffffff)) | (args[1] & args[2]))
+    elif op == 0x2: s = s.after(gsp_poll_reg(s, chip, *args[:3]))
+    elif op == 0x3: s = sleep(s, args[0] / 1e6) # delay us
+    elif op == 0x5: s = falcon_disable_ctx_req(s.after(falcon_reset(s, chip, GSP)), chip, GSP) # core reset
+    elif op == 0x6: s = falcon_start_cpu(s, chip, GSP)
+    elif op == 0x7: s = s.after(gsp_poll_reg(s, chip, cpuctl.addr, cpuctl.encode(halted=1), cpuctl.encode(halted=1)))
+    elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
+  return s.sink()
 
 def gsp_send(iface:Any, func:int, msg:bytes):
   queue, write_ptr = iface.rpc.host.view(CMDQ + 0x1000, QUEUE_SIZE - 0x1000), iface.rpc.host.view(CMDQ + WRITE_PTR, 4, fmt='I')
@@ -255,6 +456,9 @@ def gsp_read_msgs(iface:Any) -> Iterator[tuple[int, bytes]]:
 
     name = nv.rpc_fns.get(header.function, nv.rpc_events.get(header.function, f"ev:{header.function:x}"))
     if DEBUG >= 3: print(f"nv {iface.name}: in RPC: {name}, res:{header.rpc_result:#x}")
+    if header.function == nv.NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER:
+      seq = nv.rpc_run_cpu_sequencer_v17_00.from_buffer_copy(msg)
+      iface.run(gsp_run_cpu_seq, struct.unpack_from(f"{seq.cmdIndex}I", msg, ctypes.sizeof(seq)), iface.libos_args)
     if header.function == nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG: print(f"nv {iface.name}: GSP LOG: {msg[12:].rstrip(bytes(1)).decode('utf-8')}")
     iface.state.fault |= header.function in {nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG, nv.NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED}
     if header.rpc_result != 0: raise RuntimeError(f"RPC call {name} failed with result {header.rpc_result}")
@@ -307,7 +511,7 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=ROOT
   res = type(params).from_buffer_copy(resp[ctypes.sizeof(args):]) if params is not None else None
 
   # NOTE: gsp only fills in the channel id, the runlist id (and, on gb20x, the doorbell enable bit) are added by the driver.
-  if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: res.workSubmitToken |= (iface.chan_runlists[obj] << 16) | (1 << 30)
+  if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: res.workSubmitToken |= iface.chan_runlists[obj] << 16 | (iface.chip == "gb202") << 30
   return res
 
 def gsp_promote_ctx(iface:Any, channel:int, bufs:dict[int, tuple[int, int]], phys, virt, client:int=ROOT, engine:int=0x1):
@@ -337,8 +541,7 @@ def gsp_init_libos_args(iface:Any) -> int:
   return bar1 + vram_init(iface, b"".join(map(bytes, args)))
 
 def gsp_init_wpr_meta(iface:Any) -> int:
-  bar1, fw = iface.bar_addrs[1], nv_fw("ga102-gsp-570.190.bin", "eb92d12eef04eafac12e31f50ebef097aa236cb389ac651496f8f12e38d1aadd")
-  sections = {sh.name: sh.content for sh in elf_loader(fw)[1]}
+  bar1, vram_size, sections = iface.bar_addrs[1], iface.state.vram_size, {sh.name: sh.content for sh in elf_loader(nv_fw("ga102-gsp"))[1]}
   signature, image = vram_init(iface, sections[f".fwsignature_{iface.chip[:4]}x"]), sections[".fwimage"]
 
   # Radix3: three levels of page addresses, then the image. The pages of a level are in a row, after the level above it
@@ -351,15 +554,27 @@ def gsp_init_wpr_meta(iface:Any) -> int:
   iface.bars[1].host[radix3:radix3 + len(levels) + len(image)] = levels + image
 
   # The bootloader
-  fw = nv_fw(f"{iface.chip}-bootloader-570.190.bin", "e5e505fb453bcd618a4966464aa601e97a1ced2b1d450cab5bcb69e4043dc7f2")
+  fw = nv_fw(f"{iface.chip}-bootloader")
   hdr = nv.struct_nvfw_bin_hdr.from_buffer_copy(fw)
-  desc = nv.RM_RISCV_UCODE_DESC.from_buffer_copy(fw, hdr.header_offset)
-  bootloader_paddr = vram_init(iface, fw[hdr.data_offset:hdr.data_offset + hdr.data_size])
+  desc, bootloader = nv.RM_RISCV_UCODE_DESC.from_buffer_copy(fw, hdr.header_offset), fw[hdr.data_offset:hdr.data_offset + hdr.data_size]
 
+  bootloader_paddr = vram_init(iface, bootloader)
   addrs = dict(sysmemAddrOfRadix3Elf=bar1 + radix3, sysmemAddrOfSignature=bar1 + signature, sysmemAddrOfBootloader=bar1 + bootloader_paddr)
-  sizes = dict(sizeOfRadix3Elf=len(image), sizeOfSignature=0x1000, sizeOfBootloader=hdr.data_size)
+  sizes = dict(sizeOfRadix3Elf=len(image), sizeOfSignature=0x1000, sizeOfBootloader=len(bootloader))
   parts = dict(bootloaderCodeOffset=desc.monitorCodeOffset, bootloaderDataOffset=desc.monitorDataOffset, bootloaderManifestOffset=desc.manifestOffset)
-  layout = dict(vgaWorkspaceSize=0x20000, pmuReservedSize=0x1820000, nonWprHeapSize=0x230000, gspFwHeapSize=0x8700000, frtsSize=0x100000)
+
+  # The fsp places the parts of the wpr itself, the booter is told where they are: one below the other, from the end of the vram
+  if iface.chip == "gb202":
+    layout = dict(vgaWorkspaceSize=0x20000, pmuReservedSize=0x1820000, nonWprHeapSize=0x230000, gspFwHeapSize=0x8700000, frtsSize=0x100000)
+  else:
+    frts = (vga:=vram_size - 0x100000) - 0x100000
+    gsp = round_down((boot:=frts - len(bootloader)) - len(image), 0x10000)
+    heap = round_down(gsp - 0x8100000, 0x100000)
+    wpr = round_down(heap - 0x1000, 0x100000)
+    non_wpr = wpr - 0x100000
+    layout = dict(vgaWorkspaceOffset=vga, vgaWorkspaceSize=0x100000, frtsOffset=frts, frtsSize=0x100000, bootBinOffset=boot, gspFwOffset=gsp)
+    layout |= dict(gspFwHeapOffset=heap, gspFwHeapSize=0x8100000, gspFwWprStart=wpr, gspFwWprEnd=vga, fbSize=vram_size)
+    layout |= dict(nonWprHeapOffset=non_wpr, nonWprHeapSize=0x100000, gspFwRsvdStart=non_wpr)
   meta = nv.GspFwWprMeta(magic=nv.GSP_FW_WPR_META_MAGIC, revision=nv.GSP_FW_WPR_META_REVISION, **addrs, **sizes, **parts, **layout)
   return bar1 + vram_init(iface, bytes(meta))
 
