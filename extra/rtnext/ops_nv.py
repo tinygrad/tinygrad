@@ -564,7 +564,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
     return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr), view)
 
-  def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
+  def free(self, storage:BufferStorage): self.vram.free(storage.buf % (64 << 30)) # both windows start at a multiple of 64GB
 
   def map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
