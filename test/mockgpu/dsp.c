@@ -1,4 +1,4 @@
-// what the DSP's system does for a kernel, compiled after its entry. https://gpages.juszkiewicz.com.pl/syscalls-table/syscalls.html
+// what the DSP's system does for a batch. https://gpages.juszkiewicz.com.pl/syscalls-table/syscalls.html
 static long syscall(long r0, long r1, long r2, long r3, long r4, long r5, long r6) {
   long retval;
   __asm__ volatile("r0 = %1; r1 = %2; r2 = %3; r3 = %4; r4 = %5; r5 = %6; r6 = %7; trap0(#1); %0 = r0" : "=r" (retval)
@@ -30,15 +30,14 @@ __attribute__((noinline)) static unsigned long long udiv(unsigned long long a, u
   T __hexagon_##u##mod##s(T a, T b) { return a - __hexagon_##u##div##s(a, b)*b; }
 DIVMOD(int,,si3) DIVMOD(unsigned int,u,si3) DIVMOD(long long,,di3) DIVMOD(unsigned long long,u,di3)
 
-// runs the kernel once. stdin has the heap's fd, address and size, then the arguments. stdout gets the time
+int entry(unsigned long long handle, unsigned int sc, remote_arg* pra);
+
+// runs the batch once. stdin has the heap's fd, address and size, then the arguments
 void _start(void) {
   static unsigned long long in[1<<17];
   int len = 0, r;
   while ((r = syscall(0, (long)in + len, sizeof(in) - len, 0, 0, 0, 63)) > 0) len += r;
   syscall(in[1], in[2], 3 /* PROT_READ|PROT_WRITE */, 0x11 /* MAP_SHARED|MAP_FIXED */, in[0], 0, 222);
-  unsigned long long timer;
-  remote_arg pra[2] = {{.buf = {in + 3, len - 24}}, {.buf = {&timer, 8}}};
-  entry(0, 2 << 24, pra);
-  syscall(1, (long)&timer, 8, 0, 0, 0, 64);
-  syscall(0, 0, 0, 0, 0, 0, 93);
+  remote_arg pra = {.buf = {in + 3, len - 24}};
+  syscall(entry(0, 2 << 24, &pra), 0, 0, 0, 0, 0, 93);
 }
