@@ -239,8 +239,8 @@ jobs:
       run: python3 test/external/external_benchmark_schedule.py
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
-    - name: Repo line count <= 26000 lines
-      run: MAX_LINE_COUNT=26500 python sz.py
+    - name: Repo line count <= 27500 lines
+      run: MAX_LINE_COUNT=27500 python sz.py
 
   spec:
     strategy:
@@ -597,12 +597,15 @@ jobs:
       matrix:
         backend: [amd, amdllvm]
         arch: [gfx1100, gfx1201, gfx942, gfx950]
+        include:
+          - backend: rdna3
+            arch: gfx1100
 
     name: Linux (${{ matrix.backend }} ${{ matrix.arch }})
     runs-on: *linux
     timeout-minutes: 20
     env:
-      DEV: MOCKKFD+AMD:${{ matrix.backend == 'amdllvm' && 'LLVM' || '' }}:${{ matrix.arch }}
+      DEV: MOCKKFD+AMD:${{ matrix.backend == 'amdllvm' && 'LLVM' || matrix.backend == 'rdna3' && 'RDNA3' || '' }}:${{ matrix.arch }}
       SKIP_SLOW_TEST: 1
       PARALLEL: 0
       PYTHONPATH: .
@@ -623,7 +626,7 @@ jobs:
       - name: Run pytest (amd)
         run: |
           TESTS="test/runtime/test_ops.py test/runtime/test_dtype.py test/runtime/test_dtype_alu.py test/runtime/test_tensor_cores.py test/device/amd"
-          if [[ '${{ matrix.backend }}' == amdllvm ]]; then TESTS+=" test/runtime/test_kernel_opts.py test/runtime/test_linearizer.py"; fi
+          if [[ '${{ matrix.backend }}' != amd ]]; then TESTS+=" test/runtime/test_kernel_opts.py test/runtime/test_linearizer.py"; fi
           DISK_TESTS="test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_offset test/runtime/test_disk_tensor.py::TestDiskTensor::test_copy_from_disk_huge"
           # Exercise the shared runtime suites once across the LLVM jobs, not six times.
           case "${{ matrix.backend }}-${{ matrix.arch }}" in

@@ -651,6 +651,7 @@ def _compile_sop(inst: ir3.SOP1|ir3.SOP2|ir3.SOPC|ir3.SOPK|ir4.SOP1|ir4.SOP2|ir4
   literal = ctx.optional_field(inst, 'literal')
 
   if isinstance(inst, (ir3.SOPK, ir4.SOPK, irc.SOPK)):
+    if inst.op is ir3.SOPKOp.S_WAITCNT_VSCNT: return UOp.sink()
     sdst_off = ctx.inst_field(type(inst).sdst)
     simm16 = ctx.inst_field(type(inst).simm16)
     # Sign-extend simm16

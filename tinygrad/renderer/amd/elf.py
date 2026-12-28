@@ -12,8 +12,9 @@ from tinygrad.runtime.autogen.amd.rdna3.ins import s_code_end # same encoding as
 from tinygrad.runtime.autogen.amd.cdna.ins import s_nop as s_nop_cdna
 
 _arch_map = {"gfx9": "cdna", "gfx10": "rdna3", "gfx11": "rdna3", "gfx12": "rdna4"}
-def assemble_linear(prg:UOp, arch:str) -> bytes:
-  insts = [u.body.arg.code for u in prg.src[1].src]
+def assemble_linear(prg:UOp, arch:str, insts:list|None=None, lds_size:int|None=None, scratch_size:int|None=None,
+                    gids:set[int]|None=None) -> bytes:
+  if insts is None: insts = [u.body.arg.code for u in prg.src[1].src]
 
   # ** scan for max vgpr/sgpr/accvgpr
   max_vgpr, max_sgpr, max_accvgpr = 0, 0, 0
@@ -35,16 +36,20 @@ def assemble_linear(prg:UOp, arch:str) -> bytes:
       elif val.offset < 106: max_sgpr = max(max_sgpr, val.offset + val.sz)
 
   # ** scan sink for metadata
-  sink, param_sizes, lds_size, scratch_size, gids = prg.src[0], {}, 0, 0, set()
+  sink, scan_param_sizes, scan_lds, scan_scratch, scan_gids = prg.src[0], {}, 0, 0, set()
   arch = next(v for k, v in _arch_map.items() if arch.startswith(k))
   is_cdna, is_rdna4 = arch == "cdna", arch == "rdna4"
   wave32 = not is_cdna
   for u in sink.toposort():
-    if u.op is Ops.PARAM: param_sizes[u.arg.slot] = u.dtype.itemsize if u.addrspace is AddrSpace.ALU else 8
-    elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize
-    elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL: lds_size += u.max_numel() * u.dtype.itemsize
-    elif u.op is Ops.SPECIAL and u.arg.startswith("gidx"): gids.add(int(u.arg[-1]))
+    if u.op is Ops.PARAM: scan_param_sizes[u.arg.slot] = u.dtype.itemsize if u.addrspace is AddrSpace.ALU else 8
+    elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scan_scratch += u.max_numel() * u.dtype.itemsize
+    elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL: scan_lds += u.max_numel() * u.dtype.itemsize
+    elif u.op is Ops.SPECIAL and u.arg.startswith("gidx"): scan_gids.add(int(u.arg[-1]))
     elif u.op is Ops.RANGE and u.axis_type is AxisType.WARP and u.src[0].arg == 64: wave32 = True
+  param_sizes = scan_param_sizes or {i: p.dtype.itemsize if p.addrspace is AddrSpace.ALU else 8 for i, p in enumerate(getattr(prg.arg, "params", ()))}
+  if lds_size is None: lds_size = scan_lds
+  if scratch_size is None: scratch_size = scan_scratch
+  if gids is None: gids = scan_gids
   code_bytes = b"".join(inst.to_bytes() for inst in insts)
 
   # ** pad text to ISA alignment

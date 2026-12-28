@@ -4,46 +4,8 @@ import struct, functools, itertools
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
-from tinygrad.renderer import Renderer
 from tinygrad.helpers import unwrap, Target
-
-# the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
-def regs(u:UOp) -> tuple[UOp, ...]:
-  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
-  if u.op is not Ops.CALL: return ()
-  src = u.body.src[0]
-  ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
-  return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
-
-def vdef(u:UOp) -> UOp|None:
-  # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
-  if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  if not (operands:=regs(u)): return None
-  return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
-
-def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) in physical_regs else None)
-
-def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
-  operands = regs(u)
-  return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
-          for p in operands if p.op is Ops.AFTER or p in physical_regs}
-
-class LinearContext:
-  def __init__(self, ren:'ISARenderer', uops:list[UOp]):
-    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u)])-1, -1)
-  def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
-  def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
-
-class ISARenderer(Renderer):
-  pre_isel_matcher: PatternMatcher
-  isel_matcher: PatternMatcher
-  pre_regalloc_matcher: PatternMatcher
-  post_regalloc_matcher: PatternMatcher
-  linear_ctx_type: type[LinearContext] = LinearContext
-
-  def is_two_address(self, x:UOp) -> bool: return False
-  def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
+from tinygrad.renderer.isa import is_phys_reg, vreg, regs, vdef, rdef, LinearContext, ISARenderer
 
 # ***** X86 Ops *****
 
@@ -204,9 +166,8 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
 # a register buffer is its own virtual register, identified by a negative buffer slot
-def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
+def regbuf_reg(x:UOp) -> UOp: return x if is_phys_reg(x) else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
@@ -453,8 +414,8 @@ class X86LinearContext(LinearContext):
     for r in CALLEE_SAVED:
       if r in used:
         slot = self.assign_spill_slot(r)
-        before.append(self.ren.spill(slot,r))
-        after.append(self.ren.fill(slot,r,r))
+        before.extend(self.ren.spill(slot,r))
+        after.extend(self.ren.fill(slot,r,r))
 
     if self.stack_size > 0:
       before.insert(0, RSP.ins(X86Ops.SUBi, UOp.cconst(self.stack_size, dtypes.i32), regs=(RSP,)))
@@ -684,16 +645,17 @@ class X86Renderer(ISARenderer):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import X86Compiler
     self.compiler = X86Compiler()
+  def regbuf_choices(self, x:UOp) -> tuple[UOp, ...]: return XMM if x.dtype in dtypes.floats else WGPR
   def is_two_address(self, x:UOp) -> bool: return x.op is Ops.CALL and x.body.arg.code in X86GroupOp.TwoAddress
   def copy(self, x:UOp, reg:UOp) -> UOp: return x.ins(X86Ops.MOV, regs=(reg,))
 
-  def spill(self, spill_slot:int, x:UOp) -> UOp:
+  def spill(self, spill_slot:int, x:UOp) -> list[UOp]:
     disp = UOp.cconst(spill_slot, dtypes.int32)
-    return RSP.ins(X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm, *fold_address(RSP.index(disp)), x, dtype=dtypes.void)
+    return [RSP.ins(X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm, *fold_address(RSP.index(disp)), x, dtype=dtypes.void)]
 
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp:
+  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> list[UOp]:
     disp = UOp.cconst(spill_slot, dtypes.int32)
-    return RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))
+    return [RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))]
 
   def asm(self, prg:UOp) -> bytes:
     uops = prg.src[1].src
