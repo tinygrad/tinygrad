@@ -357,6 +357,34 @@ class TestCustomKernel(unittest.TestCase):
       return A[i+1].store(A[i]).end(i).sink(arg=KernelInfo())
     self.assertEqual(Tensor.custom_kernel(Tensor([1, 2, 3, 4, 5]).contiguous(), fxn=kernel)[0].tolist(), [1, 1, 1, 1, 1])
 
+  def test_plain_sink_padded_row_max(self):
+    def kernel(out:UOp, a:UOp):
+      i = UOp.range(3, 0)
+      return out[i].store(a.pad(((0, 1), (1, 0))).index(i).max()).end(i).sink()
+    a = Tensor([[-1, -2], [3, -4]]).realize()
+    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(a, fxn=kernel)[0].tolist(), [0, 3, 0])
+
+  def test_global_stage_in_range(self):
+    # a reduce with two uses is staged, a stage has one row for each i
+    def shared(s): return s.sum() + s.max()
+    def explicit(s): return s.stage(arg=StageOpts(Device.DEFAULT)).sum()
+    a = Tensor([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]).realize()
+    for fxn, want in ((shared, [16, 40]), (explicit, [10, 26])):
+      def kernel(out:UOp, a:UOp):
+        i = UOp.range(2, 0)
+        return out[i].store(fxn(a.index(i).reduce(arg=(Ops.ADD, 1)))).end(i).sink()
+      with self.subTest(fxn=fxn.__name__):
+        self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(a, fxn=kernel)[0].tolist(), want)
+
+  def test_broadcast_call_src_in_range(self):
+    # the src is the same for every i, so the call is not in the range
+    def inner(out:UOp, a:UOp): return out[0].store(a[0]+1).sink(arg=KernelInfo())
+    def kernel(out:UOp, a:UOp, tmp:UOp):
+      i = UOp.range(2, 0)
+      return out[i].store(tmp.custom_kernel(a.expand(2, 1).index(i), fxn=inner)[0][0] + i).end(i).sink()
+    out, a, tmp = Tensor.empty(2, dtype=dtypes.int), Tensor([[4]]).realize(), Tensor.empty(1, dtype=dtypes.int)
+    self.assertEqual(out.custom_kernel(a, tmp, fxn=kernel)[0].tolist(), [5, 6])
+
   def test_range_bound_after_outer_range(self):
     def kernel(C:UOp) -> UOp:
       i = UOp.range(3, 0)
