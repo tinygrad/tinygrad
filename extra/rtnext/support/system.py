@@ -80,7 +80,8 @@ def fd_write(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int) -> UOp:
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG).after(s).index(0).set(UOp.const(val, dtypes.uint32))
   return UOp.ccall(libc.pwrite, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
 
-def pci_reset(s:UOp, fd:UOp|int) -> UOp: return s.after(fd_write(s, fd, 0, 1, ord("1")))
+@uopfunc
+def pci_reset(s:UOp, fd:UOp|int) -> UOp: return s.after(fd_write(s, fd, 0, 1, ord("1"))).sink()
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
   _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]

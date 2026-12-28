@@ -57,7 +57,7 @@ def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.d
 def nv_init_state(s:UOp, chip:str) -> UOp:
   regs, cfg = REGS[chip], s.cfield(State.cfg).load()
   s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  s = UOp.cond(wpr2.ne(0), lambda s: sleep(pci_reset(s, s.cfield(State.reset).load()), 0.1), s) # not finalized
+  s = UOp.cond(wpr2.ne(0), lambda s: sleep(s.after(pci_reset(s, s.cfield(State.reset).load())), 0.1), s) # not finalized
 
   s, cmd = fd_read(s, cfg, pci.PCI_COMMAND, 2)
   s = s.after(fd_write(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER))
