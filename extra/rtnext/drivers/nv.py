@@ -239,7 +239,6 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
   cmd = regs["NV_PFALCON_FALCON_DMATRFCMD"].with_base(base)
   dma_base, dma_base1 = regs["NV_PFALCON_FALCON_DMATRFBASE"].with_base(base), regs["NV_PFALCON_FALCON_DMATRFBASE1"].with_base(base)
   for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
-    s = wait_reg(s, cmd, "DMA does not progress", full=0)
     s = WREG32_PAIR(s, dma_base, dma_base1, (image + off - vaddr) >> 8)
     chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
     s = s.after(falcon_dma(s.after(chunk), chip, base, chunk * 256 + paddr, chunk * 256 + vaddr, code).end(chunk))
