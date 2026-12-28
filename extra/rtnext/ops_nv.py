@@ -21,7 +21,7 @@ from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
-from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, RPC_SIZE, VRAM, State, state_for
+from extra.rtnext.drivers.nv import CHIPS, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
 
@@ -534,13 +534,13 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
-    self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
+    self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CHIPS[self.chip]["classes"]
 
-    # the memory of the gpu, its state, and the queues of its gsp: python and the programs share them
+    # the registers of the gpu and its state: python and the programs share them
     cfg, self.bars = pci_open(self.name)
-    state, self.rpc = [Buffer(host_of(), size, initial_value=bytes(size)) for size in (ctypes.sizeof(State), RPC_SIZE)]
+    state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
-    Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]), ("nv_rpc", self.rpc))}
+    Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot
     self.state.cfg = cfg
@@ -560,16 +560,17 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
   def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params)
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
-    va = VRAM[host or uncached] + (paddr:=self.vram.alloc(size:=round_up(size, 0x1000)))
+    va = VRAM[host or uncached] + (paddr:=self.vram.alloc(round_up(size, 0x1000)))
     view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
-    return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr, length=size, dmaOffset=va), view)
+    return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr), view)
 
-  def free(self, storage:BufferStorage): self.vram.free(storage.buf % VRAM[0])
+  def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
 
   def map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-    flags = mmu_pte(self.chip, 0, system=True, uncached=True)
-    ptes = array.array('Q', [paddr | flags for paddr in host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))])
+    pte, next_pte = [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in (0, 0x1000)]
+    pages = [paddr // 0x1000 for paddr in host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))]
+    ptes = array.array('Q', [pte + page * (next_pte - pte) for page in pages])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
     return BufferStorage(va, len(ptes))
 
