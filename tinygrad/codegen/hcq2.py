@@ -49,12 +49,12 @@ def estimate_uop(call:UOp) -> Estimates:
     return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
   return Estimates()
 
-def get_enqueue_dev(call:UOp, nodes:Sequence[str]=()) -> str|None: # nodes: hosts that take calls too
+def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
   # a copy pushes from its src if it can, a kernel runs on its first buffer's device
   bufs, able = (call.src[2:0:-1], HCQ_DEVS - UVM_DEVS) if call.body.op is Ops.STORE else (get_call_arg_uops(call)[:1], HCQ_DEVS)
-  return next((d for b in bufs if (d:=Device.canonicalize(to_tuple(b.device)[0])).split(":")[0] in able or d in nodes), None)
+  return next((d for b in bufs if (d:=Device.canonicalize(to_tuple(b.device)[0])).split(":")[0] in able), None)
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
@@ -235,9 +235,10 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   # a copy with the controller of a gpu goes in the run of the gpu
-  nodes = dedup(h for c in l.src if (d:=get_enqueue_dev(c)) and (h:=host_of(d)).split(":")[0] not in HOST_DEVS)
+  nodes = {h for c in l.src if (d:=get_enqueue_dev(c)) and (h:=host_of(d)).split(":")[0] not in HOST_DEVS}
+  node_of = {c: b.device for c in copies for b in c.src[1:] if b.device in nodes}
   srcs:list[UOp] = []
-  for host, grp in itertools.groupby(((c, get_enqueue_dev(c, nodes)) for c in l.src), key=lambda e: e[1] and last_host(e[1])):
+  for host, grp in itertools.groupby(((c, get_enqueue_dev(c) or node_of.get(c)) for c in l.src), key=lambda e: e[1] and last_host(e[1])):
     if host is None: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
