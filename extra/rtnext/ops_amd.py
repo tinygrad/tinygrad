@@ -770,7 +770,8 @@ class PCIIface:
 
     # boot
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
-    self.run(am_init)
+    self.run(am_init_state)
+    self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
     run_linear(host_link(fn(state_for(self.host_dev), self.arch, *args)), update_stats=False)
@@ -817,9 +818,9 @@ class USBIface(PCIIface):
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
     self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
     self.run(am_init_state)
-    full, rest = am_init_blocks(self.arch)
+    blocks = am_init_blocks(self.arch, bool(self.state.partial))
     # all are built before one compiles: that moves the numbers of the loops, and their cache keys
-    steps = [(init_hw, init_hw(state_for(self.host), self.arch, *args)) for init_hw, *args in ([] if self.state.partial else full) + rest]
+    steps = [(init_hw, init_hw(state_for(self.host), self.arch, *args)) for init_hw, *args in blocks]
     for init_hw, program in steps:
       self.run_program(program)
       if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
