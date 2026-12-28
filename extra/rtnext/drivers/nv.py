@@ -404,13 +404,15 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
   return s.sink()
 
-def gsp_send(iface:Any, func:int, msg:bytes):
+def gsp_send(iface:Any, func:int, msg:bytes): # a long message goes on in more records
+  max_size = 16 * 0x1000 - ctypes.sizeof(nv.GSP_MSG_QUEUE_ELEMENT) - ctypes.sizeof(nv.rpc_message_header_v)
+  msg, rest, seq = msg[:max_size], msg[max_size:], next(iface.rpc_seq)
   queue, write_ptr = iface.rpc.host.view(CMDQ + 0x1000, QUEUE_SIZE - 0x1000), iface.rpc.host.view(CMDQ + WRITE_PTR, 4, fmt='I')
-  header = nv.rpc_message_header_v(header_version=3 << 24, signature=nv.NV_VGPU_MSG_SIGNATURE_VALID, function=func)
+  header = nv.rpc_message_header_v(header_version=3 << 24, signature=nv.NV_VGPU_MSG_SIGNATURE_VALID, function=func, sequence=seq)
   header.length = ctypes.sizeof(header) + len(msg)
   header.rpc_result = header.rpc_result_private = nv.NV_VGPU_MSG_RESULT_RPC_PENDING
 
-  elem = nv.GSP_MSG_QUEUE_ELEMENT(elemCount=ceildiv(ctypes.sizeof(nv.GSP_MSG_QUEUE_ELEMENT) + header.length, 0x1000), seqNum=next(iface.rpc_seq))
+  elem = nv.GSP_MSG_QUEUE_ELEMENT(elemCount=ceildiv(ctypes.sizeof(nv.GSP_MSG_QUEUE_ELEMENT) + header.length, 0x1000), seqNum=seq)
   record = (bytes(header) + msg).ljust(elem.elemCount * 0x1000 - ctypes.sizeof(elem), b"\0")
   checksum = functools.reduce(int.__xor__, array.array('Q', bytes(elem) + record))
   elem.checkSum = hi32(checksum) ^ lo32(checksum)
@@ -420,6 +422,7 @@ def gsp_send(iface:Any, func:int, msg:bytes):
     queue[(page:=(write_ptr[0] + i) % QUEUE_PAGES * 0x1000):page + 0x1000] = pages[i * 0x1000:(i + 1) * 0x1000]
   write_ptr[0] = (write_ptr[0] + elem.elemCount) % QUEUE_PAGES
   iface.run(gsp_kick)
+  if rest: gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD, rest)
 
 def gsp_read_msgs(iface:Any) -> Iterator[tuple[int, bytes]]:
   queue, read_ptr = iface.rpc.host.view(MSGQ + 0x1000, QUEUE_SIZE - 0x1000), iface.rpc.host.view(CMDQ + READ_PTR, 4, fmt='I')
@@ -466,6 +469,7 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
   args = nv.rpc_gsp_rm_alloc_v(hClient=client, hParent=parent, hObject=(obj:=next(iface.handles)), hClass=clss, paramsSize=len(data))
   gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC, bytes(args) + data)
 
+  if clss == nv_gpu.NV01_DEVICE_0: iface.device = obj
   if clss == nv_gpu.NV20_SUBDEVICE_0: iface.subdevice = obj
   if clss == gpfifo_class: # the decoders are 10 engines later in the info
     engine = params.engineType + 10 if params.engineType >= nv_gpu.NV2080_ENGINE_TYPE_NVDEC0 else params.engineType
@@ -482,7 +486,25 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
     gsp_promote_ctx(iface, parent, bufs, phys=(), virt=bufs, client=client, engine=engine)
   return obj
 
-def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV_ROOT) -> Any:
+def gsp_alloc_memory(iface:Any, paddr:int, size:int, flags:int, client:int) -> int: # memory of the bus for the gsp, the vram behind bar 1
+  pages = array.array('Q', range(first:=(iface.bar_addrs[1] + paddr) >> 12, first + (size >> 12)))
+  args = nv.rpc_alloc_memory_v(hClient=client, hDevice=iface.device, hMemory=(obj:=next(iface.handles)), hClass=nv_gpu.NV01_MEMORY_LIST_SYSTEM)
+  args.flags, args.format, args.length, args.pageCount = flags, 6, size, len(pages)
+  args.pteDesc.idr, args.pteDesc.length = nv.NV_VGPU_PTEDESC_IDR_NONE, len(pages) & 0xffff
+  gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY, bytes(args) + pages.tobytes())
+  return obj
+
+def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV_ROOT, extra:tuple[Buffer, ...]=()) -> Any:
+  if cmd == nv_gpu.NVB0CC_CTRL_CMD_POWER_REQUEST_FEATURES:
+    permissions = nv_gpu.NVB0CC_CTRL_INTERNAL_PERMISSIONS_INIT_PARAMS(bAdminProfilingPermitted=1, bDevProfilingPermitted=1, bCtxProfilingPermitted=1)
+    permissions.bVideoMemoryProfilingPermitted = permissions.bSysMemoryProfilingPermitted = 1
+    gsp_rm_control(iface, obj, nv_gpu.NVB0CC_CTRL_CMD_INTERNAL_PERMISSIONS_INIT, permissions, client)
+  if cmd == nv_gpu.NVB0CC_CTRL_CMD_ALLOC_PMA_STREAM: # the samples, and how many bytes of them there are
+    flags = nv_gpu.NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS << 4 | nv_gpu.NVOS02_FLAGS_MAPPING_NO_MAP << 30
+    read_only = nv_gpu.NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES << 21
+    params.hMemPmaBuffer = gsp_alloc_memory(iface, extra[0].meta.hMemory, extra[0].nbytes, flags, client)
+    params.hMemPmaBytesAvailable = gsp_alloc_memory(iface, extra[1].meta.hMemory, extra[1].nbytes, flags | read_only, client)
+
   data = bytes(params) if params is not None else b""
   args = nv.rpc_gsp_rm_control_v(hClient=client, hObject=obj, cmd=cmd, paramsSize=len(data))
   resp = gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, bytes(args) + data)

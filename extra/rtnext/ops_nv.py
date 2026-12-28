@@ -557,7 +557,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
   def setup_gpfifo_vm(self, gpfifo): pass
 
   def rm_alloc(self, parent, clss, params=None, root=None) -> int: return gsp_rm_alloc(self, parent, clss, params, ROOT)
-  def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT)
+  def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT, **kwargs)
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
     paddr = self.vram.alloc(size:=round_up(size, 0x1000))
