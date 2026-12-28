@@ -4,7 +4,7 @@ from typing import Any
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
-from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator, VirtMapping
+from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
@@ -17,7 +17,7 @@ from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
 from tinygrad.runtime.autogen import nv_570, mesa
-from tinygrad.runtime.support import c, memory
+from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
@@ -563,8 +563,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     paddr = self.vram.alloc(size:=round_up(size, 0x1000))
     va = (VRAM_UNCACHED if host or uncached else VRAM) + paddr
     view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
-    mapping = VirtMapping(va, size, [(paddr, size)], memory.AddrSpace.PHYS, uncached=host or uncached)
-    return BufferStorage(va, PCIAllocationMeta(mapping, view is not None, hMemory=paddr), view)
+    return BufferStorage(va, PCIAllocationMeta(None, view is not None, hMemory=paddr), view)
 
   def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
 
