@@ -33,7 +33,7 @@ def embd_shard(dim:int, T_pad:int, qt:int, raw_bytes:int, v_loc:int, ndev:int, v
     raw, grid_use, qt, loc_s, grp, dim, lane, (s1, r_ok),
     lambda jd, stride, vs: UOp.group(
       *(x_out[0, tok, grp * 32 + jd * stride + k].store(in_sh.where(vs[k], z)) for k in range(stride))))
-  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen35_embd_shard", opts_to_apply=(), implicit_barriers=False))
+  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen35_embd_shard", opts_to_apply=()))
 
 @functools.cache
 def res_norm(dim:int, T_pad:int, *, eps:float, last_only:bool, has_sub:bool, sub_dt:DType, w_dt:DType, h_dt:DType) -> UOp:
@@ -79,7 +79,7 @@ def res_norm(dim:int, T_pad:int, *, eps:float, last_only:bool, has_sub:bool, sub
   p2 = UOp.group(*(h_out[0, h_row, (d2 + j).valid(ok2)].store(
     (buf1[s2, j].load() * inv * wn2[j].float()).cast(h_dt)) for j in range(4))).end(s2)
   return (UOp.group(p1, p2) if x_out is not None else p2).end(lane, wave, tok_r).sink(
-    arg=KernelInfo(name="qwen35_res_norm", opts_to_apply=(), implicit_barriers=False))
+    arg=KernelInfo(name="qwen35_res_norm", opts_to_apply=()))
 
 @functools.cache
 def gdn_ab(H_v:int, D:int, T_pad:int, *, x_dt:DType, wa_dt:DType, wb_dt:DType, dt_dt:DType, a_dt:DType) -> UOp:
@@ -133,7 +133,7 @@ def gdn_ab(H_v:int, D:int, T_pad:int, *, x_dt:DType, wa_dt:DType, wb_dt:DType, d
   alpha_v = is_v.where(_fast_exp2(sp_g * ssm_a[h].load().float() * LOG2E), o1)
   st = UOp.group(beta_out[0, h, tg.minimum(T_pad - 1).valid(ok_o)].store(beta_v),
                  alpha_out[0, h, tg.minimum(T_pad - 1).valid(ok_o), 0].store(alpha_v)).end(t_o)
-  return st.end(lane, wave, wg).sink(arg=KernelInfo(name="qwen35_gdn_ab", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, wave, wg).sink(arg=KernelInfo(name="qwen35_gdn_ab", opts_to_apply=()))
 
 @functools.cache
 def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, w_dt:DType) -> UOp:
@@ -182,7 +182,7 @@ def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:
   tok_done = UOp.group(q_out[0, hk.valid(ok_t & is_q), t, lc_o].store(qk_v),
                        k_out[0, hk.valid(ok_t & is_qk & is_q.logical_not()), t, lc_o].store(qk_v),
                        v_out[0, hv.valid(ok_t & is_qk.logical_not()), t, lc_o].store(val_r[e_o].load())).end(e_o, it)
-  return UOp.group(st_upd, tok_done).end(lane, wave, g).sink(arg=KernelInfo(name="qwen35_gdn_conv_qknorm", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(st_upd, tok_done).end(lane, wave, g).sink(arg=KernelInfo(name="qwen35_gdn_conv_qknorm", opts_to_apply=()))
 
 @functools.cache
 def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt:DType, out_dt:DType) -> UOp:
@@ -202,7 +202,7 @@ def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt
   gv = out_gate[0, tok, h * D_v + d_loc].load().float()
   g_act = gv * (UOp.const(1.0, dtypes.float32) + _fast_exp2(-gv * LOG2E)).reciprocal()
   st = z_out[0, tok, h * D_v + d_loc].store((c_r[e2].load() * inv * w_norm[d_loc].load().float() * g_act).cast(out_dt)).end(e2)
-  return st.end(lane, h, tok).sink(arg=KernelInfo(name="qwen35_gdn_norm_gate", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, h, tok).sink(arg=KernelInfo(name="qwen35_gdn_norm_gate", opts_to_apply=()))
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_len:int, *,
@@ -248,4 +248,4 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_
     cache_kv[0, 0, kh.valid(is_kv), kv_slot, d1_2].store(o_f.cast(dtypes.half)),
     cache_kv[1, 0, kh.valid(is_kv), kv_slot, d0_2].store(v_in[0, tok, kh * D_h + d0_2].load().cast(dtypes.half)),
     cache_kv[1, 0, kh.valid(is_kv), kv_slot, d1_2].store(v_in[0, tok, kh * D_h + d1_2].load().cast(dtypes.half))).end(p2)
-  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="qwen35_qk_norm_rope_kv", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="qwen35_qk_norm_rope_kv", opts_to_apply=()))

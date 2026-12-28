@@ -123,7 +123,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
     with patch.dict(sys.modules, {"slopkernels": None}):
       u_rel = llm_ops._load_kernel("cdna_gemm_f16")
       assert u_rel is not None and u_rel.op is Ops.SINK and any(x.is_template for x in u_rel.toposort())
-      self.assertFalse(u_rel.arg.implicit_barriers)
       self.assertIsNone(llm_ops._load_kernel("nonexistent_llm_kernel"))
       if has_amd:
         rng = np.random.default_rng(7)

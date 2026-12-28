@@ -164,8 +164,7 @@ def cdna_comp_attn_prefill(H:int, D:int, T_pad:int, S:int, S_win:int, P:int, K_s
     out_st.append(out[0, tok.valid(ok_tok), h0 + lg * 4 + r, d_o].store(vr))
   max_kv = S + ((K_sel if use_idx else P) if ratio > 0 else 0)
   est = Estimates(ops=4 * T_pad * H * D * max_kv, mem=T_pad * H * D * (4 + q_dt.itemsize) + (S_win + (P if ratio > 0 else 0)) * D * 2)
-  return UOp.group(*out_st).end(do, lane, wave, gid).sink(
-    arg=KernelInfo(name="cdna_comp_attn_prefill", estimates=est, optimized=True, implicit_barriers=False))
+  return UOp.group(*out_st).end(do, lane, wave, gid).sink(arg=KernelInfo(name="cdna_comp_attn_prefill", estimates=est, optimized=True))
 
 @functools.cache
 def cdna_indexer_scores(T_pad:int, H_i:int, D_i:int, N_p:int, ratio:int, F_len:int, rope_dim:int,
@@ -237,7 +236,7 @@ def cdna_indexer_scores(T_pad:int, H_i:int, D_i:int, N_p:int, ratio:int, F_len:i
   s_tot = s1 + _ds_bpermute((lane ^ 32).cast(dtypes.int32) << 2, s1)
   st = out[0, 0, tok, p_idx.minimum(N_p - 1).valid(lg.eq(0) & in_n)].store((ok_tok & p_valid).where(s_tot, fninf))
   est = Estimates(ops=2 * T_pad * H_i * D_i * N_p, mem=T_pad * N_p * 4 + T_pad * H_i * D_i * iq_dt.itemsize + N_p * D_i * 2)
-  return st.end(ps, lane, wave, gid).sink(arg=KernelInfo(name="cdna_indexer_scores", estimates=est, optimized=True, implicit_barriers=False))
+  return st.end(ps, lane, wave, gid).sink(arg=KernelInfo(name="cdna_indexer_scores", estimates=est, optimized=True))
 
 def _load_w(p:UOp, idx:UOp, round_w:int) -> UOp:
   v = p[idx].load()
@@ -302,7 +301,7 @@ def cdna_hc_coeffs(D:int, T_pad:int, iters:int, eps:float, norm_eps:float, round
     out_post[0, tok, (lane - 20).minimum(3).maximum(0).valid(w0 & (lane >= 20) & (lane < 24))].store(prepost),
     out_comb[0, tok, (lane // 4).minimum(3), (lane % 4).valid(w0 & (lane < 16))].store(c),
   )
-  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="cdna_hc_coeffs", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="cdna_hc_coeffs", opts_to_apply=()))
 
 @functools.cache
 def hc_res_mix_norm(C_hc:int, D:int, T_pad:int, mode:int, eps:float,
@@ -416,7 +415,7 @@ def hc_res_mix_norm(C_hc:int, D:int, T_pad:int, mode:int, eps:float,
   out_tok = UOp.const(0, dtypes.int32) if mode == 2 else tok_g
   st_h = UOp.group(*(out_h[0, out_tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(
     (mr[it2, j].load() * inv_rms * _load_w(p_w, d0_2 + j, round_w)).cast(out_dt)) for j in range(4))).end(it2)
-  return st_h.end(lane, wave, tok_g).sink(arg=KernelInfo(name=f"hc_res_mix_norm_m{mode}", opts_to_apply=(), implicit_barriers=False))
+  return st_h.end(lane, wave, tok_g).sink(arg=KernelInfo(name=f"hc_res_mix_norm_m{mode}", opts_to_apply=()))
 
 @functools.cache
 def moe_route_topk(E:int, K:int, T_pad:int, scale:float, lg_dt:DType, b_dt:DType, round_b:int=0) -> UOp:
@@ -488,7 +487,7 @@ def moe_route_topk(E:int, K:int, T_pad:int, scale:float, lg_dt:DType, b_dt:DType
   st_out = UOp.group(*(UOp.group(out_sel[0, tok.valid(lane.eq(0)), k].store(ok_tok.where(wi_r[k].load(), UOp.const(-1, dtypes.int32))),
                                  out_prob[0, tok.valid(lane.eq(0)), k].store(ok_tok.where(ws_r[k].load() * inv_sum, UOp.const(0.0, dtypes.float32))))
                        for k in range(K)))
-  return st_out.end(lane, tok).sink(arg=KernelInfo(name="moe_route_topk", opts_to_apply=(), implicit_barriers=False))
+  return st_out.end(lane, tok).sink(arg=KernelInfo(name="moe_route_topk", opts_to_apply=()))
 
 @functools.cache
 def clamped_swiglu(H_dim:int, mult:int, T_pad:int, limit:float, gate_dt:DType, up_dt:DType, out_dt:DType) -> UOp:
@@ -514,7 +513,7 @@ def clamped_swiglu(H_dim:int, mult:int, T_pad:int, limit:float, gate_dt:DType, u
     if limit > 0.0: g, u = g.minimum(lim), u.maximum(-lim).minimum(lim)
     val = ok_r.where(g * (1.0 + _fast_exp2(g * -LOG2E)).reciprocal() * u, 0.0)
     sts.append(out[0, row, (d0 + j).valid(ok_d)].store(val.cast(out_dt)))
-  return UOp.group(*sts).end(lane, bg, row).sink(arg=KernelInfo(name="clamped_swiglu", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*sts).end(lane, bg, row).sink(arg=KernelInfo(name="clamped_swiglu", opts_to_apply=()))
 
 @functools.cache
 def kv_norm_rope_store(D:int, T_pad:int, S_win:int, ring:int, F_len:int, rope_dim:int, eps:float,
@@ -559,7 +558,7 @@ def kv_norm_rope_store(D:int, T_pad:int, S_win:int, ring:int, F_len:int, rope_di
     nv = [vr[it, j].load() * inv_rms * _load_w(w, d0 + j, round_w) for j in range(4)]
     rv = _rope4_last(nv, freqs, f_row, d0, D, rope_dim)
     st_ops += [cache[0, slot, (d0 + j).valid(ok_tok & ok_d)].store(rv[j].cast(dtypes.half)) for j in range(4)]
-  return UOp.group(*st_ops).end(lane, tok).sink(arg=KernelInfo(name="kv_norm_rope_store", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*st_ops).end(lane, tok).sink(arg=KernelInfo(name="kv_norm_rope_store", opts_to_apply=()))
 
 @functools.cache
 def rmsnorm_1d(D:int, T_pad:int, eps:float, x_dt:DType, w_dt:DType, out_dt:DType, round_w:int=0) -> UOp:
@@ -601,7 +600,7 @@ def rmsnorm_1d(D:int, T_pad:int, eps:float, x_dt:DType, w_dt:DType, out_dt:DType
   vr = vals.after(p1)
   st = UOp.group(*(out[0, tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(
     (vr[it2, j].load() * inv_rms * _load_w(w, d0_2 + j, round_w)).cast(out_dt)) for j in range(4))).end(it2)
-  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="rmsnorm_1d", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="rmsnorm_1d", opts_to_apply=()))
 
 @functools.cache
 def cdna_gemv_r16(out_f:int, in_f:int, w_dt:DType, x_dt:DType, round_w:int) -> UOp:
@@ -641,7 +640,7 @@ def cdna_gemv_r16(out_f:int, in_f:int, w_dt:DType, x_dt:DType, round_w:int) -> U
   lr = lds.after(UOp.group(*(lds[r, wave.valid(lane.eq(0))].store(w_sums[r]) for r in range(rpw))).barrier())
   st = UOp.group(*(out[0, 0, (rb * rpw + r).valid(wave.eq(0) & lane.eq(0))].store(
     lr[r, 0].load() + lr[r, 1].load() + lr[r, 2].load() + lr[r, 3].load()) for r in range(rpw)))
-  return st.end(lane, wave, rb).sink(arg=KernelInfo(name="cdna_gemv_r16", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, wave, rb).sink(arg=KernelInfo(name="cdna_gemv_r16", opts_to_apply=()))
 
 @functools.cache
 def cdna_quant_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:int=1, k_slots:int=1,
@@ -756,8 +755,7 @@ def cdna_quant_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:in
     row_o = (row_base + r).valid(lane.eq(0))
     if groups > 1 or use_sel: sts.append(out[0, 0, b_i, row_o].store(val))
     else: sts.append(out[0, 0, row_o].store(val))
-  return UOp.group(*sts).end(lane, gid).sink(
-    arg=KernelInfo(name="cdna_dual_qgemv_dec" if dual_swiglu else "cdna_qgemv_dec", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*sts).end(lane, gid).sink(arg=KernelInfo(name="cdna_dual_qgemv_dec" if dual_swiglu else "cdna_qgemv_dec", opts_to_apply=()))
 
 @functools.cache
 def cdna_engram_gate(C_hc:int, D:int, T_pad:int, eps:float, x_dt:DType, ekv_dt:DType, gw_dt:DType, round_gw:int) -> UOp:
@@ -809,7 +807,7 @@ def cdna_engram_gate(C_hc:int, D:int, T_pad:int, eps:float, x_dt:DType, ekv_dt:D
   ok_d2, d0_2 = i4_2 < n_v4, i4_2.minimum(n_v4 - 1) * 4
   st = UOp.group(*(out[0, tok, c_i, (d0_2 + j).valid(ok_tok & ok_d2)].store(
     x[0, tok, c_i, d0_2 + j].load().float() + ekv[0, tok, C_hc * D + d0_2 + j].load().float() * sg) for j in range(4))).end(it2)
-  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_engram_gate", opts_to_apply=(), implicit_barriers=False))
+  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_engram_gate", opts_to_apply=()))
 
 def _cdna_grid_lds(grid:UOp, qt:int, tid:UOp) -> UOp:
   z32 = UOp.const(0, dtypes.uint32)
@@ -916,7 +914,7 @@ def cdna_moe_gate_up_pf(out_f:int, in_f:int, m_tot:int, max_tiles:int, loc_e:int
     row_i = ti_o * 16 + lg * 4 + r
     t_dst = idx_r[row_i].load().cast(dtypes.weakint).maximum(0).minimum(max_t)
     sts.append(out[t_dst.valid(row_i < t_cnt), gn_o.minimum(out_f - 1).valid(gn_o < out_f)].store(val))
-  return UOp.group(*sts).end(nj_o, ti_o, lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_gate_up_pf", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*sts).end(nj_o, ti_o, lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_gate_up_pf", opts_to_apply=()))
 
 @functools.cache
 def cdna_moe_down_pf(out_f:int, in_f:int, m_tot:int, max_tiles:int, loc_e:int, qt:int, raw_bytes:int,
@@ -984,7 +982,7 @@ def cdna_moe_down_pf(out_f:int, in_f:int, m_tot:int, max_tiles:int, loc_e:int, q
     row_i = ti_o * 16 + lg * 4 + r
     t_dst = idx_r[row_i].load().cast(dtypes.weakint).maximum(0).minimum(max_t)
     sts.append(out[t_dst.valid(row_i < t_cnt), gn_o.minimum(out_f - 1).valid(gn_o < out_f)].store(af[ti_o, nj_o, r].load().cast(out_dt)))
-  return UOp.group(*sts).end(nj_o, ti_o, lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_down_pf", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*sts).end(nj_o, ti_o, lane, wave, gid).sink(arg=KernelInfo(name="cdna_moe_down_pf", opts_to_apply=()))
 
 @functools.cache
 def cdna_moe_prob_sum(D:int, K:int, T_pad:int, ndev:int, loc_e:int, xd_dt:DType, prob_dt:DType, out_dt:DType) -> UOp:
@@ -1019,7 +1017,7 @@ def cdna_moe_prob_sum(D:int, K:int, T_pad:int, ndev:int, loc_e:int, xd_dt:DType,
       use = ok_tok & in_sh[k] & pr_v[k].ne(0.0)
       s = s + use.where(xd[0, tok, k, d0 + j].load().float() * pr_v[k], z)
     sts.append(out[0, tok, 0, (d0 + j).valid(ok_d)].store(s.cast(out_dt)))
-  return UOp.group(*sts).end(lane, bg, tok).sink(arg=KernelInfo(name="cdna_moe_prob_sum", opts_to_apply=(), implicit_barriers=False))
+  return UOp.group(*sts).end(lane, bg, tok).sink(arg=KernelInfo(name="cdna_moe_prob_sum", opts_to_apply=()))
 
 @functools.cache
 def cdna_cand_scatter(T_pad:int, N_p:int, bs:int, tkb:int) -> UOp:
@@ -1061,4 +1059,4 @@ def cdna_cand_scatter(T_pad:int, N_p:int, bs:int, tkb:int) -> UOp:
   val = ok_tok & br[(pi // bs).minimum(TB - 1)].load().ne(0)
   st = out[0, 0, tok, gp.minimum(N_p - 1).valid(ok_p)].store(val).end(p_it)
   if n_bt > 1: st = st.barrier()
-  return st.end(bt, lane, wave, tok).sink(arg=KernelInfo(name="cdna_cand_scatter", opts_to_apply=(), implicit_barriers=False))
+  return st.end(bt, lane, wave, tok).sink(arg=KernelInfo(name="cdna_cand_scatter", opts_to_apply=()))
