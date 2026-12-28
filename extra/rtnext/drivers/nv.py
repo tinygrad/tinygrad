@@ -61,21 +61,16 @@ def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.d
 
 # **** boot and finalization
 
-def nv_set_bus_master(s:UOp, enable:bool) -> UOp: # read back to flush
-  cfg = s.cfield(State.cfg).load()
-  s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
-  s, _ = pci_cfg(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER if enable else cmd & ~pci.PCI_COMMAND_MASTER)
-  return pci_cfg(s, cfg, pci.PCI_COMMAND, 2)[0]
-
 @uopfunc
-def nv_probe(s:UOp, chip:str) -> UOp: # a gpu that was not finalized has its wpr2 up, only a reset takes it down. No dma during the reset
+def nv_probe(s:UOp, chip:str) -> UOp: # a gpu that was not finalized has its wpr2 up, only a reset takes it down
   s, wpr2 = RREG32(s, REGS[chip]["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  s = s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64)))
-  return UOp.cond(wpr2.ne(0), lambda s: nv_set_bus_master(s, False), s).sink()
+  return s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64))).sink()
 
 @uopfunc
 def nv_init_state(s:UOp, chip:str) -> UOp:
-  regs, s = REGS[chip], nv_set_bus_master(s, True)
+  regs, cfg = REGS[chip], s.cfield(State.cfg).load()
+  s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
+  s, _ = pci_cfg(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER)
   if chip == "gb202": s = wait_reg(s, regs["NV_THERM_I2CS_SCRATCH"], 0xffffffff, 0xff, err="gpu is not ready after the reset")
   else: # the boot progress is readable once its mask says so
     s = wait_field(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
