@@ -25,7 +25,7 @@ def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.c
 
 # *** errors
 
-class ErrorState(c.Struct): # how a program reports its first error, the state of a driver starts with it
+class ErrorState(c.Struct):
   _fields_ = [("err", ctypes.c_uint64), ("err_msg", ctypes.c_char * 64)]
 
 def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
