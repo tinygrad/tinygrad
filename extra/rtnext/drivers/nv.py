@@ -46,8 +46,7 @@ def regs_for(chip:str) -> dict: # a later header overrides the ones before it
   headers += [(name, "tu102") for name in ("dev_fb", "dev_vm", "dev_bus", "dev_mmu")]
   if chip == "gb202": headers += [("dev_therm", "gb202"), *[(name, "gh100") for name in ("dev_mmu", "dev_falcon_v4", "dev_vm", "dev_fsp_pri")]]
   else: headers += [(name, "ga102") for name in ("dev_falcon_v4", "dev_riscv_pri", "dev_fbif_v4", "dev_falcon_second_pri", "dev_sec_pri")]
-  regs = {k: v for name, arch in headers for k, v in getattr(getattr(nv_regs, name), arch).items()}
-  return {k: NVReg(*v) if isinstance(v, tuple) else v for k, v in regs.items()}
+  return {k: NVReg(*v) if isinstance(v, tuple) else v for name, arch in headers for k, v in getattr(getattr(nv_regs, name), arch).items()}
 
 # **** state: what the programs know only when they run. python reads it too
 
