@@ -225,11 +225,11 @@ def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
     s, chip_id = RREG32(s, regs["NV_PMC_BOOT_0"])
     return WREG32(s, regs["NV_PFALCON_FALCON_RM"].with_base(base), chip_id)
   s, cfg = RREG32(s, hwcfg2)
-  return UOp.cond(cfg & hwcfg2.encode(riscv=1), select_falcon, s).sink()
+  s = UOp.cond(cfg & hwcfg2.encode(riscv=1), select_falcon, s)
 
-def falcon_disable_ctx_req(s:UOp, chip:str, base:int) -> UOp:
-  s = WREG32_FIELD(s, regs_for(chip)["NV_PFALCON_FBIF_CTL"].with_base(base), allow_phys_no_ctx=1)
-  return WREG32(s, regs_for(chip)["NV_PFALCON_FALCON_DMACTL"].with_base(base), 0x0)
+  # Its dma goes to physical addresses, without a context
+  s = WREG32_FIELD(s, regs["NV_PFALCON_FBIF_CTL"].with_base(base), allow_phys_no_ctx=1)
+  return WREG32(s, regs["NV_PFALCON_FALCON_DMACTL"].with_base(base), 0x0).sink()
 
 def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when it is on
   s, val = RREG32(s, cpuctl:=regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(base))
@@ -242,7 +242,7 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
   regs = regs_for(chip)
   def reg(name:str) -> NVReg: return regs[name].with_base(base)
 
-  s = falcon_disable_ctx_req(s, chip, base)
+  s = s.after(falcon_reset(s, chip, base))
   # target=0 is FB (not in published headers)
   s = WREG32_FIELD(s, reg("NV_PFALCON_FBIF_TRANSCFG")[0], target=0, mem_type=regs["NV_PFALCON_FBIF_TRANSCFG_MEM_TYPE_PHYSICAL"])
 
@@ -273,7 +273,6 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
 def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, wpr_meta:int) -> UOp:
   # The fwsec sets up the wpr2
   regs = regs_for(chip)
-  s = s.after(falcon_reset(s, chip, GSP))
   s = s.after(falcon_execute_hs(s, chip, GSP, *fwsec))
   s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
   s = wait_cond(s, lambda s: (s, wpr2.ne(0)), timeout_ms=0, err="WPR2 is not initialized")
@@ -281,7 +280,6 @@ def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, 
   # The booter, on sec2, loads the gsp there and starts it
   s = s.after(falcon_reset(s, chip, GSP, riscv=True))
   s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
-  s = s.after(falcon_reset(s, chip, SEC2))
   s = s.after(falcon_execute_hs(s, chip, SEC2, *booter, mailbox=wpr_meta))
   s = wait_reg(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2), 0xffffffff, 0, timeout_ms=0, err="Booter failed to execute")
   s = WREG32(s, regs["NV_PFALCON_FALCON_OS"].with_base(GSP), 0x0)
@@ -417,7 +415,7 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
       s = mem_store(s, mmio_for(s), args[0] // 4, (val & (~args[2] & 0xffffffff)) | (args[1] & args[2]))
     elif op == 0x2: s = s.after(gsp_poll_reg(s, chip, *args[:3]))
     elif op == 0x3: s = sleep(s, args[0] / 1e6) # delay us
-    elif op == 0x5: s = falcon_disable_ctx_req(s.after(falcon_reset(s, chip, GSP)), chip, GSP) # core reset
+    elif op == 0x5: s = s.after(falcon_reset(s, chip, GSP))
     elif op == 0x6: s = falcon_start_cpu(s, chip, GSP)
     elif op == 0x7: s = wait_field(s, regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP), "not halted", halted=1)
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
