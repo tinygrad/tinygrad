@@ -763,7 +763,7 @@ class PCIIface(PCIIfaceBase):
         ip.setup_ring(*q.params)
       if d.xccs > 1: d.xcc_barrier_prog.host.view(fmt='I')[0] = 0
       for tl in (x.timeline.host.view(fmt='Q') for x in (d, Device[host_of(d.device)])): tl[0] = tl[1] # the host waits on this device too
-      if d.error_state is not None: d.error_state.host.view(fmt='q')[0] = 0
+      d.error_state.host.view(fmt='q')[0] = 0
       if d.is_usb: usb_reset(d)
 
   def sleep(self, timeout):
