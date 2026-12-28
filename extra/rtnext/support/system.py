@@ -136,4 +136,4 @@ def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it
   if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
-  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True))
+  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
