@@ -3,8 +3,7 @@ from collections.abc import Callable
 
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import AxisType, Ops
-from slopkernels.src import KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 from slopkernels.src.amd import (MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
                                  _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
@@ -477,7 +476,7 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
   st_wk = out[tok_o, (row_base + r_o2).valid(has_wk & wave_k.eq(0) & sub_l.eq(0))].store(
     _mask_out(w_lds_r[w_row, r_o2, wk_r].load().reduce(wk_r, arg=(Ops.ADD, 0)))).end(r_o2, r_wk)
   kname = name + (QUANT_NAMES[qt] if isinstance(qt, int) else "quant")
-  return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+  return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 def _iq4_lds_gemv_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_features:UOp) -> UOp:
   # Single-token IQ4_XS decode kernel using a 1KB in-LDS f16x2 byte LUT (zero global LUT load, zero x-sum bias).
@@ -515,7 +514,7 @@ def _iq4_lds_gemv_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_features:
   w_lds = UOp.alloc((waves_k,), dtypes.float32, addrspace=AddrSpace.LOCAL)
   w_r, kr = w_lds.after(w_lds[wave_k.valid(lane.eq(0))].store(wsum).barrier()), UOp.range(waves_k, 12)
   return out[0, row.valid(wave_k.eq(0) & lane.eq(0))].store(w_r[kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
-    lane, wave_k, row).sink(arg=KernelInfo(name="linear_quant", opts_to_apply=()))
+    lane, wave_k, row).sink(arg=KernelInfo(name="linear_quant", opts_to_apply=(), implicit_barriers=False))
 
 # ******** 8-lane split q8_1 quantizer + zero-LDS RDNA3/4 sudot4 multi-token GEMV ********
 
@@ -556,7 +555,7 @@ def _quant_q8_1_kernel(xq:UOp, xds:UOp, x:UOp, tokens:UOp, in_features:UOp) -> U
     xds[t_i.valid(ok & sub.eq(0)), g_i, 0].store(d),
     xds[t_i.valid(ok & sub.eq(0)), g_i, 1].store(sm),
     xds[t_i.valid(ok & sub.eq(0)), g_i, 2].store(sm_other),
-  ).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_quant_q8_1", opts_to_apply=()))
+  ).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_quant_q8_1", opts_to_apply=(), implicit_barriers=False))
 
 def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
                      stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=()) -> UOp:
@@ -736,7 +735,7 @@ def _sdot4_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grids:tuple[UOp, ...],
   st_wk = out[wg_g * t_per_wg + t_o2, (row_base + r_o2).valid(has_wk & wave_k.eq(0) & lane.eq(0))].store(
     w_lds_r[w_row, r_o2, t_o2, wk_r].load().reduce(wk_r, arg=(Ops.ADD, 0)).cast(out.dtype)).end(t_o2, r_o2, r_wk)
   kname = f"sdot4_{QUANT_NAMES[qt]}" if isinstance(qt, int) else "sdot4_quant"
-  return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+  return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, tile_exp:UOp,
@@ -821,7 +820,7 @@ def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, 
   ep = out_g[tok_r[t_ep].load().valid(lane.eq(0) & (t_ep < cnt_m)), row_base + r_ep].store(
     warp_reduce(v_sel, full_wave=True, dpp=True).cast(out.dtype)).end(r_ep, t_ep)
   kname = f"linear_{QUANT_NAMES[qt]}_sdot4_moe" if isinstance(qt, int) else "linear_quant_sdot4_moe"
-  return ep.end(lane, wave_k, w_row, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+  return ep.end(lane, wave_k, w_row, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 # ******** shared quant word & exact FP16 WMMA dequant ********
 
@@ -957,7 +956,7 @@ def _quant_linear_f16_wmma_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UO
   res = UOp.wmma(a_el, b_el, UOp.const((0.0,) * rows, dtypes.float32), WMMA_ARG[0], lanes, tc_upcast_axes=tc_axes).reduce(grp, half, arg=(Ops.ADD, 0))
   kname = f"linear_{QUANT_NAMES[ggml_type]}_f16_wmma" if isinstance(ggml_type, int) else "linear_quant_f16_wmma"
   return UOp(Ops.STORE, src=(out[(tb * m_tiles + mt_u) * 16 + (lg * rows + m_u if kgroups > 1 else m_u * 2 + lg), output], res.cast(out.dtype))).end(
-    k_u, m_u, mt_u, tb, ob, lane).sink(arg=KernelInfo(name=kname, optimized=True))
+    k_u, m_u, mt_u, tb, ob, lane).sink(arg=KernelInfo(name=kname, optimized=True, implicit_barriers=False))
 
 # ******** RDNA3 Single-Buffered-B 2D FP16 WMMA (dense + MoE shared quant load/dequant) ********
 
@@ -1314,7 +1313,7 @@ def _rdna3_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UOp, n_blk
   tot = red_r[red_idx(k_w, tm_o, tn_o, e_o)].load().reduce(k_w, arg=(Ops.ADD, 0))
   st_wk = out[om.valid(has_wk & wave_k.eq(0) & (om_raw < out.shape[0])), on].store(tot.cast(out.dtype)).end(e_o, tn_o, tm_o, r_wk)
   kname = f"linear_{QUANT_NAMES[ggml_type]}_f16_wmma" if isinstance(ggml_type, int) else "linear_quant_f16_wmma"
-  return UOp.group(st_w1, st_wk).end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+  return UOp.group(st_w1, st_wk).end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 # ******** RDNA4 Direct-FP16 Zero-LDS Split-K (M<64 & N<2048) + OTF FP8 2D WMMA ********
 
@@ -1547,7 +1546,7 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
   om, on = block_m * bm + tm_o * 16 + lg * 8 + e_o, block_n * bn + tn_o * 16 + col
   kname = f"linear_{QUANT_NAMES[ggml_type]}_zlds_f16" if isinstance(ggml_type, int) else "linear_quant_zlds_f16"
   return out[om.valid((om < tok) & wk.eq(0)), on.valid(on < out_features)].store(val.cast(out.dtype)).end(
-    e_o, tn_o, tm_o, wk, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+    e_o, tn_o, tm_o, wk, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, sel:UOp, *,
@@ -1616,7 +1615,8 @@ def _amd_moe_route_kernel(tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp,
     t_act.where((cnt_f[ex_w].load() - j_t * bm_i).minimum(bm_i).maximum(0), z), t_ok, t_id, inline=False)).end(ti_m)
   st_tot = UOp.group(total_tiles[z_idx].store(total_nt),
                      total_tiles[UOp.const(1, dtypes.weakint).valid(tid.eq(num_experts - 1))].store(wc_off + cs))
-  return UOp.group(sc_done, td_done, st_tot).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_moe_route", opts_to_apply=()))
+  return UOp.group(sc_done, td_done, st_tot).end(lane, wave, blk).sink(
+    arg=KernelInfo(name="amd_moe_route", opts_to_apply=(), implicit_barriers=False))
 
 def _mx_fp8_luts(e:UOp, ref_e:UOp) -> tuple[UOp, UOp]:
   de, c11 = ref_e - e, UOp.const(11, dtypes.uint32)
@@ -1991,7 +1991,7 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
   om = om_ok.where(tok_idx.after(guard)[(off_m + rp).valid(om_ok)].load(), UOp.const(0, dtypes.int32)).cast(dtypes.weakint)
   kname = f"linear_{QUANT_NAMES[ggml_type]}_moe_wmma" if isinstance(ggml_type, int) else "linear_quant_moe_wmma"
   return out_g[om.valid(om_ok), on.valid(on < out_features)].store(acc_f[mi_o, tj_o, e_o].load().cast(out.dtype)).end(
-    e_o, tj_o, mi_o, wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+    e_o, tj_o, mi_o, wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _rdna4_quant_x_uniq_kernel(xt_u:UOp, xsc_u:UOp, x:UOp, total_tiles:UOp|None=None, *, bk:int=128) -> UOp:
@@ -2026,7 +2026,7 @@ def _rdna4_quant_x_uniq_kernel(xt_u:UOp, xsc_u:UOp, x:UOp, total_tiles:UOp|None=
   p1 = _h2x2_to_fp8_pk(u_r[b_off + 2].load(), u_r[b_off + 3].load(), inv_h2)
   st_xt = xt_u[row_s.valid(r_ok), kt * k_per + kg * 2 + ks_i, lg_i].store(UOp.stack(p0, p1)).end(lg_i, ks_i)
   st_sc = xsc_u[row_s.valid(r_ok & kg.eq(0)), kt].store(asc)
-  return UOp.group(st_xt, st_sc).end(lane, gid).sink(arg=KernelInfo(name="rdna4_quant_x_uniq", opts_to_apply=()))
+  return UOp.group(st_xt, st_sc).end(lane, gid).sink(arg=KernelInfo(name="rdna4_quant_x_uniq", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:UOp, tile_exp:UOp,
@@ -2190,7 +2190,7 @@ def _rdna4_gemm_fp8_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, tok_idx:
   om_ok = rp < cnt_m
   om = om_ok.where(tok_idx.after(guard)[(off_m + rp).valid(om_ok)].load(), UOp.const(0, dtypes.int32)).cast(dtypes.weakint)
   return out_g[om.valid(om_ok), on.valid(on < out_features)].store(acc_f[mi_o, e_o].load().cast(out.dtype)).end(
-    e_o, mi_o, wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+    e_o, mi_o, wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 def _lds_barrier(sink_r:UOp, *deps:UOp, bid:int=0) -> UOp:
   v = (sink_r.after(*deps) if deps else sink_r)[0].load()
@@ -2263,7 +2263,7 @@ def _rdna4_quant_x_rm_lg_kernel(xt:UOp, xsc:UOp, x:UOp, *, valid_tokens:UOp|None
   pk1 = _h2x2_to_fp8_pk(reg_r[co, 2].load(), reg_r[co, 3].load(), inv_h2)
   st_xt = xt_v2[gid, kto.valid(co_ok), sub4 & 1, p4, sub4 >> 1].store(UOp.stack(pk0, pk1)).end(co)
   st_sc = xsc[gid.valid(tid.eq(0))].store(asc)
-  return UOp.group(st_xt, st_sc).end(lane, wave, gid).sink(arg=KernelInfo(name="rdna4_quant_x_rm_lg", opts_to_apply=()))
+  return UOp.group(st_xt, st_sc).end(lane, wave, gid).sink(arg=KernelInfo(name="rdna4_quant_x_rm_lg", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _rdna4_row_amax_kernel(xsc:UOp, x:UOp) -> UOp:
@@ -2291,7 +2291,7 @@ def _rdna4_row_amax_kernel(xsc:UOp, x:UOp) -> UOp:
   asc = _fast_fmax(_fast_fmax(_half(rm & 0xffff), _half(rm >> 16)) * UOp.const(1.0 / 448.0, dtypes.float32),
                    UOp.const(1.0 / 32768.0, dtypes.float32))
   return xsc[gid // 16, (gid % 16).valid(lane.eq(0))].store(r_ok.where(asc, UOp.const(0.0, dtypes.float32))).end(lane, gid).sink(
-    arg=KernelInfo(name="rdna4_row_amax", opts_to_apply=()))
+    arg=KernelInfo(name="rdna4_row_amax", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _rdna4_quant_x_apply_kernel(xt:UOp, xsc:UOp, x:UOp) -> UOp:
@@ -2314,7 +2314,7 @@ def _rdna4_quant_x_apply_kernel(xt:UOp, xsc:UOp, x:UOp) -> UOp:
   us = [v for c in range(2) for v in _v4(_amd_load(x_u32[base + c * 4], 4))]
   pks = [r_ok.where(_h2x2_to_fp8_pk(us[2 * i], us[2 * i + 1], inv_h2), z32) for i in range(4)]
   sts = [xt[mt, ks, lg_i * 16 + row16].store(UOp.stack(pks[lg_i * 2], pks[lg_i * 2 + 1])) for lg_i in (0, 1)]
-  return UOp.group(*sts).end(lane, wave, gid).sink(arg=KernelInfo(name="rdna4_quant_x_apply", opts_to_apply=()))
+  return UOp.group(*sts).end(lane, wave, gid).sink(arg=KernelInfo(name="rdna4_quant_x_apply", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *, out_features:UOp, in_features:UOp,
@@ -2805,7 +2805,7 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
     ep_wk = _by_tn(_ep_wk_tn).end(e_o2).barrier().end(ti_k, r_wk)
     ep_group = UOp.group(ep_w1, ep_wk)
   kname = f"linear_{QUANT_NAMES[ggml_type]}_fp8_wmma" if isinstance(ggml_type, int) else "linear_quant_fp8_wmma"
-  return ep_group.end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
+  return ep_group.end(wave, lane, gid).sink(arg=KernelInfo(name=kname, opts_to_apply=(), implicit_barriers=False))
 
 # ******** CDNA MFMA 16x16x16 Routed MoE Prefill ********
 
@@ -2918,4 +2918,4 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   st = UOp.group(*(out[idx_r[ti_o * 16 + lg * 4 + r].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((ti_o * 16 + lg * 4 + r) < t_cnt),
                        gn_o.minimum(out_features - 1).valid(gn_o < out_features)].store(
     af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
-  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=()))
+  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=(), implicit_barriers=False))

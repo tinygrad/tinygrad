@@ -2,8 +2,7 @@ import functools, math
 
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType, Ops
-from slopkernels.src import KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 WARP_SIZE, WMMA_M, WMMA_N, WMMA_K, DECODE_C_CAP = 32, 16, 16, 16, 64
 WMMA_ARG, MFMA_ARG, LOG2E = ((WMMA_N, WMMA_M, WMMA_K), 32), ((WMMA_N, WMMA_M, WMMA_K), 64), math.log2(math.e)
@@ -102,7 +101,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
     lds = UOp.alloc((wr, wk), dtypes.float32, addrspace=AddrSpace.LOCAL)
     lds_r, kr = lds.after(lds[w_row, wave_k.valid(lane.eq(0))].store(wsum).barrier()), UOp.range(wk, 12)
     return out[0, row.valid(wave_k.eq(0) & lane.eq(0))].store(lds_r[w_row, kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
-      lane, wave_k, w_row, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
+      lane, wave_k, w_row, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=(), implicit_barriers=False))
   if lds_mt:
     w_rows_l, blk_k = (tokens.eq(8) & (out_features % 8).eq(0)).where(8, (out_features % 16).eq(0).where(16, 8)), ku_l * 256
     rb, wr, lane = UOp.range(out_features // w_rows_l, 0, AxisType.GLOBAL), UOp.range(w_rows_l, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
@@ -127,7 +126,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
       for j in range(4): v = _amd_fdot2(w_vs[ku_i][j], x_r[t_r, ku_i * 4 + j, lane].load(), v)
     upd, t_o = acc[t_r].store(v).end(t_r).barrier().end(i_r), UOp.range(tokens, 9)
     return out[t_o, out_row.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[t_o].load(), full_wave=True, dpp=dpp).cast(out.dtype)).end(
-      t_o, lane, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
+      t_o, lane, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=(), implicit_barriers=False))
   vc = vc_fixed if vc_fixed is not None else (
     val_chunk if (split_k and w.dtype == dtypes.half) else ((inf % 256).eq(0).where(8, val_chunk) if w.dtype.itemsize == 2 else val_chunk))
   if split_k:
@@ -165,7 +164,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
       warp_reduce(acc.after(upd)[t_s].load(), full_wave=True, dpp=dpp)).end(t_s).barrier())
     t_o, kr = UOp.range(tokens, 10), UOp.range(wk, 12)
     return out[t_o, out_row.valid(wave_k.eq(0) & lane.eq(0))].store(lds_r[wr, t_o, kr].load().reduce(kr, arg=(Ops.ADD, 0)).cast(out.dtype)).end(
-      t_o, lane, wave_k, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
+      t_o, lane, wave_k, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=(), implicit_barriers=False))
   ku = ((tokens <= 4) & ((inf // (32 * vc)) % 2).eq(0)).where(2, 1)
   n_blks, w_rows = inf // (32 * vc * ku), ((out_features >= 1024) & (out_features % 4).eq(0)).where(4, 1)
   rb, lane, wr = UOp.range(out_features // w_rows, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP), UOp.range(w_rows, 3, AxisType.LOCAL)
@@ -179,7 +178,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
   dot = (w_r[ku2, u2].load() * x[t_r, col2].load().float()).reduce(u2, ku2, arg=(Ops.ADD, 0))
   upd, t_o = acc[t_r].store(acc.after(i_r)[t_r].load() + dot).end(t_r, i_r), UOp.range(tokens, 9)
   return out[t_o, out_row.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[t_o].load(), full_wave=True, dpp=dpp).cast(out.dtype)).end(
-    t_o, lane, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
+    t_o, lane, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=(), implicit_barriers=False))
 
 # ******** flash attention decode (wave_g head-split + 16-lane b128 on D=128 + b128 combine) ********
 
@@ -310,7 +309,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
             stats[b, q_h.valid(vf & d2_f.eq(0)), out_c, 1].store(lsum)]
   end_axes = (fi, lane, wave, tok, bk) if single_chunk else (fi, lane, wave, block_chunk, tok, bk)
   return UOp.group(*sts).end(*end_axes).sink(
-    arg=KernelInfo(name="flash_decode_direct" if single_chunk else "flash_decode_partial", opts_to_apply=()))
+    arg=KernelInfo(name="flash_decode_direct" if single_chunk else "flash_decode_partial", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp, c_cap:int|UOp=DECODE_C_CAP, epl:int=4,
@@ -349,7 +348,7 @@ def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp
   lds_r, wr = lds.after(UOp.group(*[lds[wave, lane, i].store(acc_f[i].load()) for i in range(epl)]).barrier()), UOp.range(w_c, 102)
   return UOp.group(*[o[b, h, tok, (d0 + i).valid(wave.eq(0))].store(
     lds_r[wr, lane, i].load().reduce(wr, arg=(Ops.ADD, 0)).cast(o.dtype)) for i in range(epl)]).end(
-    lane, wave, block_dt, tok, bh).sink(arg=KernelInfo(name="flash_decode_combine", opts_to_apply=()))
+    lane, wave, block_dt, tok, bh).sink(arg=KernelInfo(name="flash_decode_combine", opts_to_apply=(), implicit_barriers=False))
 
 # ******** flash attention prefill: unified M=32 Split-N + general pipelined WMMA ********
 
@@ -530,7 +529,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
     ls = lsr.after(ad)[0].load()
     inv_l = (ls > UOp.const(0.0, dtypes.float32)).where(ls.reciprocal(), UOp.const(0.0, dtypes.float32))
     return o[block_bh, (m_base + r_o).valid(ok_o), c_o].store((ovr.after(ad)[0].load() * inv_l).cast(o.dtype)).end(
-      fi, lane, wn, block_m_raw, block_bh).sink(arg=KernelInfo(name="rdna4_flash_attn_smallm", opts_to_apply=()))
+      fi, lane, wn, block_m_raw, block_bh).sink(arg=KernelInfo(name="rdna4_flash_attn_smallm", opts_to_apply=(), implicit_barriers=False))
   # RDNA3: reuse single 32 KB kv_lds (upper half ml_f32, lower half 16 KB D//2 per half!)
   ml_base = (block_n_tot * D) // 4
   ml_f32 = k_lds_raw.after(b_pre).bitcast(dtypes.float32)
@@ -552,7 +551,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
   ls = lsr.after(ad)[0].load()
   w_inv = (ls > UOp.const(0.0, dtypes.float32)).where(ls.reciprocal(), UOp.const(0.0, dtypes.float32))
   ep = o[block_bh, m_base + r_out, dh * (D // 2) + c_loc].store((ovr.after(ad)[0].load() * w_inv).cast(o.dtype)).end(ci, ri).barrier().end(dh)
-  return ep.end(lane, wn, block_m_raw, block_bh).sink(arg=KernelInfo(name="rdna3_flash_attn_smallm", opts_to_apply=()))
+  return ep.end(lane, wn, block_m_raw, block_bh).sink(arg=KernelInfo(name="rdna3_flash_attn_smallm", opts_to_apply=(), implicit_barriers=False))
 
 def _fa_tile_bounds(q_start:UOp, block_m:UOp, block_m_sz:UOp|int, block_n_sz:UOp|int, valid_kv_len:UOp,
                     window:UOp|None, zw:UOp) -> tuple[UOp, UOp, UOp, UOp, UOp]:
@@ -803,7 +802,7 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
   l_inv = _fa_sink_inv(l_tot, m_f[qi_o].load(), sink, extent, block_bh, m_base + qi_o * 16 + lane_c, zf)
   return o[block_bh, m_base + qi_o * 16 + lane_c, (td_base + td_o) * 16 + lane_g * 8 + e_o].store(
     (acc_f[qi_o, td_o, e_o].load() * l_inv).cast(o.dtype)).end(
-    e_o, td_o, qi_o, lane, wave_tot, block_hg, block_m_raw).sink(arg=KernelInfo(name="rdna4_flash_attn", opts_to_apply=()))
+    e_o, td_o, qi_o, lane, wave_tot, block_hg, block_m_raw).sink(arg=KernelInfo(name="rdna4_flash_attn", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, d_blks:UOp, rdna4:bool=False,
@@ -967,7 +966,7 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
   td_o, e_o = UOp.range(TD_w, 300), UOp.range(8, 301, AxisType.UPCAST)
   return o[block_bh, m_base + lane_c, (td_base + td_o) * 16 + e_o * 2 + lane_g].store(
     (acc_f[td_o, e_o].load() * l_inv).cast(o.dtype)).end(
-    e_o, td_o, lane, wave_tot, block_m_raw, block_hg).sink(arg=KernelInfo(name="rdna3_flash_attn", opts_to_apply=()))
+    e_o, td_o, lane, wave_tot, block_m_raw, block_hg).sink(arg=KernelInfo(name="rdna3_flash_attn", opts_to_apply=(), implicit_barriers=False))
 
 # ******** gated delta net: unified RDNA4/RDNA3 WMMA Chunked-WY + zero-LDS inline-kq decode ********
 
@@ -1273,7 +1272,7 @@ def _gated_delta_wmma_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp,
   lo_p, hi_p = _lane_xor(lo_v, 16), _lane_xor(hi_v, 16)
   st_r3 = UOp.group(state_f[bh, v_col, k0_o + 2 * i_so].store(is_g0.where(lo_v, hi_p)),
                     state_f[bh, v_col, k0_o + 2 * i_so + 1].store(is_g0.where(lo_p, hi_v))).end(i_so)
-  return _sel(st_r4, st_r3).end(j_o, lane, wave, wg).sink(arg=KernelInfo(name="gated_delta_wmma", opts_to_apply=()))
+  return _sel(st_r4, st_r3).end(j_o, lane, wave, wg).sink(arg=KernelInfo(name="gated_delta_wmma", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _gated_delta_scalar_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, *, k_blks:UOp, alpha_k:UOp, start_pos:UOp,
@@ -1307,7 +1306,7 @@ def _gated_delta_scalar_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UO
                   cur_sc[r_i, ci_u].store(dec + delta * kv_s).end(ci_u)]
   end_ax = (ci_u, r_out, lane, wave, wg) if (isinstance(w_cnt, UOp) or w_cnt > 1) else (ci_u, r_out, lane, wg)
   return state_f[bh_sc, row_base + r_out, col_sc].store(cur_sc.after(UOp.group(*sc_stores).end(tok_r))[r_out, ci_u].load().cast(state.dtype)).end(
-    *end_ax).sink(arg=KernelInfo(name="gated_delta_scalar", opts_to_apply=()))
+    *end_ax).sink(arg=KernelInfo(name="gated_delta_scalar", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _gated_delta_prefill_kernel(core:UOp, q:UOp, k:UOp, v:UOp, beta:UOp, alpha:UOp, state:UOp, *,
@@ -1368,7 +1367,7 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   cv = reg.after(it)[0].load()
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
-    arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+    arg=KernelInfo(name="hc_coeffs", opts_to_apply=(), implicit_barriers=False))
 
 def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp, dpp:bool|UOp=False) -> UOp:
   n_v4, df, is_n = f // 4, f.cast(dtypes.float32), normed.eq(1)
@@ -1395,7 +1394,8 @@ def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:U
   ok2, d0_2 = (i4_2 := tid + it2 * th) < n_v4, i4_2.minimum(n_v4 - 1) * 4
   x2 = use_1p.where(xr.after(b1)[use_1p.where(n2, 0), use_1p.where(it2, 0), ko].load(), xs[tok, n2, d0_2 + ko].load())
   val = (_ds_bpermute(n2.cast(dtypes.int32) << 2, c_n) * x2).reduce(n2, arg=(Ops.ADD, 0))
-  return out[tok, q, (d0_2 + ko).valid(ok2)].store(val).end(ko, it2, lane, wave, q, tok).sink(arg=KernelInfo(name="attn_res_mix", opts_to_apply=()))
+  return out[tok, q, (d0_2 + ko).valid(ok2)].store(val).end(ko, it2, lane, wave, q, tok).sink(
+    arg=KernelInfo(name="attn_res_mix", opts_to_apply=(), implicit_barriers=False))
 
 def _argmax_kernel(out_i:UOp, out_v:UOp|None, x:UOp, x_i:UOp|None, n:UOp, chunks:int=1, waves:int=8) -> UOp:
   nt, inf_i, masks = waves * 32, UOp.const(0x7fffffff, dtypes.int32), (16, 8, 4, 2, 1)
@@ -1419,7 +1419,8 @@ def _argmax_kernel(out_i:UOp, out_v:UOp|None, x:UOp, x_i:UOp|None, n:UOp, chunks
   fv, fi = _red(ok_w.where(lds_v.after(b1)[lw].load(), -math.inf), ok_w.where(lds_i.after(b1)[lw].load(), inf_i),
                 tuple(m for m in masks if m < waves))
   st = UOp.group(out_i[b.valid(w0), c].store(fi), *(() if out_v is None else (out_v[b.valid(w0), c].store(fv),)))
-  return st.end(lane, wave, c, b).sink(arg=KernelInfo(name="argmax_part" if out_v is not None else "argmax", opts_to_apply=()))
+  return st.end(lane, wave, c, b).sink(
+    arg=KernelInfo(name="argmax_part" if out_v is not None else "argmax", opts_to_apply=(), implicit_barriers=False))
 
 def _loop_ctrl_down_kernel(z:UOp, h:UOp, m:UOp, w_down:UOp, *, tok:UOp, D:UOp, R:UOp, h_off:UOp, m_off:UOp,
                            t_blk:UOp, round_w:UOp, dpp:UOp) -> UOp:
@@ -1440,7 +1441,7 @@ def _loop_ctrl_down_kernel(z:UOp, h:UOp, m:UOp, w_down:UOp, *, tok:UOp, D:UOp, R
   sh2, sm2, dh, dm = (lr[tr2, k, wk].load().reduce(wk, arg=(Ops.ADD, 0)) for k in range(4))
   zv = dh * (sh2 / d_f + 1e-6).rsqrt() + dm * (sm2 / d_f + 1e-6).rsqrt()
   return z[(t_out := tb * t_blk + tr2).minimum(tok - 1).valid(wave.eq(0) & lane.eq(0) & (t_out < tok)), r].store(zv).end(
-    tr2, lane, wave, tb, r).sink(arg=KernelInfo(name="loop_ctrl_down", opts_to_apply=()))
+    tr2, lane, wave, tb, r).sink(arg=KernelInfo(name="loop_ctrl_down", opts_to_apply=(), implicit_barriers=False))
 
 def _loop_ctrl_update_kernel(out:UOp, h:UOp, m:UOp, z:UOp, w_f:UOp, w_g:UOp, *, tok:UOp, D:UOp, R:UOp, h_off:UOp, m_off:UOp,
                              t_blk:UOp, round_w:UOp, dpp:UOp) -> UOp:
@@ -1460,7 +1461,7 @@ def _loop_ctrl_update_kernel(out:UOp, h:UOp, m:UOp, z:UOp, w_f:UOp, w_g:UOp, *, 
   t_so = (t_out := tb * t_blk + tr).minimum(tok - 1)
   return out[t_so.valid(slane.eq(0) & ok_d & (t_out < tok)), d_s].store(
     h[t_so, h_off, d_s].load() * (1.0 - fv) + m[t_so, m_off, d_s].load() * gv).end(tr, lane, wave, tb, dg).sink(
-    arg=KernelInfo(name="loop_ctrl_update", opts_to_apply=()))
+    arg=KernelInfo(name="loop_ctrl_update", opts_to_apply=(), implicit_barriers=False))
 
 def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:bool|UOp=True) -> UOp:
   row, wave, lane = UOp.range(out_idx.shape[0], 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
@@ -1516,7 +1517,7 @@ def _indexer_topk_kernel(out_idx:UOp, scores:UOp, n_cols:UOp, *, k_out:UOp, dpp:
   cr_e, ck = cnt_r.after(em_done), UOp.range((k_out + 511) // 512, 16)
   cnt, j = (cr_e[0].load() + cr_e[1].load().minimum(rem_fin)).cast(dtypes.weakint), tid + ck * 512
   return out_idx.after(em_done)[row, j.valid((j >= cnt) & (j < k_out))].store(UOp.const(-1, dtypes.int32)).end(ck, lane, wave, row).sink(
-    arg=KernelInfo(name="amd_indexer_topk", opts_to_apply=()))
+    arg=KernelInfo(name="amd_indexer_topk", opts_to_apply=(), implicit_barriers=False))
 
 def _interleaved_rope4(vs:list[UOp]|tuple[UOp, ...], freqs:UOp, f_row:UOp, d0:UOp, D:UOp, rope_dim:UOp, inv:bool=False) -> tuple[UOp, ...]:
   r_half = rope_dim // 2
@@ -1601,7 +1602,8 @@ def _cdna_compressed_attn_partial(out:UOp, stats:UOp, q:UOp, k_win:UOp, k_pools:
     out_st.append(out[b, h0 + lg * 4 + r, c, d_o].store((o_fin[do, r].load() * inv_l).cast(out.dtype)))
     stat_st += [stats[b, (h0 + lg * 4 + r).valid(ok_st), c, 0].store(m_fin[r].load()),
                 stats[b, (h0 + lg * 4 + r).valid(ok_st), c, 1].store(lv)]
-  return UOp.group(UOp.group(*out_st).end(do), *stat_st).end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_comp_attn_part", opts_to_apply=()))
+  return UOp.group(UOp.group(*out_st).end(do), *stat_st).end(lane, wave, gid).sink(
+    arg=KernelInfo(name="cdna_comp_attn_part", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def _cdna_compressed_attn_combine(out:UOp, partial:UOp, stats:UOp, freqs:UOp, *, start_pos:UOp, C:UOp, rope_dim:UOp) -> UOp:
@@ -1622,4 +1624,4 @@ def _cdna_compressed_attn_combine(out:UOp, partial:UOp, stats:UOp, freqs:UOp, *,
   af = acc.after(UOp.group(*(acc[j].store(acc.after(cc)[j].load() + pv[j].float() * w3) for j in range(4))).end(cc))
   ro = _interleaved_rope4([af[j].load() for j in range(4)], freqs, pos.minimum(freqs.shape[0] - 1), d0, D, rope_dim, inv=True)
   return UOp.group(*(out[b, h, (d0 + j).valid(ok_d)].store(ro[j].cast(out.dtype)) for j in range(4))).end(di, lane, gid).sink(
-    arg=KernelInfo(name="cdna_comp_attn_comb", opts_to_apply=()))
+    arg=KernelInfo(name="cdna_comp_attn_comb", opts_to_apply=(), implicit_barriers=False))

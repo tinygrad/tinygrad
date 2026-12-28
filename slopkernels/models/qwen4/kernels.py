@@ -2,8 +2,7 @@ from __future__ import annotations
 import functools, math
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType, Ops
-from slopkernels.src import KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 from slopkernels.models.kernels import _GRID_LEN, _block_sum, _dequant_group, _p, _v, _vtok
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, WMMA_ARG, _H2T, _amd_byte_perm, _amd_load, _cvt_pk_f16, _ds_bpermute,
                                  _fast_exp2, _fast_fmax, _fast_log2, _lane_xor, _nat, _r3_unpack_p, _reg, _tree_fmax, _unbind,
@@ -40,7 +39,7 @@ def embd_shard(dim:int, T_pad:int, qt:int, raw_bytes:int, v_loc:int, ndev:int, v
     raw, grid_use, qt, loc_s, grp, dim, lane, (s1, r_ok),
     lambda jd, stride, vs: UOp.group(
       *(x_out[0, tok, grp * 32 + jd * stride + k].store(in_sh.where(vs[k], z)) for k in range(stride))))
-  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen4_embd_shard", opts_to_apply=()))
+  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen4_embd_shard", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def hc_res_norm(C:int, D:int, T_pad:int, R:int=0, di_w:int=0, *, mode:int, eps:float,
@@ -86,7 +85,8 @@ def hc_res_norm(C:int, D:int, T_pad:int, R:int=0, di_w:int=0, *, mode:int, eps:f
   wn2 = _amd_load(w_norm[c * D + d2], 4)
   p2 = UOp.group(*(xn_out[0, tok, (c * D + d2 + j).valid(ok2)].store(
     is_v.where(buf1[s2, j].load() * inv * wn2[j].float(), z).cast(xn_dt)) for j in range(4))).end(s2)
-  return (UOp.group(p1, p2) if write_xs else p2).end(lane, wave, c, tok).sink(arg=KernelInfo(name="qwen4_hc_res_norm", opts_to_apply=()))
+  return (UOp.group(p1, p2) if write_xs else p2).end(lane, wave, c, tok).sink(
+    arg=KernelInfo(name="qwen4_hc_res_norm", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def hc_down_silu(R:int, C:int, T_pad:int, di_w:int, *, di_dt:DType, out_dt:DType) -> UOp:
@@ -103,7 +103,7 @@ def hc_down_silu(R:int, C:int, T_pad:int, di_w:int, *, di_dt:DType, out_dt:DType
   inv_c, one, z = UOp.const(1.0 / C, dtypes.float32), UOp.const(1.0, dtypes.float32), UOp.const(0.0, dtypes.float32)
   st = UOp.group(*(out[0, tok, (d0 + j).valid(ok)].store(
     is_v.where((v := dv[j].float() * inv_c) * (one + _fast_exp2(-v * LOG2E)).reciprocal(), z).cast(out_dt)) for j in range(4)))
-  return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="qwen4_hc_down_silu", opts_to_apply=()))
+  return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="qwen4_hc_down_silu", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def hc_up_mix(C:int, D:int, T_pad:int, *, up_dt:DType, xn_dt:DType, out_dt:DType) -> UOp:
@@ -124,7 +124,7 @@ def hc_up_mix(C:int, D:int, T_pad:int, *, up_dt:DType, xn_dt:DType, out_dt:DType
     xv[j].float() * (one + _fast_exp2(-uv[j].float() * LOG2E)).reciprocal(), z)) for j in range(4))).end(ci)
   ar = acc.after(upd)
   st = UOp.group(*(out[0, tok, (d0 + j).valid(ok)].store(is_v.where(ar[j].load() * inv_c, z).cast(out_dt)) for j in range(4)))
-  return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="qwen4_hc_up_mix", opts_to_apply=()))
+  return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="qwen4_hc_up_mix", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, xn_dt:DType) -> UOp:
@@ -180,7 +180,7 @@ def hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, x
   for m in (16, 8, 4, 2, 1):
     if k_lanes <= m: hv = hv + _lane_xor(hv, m, dpp=True)
   return out[0, 0, d_s.valid((d < D) & lane.eq(0))].store(hv * inv_c).end(lane, wave, wg).sink(
-    arg=KernelInfo(name="qwen4_hc_up_mix_q8", opts_to_apply=()))
+    arg=KernelInfo(name="qwen4_hc_up_mix_q8", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_only:bool, eps:float,
@@ -262,7 +262,7 @@ def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_onl
   wn2 = _amd_load(w_norm[c2 * D + d2], 4)
   p2 = UOp.group(*(xn_out[0, h_row, (c2 * D + d2 + j).valid(ok2)].store(
     is_v.where(buf_r[ci2, s2, j].load() * inv * wn2[j].float(), z).cast(xn_dt)) for j in range(4))).end(s2, ci2)
-  return UOp.group(b1, p2).end(lane, wave, c_wg, tok_i).sink(arg=KernelInfo(name="qwen4_hc_moe_res_norm", opts_to_apply=()))
+  return UOp.group(b1, p2).end(lane, wave, c_wg, tok_i).sink(arg=KernelInfo(name="qwen4_hc_moe_res_norm", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def gdn_ba_act(H_v:int, T_pad:int, *, ba_dt:DType, dtb_dt:DType, a_dt:DType) -> UOp:
@@ -281,7 +281,7 @@ def gdn_ba_act(H_v:int, T_pad:int, *, ba_dt:DType, dtb_dt:DType, a_dt:DType) -> 
   alpha_v = is_v.where(_fast_exp2(sp_g * ssm_a[h].load().float() * LOG2E), o1)
   return UOp.group(beta_out[0, h.valid(ok_h), tok].store(beta_v),
                    alpha_out[0, h.valid(ok_h), tok, 0].store(alpha_v)).end(lane, hb, tok).sink(
-    arg=KernelInfo(name="qwen4_gdn_ba_act", opts_to_apply=()))
+    arg=KernelInfo(name="qwen4_gdn_ba_act", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, w_dt:DType, qkv_stride:int=0) -> UOp:
@@ -331,7 +331,7 @@ def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:
   tok_done = UOp.group(q_out[0, hk, t, lc_o.valid(ok_t & is_q)].store(qk_v),
                        k_out[0, hk, t, lc_o.valid(ok_t & is_qk & is_q.logical_not())].store(qk_v),
                        v_out[0, hv, t, lc_o.valid(ok_t & is_qk.logical_not())].store(val_r[e_o].load())).end(e_o, it)
-  return UOp.group(st_upd, tok_done).end(lane, wave, g).sink(arg=KernelInfo(name="qwen4_gdn_conv_qknorm", opts_to_apply=()))
+  return UOp.group(st_upd, tok_done).end(lane, wave, g).sink(arg=KernelInfo(name="qwen4_gdn_conv_qknorm", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt:DType, out_dt:DType,
@@ -354,7 +354,7 @@ def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt
   gv = out_gate[0, tok, gate_off + h * D_v + d_loc].load().float()
   g_act = (one + _fast_exp2(-gv * LOG2E)).reciprocal()
   st = z_out[0, tok, h * D_v + d_loc].store(is_v.where(c_r[e2].load() * inv * w_norm[d_loc].load().float() * g_act, z0).cast(out_dt)).end(e2)
-  return st.end(lane, h, tok).sink(arg=KernelInfo(name="qwen4_gdn_norm_gate", opts_to_apply=()))
+  return st.end(lane, h, tok).sink(arg=KernelInfo(name="qwen4_gdn_norm_gate", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_len:int, *,
@@ -401,7 +401,7 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_
     cache_kv[0, 0, kh, kv_slot, d1_2.valid(is_kv)].store(o_f.cast(dtypes.half)),
     cache_kv[1, 0, kh, kv_slot, d0_2.valid(is_kv)].store(v_in[0, tok, kh * D_h + d0_2].load().cast(dtypes.half)),
     cache_kv[1, 0, kh, kv_slot, d1_2.valid(is_kv)].store(v_in[0, tok, kh * D_h + d1_2].load().cast(dtypes.half))).end(p2)
-  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="qwen4_qk_norm_rope_kv", opts_to_apply=()))
+  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="qwen4_qk_norm_rope_kv", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def moe_swiglu(H_ffn:int, K:int, T_pad:int, *, gate_dt:DType, up_dt:DType, out_dt:DType) -> UOp:
@@ -420,7 +420,7 @@ def moe_swiglu(H_ffn:int, K:int, T_pad:int, *, gate_dt:DType, up_dt:DType, out_d
   one, z = UOp.const(1.0, dtypes.float32), UOp.const(0.0, dtypes.float32)
   st = UOp.group(*(out[0, row, (d0 + j).valid(ok)].store(
     is_v.where(gv[j].float() * (one + _fast_exp2(-gv[j].float() * LOG2E)).reciprocal() * uv[j].float(), z).cast(out_dt)) for j in range(4)))
-  return st.end(lane, wave, g_r, blk, tok).sink(arg=KernelInfo(name="qwen4_moe_swiglu", opts_to_apply=()))
+  return st.end(lane, wave, g_r, blk, tok).sink(arg=KernelInfo(name="qwen4_moe_swiglu", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def moe_topk_softmax(E:int, K:int, T_pad:int, *, lg_dt:DType) -> UOp:
@@ -461,7 +461,7 @@ def moe_topk_softmax(E:int, K:int, T_pad:int, *, lg_dt:DType) -> UOp:
   st = UOp.group(
     sel_out[0, tok, ko.valid(lane.eq(0))].store((is_v & (ti < E)).where(ti, UOp.const(-1, dtypes.int32))),
     prob_out[0, tok, ko.valid(lane.eq(0))].store(is_v.where(p_v, z0))).end(ko)
-  return st.end(lane, tok).sink(arg=KernelInfo(name="qwen4_moe_topk_softmax", opts_to_apply=()))
+  return st.end(lane, tok).sink(arg=KernelInfo(name="qwen4_moe_topk_softmax", opts_to_apply=(), implicit_barriers=False))
 
 # ******** QSA indexer & sparse flash attention kernels ********
 
@@ -518,7 +518,7 @@ def qsa_q_norm_k_store(H_i:int, D_i:int, rope_dim:int, T_pad:int, N_kg:int, F_le
     iq_out[0, tok, h_q, d_od2.valid(is_q)].store(is_v.where(o_f, z0).cast(dtypes.half)),
     cache_kg[0, kg_slot, d_ev2.valid(is_k)].store(p_r[p2, 0].load().cast(dtypes.half)),
     cache_kg[0, kg_slot, d_od2.valid(is_k)].store(p_r[p2, 1].load().cast(dtypes.half))).end(p2)
-  return st.end(lane, hi, tok).sink(arg=KernelInfo(name="qwen4_qsa_q_norm_k_store", opts_to_apply=()))
+  return st.end(lane, hi, tok).sink(arg=KernelInfo(name="qwen4_qsa_q_norm_k_store", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F_len:int, *, eps:float, wk_dt:DType) -> UOp:
@@ -547,7 +547,7 @@ def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F
                        pair2, f_row, freqs, rope_dim)
   st = UOp.group(cache_kp[0, p, d_ev2.valid(ok_p)].store(e_f.cast(dtypes.half)),
                  cache_kp[0, p, d_od2.valid(ok_p)].store(o_f.cast(dtypes.half))).end(pp2)
-  return st.end(lane, pi).sink(arg=KernelInfo(name="qwen4_qsa_pool_k", opts_to_apply=()))
+  return st.end(lane, pi).sink(arg=KernelInfo(name="qwen4_qsa_pool_k", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
@@ -575,7 +575,7 @@ def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> 
   sc = acc.after(h_done)[0].load() * UOp.const(D_i ** -0.5, dtypes.float32)
   val = (((p + 1) * kpool) <= (sp + tok + 1)).where(sc, UOp.const(-math.inf, dtypes.float32))
   return scores[tok, ps.valid(ok_p & lane.eq(0))].store(val).end(r_go, lane, wave, pb, tok).sink(
-    arg=KernelInfo(name="qwen4_qsa_scores", opts_to_apply=()))
+    arg=KernelInfo(name="qwen4_qsa_scores", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
@@ -629,7 +629,8 @@ def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int
       p_o = nb * 64 + (wn * 2 + ni) * 16 + lane_c
       val = (((p_o + 1) * kpool) <= (sp + tok_o + 1)).where(tot_f[mi * 2 + ni, e_o].load() * inv_s, UOp.const(-math.inf, dtypes.float32))
       sts.append(scores[tok_o.minimum(T_pad - 1).valid((tok_o < vtok) & (p_o < active_p)), p_o.minimum(N_p - 1)].store(val))
-  return UOp.group(*sts).end(e_o, r_go, lane, wave_tot, nb, mb).sink(arg=KernelInfo(name="qwen4_qsa_scores_wmma", opts_to_apply=()))
+  return UOp.group(*sts).end(e_o, r_go, lane, wave_tot, nb, mb).sink(
+    arg=KernelInfo(name="qwen4_qsa_scores_wmma", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
@@ -733,7 +734,7 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
   ck = UOp.range((K_pools + 511) // 512, 16)
   j = tid + ck * 512
   return out_1d.after(em_done)[(row * K_pools + j).valid((j >= cnt) & (j < K_pools))].store(UOp.const(-1, dtypes.int32)).end(
-    ck, lane, wave, row).sink(arg=KernelInfo(name="qwen4_qsa_topk", opts_to_apply=()))
+    ck, lane, wave, row).sink(arg=KernelInfo(name="qwen4_qsa_topk", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int, split:bool) -> UOp:
@@ -825,7 +826,8 @@ def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, 
   if stats is not None:
     ok_st = g_ok & lane.eq(0)
     out_st += [stats[0, h_out, c.valid(ok_st), 0].store(gm), stats[0, h_out, c.valid(ok_st), 1].store(gl)]
-  return UOp.group(*out_st).end(g2).end(lane, wave, c, h_gs, tok).sink(arg=KernelInfo(name="qwen4_qsa_flash_part", opts_to_apply=()))
+  return UOp.group(*out_st).end(g2).end(lane, wave, c, h_gs, tok).sink(
+    arg=KernelInfo(name="qwen4_qsa_flash_part", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
@@ -872,7 +874,7 @@ def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
     dd = tid + it * threads
     dd_ok, dd_s = dd < d_sub, dd.minimum(d_sub - 1)
     st = out[0, h, 0, (ds * d_sub + dd_s).valid(dd_ok)].store(lr[wi, dd_s].load().reduce(wi, arg=(Ops.ADD, 0))).end(it)
-  return st.end(lane, wc, wg).sink(arg=KernelInfo(name="qwen4_qsa_flash_comb", opts_to_apply=()))
+  return st.end(lane, wc, wg).sink(arg=KernelInfo(name="qwen4_qsa_flash_comb", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int) -> UOp:
@@ -1026,4 +1028,4 @@ def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_p
   inv_l = (w_sum > f0).where(w_sum.reciprocal(), f0)
   val = (w0 * o_r[g_out * D_h + d_out].load().float() + w1 * o_r[(16 + g_out) * D_h + d_out].load().float()) * inv_l
   return out[0, h_base + g_out.minimum(G - 1), tok, d_out.valid(g_out < G)].store(is_v.where(val, f0).cast(out.dtype)).end(
-    d_o, g_o, lane, wave_tot, h_kv, tok_raw).sink(arg=KernelInfo(name="qwen4_qsa_flash_wmma", opts_to_apply=()))
+    d_o, g_o, lane, wave_tot, h_kv, tok_raw).sink(arg=KernelInfo(name="qwen4_qsa_flash_wmma", opts_to_apply=(), implicit_barriers=False))

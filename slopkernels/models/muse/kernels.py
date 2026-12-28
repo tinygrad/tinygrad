@@ -2,8 +2,7 @@ from __future__ import annotations
 import functools
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType
-from slopkernels.src import KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo
 from slopkernels.models.kernels import _block_sum, _p, _v, _vtok
 from slopkernels.src.amd import WARP_SIZE, _amd_load, _reg, _unbind, warp_reduce
 
@@ -48,7 +47,7 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, 
     cache_kv[0, 0, kh.valid(is_kv), kv_slot, d_od2].store(o_f.cast(dtypes.half)),
     cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_ev2].store(v_in[0, tok, kh * D_h + d_ev2].load().cast(dtypes.half)),
     cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_od2].store(v_in[0, tok, kh * D_h + d_od2].load().cast(dtypes.half))).end(p2)
-  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="muse_qk_norm_rope_kv", opts_to_apply=()))
+  return st.end(lane, ha, tok).sink(arg=KernelInfo(name="muse_qk_norm_rope_kv", opts_to_apply=(), implicit_barriers=False))
 
 @functools.cache
 def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_only:bool, sub_dt:DType, wp_dt:DType, wn_dt:DType, h_dt:DType) -> UOp:
@@ -99,4 +98,5 @@ def post_res_norm(dim:int, T_pad:int, *, post_eps:float, next_eps:float, last_on
   wn3 = _amd_load(w_next[d3], 4)
   p3 = UOp.group(*(h_out[0, h_row, (d3 + j).valid(ok3)].store(
     (buf2[s3, j].load() * inv_next * wn3[j].float()).cast(h_dt)) for j in range(4))).end(s3)
-  return (p3 if last_only else UOp.group(p2, p3)).end(lane, wave, tok_r).sink(arg=KernelInfo(name="muse_post_res_norm", opts_to_apply=()))
+  return (p3 if last_only else UOp.group(p2, p3)).end(lane, wave, tok_r).sink(
+    arg=KernelInfo(name="muse_post_res_norm", opts_to_apply=(), implicit_barriers=False))
