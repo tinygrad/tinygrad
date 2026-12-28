@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Any, Callable, Iterator, NamedTuple, cast
-import array, ctypes, struct, functools, itertools, collections
+import array, ctypes, struct, functools, itertools, collections, importlib
 from dataclasses import dataclass
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -19,7 +19,7 @@ from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_li
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset
-from extra.rtnext.drivers.am import ih_interrupt_handler, ip_for, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
+from extra.rtnext.drivers.am import ih_interrupt_handler, ips_for, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
@@ -28,7 +28,8 @@ PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 
 RING_SIZE, SDMA_MAX_COPY = 16 << 20, 1 << 30
 # of an xcc: shader engines, cus, cus of a shader array
-CUS = {"gfx950": (4, 36, 9), "gfx1100": (6, 96, 8), "gfx1102": (2, 32, 8), "gfx1200": (2, 32, 8), "gfx1201": (4, 64, 8)}
+CUS = {"gfx950": dict(se=4, cu=36, cu_per_sa=9), "gfx1100": dict(se=6, cu=96, cu_per_sa=8), "gfx1102": dict(se=2, cu=32, cu_per_sa=8),
+       "gfx1200": dict(se=2, cu=32, cu_per_sa=8), "gfx1201": dict(se=4, cu=64, cu_per_sa=8)}
 
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
 WAIT_REG_MEM_FUNCTION_EQ  = 3 # ==
@@ -60,15 +61,26 @@ def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -
   w = put.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
-def gc_for(dev:str) -> AMDIP: return ip_for(Device.target_for(dev).arch, "gc")
+@functools.cache
+def amd_ip(name:str, ver:str, arch:str) -> AMDIP:
+  off = importlib.import_module(f"tinygrad.runtime.autogen.am.{'vega' if arch.startswith('gfx9') else 'navi'}_offsets")
+  bases = {i: tuple(getattr(off, f'{"GC" if name == "gc" else "NBIO"}_BASE__INST{i}_SEG{s}', 0) for s in range(9)) for i in range(6)}
+  return AMDIP("nbif" if name == "nbio" and arch.startswith("gfx12") else name, cast(tuple[int, int, int], tuple(map(int, ver.split(".")))), bases)
+
+def ip_for(dev:str, name:str, vers:dict[str, str]) -> AMDIP: return amd_ip(name, (t:=Device.target_for(dev)).get(name, vers.get(t.arch, "")), t.arch)
+def gc_for(dev:str) -> AMDIP:
+  return ip_for(dev, "gc", dict(gfx942="9.4.3", gfx950="9.5.0", gfx1100="11.0.0", gfx1102="11.0.2", gfx1200="12.0.0", gfx1201="12.0.1"))
+def nbio_for(dev:str) -> AMDIP:
+  return ip_for(dev, "nbio", dict(gfx942="7.9.0", gfx950="7.9.0", gfx1100="4.3.0", gfx1102="4.3.1", gfx1200="6.3.1", gfx1201="6.3.1"))
 def hdp_flush_for(dev:str) -> list[AMDReg]:
-  return [getattr(ip_for(Device.target_for(dev).arch, "nbio"), f'regBIF_BX_PF0_GPU_HDP_FLUSH_{x}') for x in ("REQ", "DONE")]
-def xccs_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("xccs", len(ips_for(t.arch, "gc")))
+  return [getattr(nbio:=nbio_for(dev), f'regBIF_BX_PF{int(nbio.version[:2] == (7, 11))}_GPU_HDP_FLUSH_{x}') for x in ("REQ", "DONE")]
+def xccs_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("xccs", 8 if t.arch in ("gfx942", "gfx950") and "MOCK" not in t.interface else 1)
 def lds_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("lds", dict(gfx950=160).get(t.arch, 64))
 def waves_for(dev:str) -> UOp: return UOp.extern((), dtypes.u32, None, to_name(dev, "waves"))
 def scratch_wavesize(dev:str, psize:int) -> int: # the scratch of a wave (64 lanes), in units of 256 bytes (1024 on gfx9)
   return ceildiv(max(psize, 128) * 64, 256 if gc_for(dev).version[0] != 9 else 1024)
-def se_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("se", CUS[t.arch][0])
+def cus_for(dev:str, name:str) -> int: return int((t:=Device.target_for(dev)).get(name, CUS.get(t.arch, {}).get(name)))
+def se_for(dev:str) -> int: return cus_for(dev, "se")
 
 def _dw(vals) -> int: return sum(2 if isinstance(x, UOp) and x.dtype.itemsize == 8 else 1 for x in vals)
 
@@ -165,7 +177,7 @@ def pmc_schedule(dev:str) -> list[tuple[PMCSample, AMDReg, int]]: # each counter
     block, idx = counters[name]
     # sq block on gfx11+ goes down to wgps
     inst_cnt, se_cnt, sa_cnt, wgp_cnt = {"GRBM": (1, 1, 1, 1), "GL2C": (32, 1, 1, 1), "TCC": (16, 1, 1, 1),
-      "SQ": (1, se_for(dev)) + ((1, 1) if gfx9 else (2, t.get("cu_per_sa", CUS[t.arch][2]) // 2))}[block]
+      "SQ": (1, se_for(dev)) + ((1, 1) if gfx9 else (2, cus_for(dev, "cu_per_sa") // 2))}[block]
     end_off += (rec_size:=prod((xccs, inst_cnt, se_cnt, sa_cnt, wgp_cnt)) * 8)
     # gfx11+ and later require even-numbered SQ *_SELECT registers
     regsample = f'reg{block}_PERFCOUNTER{(pcid:=next(block2pid[block]))}'
@@ -224,13 +236,13 @@ def sqtt_config(gc:AMDIP, tracing:bool) -> list[sint]:
 
 def sqtt_setup_exec(dev:str, xccs:int, info:ProgramInfo) -> list[sint]:
   if not SQTT_LIMIT_SE: return []
-  t, gc, block = Device.target_for(dev), gc_for(dev), list[sint]()
+  gc, block = gc_for(dev), list[sint]()
   # Calculate number of CUs per SE to enable based on blocks count. 4 is maximum simd per CU, but on rdna we can trace only 1.
-  cu_per_se = prod([x if isinstance(x, int) else 1 for x in info.global_size]) // ((t.get("cu", CUS[t.arch][1]) // se_for(dev)) * 4)
+  cu_per_se = prod([x if isinstance(x, int) else 1 for x in info.global_size]) // ((cus_for(dev, "cu") // se_for(dev)) * 4)
   for i in range(8 if gc.version[0] != 9 else 4):
     if SQTT_LIMIT_SE > 1: mask = 1 if SQTT_ITRACE_SE_MASK.value & (1 << i) else 0 # only run unmasked shader engines
     else:
-      sa_mask = (1 << (t.get("cu_per_sa", CUS[t.arch][2]) // 2)) - 1
+      sa_mask = (1 << (cus_for(dev, "cu_per_sa") // 2)) - 1
       cu_mask = (1 << (cu_per_se + (1 if i == 0 else 0))) - 1
       mask = lo32((cu_mask & sa_mask) | (cu_mask & (sa_mask << 16)) << 16)
     block += wreg(getattr(gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{i}'), mask)
@@ -659,13 +671,12 @@ class AMDDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch), props={"copy": self.iface.copy})
+    super().__init__(device, AMDAllocator(self), None, arch=(arch:=self.iface.arch), props=CUS[arch] | {"copy": self.iface.copy})
 
     # the ring and its pointers are made when a program first links them
     names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(len(ips_for(arch, "sdma")))])
     Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, q=q: getattr(self.queue(q), n) for q in queues for n in names}
-    ses, cus, _ = CUS[arch]
-    waves = (32 * cus // (ses if arch != "gfx950" else 1)) & 0xfff
+    waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
 
@@ -699,8 +710,8 @@ class AMDDevice(Compiled):
 
   def scratch_buffer(self, private_segment_size:int) -> Buffer: # one for every kernel: it grows to the largest private segment
     if getattr(self, "scratch_psize", 0) < (psize:=max(private_segment_size, 128)):
-      size_per_thread = round_up(psize, (256 if self.arch != "gfx950" else 1024) // 64) # a wave is 64 lanes
-      size = size_per_thread * 64 * 32 * CUS[self.arch][1] * xccs_for(self.device)
+      size_per_thread = round_up(psize, (256 if not self.arch.startswith("gfx9") else 1024) // 64) # a wave is 64 lanes
+      size = size_per_thread * 64 * 32 * self.props["cu"] * xccs_for(self.device)
       self.scratch, self.scratch_psize = Buffer(self.device, size, options=BufferSpec(nolru=True), preallocate=True), psize
     return self.scratch
 
