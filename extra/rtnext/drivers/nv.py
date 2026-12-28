@@ -405,7 +405,7 @@ def gsp_poll_reg(s:UOp, chip:str, addr:int, mask:int, value:int) -> UOp: # on it
 
 @uopfunc
 def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UOp: # what the gsp asks for while it boots
-  words = iter(cmds)
+  words, cpuctl = iter(cmds), regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP)
   for op in words:
     args = [next(words) for _ in range((2, 3, 5, 1, 2, 0, 0, 0, 0)[op])]
     if op == 0x0: s = mem_store(s, mmio_for(s), args[0] // 4, args[1]) # reg write
@@ -416,7 +416,7 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
     elif op == 0x3: s = sleep(s, args[0] / 1e6) # delay us
     elif op == 0x5: s = s.after(falcon_reset(s, chip, GSP))
     elif op == 0x6: s = falcon_start_cpu(s, chip, GSP)
-    elif op == 0x7: s = wait_field(s, regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP), "not halted", halted=1)
+    elif op == 0x7: s = s.after(gsp_poll_reg(s, chip, cpuctl.addr, cpuctl.encode(halted=1), cpuctl.encode(halted=1)))
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
   return s.sink()
 
