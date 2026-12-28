@@ -178,9 +178,7 @@ GSP_RESERVED, HOST, HOST_SIZE, VRAM, VRAM_UNCACHED = 64 << 30, 96 << 30, 32 << 3
 
 @uopfunc
 def mmu_invalidate(s:UOp, chip:str) -> UOp:
-  reg = REGS[chip]["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"]
-  s = WREG32(s, reg, all_va=1, all_pdb=1, sys_membar=1, trigger=1)
-  return wait_field(s, reg, "mmu invalidate timeout", trigger=0).sink()
+  return WREG32(s, REGS[chip]["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"], all_va=1, all_pdb=1, sys_membar=1, trigger=1).sink()
 
 def mmu_pte(chip:str, paddr:int, table=False, dual=False, system=False, uncached=False) -> int: # dual: 16 bytes, for big and small pages
   regs, ver, small = REGS[chip], MMU[chip][0], "_small" if dual else ""
