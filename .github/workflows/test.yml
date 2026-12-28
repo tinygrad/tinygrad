@@ -460,7 +460,7 @@ jobs:
         llvm: "true"
         qemu: "true"
     - name: Run tests
-      run: MOCKDSP=1 DEV=DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/device/dsp
+      run: DEV=MOCK+DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/runtime/test_hcq2.py test/runtime/test_profiler.py test/device/dsp --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
