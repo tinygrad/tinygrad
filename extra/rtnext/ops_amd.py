@@ -901,6 +901,8 @@ class AMDDevice(Compiled):
   timestamp_divider = 100.0  # AMD GPU clock: ticks/us
   sleep_timeout_ms = 200
 
+  def is_am(self) -> bool: return isinstance(self.iface, PCIIface)
+
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
     self.can_recover, self.queues = self.iface.can_recover, dict[str, AMDQueue]()
