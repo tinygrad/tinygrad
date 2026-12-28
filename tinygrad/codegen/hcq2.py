@@ -235,6 +235,7 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   # a copy with the controller of a gpu goes in the run of the gpu
+  # TODO: make that clean
   nodes = {h for c in l.src if (d:=get_enqueue_dev(c)) and (h:=host_of(d)).split(":")[0] not in HOST_DEVS}
   node_of = {c: b.device for c in copies for b in c.src[1:] if b.device in nodes}
   srcs:list[UOp] = []
