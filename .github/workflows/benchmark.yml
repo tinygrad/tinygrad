@@ -420,7 +420,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     env:
       DEV: ${{ matrix.dev }}
       # sha for https://huggingface.co/commaai/openpilot-lfs
@@ -458,7 +458,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
