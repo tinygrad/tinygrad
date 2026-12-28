@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re, functools
 from dataclasses import replace
-from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import DEV, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, NativeInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
@@ -444,3 +444,5 @@ def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16
+
+if DEV.interface == "MOCKUSB": from test.mockgpu.asm24 import ASM24Device # noqa: F811

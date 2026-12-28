@@ -1,5 +1,6 @@
 from __future__ import annotations
 import array, mmap, functools, os, struct
+from typing import Iterator
 from tinygrad.device import Buffer, BufferSpec, host_of
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.driver import VirtDriver, VirtFileDesc, TextFileDesc, DirFileDesc, VirtFile
@@ -129,6 +130,11 @@ class AMUSBDriver(AMDriver):
     self.gpu.host_dma = True
     self.state = _musb.MockASM24State(self.gpu, self, VRAM_SIZE, DOORBELL_SIZE, MMIO_SIZE)
     _musb._mock_usb_state = self.state
+    self.copies:list[Iterator[bool]] = [] # of rtnext
+
+  def progress(self):
+    if not self._executing: super().progress()
+    while len(self.copies) > 0 and next(self.copies[0], True): self.copies.pop(0)
 
 # *** the pci functions of rtnext, on the files of the mock
 
