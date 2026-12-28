@@ -46,7 +46,7 @@ REGS = {chip: {name: NVReg(*row) if isinstance(row, tuple) else row for header i
 # **** state
 
 class State(ErrorState):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "wpr2", "vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)]
+  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "reset", "vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)]
 
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "nv_state")
 def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.device, "nv_mmio")).replace(arg=replace(m.arg, volatile=True))
@@ -56,15 +56,15 @@ def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.d
 @uopfunc
 def nv_init_state(s:UOp, chip:str) -> UOp:
   regs, cfg = REGS[chip], s.cfield(State.cfg).load()
+  s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
+  s = UOp.cond(wpr2.ne(0), lambda s: sleep(pci_reset(s, s.cfield(State.reset).load()), 0.1), s) # not finalized
+
   s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
   s, _ = pci_cfg(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER)
   if chip == "gb202": s = wait_cond(s, lambda s: RREG32(s, regs["NV_THERM_I2CS_SCRATCH"]), value=0xff, err="gpu is not ready after the reset")
   else:
     s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
     s = wait_cond(s, lambda s: RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05"][0]), 0xff, 0xff, err="gpu is not ready after the reset")
-
-  s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  s = s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64)))
 
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
@@ -75,10 +75,6 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
 
 def nv_init(iface:Any):
   iface.run(nv_init_state)
-  if iface.state.wpr2: # not finalized
-    pci_reset(iface.name)
-    time.sleep(0.1) # until the device can respond again
-    iface.run(nv_init_state)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
   iface.run(mmu_invalidate) # pages of the last process
 

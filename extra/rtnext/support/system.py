@@ -74,7 +74,7 @@ def pci_cfg(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int|None=None) -> 
   s = s.after(UOp.ccall(fn, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)))
   return s, word.after(s).index(0).load()
 
-def pci_reset(pcibus:str): open(f"/sys/bus/pci/devices/{pcibus}/reset", "w").write("1")
+def pci_reset(s:UOp, fd:UOp|int) -> UOp: return pci_cfg(s, fd, 0, 1, ord("1"))[0]
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
   _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]

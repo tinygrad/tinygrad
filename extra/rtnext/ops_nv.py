@@ -543,7 +543,7 @@ class PCIIface:
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot
-    self.state.cfg = cfg
+    self.state.cfg, self.state.reset = cfg, os.open(f"/sys/bus/pci/devices/{self.name}/reset", os.O_WRONLY)
     nv_init(self)
 
   def run(self, fn, *args):
