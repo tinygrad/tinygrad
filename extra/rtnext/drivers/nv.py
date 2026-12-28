@@ -2,7 +2,7 @@ from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
-from tinygrad.uop.ops import UOp, uopfunc
+from tinygrad.uop.ops import Ops, UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, host_of
 from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_down, round_up
@@ -220,15 +220,6 @@ def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when
   return mem_store(s, mmio_for(s), aliased.where(alias // 4, (cpuctl.base + cpuctl.off) // 4), cpuctl.encode(startcpu=1))
 
 @uopfunc
-def falcon_dma(s:UOp, chip:str, base:int, paddr:UOp, vaddr:UOp, code:int) -> UOp: # 256 bytes of the image, to the code or the data
-  regs = REGS[chip]
-  cmd = regs["NV_PFALCON_FALCON_DMATRFCMD"].with_base(base)
-  s = wait_reg(s, cmd, "DMA does not progress", full=0)
-  s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFMOFFS"].with_base(base), paddr)
-  s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFFBOFFS"].with_base(base), vaddr)
-  return WREG32(s, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code).sink()
-
-@uopfunc
 def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tuple, brom:tuple, mailbox:int|None=None,
                       wait_for_feat:bool=False) -> UOp:
   regs = REGS[chip]
@@ -241,7 +232,11 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
   for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
     s = WREG32_PAIR(s, dma_base, dma_base1, (image + off - vaddr) >> 8)
     chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
-    s = s.after(falcon_dma(s.after(chunk), chip, base, chunk * 256 + paddr, chunk * 256 + vaddr, code).end(chunk))
+    dma = wait_reg(s.after(chunk), cmd, "DMA does not progress", full=0)
+    dma = WREG32(dma, regs["NV_PFALCON_FALCON_DMATRFMOFFS"].with_base(base), chunk * 256 + paddr)
+    dma = WREG32(dma, regs["NV_PFALCON_FALCON_DMATRFFBOFFS"].with_base(base), chunk * 256 + vaddr)
+    dma = WREG32(dma, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code)
+    s = s.after(UOp(Ops.NOOP).after(dma).end(chunk))
     s = wait_reg(s, cmd, "DMA does not complete", idle=1)
 
   # What the boot rom checks the signature with, and where the code starts
