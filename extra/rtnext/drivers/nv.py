@@ -2,7 +2,7 @@ from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator
-from tinygrad.uop.ops import Ops, UOp, uopfunc
+from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, host_of
 from tinygrad.helpers import DEBUG, ceildiv, fetch, hi32, lo32, round_down, round_up
@@ -40,18 +40,19 @@ class NVReg:
   def encode(self, **fields) -> int: return functools.reduce(int.__or__, (value << self.fields[name][0] for name, value in fields.items()), 0)
   def mask(self, *names) -> int: return self.encode(**{name: (2 << (self.fields[name][1] - self.fields[name][0])) - 1 for name in names})
 
-@functools.cache
-def regs_for(chip:str) -> dict: # a later header overrides the ones before it
-  headers = [("nv_ref", "regs"), ("dev_gc6_island", "ga102"), ("dev_gsp", "ga102")]
-  headers += [(name, "tu102") for name in ("dev_fb", "dev_vm", "dev_bus", "dev_mmu")]
-  if chip == "gb202": headers += [("dev_therm", "gb202"), *[(name, "gh100") for name in ("dev_mmu", "dev_falcon_v4", "dev_vm", "dev_fsp_pri")]]
-  else: headers += [(name, "ga102") for name in ("dev_falcon_v4", "dev_riscv_pri", "dev_fbif_v4", "dev_falcon_second_pri", "dev_sec_pri")]
-  return {k: NVReg(*v) if isinstance(v, tuple) else v for name, arch in headers for k, v in getattr(getattr(nv_regs, name), arch).items()}
+# the registers of a chip: a later header overrides the ones before it
+COMMON_REGS = (nv_regs.nv_ref.regs, nv_regs.dev_gc6_island.ga102, nv_regs.dev_gsp.ga102, nv_regs.dev_fb.tu102, nv_regs.dev_vm.tu102,
+               nv_regs.dev_bus.tu102, nv_regs.dev_mmu.tu102)
+FALCON_REGS = (nv_regs.dev_falcon_v4.ga102, nv_regs.dev_riscv_pri.ga102, nv_regs.dev_fbif_v4.ga102, nv_regs.dev_falcon_second_pri.ga102,
+               nv_regs.dev_sec_pri.ga102)
+FSP_REGS = (nv_regs.dev_therm.gb202, nv_regs.dev_mmu.gh100, nv_regs.dev_falcon_v4.gh100, nv_regs.dev_vm.gh100, nv_regs.dev_fsp_pri.gh100)
+REGS = {chip: {name: NVReg(*row) if isinstance(row, tuple) else row for header in (*COMMON_REGS, *headers) for name, row in header.items()}
+        for chip, headers in (("ga102", FALCON_REGS), ("ad102", FALCON_REGS), ("gb202", FSP_REGS))}
 
 # **** state: what the programs know only when they run. python reads it too
 
 class State(c.Struct):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "cfg", "reset", "vram_size")]
+  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "cfg", "wpr2", "vram_size")]
   _fields_ += [("pci_hdr", ctypes.c_uint32 * 16), ("err_msg", ctypes.c_char * 64)]
 
 # what the programs link to: the state of a gpu, and its registers
@@ -67,14 +68,14 @@ def nv_set_bus_master(s:UOp, enable:bool) -> UOp: # read back to flush
   return pci_cfg(s, cfg, pci.PCI_COMMAND, 2)[0]
 
 @uopfunc
+def nv_probe(s:UOp, chip:str) -> UOp: # a gpu that was not finalized has its wpr2 up, only a reset takes it down. No dma during the reset
+  s, wpr2 = RREG32(s, REGS[chip]["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
+  s = s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64)))
+  return UOp.cond(wpr2.ne(0), lambda s: nv_set_bus_master(s, False), s).sink()
+
+@uopfunc
 def nv_init_state(s:UOp, chip:str) -> UOp:
-  # A gpu that was not finalized has its wpr2 up, only a reset takes it down. No dma during the reset
-  def reset(s:UOp) -> UOp:
-    s = pci_reset(nv_set_bus_master(s, False), s.cfield(State.reset).load())
-    return sleep(s, 0.1) # until the device can respond again
-  regs = regs_for(chip)
-  s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  s = nv_set_bus_master(UOp.cond(wpr2.ne(0), reset, s), True)
+  regs, s = REGS[chip], nv_set_bus_master(s, True)
   if chip == "gb202": s = wait_reg(s, regs["NV_THERM_I2CS_SCRATCH"], 0xffffffff, 0xff, err="gpu is not ready after the reset")
   else: # the boot progress is readable once its mask says so
     s = wait_field(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
@@ -89,6 +90,10 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   return s.sink()
 
 def nv_init(iface:Any):
+  iface.run(nv_probe)
+  if iface.state.wpr2:
+    pci_reset(iface.name)
+    time.sleep(0.1) # until the device can respond again
   iface.run(nv_init_state)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
   iface.run(mmu_invalidate) # without a reset, the mmu still has the pages of the process before this one
@@ -109,7 +114,7 @@ def nv_init(iface:Any):
 
 def nv_fini(iface:Any):
   params = nv.struct_NVOS00_PARAMETERS_v03_00(hRoot=ROOT, hObjectParent=ROOT, hObjectOld=ROOT)
-  unloading = nv.rpc_unloading_guest_driver_v(bInPMTransition=0, bGc6Entering=0, newLevel=(__GPU_STATE_FLAGS_FAST_UNLOAD:=1 << 6))
+  unloading = nv.rpc_unloading_guest_driver_v(bInPMTransition=0, bGc6Entering=0, newLevel=1 << 6) # fast unload
   gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_FREE, bytes(nv.rpc_free_v(params=params)))
   gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, bytes(unloading))
 
@@ -169,37 +174,38 @@ def vram_init(iface:Any, data:bytes, align=0x1000) -> int: # memory of the drive
 
 # the address space never changes, one table of 512MB entries has all of it: the memory of the gsp, a window for memory of the host,
 # all of the vram, all of the vram uncached. The tables above it have one entry each
-GSP_RESERVED, HOST, HOST_SIZE, VRAM = 64 << 30, 96 << 30, 32 << 30, (128 << 30, 192 << 30)
+GSP_RESERVED, HOST, HOST_SIZE, VRAM, VRAM_UNCACHED = 64 << 30, 96 << 30, 32 << 30, 128 << 30, 192 << 30
 
-@functools.cache # it runs on every unmap of host memory
 @uopfunc
 def mmu_invalidate(s:UOp, chip:str) -> UOp:
-  reg = regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"]
+  reg = REGS[chip]["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"]
   s = WREG32(s, reg, all_va=1, all_pdb=1, sys_membar=1, trigger=1)
   return wait_field(s, reg, "mmu invalidate timeout", trigger=0).sink()
 
 def mmu_pte(chip:str, paddr:int, table=False, dual=False, system=False, uncached=False) -> int: # dual: 16 bytes, for big and small pages
-  regs, ver, small = regs_for(chip), MMU[chip][0], "_small" if dual else ""
+  regs, ver, small = REGS[chip], MMU[chip][0], "_small" if dual else ""
   if not table:
-    cache = dict(pcf=int(uncached)) if ver == 3 else dict(vol=int(uncached))
+    cache = {"pcf" if ver == 3 else "vol": int(uncached)}
     return regs[f"NV_MMU_VER{ver}_PTE"].encode(valid=1, address_sys=paddr >> 12, aperture=2 if system else 0, kind=6, **cache)
   fields = {f"address{small}": paddr >> 12, f"pcf{small}": 0b10} if ver == 3 else {f"address{small}_sys": paddr >> 12, "no_ats": 1}
   return regs[f"NV_MMU_VER{ver}_{'DUAL_' if dual else ''}PDE"].encode(**{f"aperture{small}": 1}, **fields)
 
 def mmu_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
-  pte, upper, vram_size = functools.partial(mmu_pte, iface.chip), len(MMU[iface.chip][2]), iface.state.vram_size
+  chip, upper, vram_size = iface.chip, len(MMU[iface.chip][2]), iface.state.vram_size
   huge, duals = upper * 512, (upper + 1) * 0x1000
   ptb = duals + (HOST_SIZE >> 29) * 0x1000
   end = ptb + (HOST_SIZE >> 21) * 0x1000
 
   # the first entry of each upper table, then the 512MB entries: tables of the window and pages of the vram
-  entries = {i * 512: pte((i + 1) * 0x1000, table=True) for i in range(upper)}
-  entries |= {huge + (HOST >> 29) + i: pte(duals + i * 0x1000, table=True) for i in range(HOST_SIZE >> 29)}
-  entries |= {huge + ((va + page) >> 29): pte(page, uncached=va == VRAM[1]) for va in VRAM for page in range(0, vram_size, 512 << 20)}
+  entries = {i * 512: mmu_pte(chip, (i + 1) * 0x1000, table=True) for i in range(upper)}
+  entries |= {huge + (HOST >> 29) + i: mmu_pte(chip, duals + i * 0x1000, table=True) for i in range(HOST_SIZE >> 29)}
+  for page in range(0, vram_size, 512 << 20):
+    entries[huge + ((VRAM + page) >> 29)] = mmu_pte(chip, page)
+    entries[huge + ((VRAM_UNCACHED + page) >> 29)] = mmu_pte(chip, page, uncached=True)
   words = array.array('Q', [entries.get(i, 0) for i in range(duals // 8)]).tobytes()
 
   # the 2MB and 4KB entries of the window
-  words += b"".join(pte(table, table=True, dual=True).to_bytes(16, "little") for table in range(ptb, end, 0x1000))
+  words += b"".join(mmu_pte(chip, table, table=True, dual=True).to_bytes(16, "little") for table in range(ptb, end, 0x1000))
   iface.bars[1].host[0:end] = words.ljust(end, b"\0")
   return TLSFAllocator(vram_size - (64 << 20) - end, base=end, block_size=0x1000), ptb # the tail is for the falcons
 
@@ -209,7 +215,7 @@ GSP, SEC2 = 0x110000, 0x840000
 
 @uopfunc
 def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
-  regs = regs_for(chip)
+  regs = REGS[chip]
   engine = regs["NV_PGSP_FALCON_ENGINE" if base == GSP else "NV_PSEC_FALCON_ENGINE"]
   hwcfg2, bcr = regs["NV_PFALCON_FALCON_HWCFG2"].with_base(base), regs["NV_PRISCV_RISCV_BCR_CTRL"].with_base(base)
   s = sleep(WREG32(s, engine, reset=1), 0.1)
@@ -224,38 +230,44 @@ def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
     s, chip_id = RREG32(s, regs["NV_PMC_BOOT_0"])
     return WREG32(s, regs["NV_PFALCON_FALCON_RM"].with_base(base), chip_id)
   s, cfg = RREG32(s, hwcfg2)
-  s = UOp.cond(cfg & hwcfg2.encode(riscv=1), select_falcon, s)
+  s = UOp.cond((cfg & hwcfg2.mask("riscv")).ne(0), select_falcon, s)
 
   # Its dma goes to physical addresses, without a context
   s = WREG32_FIELD(s, regs["NV_PFALCON_FBIF_CTL"].with_base(base), allow_phys_no_ctx=1)
   return WREG32(s, regs["NV_PFALCON_FALCON_DMACTL"].with_base(base), 0x0).sink()
 
 def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when it is on
-  s, val = RREG32(s, cpuctl:=regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(base))
-  alias = base + regs_for(chip)["NV_PFALCON_FALCON_CPUCTL_ALIAS"]
-  addr = (val & cpuctl.encode(alias_en=1)).ne(0).where(alias // 4, cpuctl.addr // 4)
-  return mem_store(s, mmio_for(s), addr, cpuctl.encode(startcpu=1))
+  cpuctl, alias = REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(base), base + REGS[chip]["NV_PFALCON_FALCON_CPUCTL_ALIAS"]
+  s, val = RREG32(s, cpuctl)
+  aliased = (val & cpuctl.mask("alias_en")).ne(0)
+  s = UOp.cond(aliased, lambda s: mem_store(s, mmio_for(s), alias // 4, cpuctl.encode(startcpu=1)), s)
+  return UOp.cond(aliased.logical_not(), lambda s: WREG32(s, cpuctl, startcpu=1), s)
+
+@uopfunc
+def falcon_dma(s:UOp, chip:str, base:int, paddr:UOp, vaddr:UOp, code:int) -> UOp: # 256 bytes of the image, to the code or the data
+  regs = REGS[chip]
+  cmd = regs["NV_PFALCON_FALCON_DMATRFCMD"].with_base(base)
+  s = wait_field(s, cmd, "DMA does not progress", full=0)
+  s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFMOFFS"].with_base(base), paddr)
+  s = WREG32(s, regs["NV_PFALCON_FALCON_DMATRFFBOFFS"].with_base(base), vaddr)
+  return WREG32(s, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code).sink()
 
 @uopfunc
 def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tuple, brom:tuple, mailbox:int|None=None) -> UOp:
-  regs = regs_for(chip)
+  regs = REGS[chip]
   def reg(name:str) -> NVReg: return regs[name].with_base(base)
 
   s = s.after(falcon_reset(s, chip, base))
   # target=0 is FB (not in published headers)
   s = WREG32_FIELD(s, reg("NV_PFALCON_FBIF_TRANSCFG")[0], target=0, mem_type=regs["NV_PFALCON_FBIF_TRANSCFG_MEM_TYPE_PHYSICAL"])
 
-  # Dma of the code and the data, 256 bytes at a time
   cmd = reg("NV_PFALCON_FALCON_DMATRFCMD")
   for code, (off, paddr, vaddr, size) in ((1, imem), (0, dmem)):
     s = wait_field(s, cmd, "DMA does not progress", full=0)
     s = WREG32_PAIR(s, reg("NV_PFALCON_FALCON_DMATRFBASE"), reg("NV_PFALCON_FALCON_DMATRFBASE1"), (image + off - vaddr) >> 8)
     chunk = UOp.range(ceildiv(size, 256), next(UOp.unique_num), dtype=dtypes.uint32)
-    sent = wait_field(s.after(chunk), cmd, "DMA does not progress", full=0)
-    sent = WREG32(sent, reg("NV_PFALCON_FALCON_DMATRFMOFFS"), chunk * 256 + paddr)
-    sent = WREG32(sent, reg("NV_PFALCON_FALCON_DMATRFFBOFFS"), chunk * 256 + vaddr)
-    sent = WREG32(sent, cmd, size=regs["NV_PFALCON_FALCON_DMATRFCMD_SIZE_256B"], imem=code, sec=code)
-    s = wait_field(s.after(UOp(Ops.NOOP).after(sent).end(chunk)), cmd, "DMA does not complete", idle=1)
+    s = s.after(falcon_dma(s.after(chunk), chip, base, chunk * 256 + paddr, chunk * 256 + vaddr, code).end(chunk))
+    s = wait_field(s, cmd, "DMA does not complete", idle=1)
 
   # What the boot rom checks the signature with, and where the code starts
   pkc_off, engine_id, ucode_id = brom
@@ -271,7 +283,7 @@ def falcon_execute_hs(s:UOp, chip:str, base:int, image:int, imem:tuple, dmem:tup
 @uopfunc
 def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, wpr_meta:int) -> UOp:
   # The fwsec sets up the wpr2
-  regs = regs_for(chip)
+  regs = REGS[chip]
   s = s.after(falcon_execute_hs(s, chip, GSP, *fwsec))
   s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
   s = wait_cond(s, lambda s: (s, wpr2.ne(0)), timeout_ms=0, err="WPR2 is not initialized")
@@ -286,7 +298,7 @@ def falcon_boot_gsp(s:UOp, chip:str, fwsec:tuple, booter:tuple, libos_args:int, 
 
 @uopfunc
 def falcon_resume_gsp(s:UOp, chip:str, libos_args:int) -> UOp: # the gsp asks for it: sec2 starts the riscv core again
-  regs = regs_for(chip)
+  regs = REGS[chip]
   s = s.after(falcon_reset(s, chip, GSP, riscv=True))
   s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
   s = falcon_start_cpu(s, chip, SEC2)
@@ -354,7 +366,7 @@ def falcon_booter_image(iface:Any) -> tuple: # the firmware that loads the gsp, 
 @uopfunc
 def fsp_boot_gsp(s:UOp, chip:str, payload:bytes) -> UOp:
   # All single-packets go to seid 0
-  regs, msg = regs_for(chip), struct.pack("II", (1 << 31) | (1 << 30), 0x7e | (0x10de << 8) | (nv.NVDM_TYPE_COT << 24)) + payload
+  regs, msg = REGS[chip], struct.pack("II", (1 << 31) | (1 << 30), 0x7e | (0x10de << 8) | (nv.NVDM_TYPE_COT << 24)) + payload
   s = WREG32(s, regs["NV_PFSP_EMEMC"][0], aincw=1)
   for word in memoryview(msg).cast('I'): s = WREG32(s, regs["NV_PFSP_EMEMD"][0], word)
   s = WREG32(s, regs["NV_PFSP_QUEUE_TAIL"][0], len(msg) - 4)
@@ -389,23 +401,23 @@ ROOT, PRIV_ROOT, QUEUE_SIZE = 0xc1000000, 0xc1e00004, 0x40000
 CMDQ, MSGQ, RPC_SIZE = 0x1000, 0x1000 + QUEUE_SIZE, 0x1000 + 2 * QUEUE_SIZE
 WRITE_PTR, READ_PTR, QUEUE_PAGES = nv.msgqTxHeader.writePtr.offset, ctypes.sizeof(nv.msgqTxHeader), QUEUE_SIZE // 0x1000 - 1
 
-@functools.cache # it runs on every rpc
 @uopfunc
-def gsp_kick(s:UOp, chip:str) -> UOp: return WREG32(s.after(s.barrier()), regs_for(chip)["NV_PGSP_QUEUE_HEAD"][0], 0).sink()
+def gsp_kick(s:UOp, chip:str) -> UOp: return WREG32(s.after(s.barrier()), REGS[chip]["NV_PGSP_QUEUE_HEAD"][0], 0).sink()
 
 @uopfunc
 def gsp_unblock_bar1(s:UOp, chip:str) -> UOp: # bar 1 is the physical vram
-  s = WREG32(s, regs_for(chip)["NV_PBUS_BAR1_BLOCK"], mode=0, target=0, ptr=0)
-  if chip == "gb202": s = WREG32(s, regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR"], mode=0, target=0, ptr=0)
+  s = WREG32(s, REGS[chip]["NV_PBUS_BAR1_BLOCK"], mode=0, target=0, ptr=0)
+  if chip == "gb202": s = WREG32(s, REGS[chip]["NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR"], mode=0, target=0, ptr=0)
   return s.sink()
 
 @uopfunc
 def gsp_poll_reg(s:UOp, chip:str, addr:int, mask:int, value:int) -> UOp: # on its own: the sequence has a hundred of the same
-  return wait_reg(s, NVReg(0, addr, {}), mask, value, err=f"Register {addr:#x} not equal to {value:#x} after polling").sink()
+  err = f"Register {addr:#x} not equal to {value:#x} after polling"
+  return wait_cond(s, lambda s: mem_load(s, mmio_for(s), addr // 4), mask, value, err=err).sink()
 
 @uopfunc
 def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UOp: # what the gsp asks for while it boots
-  words, cpuctl = iter(cmds), regs_for(chip)["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP)
+  words = iter(cmds)
   for op in words:
     args = [next(words) for _ in range((2, 3, 5, 1, 2, 0, 0, 0, 0)[op])]
     if op == 0x0: s = mem_store(s, mmio_for(s), args[0] // 4, args[1]) # reg write
@@ -416,7 +428,7 @@ def gsp_run_cpu_seq(s:UOp, chip:str, cmds:tuple[int, ...], libos_args:int) -> UO
     elif op == 0x3: s = sleep(s, args[0] / 1e6) # delay us
     elif op == 0x5: s = s.after(falcon_reset(s, chip, GSP))
     elif op == 0x6: s = falcon_start_cpu(s, chip, GSP)
-    elif op == 0x7: s = s.after(gsp_poll_reg(s, chip, cpuctl.addr, cpuctl.encode(halted=1), cpuctl.encode(halted=1)))
+    elif op == 0x7: s = wait_field(s, REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(GSP), "not halted", halted=1)
     elif op == 0x8: s = s.after(falcon_resume_gsp(s, chip, libos_args))
   return s.sink()
 
@@ -452,7 +464,7 @@ def gsp_read_msgs(iface:Any) -> Iterator[tuple[int, bytes]]:
       seq = nv.rpc_run_cpu_sequencer_v17_00.from_buffer_copy(msg)
       iface.run(gsp_run_cpu_seq, struct.unpack_from(f"{seq.cmdIndex}I", msg, ctypes.sizeof(seq)), iface.libos_args)
     if header.function == nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG: print(f"nv {iface.name}: GSP LOG: {msg[12:].rstrip(bytes(1)).decode('utf-8')}")
-    iface.fault |= header.function in {nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG, nv.NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED}
+    if header.function in (nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG, nv.NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED): iface.fault = True
     if header.rpc_result != 0: raise RuntimeError(f"RPC call {name} failed with result {header.rpc_result}")
     yield header.function, msg
 
@@ -484,7 +496,8 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
 
   if clss == nv_gpu.NV20_SUBDEVICE_0: iface.subdevice = obj
   if clss == gpfifo_class: # the decoders are 10 engines later in the info
-    iface.chan_runlists[obj] = iface.runlists.get((engine:=params.engineType) + 10 * (engine >= nv_gpu.NV2080_ENGINE_TYPE_NVDEC0), 0)
+    engine = params.engineType + 10 if params.engineType >= nv_gpu.NV2080_ENGINE_TYPE_NVDEC0 else params.engineType
+    iface.chan_runlists[obj] = iface.runlists.get(engine, 0)
   if clss == nv_gpu.FERMI_VASPACE_A and client == ROOT: # its page tables are ours, the flags are all channels
     page_directory = nv.struct_NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05(numEntries=MMU[iface.chip][1], flags=0x8, hVASpace=obj)
     page_directory.physAddress, page_directory.pasid, page_directory.subDeviceId = 0, 0xffffffff, 1
@@ -504,7 +517,9 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV
   res = type(params).from_buffer_copy(resp[ctypes.sizeof(args):]) if params is not None else None
 
   # NOTE: gsp only fills in the channel id, the runlist id (and, on gb20x, the doorbell enable bit) are added by the driver.
-  if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: res.workSubmitToken |= iface.chan_runlists[obj] << 16 | (iface.chip == "gb202") << 30
+  if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN:
+    res.workSubmitToken |= iface.chan_runlists[obj] << 16
+    if iface.chip == "gb202": res.workSubmitToken |= 1 << 30
   return res
 
 def gsp_promote_ctx(iface:Any, channel:int, bufs:dict[int, tuple[int, int]], phys, virt, client:int=PRIV_ROOT, engine:int=0x1):
@@ -512,7 +527,7 @@ def gsp_promote_ctx(iface:Any, channel:int, bufs:dict[int, tuple[int, int]], phy
   for entry, (idx, (paddr, size)) in zip(params.promoteEntry, bufs.items()):
     entry.bufferId = idx
     if idx in phys: entry.bInitialize, entry.gpuPhysAddr, entry.size, entry.physAttr, entry.bNonmapped = 1, paddr, size, 0x4, idx not in virt
-    if idx in virt: entry.gpuVirtAddr = VRAM[0] + paddr
+    if idx in virt: entry.gpuVirtAddr = VRAM + paddr
   gsp_rm_control(iface, iface.subdevice, nv_gpu.NV2080_CTRL_CMD_GPU_PROMOTE_CTX, params, client)
 
 def gsp_init_libos_args(iface:Any) -> int:
@@ -569,10 +584,11 @@ def gsp_init_wpr_meta(iface:Any) -> int:
 
 def gsp_send_system_info(iface:Any):
   (bar0, bar1, bar3), hdr = iface.bar_addrs, iface.state.pci_hdr
-  bus, dev, fn = [int(x, 16) for x in iface.name[5:].replace(".", ":").split(":")]
+  _, bus, slot = iface.name.split(":") # like 0000:01:00.0
+  dev, fn = slot.split(".")
   info = nv.GspSystemInfo(gpuPhysAddr=bar0, gpuPhysFbAddr=bar1, gpuPhysInstAddr=bar3, bIsPassthru=1, maxUserVa=0x7ffffffff000)
   info.PCIDeviceID, info.PCISubDeviceID, info.PCIRevisionID = hdr[0], hdr[pci.PCI_SUBSYSTEM_VENDOR_ID // 4], hdr[pci.PCI_REVISION_ID // 4] & 0xff
-  info.nvDomainBusDeviceFunc = (bus << 8) | (dev << 3) | fn
+  info.nvDomainBusDeviceFunc = (int(bus, 16) << 8) | (int(dev, 16) << 3) | int(fn, 16)
   info.pciConfigMirrorBase, info.pciConfigMirrorSize = 0x92000 if iface.chip == "gb202" else 0x88000, 0x1000
   gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, bytes(info))
 
@@ -604,7 +620,7 @@ def gsp_init_golden_image(iface:Any):
   # A channel, its userd is after the 32 entries of the ring
   ring = vram_init(iface, bytes(0x1000))
   userd = nv_gpu.NV_MEMORY_DESC_PARAMS(base=ring + 0x100, size=0x20, addressSpace=2)
-  channel_params = nv_gpu.NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS(gpFifoOffset=VRAM[0] + ring, gpFifoEntries=32, engineType=0x1, cid=3)
+  channel_params = nv_gpu.NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS(gpFifoOffset=VRAM + ring, gpFifoEntries=32, engineType=0x1, cid=3)
   channel_params.hVASpace, channel_params.userdOffset[0], channel_params.userdMem = vaspace, 0x100, userd
   channel_params.internalFlags, channel_params.flags = 0x1a, 0x200320
   channel = gsp_rm_alloc(iface, device, CLASSES[iface.chip][0], channel_params)

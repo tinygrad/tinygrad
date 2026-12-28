@@ -4,8 +4,8 @@ from typing import Any
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
-from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
-from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, MAP_FIXED
+from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator, VirtMapping
+from tinygrad.runtime.support.system import FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_linear, compile_linear
@@ -17,11 +17,11 @@ from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
 from tinygrad.runtime.autogen import nv_570, mesa
-from tinygrad.runtime.support import c
+from tinygrad.runtime.support import c, memory
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
-from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, State, state_for
+from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, VRAM_UNCACHED, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
 
@@ -543,7 +543,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot
-    self.state.cfg, self.state.reset = cfg, os.open(f"/sys/bus/pci/devices/{self.name}/reset", os.O_WRONLY)
+    self.state.cfg = cfg
     nv_init(self)
 
   def run(self, fn, *args): # a program of nv, on this gpu
@@ -560,22 +560,23 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
   def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT)
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
-    va = VRAM[host or uncached] + (paddr:=self.vram.alloc(round_up(size, 0x1000)))
+    paddr = self.vram.alloc(size:=round_up(size, 0x1000))
+    va = (VRAM_UNCACHED if host or uncached else VRAM) + paddr
     view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
-    return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr), view)
+    mapping = VirtMapping(va, size, [(paddr, size)], memory.AddrSpace.PHYS, uncached=host or uncached)
+    return BufferStorage(va, PCIAllocationMeta(mapping, view is not None, hMemory=paddr), view)
 
-  def free(self, storage:BufferStorage): self.vram.free(storage.buf % (64 << 30)) # both windows start at a multiple of 64GB
+  def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
 
   def map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-    pte, next_pte = [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in (0, 0x1000)]
-    pages = [paddr // 0x1000 for paddr in host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))]
-    ptes = array.array('Q', [pte + page * (next_pte - pte) for page in pages])
+    paddrs = host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))
+    ptes = array.array('Q', [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
     return BufferStorage(va, len(ptes))
 
   def unmap(self, mapping:BufferStorage):
-    self.write_ptes(mapping.buf, array.array('Q', bytes(mapping.meta * 8)))
+    self.write_ptes(mapping.buf, array.array('Q', [0] * mapping.meta))
     self.window.free(mapping.buf)
 
   def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too, next to the ones it reads
