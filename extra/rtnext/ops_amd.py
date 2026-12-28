@@ -751,7 +751,7 @@ class KFDIface:
 
 class PCIIface:
   host_size, host_paddrs, copy = HOST_SIZE, staticmethod(host_paddrs), 1
-  target_props:dict[str, Any] = {} # am has a gpu as the tables of its arch have it
+  target_props:dict[str, Any] = {} # its arch says it all
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     gpus = pci_list(0x1002, tuple(PCI_IDS))
