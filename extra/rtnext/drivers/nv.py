@@ -363,7 +363,6 @@ def fsp_boot_gsp(s:UOp, chip:str, payload:bytes) -> UOp:
   s = WREG32(s, regs["NV_PFSP_QUEUE_TAIL"][0], len(msg) - 4)
   s = WREG32(s, regs["NV_PFSP_QUEUE_HEAD"][0], 0)
 
-  # Waiting for a response
   def responded(s:UOp) -> tuple[UOp, UOp]:
     s, head = RREG32(s, regs["NV_PFSP_MSGQ_HEAD"][0])
     s, tail = RREG32(s, regs["NV_PFSP_MSGQ_TAIL"][0])
@@ -513,10 +512,10 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV
 
 def gsp_promote_ctx(iface:Any, channel:int, bufs:dict[int, tuple[int, int]], phys, virt, client:int=PRIV_ROOT, engine:int=0x1):
   params = nv_gpu.NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS(entryCount=len(bufs), engineType=engine, hChanClient=client, hObject=channel)
-  for i, (idx, (paddr, size)) in enumerate(bufs.items()):
-    entry = dict(bInitialize=1, gpuPhysAddr=paddr, size=size, physAttr=0x4, bNonmapped=idx not in virt) if idx in phys else {}
-    if idx in virt: entry["gpuVirtAddr"] = VRAM[0] + paddr
-    params.promoteEntry[i] = nv_gpu.NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY(bufferId=idx, **entry)
+  for entry, (idx, (paddr, size)) in zip(params.promoteEntry, bufs.items()):
+    entry.bufferId = idx
+    if idx in phys: entry.bInitialize, entry.gpuPhysAddr, entry.size, entry.physAttr, entry.bNonmapped = 1, paddr, size, 0x4, idx not in virt
+    if idx in virt: entry.gpuVirtAddr = VRAM[0] + paddr
   gsp_rm_control(iface, iface.subdevice, nv_gpu.NV2080_CTRL_CMD_GPU_PROMOTE_CTX, params, client)
 
 def gsp_init_libos_args(iface:Any) -> int:
@@ -529,66 +528,63 @@ def gsp_init_libos_args(iface:Any) -> int:
   queue_args = nv.MESSAGE_QUEUE_INIT_ARGUMENTS(sharedMemPhysAddr=pages[0], pageTableEntryCount=len(pages), cmdQueueOffset=CMDQ, statQueueOffset=MSGQ)
   rm_args = vram_init(iface, bytes(nv.GSP_ARGUMENTS_CACHED(bDmemStack=True, messageQueueInitArguments=queue_args)))
 
-  # The logs of the gsp, and the arguments of its rm
-  logs, bar1 = vram_init(iface, bytes(2 << 20)), iface.bar_addrs[1]
+  logs, kind, loc = vram_init(iface, bytes(2 << 20)), nv.LIBOS_MEMORY_REGION_CONTIGUOUS, nv.LIBOS_MEMORY_REGION_LOC_SYSMEM
   regions = [(name, logs + i * 0x10000, 0x10000) for i, name in enumerate([b"LOGINIT", b"LOGINTR", b"LOGRM", b"LOGMNOC", b"LOGKRNL"])]
-  regions += [(b"RMARGS", rm_args, 0x1000)]
-  region_t, kind, loc = nv.LibosMemoryRegionInitArgument, nv.LIBOS_MEMORY_REGION_CONTIGUOUS, nv.LIBOS_MEMORY_REGION_LOC_SYSMEM
-  args = [region_t(kind=kind, loc=loc, id8=int.from_bytes(name, 'big'), pa=bar1 + paddr, size=size) for name, paddr, size in regions]
-  return bar1 + vram_init(iface, b"".join(map(bytes, args)))
+  args = b""
+  for name, paddr, size in [*regions, (b"RMARGS", rm_args, 0x1000)]:
+    args += bytes(nv.LibosMemoryRegionInitArgument(kind=kind, loc=loc, id8=int.from_bytes(name, 'big'), pa=iface.bar_addrs[1] + paddr, size=size))
+  return iface.bar_addrs[1] + vram_init(iface, args)
 
 def gsp_init_wpr_meta(iface:Any) -> int:
   bar1, vram_size, sections = iface.bar_addrs[1], iface.state.vram_size, {sh.name: sh.content for sh in elf_loader(nv_fw("ga102-gsp"))[1]}
-  signature, image = vram_init(iface, sections[f".fwsignature_{iface.chip[:4]}x"]), sections[".fwimage"]
+  meta = nv.GspFwWprMeta(magic=nv.GSP_FW_WPR_META_MAGIC, revision=nv.GSP_FW_WPR_META_REVISION, sizeOfSignature=0x1000, frtsSize=0x100000)
+  meta.sysmemAddrOfSignature = bar1 + vram_init(iface, sections[f".fwsignature_{iface.chip[:4]}x"])
 
   # Radix3: three levels of page addresses, then the image. The pages of a level are in a row, after the level above it
-  npages = [ceildiv(len(image), 0x1000)]
+  npages = [ceildiv(len(image:=sections[".fwimage"]), 0x1000)]
   for _ in range(3): npages.insert(0, ceildiv(npages[0], 512))
   radix3, levels = iface.vram.alloc(sum(npages) * 0x1000), b""
   for count in npages[1:]:
     first = bar1 + radix3 + round_up(len(levels) + count * 8, 0x1000)
     levels += array.array('Q', range(first, first + count * 0x1000, 0x1000)).tobytes().ljust(round_up(count * 8, 0x1000), b"\0")
   iface.bars[1].host[radix3:radix3 + len(levels) + len(image)] = levels + image
+  meta.sysmemAddrOfRadix3Elf, meta.sizeOfRadix3Elf = bar1 + radix3, len(image)
 
-  # The bootloader
-  fw = nv_fw(f"{iface.chip}-bootloader")
-  hdr = nv.struct_nvfw_bin_hdr.from_buffer_copy(fw)
+  hdr = nv.struct_nvfw_bin_hdr.from_buffer_copy(fw:=nv_fw(f"{iface.chip}-bootloader"))
   desc, bootloader = nv.RM_RISCV_UCODE_DESC.from_buffer_copy(fw, hdr.header_offset), fw[hdr.data_offset:hdr.data_offset + hdr.data_size]
-
-  bootloader_paddr = vram_init(iface, bootloader)
-  addrs = dict(sysmemAddrOfRadix3Elf=bar1 + radix3, sysmemAddrOfSignature=bar1 + signature, sysmemAddrOfBootloader=bar1 + bootloader_paddr)
-  sizes = dict(sizeOfRadix3Elf=len(image), sizeOfSignature=0x1000, sizeOfBootloader=len(bootloader))
-  parts = dict(bootloaderCodeOffset=desc.monitorCodeOffset, bootloaderDataOffset=desc.monitorDataOffset, bootloaderManifestOffset=desc.manifestOffset)
+  meta.sysmemAddrOfBootloader, meta.sizeOfBootloader = bar1 + vram_init(iface, bootloader), len(bootloader)
+  meta.bootloaderCodeOffset, meta.bootloaderDataOffset = desc.monitorCodeOffset, desc.monitorDataOffset
+  meta.bootloaderManifestOffset = desc.manifestOffset
 
   # The fsp places the parts of the wpr itself, the booter is told where they are: one below the other, from the end of the vram
   if iface.chip == "gb202":
-    layout = dict(vgaWorkspaceSize=0x20000, pmuReservedSize=0x1820000, nonWprHeapSize=0x230000, gspFwHeapSize=0x8700000, frtsSize=0x100000)
+    meta.vgaWorkspaceSize, meta.pmuReservedSize, meta.nonWprHeapSize, meta.gspFwHeapSize = 0x20000, 0x1820000, 0x230000, 0x8700000
   else:
-    frts = (vga:=vram_size - 0x100000) - 0x100000
-    gsp = round_down((boot:=frts - len(bootloader)) - len(image), 0x10000)
-    heap = round_down(gsp - 0x8100000, 0x100000)
-    wpr = round_down(heap - 0x1000, 0x100000)
-    non_wpr = wpr - 0x100000
-    layout = dict(vgaWorkspaceOffset=vga, vgaWorkspaceSize=0x100000, frtsOffset=frts, frtsSize=0x100000, bootBinOffset=boot, gspFwOffset=gsp)
-    layout |= dict(gspFwHeapOffset=heap, gspFwHeapSize=0x8100000, gspFwWprStart=wpr, gspFwWprEnd=vga, fbSize=vram_size)
-    layout |= dict(nonWprHeapOffset=non_wpr, nonWprHeapSize=0x100000, gspFwRsvdStart=non_wpr)
-  meta = nv.GspFwWprMeta(magic=nv.GSP_FW_WPR_META_MAGIC, revision=nv.GSP_FW_WPR_META_REVISION, **addrs, **sizes, **parts, **layout)
+    meta.fbSize, meta.vgaWorkspaceSize, meta.nonWprHeapSize, meta.gspFwHeapSize = vram_size, 0x100000, 0x100000, 0x8100000
+    meta.vgaWorkspaceOffset = meta.gspFwWprEnd = vram_size - meta.vgaWorkspaceSize
+    meta.frtsOffset = meta.vgaWorkspaceOffset - meta.frtsSize
+    meta.bootBinOffset = meta.frtsOffset - len(bootloader)
+    meta.gspFwOffset = round_down(meta.bootBinOffset - len(image), 0x10000)
+    meta.gspFwHeapOffset = round_down(meta.gspFwOffset - meta.gspFwHeapSize, 0x100000)
+    meta.gspFwWprStart = round_down(meta.gspFwHeapOffset - 0x1000, 0x100000)
+    meta.nonWprHeapOffset = meta.gspFwRsvdStart = meta.gspFwWprStart - meta.nonWprHeapSize
   return bar1 + vram_init(iface, bytes(meta))
 
 def gsp_send_system_info(iface:Any):
   (bar0, bar1, bar3), hdr = iface.bar_addrs, iface.state.pci_hdr
   bus, dev, fn = [int(x, 16) for x in iface.name[5:].replace(".", ":").split(":")]
-  ids = dict(PCIDeviceID=hdr[0], PCISubDeviceID=hdr[pci.PCI_SUBSYSTEM_VENDOR_ID // 4], PCIRevisionID=hdr[pci.PCI_REVISION_ID // 4] & 0xff)
-  info = nv.GspSystemInfo(gpuPhysAddr=bar0, gpuPhysFbAddr=bar1, gpuPhysInstAddr=bar3, bIsPassthru=1, maxUserVa=0x7ffffffff000, **ids)
+  info = nv.GspSystemInfo(gpuPhysAddr=bar0, gpuPhysFbAddr=bar1, gpuPhysInstAddr=bar3, bIsPassthru=1, maxUserVa=0x7ffffffff000)
+  info.PCIDeviceID, info.PCISubDeviceID, info.PCIRevisionID = hdr[0], hdr[pci.PCI_SUBSYSTEM_VENDOR_ID // 4], hdr[pci.PCI_REVISION_ID // 4] & 0xff
   info.nvDomainBusDeviceFunc = (bus << 8) | (dev << 3) | fn
   info.pciConfigMirrorBase, info.pciConfigMirrorSize = 0x92000 if iface.chip == "gb202" else 0x88000, 0x1000
   gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, bytes(info))
 
-  names, dword = b"RMForcePcieConfigSave\0RMSecBusResetEnable\0", nv.REGISTRY_TABLE_ENTRY_TYPE_DWORD # both are 1
-  names_off = ctypes.sizeof(nv.PACKED_REGISTRY_TABLE) + ctypes.sizeof(nv.PACKED_REGISTRY_ENTRY) * 2
-  offs = [names_off + names.index(name) for name in (b"RMForce", b"RMSec")]
-  entries = b"".join(bytes(nv.PACKED_REGISTRY_ENTRY(nameOffset=off, type=dword, data=1, length=4)) for off in offs)
-  header = nv.PACKED_REGISTRY_TABLE(size=names_off + len(names), numEntries=len(offs))
+  # The registry: its entries, then their names
+  entries, names, names_off = b"", b"", ctypes.sizeof(nv.PACKED_REGISTRY_TABLE) + 2 * ctypes.sizeof(nv.PACKED_REGISTRY_ENTRY)
+  for name in (b"RMForcePcieConfigSave\0", b"RMSecBusResetEnable\0"):
+    entries += bytes(nv.PACKED_REGISTRY_ENTRY(nameOffset=names_off + len(names), type=nv.REGISTRY_TABLE_ENTRY_TYPE_DWORD, data=1, length=4))
+    names += name
+  header = nv.PACKED_REGISTRY_TABLE(size=names_off + len(names), numEntries=2)
   gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_SET_REGISTRY, bytes(header) + entries + names)
 
 def gsp_init_golden_image(iface:Any):
