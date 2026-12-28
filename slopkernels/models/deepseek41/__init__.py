@@ -75,13 +75,35 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return Tensor(w.uop.src[0]).contiguous(), 1
     return w, 0
 
-  def _qdec_single(p:tuple[int, Tensor, int, int, int|None], x:Tensor) -> Tensor|None:
+  def _q8_alloc(rows:int, n_g:int, ax:int|None=None) -> tuple[UOp, UOp]:
+    return _alloc((rows, n_g, 8), dtypes.uint32, ax=ax), _alloc((rows, n_g, 2), dtypes.float32, ax=ax)
+
+  def _q8(x:Tensor, rows:int, in_loc:int, ax:int|None=None) -> tuple[Tensor, Tensor]:
+    xq, xds = ops.run_uop(DK.cdna_quant_q8_1(rows, in_loc, x.dtype), _q8_alloc(rows, in_loc // 32, ax), x.contiguous())
+    return xq, xds
+
+  def _can_sdot4(qt:int, in_loc:int) -> bool: return qt in DK.CDNA_SDOT4_QUANTS and in_loc % 32 == 0 and (qt == 8 or in_loc % 256 == 0)
+
+  def _qdec_single(p:tuple[int, Tensor, int, int, int|None], x:Tensor|None, q8:tuple[Tensor, Tensor]|None=None) -> Tensor|None:
     qt, raw, in_f, out_f, w_ax = p
-    if not is_cdna or int(x.max_shape[1]) != 1 or in_f % 32 != 0: return None
+    if not is_cdna or (x is not None and int(x.max_shape[1]) != 1) or in_f % 32 != 0: return None
     in_loc = in_f // (ndev if w_ax == 1 else 1)
     out_loc = out_f // (ndev if w_ax == 0 else 1)
     if in_loc % 32 != 0: return None
     rb = int(prod(int(d) for d in raw.uop.max_shard_shape))
+    if _can_sdot4(qt, in_loc):
+      if q8 is not None and (not (w_ax == 1 and sharded) or q8[0].uop.axis is not None): xq, xds = q8
+      else:
+        assert x is not None
+        xq, xds = _q8(x.reshape(1, in_f), 1, in_loc, ax=0 if (w_ax == 1 and sharded) else None)
+      if w_ax == 1 and sharded:
+        k_q = DK.cdna_sdot4_gemv_dec(out_loc, in_loc, qt, rb, out_half=1)
+        (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), dtypes.half, ax=0),), raw, xq, xds, luts[qt])
+        return o.sum(0).reshape(1, 1, out_f)
+      k_q = DK.cdna_sdot4_gemv_dec(out_loc, in_loc, qt, rb)
+      (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), ax=2 if w_ax == 0 else None),), raw, xq, xds, luts[qt])
+      return o
+    if x is None: return None
     k_q = DK.cdna_quant_gemv_dec(out_loc, in_loc, qt, rb)
     x_in = x.float().reshape(1, in_f).contiguous()
     if w_ax == 1 and sharded:
@@ -90,11 +112,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), ax=2 if w_ax == 0 else None),), raw, x_in, luts[qt])
     return o
 
-  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
+  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None, q8:tuple[Tensor, Tensor]|None=None) -> Tensor:
     if is_cdna and x.ndim == 3 and int(x.shape[0]) == 1:
       T_pad = int(x.max_shape[1])
       if T_pad == 1:
-        if (p := packed.get(key)) is not None and (o := _qdec_single(p, x)) is not None: return o
+        if (p := packed.get(key)) is not None and (o := _qdec_single(p, x, q8)) is not None: return o
         if key not in packed and (w := weights[key]).uop.axis is None and x.uop.axis is None and int(w.shape[1]) % 4 == 0:
           ww, rw = _unview_w(w)
           k_g = DK.cdna_gemv_r16(int(w.shape[0]), int(w.shape[1]), ww.dtype, x.dtype, rw)
@@ -116,6 +138,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         g_loc = groups // (ndev if p[4] == 0 else 1)
         out_loc = p[3] // (ndev if p[4] == 0 else 1)
         rb = int(prod(int(d) for d in p[1].uop.max_shard_shape))
+        if _can_sdot4(p[0], p[2]):
+          xq, xds = _q8(x.reshape(groups, p[2]), g_loc, p[2], ax=0 if (p[4] == 0 and sharded) else None)
+          k_g = DK.cdna_sdot4_gemv_dec(out_loc, p[2], p[0], rb, groups=g_loc)
+          (o,) = ops.run_uop(k_g, (_alloc((1, 1, g_loc, out_loc // g_loc), ax=2 if p[4] == 0 else None),), p[1], xq, xds, luts[p[0]])
+          return o
         k_g = DK.cdna_quant_gemv_dec(out_loc, p[2], p[0], rb, groups=g_loc)
         (o,) = ops.run_uop(k_g, (_alloc((1, 1, g_loc, out_loc // g_loc), ax=2 if p[4] == 0 else None),),
                            p[1], x.float().reshape(groups, p[2]).contiguous(), luts[p[0]])
@@ -183,16 +210,25 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return xs.sum(0).reshape(1, T_pad, 1, out_d), True
     return xd.reshape(1, T_pad, K, out_d), False
 
-  def _dual_shexp_dec(k0:str, k1:str, h:Tensor) -> Tensor|None:
+  def _dual_shexp_dec(k0:str, k1:str, h:Tensor, q8:tuple[Tensor, Tensor]|None=None, emit_q8:bool=False) -> Tensor|tuple[Tensor, Tensor]|None:
     if not is_cdna or int(h.max_shape[1]) != 1: return None
     p0, p1 = packed.get(k0), packed.get(k1)
     if p0 is None or p1 is None or p0[0] != p1[0] or p0[4] is not None or p1[4] is not None or p0[2] != D or D % 32 != 0 or p0[3] != p1[3]:
       return None
     rb = int(prod(int(d) for d in p0[1].uop.max_shard_shape))
+    if _can_sdot4(p0[0], D):
+      xq, xds = q8 if q8 is not None else _q8(h.reshape(1, D), 1, D)
+      if emit_q8 and p0[3] % 32 == 0:
+        kd = DK.cdna_sdot4_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim, emit_q8=1)
+        oxq, oxds = ops.run_uop(kd, _q8_alloc(1, p0[3] // 32), p0[1], p1[1], xq, xds, luts[p0[0]])
+        return oxq, oxds
+      kd = DK.cdna_sdot4_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim)
+      return ops.run_uop(kd, (_alloc((1, 1, p0[3])),), p0[1], p1[1], xq, xds, luts[p0[0]])[0]
     kd = DK.cdna_quant_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim)
     return ops.run_uop(kd, (_alloc((1, 1, p0[3])),), p0[1], p1[1], h.float().reshape(1, D).contiguous(), luts[p0[0]])[0]
 
-  def _dual_moe_dec(k0:str, k1:str, sel:Tensor, h:Tensor) -> Tensor|None:
+  def _dual_moe_dec(k0:str, k1:str, sel:Tensor, h:Tensor, q8:tuple[Tensor, Tensor]|None=None,
+                    emit_q8:bool=False) -> Tensor|tuple[Tensor, Tensor]|None:
     if not is_cdna or int(h.max_shape[1]) != 1: return None
     mp0, mp1 = moe_packed.get(k0), moe_packed.get(k1)
     if mp0 is None or mp1 is None or mp0[0] != mp1[0]: return None
@@ -204,13 +240,26 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     loc_e = n_e // (ndev if ep else 1)
     rb = int(prod(int(d) for d in mp0[1].uop.max_shard_shape))
     K = int(sel.shape[-1])
+    if _can_sdot4(mp0[0], in_e):
+      xq, xds = q8 if q8 is not None else _q8(h.reshape(1, in_e), 1, in_e)
+      if emit_q8 and out_e % 32 == 0:
+        kd = DK.cdna_sdot4_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
+                                    local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim, emit_q8=1)
+        oxq, oxds = ops.run_uop(kd, _q8_alloc(K, out_e // 32, ax=0 if ep else None),
+                                mp0[1], mp1[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
+        return oxq, oxds
+      kd = DK.cdna_sdot4_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
+                                  local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim)
+      (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
+                         mp0[1], mp1[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
+      return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
     kd = DK.cdna_quant_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
                                 local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim)
     (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
                        mp0[1], mp1[1], h.float().reshape(1, in_e).contiguous(), sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
     return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
 
-  def _moe_down_dec(key:str, sel:Tensor, x_mid:Tensor) -> Tensor|None:
+  def _moe_down_dec(key:str, sel:Tensor, x_mid:Tensor|None, x_q8:tuple[Tensor, Tensor]|None=None) -> Tensor|None:
     if not is_cdna or int(sel.max_shape[1]) != 1: return None
     mp = moe_packed.get(key)
     if mp is None: return None
@@ -222,8 +271,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     loc_e = n_e // (ndev if ep else 1)
     rb = int(prod(int(d) for d in mp[1].uop.max_shard_shape))
     K = int(sel.shape[-1])
+    if _can_sdot4(mp[0], in_e):
+      if x_q8 is not None: xq, xds = x_q8
+      else:
+        assert x_mid is not None
+        ax_x = 0 if (ep and x_mid.ndim == 5) else None
+        xq, xds = _q8(x_mid.reshape(ndev * K if ax_x == 0 else K, in_e), K, in_e, ax=ax_x)
+      kd = DK.cdna_sdot4_gemv_dec(out_e, in_e, mp[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1, local_experts=loc_e, x_share=1)
+      (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
+                         mp[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp[0]])
+      return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
+    if x_mid is None: return None
     kd = DK.cdna_quant_gemv_dec(out_e, in_e, mp[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1, local_experts=loc_e, x_share=1)
-    x_in = x_mid.float().reshape(ndev * K if ep else K, in_e).contiguous()
+    x_in = x_mid.float().reshape(ndev * K if (ep and x_mid.ndim == 5) else K, in_e).contiguous()
     (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
                        mp[1], x_in, sel.cast(dtypes.int32).flatten(), luts[mp[0]])
     return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
@@ -286,7 +346,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       pt.rows = Tensor.zeros(c.max_context + max_cs, h_per, pt.row_bytes, dtype=dtypes.uint8, device="CPU")
       ple_tables[i] = pt
 
-  use_hc_cdna = is_cdna and C_hc == 4 and D % 4 == 0
+  use_hc_cdna = is_cdna and C_hc == 4 and D % 4 == 0 and D <= 8192 and c.num_experts_per_tok <= 16
   pre0 = Tensor([1.0, *([0.0] * (C_hc - 1))], device=dev) if (not use_hc_cdna or 0 in ple_tables) else None
 
   # PLE row buffers MUST be the last len(ple_layers) entries of caches to match cli.py --export / --jit reload.
@@ -324,6 +384,29 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return ops.run_uop(k_n, (_alloc((1, T_pad, D_n), out_dt),), x_in.contiguous(), ww, T)[0]
     return rmsnorm(x_in, w, c.norm_eps).cast(out_dt)
 
+  def _norm_q8(x_in:Tensor, w:Tensor, T:int|UOp, T_pad:int, need_q8:bool) -> tuple[Tensor, tuple[Tensor, Tensor]|None]:
+    D_n = int(x_in.shape[-1])
+    if need_q8 and is_cdna and T_pad == 1 and D_n % 32 == 0 and D_n <= 8192:
+      ww, rw = _unview_w(w)
+      k_n = DK.rmsnorm_1d(D_n, 1, c.norm_eps, x_in.dtype, ww.dtype, dtypes.float32, round_w=rw, emit_q8=1)
+      o, xq, xds = ops.run_uop(k_n, (_alloc((1, 1, D_n)), *_q8_alloc(1, D_n // 32)), x_in.contiguous(), ww, T)
+      return o, (xq, xds)
+    return _norm(x_in, w, T, T_pad), None
+
+  def _uses_q8_lin(key:str) -> bool:
+    return (p := packed.get(key)) is not None and (p[4] != 1 or not sharded) and _can_sdot4(p[0], p[2])
+  def _uses_q8_attn(bi:int) -> bool:
+    return _uses_q8_lin(f"blk.{bi}.attn_q_a.weight") or _uses_q8_lin(f"blk.{bi}.attn_kv.weight")
+  def _uses_q8_ffn(bi:int) -> bool:
+    bp = f"blk.{bi}."
+    mp0, mp1 = moe_packed.get(bp + "ffn_gate_exps.weight"), moe_packed.get(bp + "ffn_up_exps.weight")
+    if (mp0 is not None and mp1 is not None and mp0[0] == mp1[0]
+        and weights[bp + "ffn_gate_exps.weight"].uop.axis in (None, 0) and _can_sdot4(mp0[0], D)):
+      return True
+    p0, p1 = packed.get(bp + "ffn_gate_shexp.weight"), packed.get(bp + "ffn_up_shexp.weight")
+    return (p0 is not None and p1 is not None and p0[0] == p1[0] and p0[4] is None and p1[4] is None
+            and p0[2] == D and p0[3] == p1[3] and _can_sdot4(p0[0], D))
+
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
     symbolic = isinstance(T, UOp)
@@ -331,11 +414,16 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     x0 = embed(weights["token_embd.weight"], t_in).float()
     pos = start_pos
     initial = Tensor(pos).eq(0)
+    eq8 = int(use_hc_cdna and T_pad == 1 and D % 32 == 0)
+    h_q8: tuple[Tensor, Tensor]|None = None
 
     if use_hc_cdna:
+      eq0 = int(eq8 and 0 not in ple_tables and _uses_q8_attn(0))
       w0, rw0 = _unview_w(weights["blk.0.attn_norm.weight"])
-      k0 = DK.hc_res_mix_norm(C_hc, D, T_pad, 0, c.norm_eps, x0.dtype, None, w0.dtype, dtypes.float32, round_w=rw0)
-      x, h = ops.run_uop(k0, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D))), x0.contiguous(), w0, T)
+      k0 = DK.hc_res_mix_norm(C_hc, D, T_pad, 0, c.norm_eps, x0.dtype, None, w0.dtype, dtypes.float32, round_w=rw0, emit_q8=eq0)
+      r0 = ops.run_uop(k0, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D)), *(_q8_alloc(1, D // 32) if eq0 else ())),
+                       x0.contiguous(), w0, T)
+      x, h, h_q8 = r0[0], r0[1], ((r0[2], r0[3]) if eq0 else None)
       pre: Tensor|None = pre0
     else:
       assert pre0 is not None
@@ -360,9 +448,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           k_eg = DK.cdna_engram_gate(C_hc, D, T_pad, c.norm_eps, x.dtype, ekv.dtype, gw.dtype, rgw)
           (x,) = ops.run_uop(k_eg, (_alloc((1, T_pad, C_hc, D)),), x, ekv.contiguous(), gw, T)
           assert pre is not None
+          eq_eg = int(eq8 and _uses_q8_attn(i))
           w_an, rwa = _unview_w(weights[p + "attn_norm.weight"])
-          km = DK.hc_res_mix_norm(C_hc, D, T_pad, 3, c.norm_eps, x.dtype, None, w_an.dtype, dtypes.float32, round_w=rwa)
-          (h,) = ops.run_uop(km, (_alloc((1, T_pad, D)),), x, pre, w_an, T)
+          km = DK.hc_res_mix_norm(C_hc, D, T_pad, 3, c.norm_eps, x.dtype, None, w_an.dtype, dtypes.float32, round_w=rwa, emit_q8=eq_eg)
+          rm = ops.run_uop(km, (_alloc((1, T_pad, D)), *(_q8_alloc(1, D // 32) if eq_eg else ())), x, pre, w_an, T)
+          h, h_q8 = rm[0], ((rm[1], rm[2]) if eq_eg else None)
         else:
           ek, ev = ekv.float().split([C_hc * D, D], dim=-1)
           ek = ek.reshape(1, T_pad, C_hc, D)
@@ -409,7 +499,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       elif not r:
         picked_idx, picked_mask, cand = None, None, None
 
-      q_a = _norm(_lin(p + "attn_q_a.weight", h, T), weights[p + "attn_q_a_norm.weight"], T, T_pad)
+      q_a, qa_q8 = _norm_q8(_lin(p + "attn_q_a.weight", h, T, h_q8), weights[p + "attn_q_a_norm.weight"], T, T_pad,
+                            _uses_q8_lin(p + "attn_q_b.weight"))
       if i in idx_set and c.max_context > c.indexer_top_k * r:
         assert index_k is not None
         n_p = int(index_k.shape[1])
@@ -447,8 +538,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           else:
             cand = blocks.zeros_like(dtype=dtypes.bool).scatter(-1, blocks.topk(min(tkb, nb))[1], True).repeat_interleave(bs, dim=-1)[..., :n_p]
 
-      q_raw = _lin(p + "attn_q_b.weight", q_a, T).reshape(1, T_pad, c.n_heads, c.head_dim)
-      kv_lin = _lin(p + "attn_kv.weight", h, T)
+      q_raw = _lin(p + "attn_q_b.weight", q_a, T, qa_q8).reshape(1, T_pad, c.n_heads, c.head_dim)
+      kv_lin = _lin(p + "attn_kv.weight", h, T, h_q8)
       if is_cdna and c.head_dim <= 1024 and c.head_dim % 4 == 0 and c.rope_dim % 4 == 0:
         w_kvn, rwk = _unview_w(weights[p + "attn_kv_a_norm.weight"])
         k_kv = DK.kv_norm_rope_store(c.head_dim, T_pad, ring_n, ring, int(frq.shape[0]), c.rope_dim, c.norm_eps,
@@ -481,9 +572,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       sub = _lin(p + "attn_output_b.weight", oa.reshape(1, T_pad, -1), T)
 
       if use_hc_cdna:
+        eq_f = int(eq8 and _uses_q8_ffn(i))
         w_fn, rwf = _unview_w(weights[p + "ffn_norm.weight"])
-        k_r1 = DK.hc_res_mix_norm(C_hc, D, T_pad, 1, c.norm_eps, x.dtype, sub.dtype, w_fn.dtype, dtypes.float32, round_w=rwf)
-        x, h = ops.run_uop(k_r1, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D))), x, sub.contiguous(), post, comb, pre, w_fn, T)
+        k_r1 = DK.hc_res_mix_norm(C_hc, D, T_pad, 1, c.norm_eps, x.dtype, sub.dtype, w_fn.dtype, dtypes.float32, round_w=rwf, emit_q8=eq_f)
+        rr1 = ops.run_uop(k_r1, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D)), *(_q8_alloc(1, D // 32) if eq_f else ())),
+                          x, sub.contiguous(), post, comb, pre, w_fn, T)
+        x, h, h_q8 = rr1[0], rr1[1], ((rr1[2], rr1[3]) if eq_f else None)
       else:
         x = sub.float().unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ x)
         h = rmsnorm((x * pre.unsqueeze(-1)).sum(2), weights[p + "ffn_norm.weight"], c.norm_eps)
@@ -511,46 +605,73 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                              sel, probs, h, T, T_pad)) is not None:
         x_down, ep_red = moe_res
       else:
-        if (x_mid_d := _dual_moe_dec(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", sel, h)) is not None:
-          x_mid = x_mid_d
+        mp_dn, w_dn = moe_packed.get(p + "ffn_down_exps.weight"), weights[p + "ffn_down_exps.weight"]
+        can_m_q8 = T_pad == 1 and mp_dn is not None and w_dn.uop.axis in (None, 0) and _can_sdot4(mp_dn[0], int(w_dn.shape[2]))
+        dm_res = _dual_moe_dec(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", sel, h, h_q8, emit_q8=can_m_q8)
+        if isinstance(dm_res, tuple):
+          x_down = unwrap(_moe_down_dec(p + "ffn_down_exps.weight", sel, None, x_q8=dm_res))
         else:
-          he = h.unsqueeze(2)
-          eg, eu = _moe(p + "ffn_gate_exps.weight", sel, he), _moe(p + "ffn_up_exps.weight", sel, he)
-          h_e_loc = int(eg.uop.max_shard_shape[-1])
-          if is_cdna and h_e_loc % 4 == 0:
-            ep_sh = eg.ndim == 5
-            ax_sw = 0 if ep_sh else (2 if eg.uop.axis == 3 else None)
-            k_sw = DK.clamped_swiglu(h_e_loc, c.num_experts_per_tok, T_pad, sw_lim, eg.dtype, eu.dtype, dtypes.float32)
-            ge_f, ue_f = (t.reshape(ndev if ep_sh else 1, T_pad * c.num_experts_per_tok, -1).contiguous() for t in (eg, eu))
-            (x_mid_f,) = ops.run_uop(k_sw, (_alloc((1, T_pad * c.num_experts_per_tok, h_e_loc), ax=ax_sw),), ge_f, ue_f, T)
-            x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
+          if dm_res is not None: x_mid = dm_res
           else:
-            x_mid = _swiglu(eg, eu, c.swiglu_limit).contiguous()
-        if (xd_d := _moe_down_dec(p + "ffn_down_exps.weight", sel, x_mid)) is not None: x_down = xd_d
-        else: x_down = _moe(p + "ffn_down_exps.weight", sel, x_mid)
+            he = h.unsqueeze(2)
+            eg, eu = _moe(p + "ffn_gate_exps.weight", sel, he), _moe(p + "ffn_up_exps.weight", sel, he)
+            if eg.ndim != eu.ndim:
+              if eg.ndim == 5: eg = eg.sum(0)
+              if eu.ndim == 5: eu = eu.sum(0)
+            h_e_loc = int(eg.uop.max_shard_shape[-1])
+            if is_cdna and h_e_loc % 4 == 0:
+              ep_sh = eg.ndim == 5
+              ax_sw = 0 if ep_sh else (2 if eg.uop.axis == 3 else None)
+              k_sw = DK.clamped_swiglu(h_e_loc, c.num_experts_per_tok, T_pad, sw_lim, eg.dtype, eu.dtype, dtypes.float32)
+              ge_f, ue_f = (t.reshape(ndev if ep_sh else 1, T_pad * c.num_experts_per_tok, -1).contiguous() for t in (eg, eu))
+              (x_mid_f,) = ops.run_uop(k_sw, (_alloc((1, T_pad * c.num_experts_per_tok, h_e_loc), ax=ax_sw),), ge_f, ue_f, T)
+              x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
+            else:
+              x_mid = _swiglu(eg, eu, c.swiglu_limit).contiguous()
+          if (xd_d := _moe_down_dec(p + "ffn_down_exps.weight", sel, x_mid)) is not None: x_down = xd_d
+          else: x_down = _moe(p + "ffn_down_exps.weight", sel, x_mid)
         ep_red = x_down.ndim == 5
-        if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
+        if ep_red:
+          if is_cdna and D % 4 == 0:
+            loc_e = c.num_experts // ndev
+            k_ps = DK.cdna_moe_prob_sum(D, c.num_experts_per_tok, T_pad, ndev, loc_e, x_down.dtype, probs.dtype, dtypes.half)
+            (xs,) = ops.run_uop(k_ps, (_alloc((1, T_pad, 1, D), dtypes.half, ax=0),), x_down, sel.cast(dtypes.int32), probs, T)
+            x_down = xs.sum(0).reshape(1, T_pad, 1, D)
+          else:
+            x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
 
-      if (sh_d := _dual_shexp_dec(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", h)) is not None:
-        sh_mid = sh_d
+      p_shd = packed.get(p + "ffn_down_shexp.weight")
+      can_sh_q8 = T_pad == 1 and p_shd is not None and p_shd[4] is None and _can_sdot4(p_shd[0], p_shd[2])
+      sh_res = _dual_shexp_dec(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", h, h_q8, emit_q8=can_sh_q8)
+      if isinstance(sh_res, tuple):
+        assert p_shd is not None
+        shexp = unwrap(_qdec_single(p_shd, None, q8=sh_res))
       else:
-        sg_e, su_e = _lin(p + "ffn_gate_shexp.weight", h, T), _lin(p + "ffn_up_shexp.weight", h, T)
-        if is_cdna and c.shared_expert_dim % 4 == 0:
-          sh_dt = dtypes.half if (T_pad >= 16 and T_pad % 16 == 0) else dtypes.float32
-          k_sh = DK.clamped_swiglu(c.shared_expert_dim, 1, T_pad, sw_lim, sg_e.dtype, su_e.dtype, sh_dt)
-          (sh_mid,) = ops.run_uop(k_sh, (_alloc((1, T_pad, c.shared_expert_dim), sh_dt),), sg_e.contiguous(), su_e.contiguous(), T)
+        if sh_res is not None: sh_mid = sh_res
         else:
-          sh_mid = _swiglu(sg_e.float(), su_e.float(), c.swiglu_limit).contiguous()
-      shexp = _lin(p + "ffn_down_shexp.weight", sh_mid, T)
+          sg_e, su_e = _lin(p + "ffn_gate_shexp.weight", h, T), _lin(p + "ffn_up_shexp.weight", h, T)
+          if is_cdna and c.shared_expert_dim % 4 == 0:
+            sh_dt = dtypes.half if (T_pad >= 16 and T_pad % 16 == 0) else dtypes.float32
+            k_sh = DK.clamped_swiglu(c.shared_expert_dim, 1, T_pad, sw_lim, sg_e.dtype, su_e.dtype, sh_dt)
+            (sh_mid,) = ops.run_uop(k_sh, (_alloc((1, T_pad, c.shared_expert_dim), sh_dt),), sg_e.contiguous(), su_e.contiguous(), T)
+          else:
+            sh_mid = _swiglu(sg_e.float(), su_e.float(), c.swiglu_limit).contiguous()
+        shexp = _lin(p + "ffn_down_shexp.weight", sh_mid, T)
 
       if use_hc_cdna:
+        eq_nx = int(eq8 and (_uses_q8_lin("output.weight") if last else ((i + 1) not in ple_tables and _uses_q8_attn(i + 1))))
         w_nx, rwn = _unview_w(weights["output_norm.weight" if last else f"blk.{i + 1}.attn_norm.weight"])
         k_m = DK.hc_res_mix_norm(C_hc, D, T_pad, 2 if last else 1, c.norm_eps, x.dtype, None, w_nx.dtype, dtypes.float32, round_w=rwn,
                                  k_exp=1 if ep_red else c.num_experts_per_tok, xd_dt=x_down.dtype,
-                                 prob_dt=None if ep_red else probs.dtype, sh_dt=shexp.dtype)
+                                 prob_dt=None if ep_red else probs.dtype, sh_dt=shexp.dtype, emit_q8=eq_nx)
         m_in = (x, x_down.contiguous(), *(() if ep_red else (probs,)), shexp.contiguous(), post, comb, pre, w_nx, T)
-        if last: (h_out,) = ops.run_uop(k_m, (_alloc((1, 1, D)),), *m_in)
-        else: x, h = ops.run_uop(k_m, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D))), *m_in)
+        q8_out = _q8_alloc(1, D // 32) if eq_nx else ()
+        if last:
+          rm2 = ops.run_uop(k_m, (_alloc((1, 1, D)), *q8_out), *m_in)
+          h_out, h_q8 = rm2[0], ((rm2[1], rm2[2]) if eq_nx else None)
+        else:
+          rm1 = ops.run_uop(k_m, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, D)), *q8_out), *m_in)
+          x, h, h_q8 = rm1[0], rm1[1], ((rm1[2], rm1[3]) if eq_nx else None)
       else:
         routed = x_down[:, :, 0] if ep_red else (x_down * probs.unsqueeze(-1)).sum(-2)
         x = (routed + shexp.float()).unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ x)
@@ -560,7 +681,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       assert pre is not None
       pre_last = pre[:, T - 1:T] if (pre.ndim > 1 and symbolic) else (pre[:, -1:] if pre.ndim > 1 else pre)
       h_out = rmsnorm((x_last * pre_last.unsqueeze(-1)).sum(2), weights["output_norm.weight"], c.norm_eps)
-    lg = _lin("output.weight", h_out)[:, 0].float()
+    lg = _lin("output.weight", h_out, q8=h_q8)[:, 0].float()
     if isinstance(dev, tuple): lg = lg.to(dev[0])
     return sample(lg, temperature, c.vocab_size).to(tokens.device)
 

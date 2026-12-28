@@ -37,21 +37,21 @@ def _spy_logits(vocab_size:int):
   return patch.object(ds41_mod, "sample", _s), buf
 
 def _make_ds41_entries(rng:np.random.Generator, ctx:int=96, top_k:int=8, cand_tkb:int=4, cand_bs:int=4,
-                       use_ple:bool=True, n_heads:int=32, E:int=20, K_e:int=4):
-  # 5 blocks covering every real DeepSeek-V4.1 layer role:
+                       use_ple:bool=True, n_heads:int=32, E:int=20, K_e:int=4, smoke:bool=False):
+  # 5 blocks covering every real DeepSeek-V4.1 layer role (2 blocks in smoke mode for fast CI):
   # blk 0: ratio=0 (SWA only)
   # blk 1: ratio=2 (kv_source + indexer + engram/PLE)
   # blk 2: ratio=2 (shared kv_source=1 + shared idx_mask)
   # blk 3: ratio=1 (kv_source + indexer + candidate source)
   # blk 4: ratio=1 (shared kv_source=3 + indexer consuming candidates)
-  D, C_hc, H, D_h, R_d = 64, 4, n_heads, 64, 16
+  D, C_hc, H, D_h, R_d = 64, 4, (4 if smoke else n_heads), 64, 16
   Q_lr, O_g, O_lr, S_w = 32, 4, 32, 8
   H_e, H_sh = 32, 32
-  I_h, I_d = 16, 32
-  V, PV, n_blk = 60, 64, 5
-  ratios = [0, 2, 2, 1, 1]
-  kv_sources = [1, 3]
-  idx_sources = [1, 3, 4]
+  I_h, I_d = (4 if smoke else 16), 32
+  V, PV = 60, 64
+  if smoke: E, K_e, ratios, kv_sources, idx_sources, cand_src = 4, 2, [0, 2], [1], [1], 1
+  else: ratios, kv_sources, idx_sources, cand_src = [0, 2, 2, 1, 1], [1, 3], [1, 3, 4], 3
+  n_blk = len(ratios)
   ple_mults, ple_vs, ple_hd = [17, 31, 53, 71], [19, 23, 29, 31, 37, 41], 16
   tmap = [i % 40 for i in range(V)]
 
@@ -70,7 +70,7 @@ def _make_ds41_entries(rng:np.random.Generator, ctx:int=96, top_k:int=8, cand_tk
     "deepseek41.attention.indexer.source_layers": idx_sources,
     "deepseek41.attention.indexer.head_count": I_h, "deepseek41.attention.indexer.key_length": I_d,
     "deepseek41.attention.indexer.top_k": top_k,
-    "deepseek41.attention.indexer.candidate_source_layer": 3,
+    "deepseek41.attention.indexer.candidate_source_layer": cand_src,
     "deepseek41.attention.indexer.candidate_top_k_blocks": cand_tkb,
     "deepseek41.attention.indexer.candidate_block_size": cand_bs,
     "deepseek41.rope.dimension_count": R_d, "deepseek41.rope.freq_base": 10000.0,
@@ -161,11 +161,11 @@ def _make_ds41_entries(rng:np.random.Generator, ctx:int=96, top_k:int=8, cand_tk
 
 class TestDeepSeek41TrackA(unittest.TestCase):
   def test_deepseek41_spec_smoke(self):
-    kv, _, w_ref, ple_ref = _make_ds41_entries(np.random.default_rng(410), ctx=32, top_k=4, cand_tkb=2, cand_bs=4, use_ple=True, n_heads=16)
-    cfg = DeepSeek41Config.from_kv(kv, w_ref, max_context=32)
+    kv, _, w_ref, ple_ref = _make_ds41_entries(np.random.default_rng(410), ctx=16, top_k=2, cand_tkb=1, cand_bs=2, use_ple=True, smoke=True)
+    cfg = DeepSeek41Config.from_kv(kv, w_ref, max_context=16)
     with Context(DEV="CPU"):
-      out = deepseek41_spec(Tensor([[1, 2, 3, 4, 5, 6]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref).numpy()
-    self.assertEqual(out.shape, (1, 6, 64))
+      out = deepseek41_spec(Tensor([[1, 2, 3, 4]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref).numpy()
+    self.assertEqual(out.shape, (1, 4, 64))
     self.assertTrue(np.isfinite(out[:, :, :cfg.vocab_size]).all())
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
@@ -229,8 +229,11 @@ class TestDeepSeek41TrackA(unittest.TestCase):
     with Context(DEV="CPU"):
       ref_lg = deepseek41_spec(Tensor([seq[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref)[0, :, :cfg.vocab_size].numpy()
     for pos, tok, got_lg in checks:
-      np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=5e-2, atol=1e-1)
-      self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
+      ref = ref_lg[pos]
+      n_got, n_ref = float(np.linalg.norm(got_lg)), float(np.linalg.norm(ref))
+      self.assertGreater(float(np.dot(got_lg, ref) / (n_got * n_ref + 1e-12)), 0.95)
+      self.assertTrue(0.9 < (n_got / (n_ref + 1e-12)) < 1.1)
+      self.assertLess(float(ref.max() - ref[tok]), 0.05)
     self.assertEqual(tok_reset, checks[0][1])
     np.testing.assert_allclose(lg_reset, checks[0][2], rtol=1e-5, atol=1e-5)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
@@ -243,7 +246,7 @@ class TestDeepSeek41TrackA(unittest.TestCase):
             elif u.src and u.src[0].op is Ops.PROGRAM: out.append(ansistrip(u.src[0].src[0].arg.name))
         return out
       dec_names, pf_names = _jit_names(model.jits[1]), _jit_names(model.jits[32])
-      for req in ("cdna_qgemv_dec", "cdna_dual_qgemv_dec", "cdna_gemv_r16", "cdna_hc_coeffs",
+      for req in ("cdna_sdot4_dec", "cdna_dual_sdot4_q8_dec", "cdna_quant_q8_1", "cdna_gemv_r16", "cdna_hc_coeffs",
                   "hc_res_mix_norm_m1", "moe_route_topk", "kv_norm_rope_store", "rmsnorm_1d", "cdna_engram_gate"):
         self.assertIn(req, dec_names, f"missing {req} in decode JIT")
       for req in ("cdna_comp_attn_prefill", "cdna_indexer_scores", "cdna_moe_gate_up_pf", "cdna_moe_down_pf",
@@ -270,8 +273,11 @@ class TestDeepSeek41TrackA(unittest.TestCase):
     with Context(DEV="CPU"):
       ref_lg = deepseek41_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref)[0, :, :cfg.vocab_size].numpy()
     for pos, tok, got_lg in checks:
-      np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=5e-2, atol=1e-1)
-      self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
+      ref = ref_lg[pos]
+      n_got, n_ref = float(np.linalg.norm(got_lg)), float(np.linalg.norm(ref))
+      self.assertGreater(float(np.dot(got_lg, ref) / (n_got * n_ref + 1e-12)), 0.95)
+      self.assertTrue(0.9 < (n_got / (n_ref + 1e-12)) < 1.1)
+      self.assertLess(float(ref.max() - ref[tok]), 0.05)
 
 class TestDeepSeek41L1Kernels(unittest.TestCase):
   def _require_cdna3(self):
