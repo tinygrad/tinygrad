@@ -21,7 +21,7 @@ from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
 from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
-from extra.rtnext.drivers.nv import CHIPS, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, State, state_for
+from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
 
@@ -534,7 +534,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
-    self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CHIPS[self.chip]["classes"]
+    self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
 
     # the registers of the gpu and its state: python and the programs share them
     cfg, self.bars = pci_open(self.name)
@@ -556,8 +556,8 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
   def setup_vm(self, vaspace): pass
   def setup_gpfifo_vm(self, gpfifo): pass
 
-  def rm_alloc(self, parent, clss, params=None, root=None) -> int: return gsp_rm_alloc(self, parent, clss, params)
-  def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params)
+  def rm_alloc(self, parent, clss, params=None, root=None) -> int: return gsp_rm_alloc(self, parent, clss, params, ROOT)
+  def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT)
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
     va = VRAM[host or uncached] + (paddr:=self.vram.alloc(round_up(size, 0x1000)))
@@ -586,7 +586,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
 
   def sleep(self, timeout):
     for _ in gsp_read_msgs(self): pass
-    if self.state.fault: raise RuntimeError("Device fault detected")
+    if self.fault: raise RuntimeError("Device fault detected")
 
 class MOCKIface(NVKIface): pass
 
