@@ -1,10 +1,11 @@
 from __future__ import annotations
 import os, mmap, array, ctypes
+from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, host_of
 from tinygrad.helpers import round_up, to_tuple
-from tinygrad.codegen.hcq2 import patch, make_submit, queue_param
+from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear
 from tinygrad.renderer import Estimates
@@ -21,6 +22,27 @@ def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=()) -> UOp: # rows: 
   return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
+
+# *** errors
+
+class ErrorState(c.Struct): # how a program reports its first error, the state of a driver starts with it
+  _fields_ = [("err", ctypes.c_uint64), ("err_msg", ctypes.c_char * 64)]
+
+def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
+  start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
+  loop = UOp.loop(next(UOp.unique_num), s, start)
+  read, val = cb(s.after(loop))
+  polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
+  alive = s.after(polled).cfield(ErrorState.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
+  s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
+  if not err: return s
+
+  # The first error stays, the waits after it do not wait
+  failed = miss.after(s).index(0).load() & s.cfield(ErrorState.err).load().eq(0)
+  words, at = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I"), ErrorState.err_msg.offset // 4
+  def fail(s:UOp) -> UOp:
+    return s.after(s.cfield(ErrorState.err).store(1), *[s.bitcast(dtypes.uint32).index(at + i).store(word) for i, word in enumerate(words)])
+  return UOp.cond(failed, fail, s)
 
 # *** pci
 

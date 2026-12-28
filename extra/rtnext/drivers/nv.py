@@ -1,17 +1,15 @@
 from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 from tinygrad.uop.ops import UOp, uopfunc
-from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, host_of
 from tinygrad.helpers import DEBUG, ceildiv, fetch, hi32, lo32, round_down, round_up
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
-from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from tinygrad.codegen.hcq2 import get_time_ms
-from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pci_cfg, pci_reset, host_paddrs
+from extra.rtnext.support.system import ErrorState, mem_load, mem_store, sleep, wait_cond, pci_cfg, pci_reset, host_paddrs
 
 # **** gpus: a chip is the template of the programs, all of it is known when they are compiled
 
@@ -51,9 +49,8 @@ REGS = {chip: {name: NVReg(*row) if isinstance(row, tuple) else row for header i
 
 # **** state: what the programs know only when they run. python reads it too
 
-class State(c.Struct):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "cfg", "wpr2", "vram_size")]
-  _fields_ += [("pci_hdr", ctypes.c_uint32 * 16), ("err_msg", ctypes.c_char * 64)]
+class State(ErrorState):
+  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "wpr2", "vram_size")] + [("pci_hdr", ctypes.c_uint32 * 16)]
 
 # what the programs link to: the state of a gpu, and its registers
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "nv_state")
@@ -124,20 +121,6 @@ def WREG32_FIELD(s:UOp, reg:NVReg, **fields) -> UOp:
   return WREG32(s, reg, val & (~reg.mask(*fields) & 0xffffffff), **fields)
 
 def WREG32_PAIR(s:UOp, lo:NVReg, hi:NVReg, val:UOp|int) -> UOp: return WREG32(WREG32(s, lo, lo32(val)), hi, hi32(val))
-
-def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
-  start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
-  loop = UOp.loop(next(UOp.unique_num), s, start)
-  read, val = cb(s.after(loop))
-  polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
-  alive = s.after(polled).cfield(State.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
-  s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
-  if not err: return s
-
-  # The first error stays, the waits after it do not wait
-  failed = miss.after(s).index(0).load() & s.cfield(State.err).load().eq(0)
-  msg = err.encode().ljust(State.err_msg.size, b"\0")
-  return UOp.cond(failed, lambda s: mem_copy(s.after(s.cfield(State.err).store(1)), s.bitcast(dtypes.uint32), State.err_msg.offset, msg), s)
 
 def wait_reg(s:UOp, reg:NVReg, err:str, timeout_ms=10000, **fields) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), reg.mask(*fields), reg.encode(**fields), timeout_ms, err)
