@@ -521,10 +521,10 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
     gsp_promote_ctx(iface, parent, bufs, phys=(), virt=bufs, client=client, engine=engine)
   return obj
 
-def gsp_alloc_memory(iface:Any, paddr:int, size:int, flags:int, client:int) -> int:
-  pages = array.array('Q', range(first:=(iface.bar_addrs[1] + paddr) >> 12, first + (size >> 12)))
+def gsp_alloc_memory(iface:Any, buf:Buffer, flags:int, client:int) -> int:
+  pages = array.array('Q', range(first:=(iface.bar_addrs[1] + buf.meta.hMemory) >> 12, first + (buf.nbytes >> 12)))
   args = nv.rpc_alloc_memory_v(hClient=client, hDevice=iface.device, hMemory=(obj:=next(iface.handles)), hClass=nv_gpu.NV01_MEMORY_LIST_SYSTEM)
-  args.flags, args.format, args.length, args.pageCount = flags, 6, size, len(pages)
+  args.flags, args.format, args.length, args.pageCount = flags, 6, buf.nbytes, len(pages)
   args.pteDesc.idr, args.pteDesc.length = nv.NV_VGPU_PTEDESC_IDR_NONE, len(pages) & 0xffff
   gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY, bytes(args) + pages.tobytes())
   return obj
@@ -537,8 +537,8 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV
   if cmd == nv_gpu.NVB0CC_CTRL_CMD_ALLOC_PMA_STREAM:
     flags = nv_gpu.NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS << 4 | nv_gpu.NVOS02_FLAGS_MAPPING_NO_MAP << 30
     read_only = nv_gpu.NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES << 21
-    params.hMemPmaBuffer = gsp_alloc_memory(iface, extra[0].meta.hMemory, extra[0].nbytes, flags, client)
-    params.hMemPmaBytesAvailable = gsp_alloc_memory(iface, extra[1].meta.hMemory, extra[1].nbytes, flags | read_only, client)
+    params.hMemPmaBuffer = gsp_alloc_memory(iface, extra[0], flags, client)
+    params.hMemPmaBytesAvailable = gsp_alloc_memory(iface, extra[1], flags | read_only, client)
 
   data = bytes(params) if params is not None else b""
   args = nv.rpc_gsp_rm_control_v(hClient=client, hObject=obj, cmd=cmd, paramsSize=len(data))
