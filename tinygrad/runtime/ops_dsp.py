@@ -1,11 +1,14 @@
 from __future__ import annotations
-import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, struct, signal, time
-from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, Program
+import ctypes, functools, os, mmap, tempfile, pathlib, array, threading, contextlib, signal, time, weakref
+from dataclasses import replace
+from tinygrad.device import Buffer, BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.uop.ops import Ops
-from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, diskcache, Target, unwrap
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
+from tinygrad.codegen.hcq2 import cstruct, patch, get_call_kernel_args
+from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, diskcache, Target, to_name
 from tinygrad.renderer.cstyle import ClangRenderer
+from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.compiler_cpu import ClangCompiler
 from tinygrad.runtime.autogen import libc, qcom_dsp
@@ -22,33 +25,29 @@ class DSPRenderer(ClangRenderer):
 
   def supported_dtypes(self): return super().supported_dtypes() - {dtypes.half}
 
-# a kernel's library has this too, an RPC calls it and it calls the kernel
-def entry_src(name:str, signature:tuple) -> str:
-  types = [DSPRenderer.type_map[dt] if a is AddrSpace.ALU else "void*" for _,a,dt,_ in signature]
-  args = [f"*({t}*)(pra[0].buf.pv+{i*8})" for i,t in enumerate(types)]
+# linked into each batch's library: an RPC calls entry, entry calls the kernels
+def entry_src(calls:list[str]) -> str:
   return remote_arg + f'''
 struct dcvs_v2_req {{ int type; int _pad; _Bool dcvs_enable; char dcvs_option; _Bool set_latency; int latency; _Bool set_dcvs_params; short _pad2;
   char target_corner; char min_corner; char max_corner; int _pad3[3]; }};
 int HAP_power_set(void*, void*);
 int qurt_mem_cache_cleaninvall(void);
-unsigned long long HAP_perf_get_time_us(void);
-__attribute__((visibility("hidden"))) void {name}({', '.join(types) or 'void'});
+typedef unsigned long long u64;
+u64 HAP_perf_get_time_us(void);
 int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {{
   if (sc >> 24 == 2) {{
     struct dcvs_v2_req req = {{.type=7, .dcvs_enable=0, .set_latency=1, .latency=100, .set_dcvs_params=1, .target_corner = 6 /* TURBO */}};
     HAP_power_set((void*)handle, (void*)&req);
-    // the caches aren't coherent with the CPU. before the kernel too, a prefetch of the last one can end after its flush
+    // the caches aren't coherent with the CPU. before the batch too, a prefetch of the last one can end after its flush
     qurt_mem_cache_cleaninvall();
-    unsigned long long start = HAP_perf_get_time_us();
-    {name}({', '.join(args)});
-    *(unsigned long long*)pra[1].buf.pv = HAP_perf_get_time_us() - start;
+    {' '.join(calls)}
     qurt_mem_cache_cleaninvall();
   }}
   return 0;
 }}
 '''
 
-# a library that maps memory, it stays mapped when this closes
+# a library that maps memory
 map_src = remote_arg + '''
 void* HAP_mmap(void *addr, int len, int prot, int flags, int fd, long offset);
 int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {
@@ -56,24 +55,56 @@ int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {
   return 0; }'''
 
 def rpc_sc(method=0, ins=0, outs=0, fds=0): return (method << 24) | (ins << 16) | (outs << 8) | fds
-def rpc_prep_args(ins=None, outs=None, in_fds=None):
-  ins, outs, in_fds = ins or list(), outs or list(), in_fds or list()
+def rpc_prep_args(bufs:list[memoryview], nfds=0): # only has the addresses of bufs, the caller holds them until the call ends
+  pra = (qcom_dsp.union_remote_arg * (len(bufs) + nfds))()
+  for i, mv in enumerate(bufs): pra[i].buf.pv, pra[i].buf.len = ctypes.c_void_p(mv_address(mv)), mv.nbytes
+  return pra
 
-  pra = (qcom_dsp.union_remote_arg * (len(ins) + len(outs) + len(in_fds)))()
-  fds = (ctypes.c_int32 * (len(ins) + len(outs) + len(in_fds)))(*([-1] * (len(ins) + len(outs))), *in_fds)
-  attrs = (ctypes.c_uint32 * (len(ins) + len(outs) + len(in_fds)))(*([0] * (len(ins) + len(outs))), *([1] * (len(in_fds))))
+# ***** queue *****
 
-  for i, mv in enumerate(ins + outs): pra[i].buf.pv, pra[i].buf.len = ctypes.c_void_p(mv_address(mv) if mv.nbytes > 0 else 0), mv.nbytes
-  return pra, fds, attrs, (ins, outs)
+@uopfunc
+def dsp_rpc(req:UOp, err:UOp, fd:UOp) -> UOp: # runs a batch, with signals blocked like FastRPCIface.rpc
+  cmd = UOp.const(ioctl_cmd(qcom_dsp.FASTRPC_IOCTL_INVOKE), dtypes.uint32)
+  mask = UOp.placeholder((16,), dtypes.uint64, addrspace=AddrSpace.REG).index(0) # a sigset_t has 128 bytes
+  mask = mask.after(UOp.ccall(libc.dll.pthread_sigmask, signal.SIG_BLOCK, UOp(Ops.BINARY, arg=b"\xff" * 128).index(0), mask))
+  ret = UOp.ccall(libc.dll.ioctl, fd, cmd, req.after(mask).index(0))
+  # the first error stays
+  return UOp.sink(err.index(UOp.const(0).valid(err.index(0).load().eq(0))).store(ret.cast(err.dtype)),
+                  UOp.ccall(libc.dll.pthread_sigmask, signal.SIG_SETMASK, mask.after(ret), UOp.const(0, dtypes.uint64)))
 
-class DSPProgram(Program['DSPDevice']):
-  def __init__(self, dev:DSPDevice, obj:TinyELF, links=None):
-    self.dev, self.signature = dev, obj.signature
-    self.lib = dev.iface.link(entry_src(obj.name, obj.signature), obj.lib)
+def dsp_compute_submit(s:UOp, q:UOp) -> UOp:
+  devs, args, calls, objs = (q.device,), list[tuple[int, UOp]](), list[str](), dict[str, TinyELF]()
+  def arg(w:UOp, ctype:str) -> str: # 8 bytes each
+    args.append((8 * len(args), w if dtypes.is_float(w.dtype) else w.cast(dtypes.uint64)))
+    return f"*({ctype}*)(pra[0].buf.pv+{args[-1][0]})"
 
-  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw):
-    data = b"".join(struct.pack(unwrap(dt.fmt) if a is AddrSpace.ALU else 'Q', x).ljust(8, b'\0') for x,(_,a,dt,_) in zip(args, self.signature))
-    return self.dev.iface.exec_lib(self.lib, data) / 1e6
+  *cmds, signal_store = s.without_after.body.src
+  for u in cmds: # the DSP runs them in order
+    if u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
+      name = (obj:=TinyELF.from_program(u.body)).name
+      if objs.setdefault(name, obj) != obj: # kernels can share a name, a library can't have it twice
+        name = f"kernel_{u.body.key.hex()}"
+        objs[name] = replace(obj, lib=DSPCompiler().compile_cached(f"#pragma redefine_extname {obj.name} {name}\n{u.body.src[2].arg}"))
+      types = [DSPRenderer.type_map[dt] if a is AddrSpace.ALU else "void*" for _,a,dt,_ in obj.signature]
+      vals = [arg(w, t) for w, t in zip(get_call_kernel_args(u, u.body, devs), types)]
+      calls.append(f'__attribute__((visibility("hidden"))) void {name}({", ".join(types) or "void"}); {name}({", ".join(vals)});')
+    elif u.op is Ops.CALL and u.body is UOp.native("timestamp"): calls.append(f"({arg(u.src[1].getaddr(devs), 'u64*')})[1] = HAP_perf_get_time_us();")
+
+  lib = UOp(Ops.LINEAR, src=tuple(UOp(Ops.BINARY, arg=o) for o in (DSPCompiler().compile_cached(entry_src(calls)), *[o.lib for o in objs.values()])))
+  handle = (h:=UOp.alloc((1,), dtypes.uint32, device=q.device, name="program")).after(h.store(lib)).index(0).load()
+  kernargs = patch(UOp.alloc((8 * len(args),), dtypes.uint8, device=host_of(), name="kernargs").after(*s.src[1:]), args)
+  pra = cstruct(qcom_dsp.struct_remote_buf, pv=kernargs.storage_base.getaddr(host_of()), len=kernargs.max_numel())
+  req = cstruct(qcom_dsp.struct_fastrpc_ioctl_invoke, handle=handle, sc=rpc_sc(method=2, ins=1), pra=pra.getaddr(host_of()))
+  err = UOp.extern((1,), dtypes.int64, host_of(), to_name(q.device, "error"))
+  fd = UOp.extern((), dtypes.int32, None, to_name(q.device, "fd"))
+  # the RPC returns when the batch is done, so the host signals
+  timeline, value = signal_store.src
+  return timeline.src[0].after(dsp_rpc(req.after(kernargs), err, fd)).index(0).store(value)
+
+Compiled.pm_encode += PatternMatcher([
+  (UPat.sink(arg=KernelInfo("dsp_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), dsp_compute_submit)])
+
+# ***** device *****
 
 class DSPAllocator(Allocator['DSPDevice']):
   lru = False # freed memory goes back to its chunk
@@ -118,13 +149,12 @@ class DSPCompiler(ClangCompiler):
 
   def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
 
-MAX_LIBS = 100 # the DSP hangs at about 240 open libraries + mapped chunks, at most 120 chunks fit
+MAX_LIBS = 100 # the DSP hangs at about 240 open libraries + mapped chunks, at most 120 chunks fit. a live batch keeps its library open
 
 class FastRPCIface:
   count = 1
 
   def __init__(self, dev:DSPDevice, device_id:int):
-    self.libs = dict[bytes, int]() # open libraries, least recently used first
     self.ion_fd, self.rpc_fd = os.open('/dev/ion', os.O_RDONLY), os.open('/dev/adsprpc-smd', os.O_RDONLY | os.O_NONBLOCK)
     shell = pathlib.Path('/dsp/cdsp/fastrpc_shell_3').read_bytes()
     shell_fd, shell_addr = self.ion_alloc(sz:=round_up(len(shell), 0x1000))
@@ -135,8 +165,6 @@ class FastRPCIface:
     qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=3, sc=rpc_sc(method=3, ins=0, outs=0))
     RPCListener(self).start()
 
-  def link(self, entry:str, obj:bytes) -> bytes: return (c:=DSPCompiler()).link([c.compile_cached(entry), obj])
-
   def ion_alloc(self, size:int) -> tuple[int, int]:
     b = qcom_dsp.ION_IOC_ALLOC(self.ion_fd, len=size, align=0x200, heap_id_mask=1<<qcom_dsp.ION_SYSTEM_HEAP_ID, flags=qcom_dsp.ION_FLAG_CACHED)
     fd = qcom_dsp.ION_IOC_SHARE(self.ion_fd, handle=b.handle).fd
@@ -145,46 +173,42 @@ class FastRPCIface:
 
   def alloc(self, size:int) -> BufferStorage:
     fd, host_addr = self.ion_alloc(size)
-    try:
-      addr = self.exec_lib((c:=DSPCompiler()).link([c.compile_cached(map_src)]), struct.pack("I", size), fds=(fd,))
-      if addr in (0, 0xffffffff): raise RuntimeError(f"can't map {size} bytes on the DSP")
+    try: addr = self.map(fd, size)
     except Exception:
       libc.munmap(host_addr, size)
       os.close(fd)
       raise
     return BufferStorage(addr, None, MMIOInterface(host_addr, size))
 
-  def get_lib(self, lib:bytes) -> int:
-    if (handle:=self.libs.pop(lib, None)) is None:
-      if len(self.libs) == MAX_LIBS: self.close_lib(self.libs.pop(next(iter(self.libs))))
-      handle = self.open_lib(lib)
-    self.libs[lib] = handle
-    return handle
+  @functools.cached_property
+  def map_lib(self) -> int: return self.open_lib((DSPCompiler().compile_cached(map_src),))
 
-  def open_lib(self, lib):
-    self.binded_lib, self.binded_lib_off = lib, 0
-    # the DSP knows a library by its name, opening the name of one that is still open gives that one
-    fp = f"file:///tinylib{hash(lib)}?entry&_modver=1.0&_dom=cdsp\0"
-    pra, _, _, _ = rpc_prep_args(ins=[memoryview(array.array('I', [len(fp), 0xff])), memoryview(bytearray(fp.encode()))],
-                                 outs=[o1:=memoryview(bytearray(0x8)), o2:=memoryview(bytearray(0xff))])
-    qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0, sc=rpc_sc(method=0, ins=2, outs=2), pra=pra)
-    if o1.cast('i')[1] < 0: raise RuntimeError(f"Cannot open lib: {o2.tobytes().split(bytes(1))[0].decode()}")
-    return o1.cast('I')[0]
-
-  def close_lib(self, handle):
-    pra, _, _, _ = rpc_prep_args(ins=[memoryview(array.array('I', [handle, 0xff]))], outs=[memoryview(bytearray(0x8)), memoryview(bytearray(0xff))])
-    qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0, sc=rpc_sc(method=1, ins=1, outs=2), pra=pra)
-
-  def exec_lib(self, lib:bytes, args:bytes, fds:tuple[int, ...]=()) -> int: # the library's output, a kernel gives its time in us
-    pra, in_fds, attrs, _ = rpc_prep_args(ins=[memoryview(bytearray(args))], outs=[ret:=memoryview(bytearray(8)).cast('Q')], in_fds=fds)
+  def rpc(self, handle:int, method:int, ins:list[memoryview], outs:list[memoryview], fds:tuple[int, ...]=()):
+    pra = rpc_prep_args(bufs:=ins + outs, len(fds))
+    inv = qcom_dsp.struct_fastrpc_ioctl_invoke(handle=handle, sc=rpc_sc(method, len(ins), len(outs), len(fds)), pra=pra)
+    pra_fds, attrs = (ctypes.c_int32 * len(pra))(*[-1] * len(bufs), *fds), (ctypes.c_uint32 * len(pra))(*[0] * len(bufs), *[1] * len(fds))
     # signals wait for the end, the driver would finish an interrupted call later, into memory that is freed by then
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.Signals)
-    try:
-      inv = qcom_dsp.struct_fastrpc_ioctl_invoke(handle=self.get_lib(lib), sc=rpc_sc(method=2, ins=1, outs=1, fds=len(fds)), pra=pra)
-      qcom_dsp.FASTRPC_IOCTL_INVOKE_ATTRS(self.rpc_fd, fds=in_fds, attrs=attrs, inv=inv)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    try: qcom_dsp.FASTRPC_IOCTL_INVOKE_ATTRS(self.rpc_fd, fds=pra_fds, attrs=attrs, inv=inv)
     except OSError as e: raise RuntimeError("DSP call failed") from e # BEAM skips a kernel with a RuntimeError
     finally: signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    return ret[0]
+
+  def open_lib(self, objs:tuple[bytes, ...]) -> int:
+    self.binded_lib, self.binded_lib_off = (lib:=DSPCompiler().link(list(objs))), 0
+    # the DSP knows a library by its name, opening the name of one that is still open gives that one
+    fp = f"file:///tinylib{hash(lib)}?entry&_modver=1.0&_dom=cdsp\0"
+    self.rpc(0, 0, [memoryview(array.array('I', [len(fp), 0xff])), memoryview(bytearray(fp.encode()))],
+             [ret:=memoryview(bytearray(8)), err:=memoryview(bytearray(0xff))])
+    if ret.cast('i')[1] < 0: raise RuntimeError(f"Cannot open lib: {err.tobytes().split(bytes(1))[0].decode()}")
+    return ret.cast('I')[0]
+
+  def close_lib(self, handle:int):
+    self.rpc(0, 1, [memoryview(array.array('I', [handle, 0xff]))], [memoryview(bytearray(8)), memoryview(bytearray(0xff))])
+
+  def map(self, fd:int, size:int) -> int: # the address on the DSP
+    self.rpc(self.map_lib, 2, [memoryview(array.array('I', [size]))], [addr:=memoryview(bytearray(8)).cast('Q')], (fd,))
+    if addr[0] in (0, 0xffffffff): raise RuntimeError(f"can't map {size} bytes on the DSP")
+    return addr[0]
 
 class RPCListener(threading.Thread):
   def __init__(self, iface:FastRPCIface):
@@ -194,8 +218,8 @@ class RPCListener(threading.Thread):
   def run(self):
     # Setup initial request arguments.
     context, status, TINYFD = 0, 0xffffffff, 0xffff
-    req_args, _, _, _ = rpc_prep_args(ins=[msg_send:=memoryview(bytearray(0x10)).cast('I'), out_buf:=memoryview(bytearray(0x10000)).cast('I')],
-                                      outs=[msg_recv:=memoryview(bytearray(0x10)).cast('I'), in_buf:=memoryview(bytearray(0x10000)).cast('I')])
+    req_args = rpc_prep_args([msg_send:=memoryview(bytearray(0x10)).cast('I'), out_buf:=memoryview(bytearray(0x10000)).cast('I'),
+                              msg_recv:=memoryview(bytearray(0x10)).cast('I'), in_buf:=memoryview(bytearray(0x10000)).cast('I')])
     req_args[1].buf.len = 0
 
     while True:
@@ -222,8 +246,8 @@ class RPCListener(threading.Thread):
       in_args, out_args = objs[:inbufs], objs[inbufs:]
       req_args[1].buf.len = out_ptr - mv_address(out_buf)
 
-      status = 0 # reset status, will set if error
-      if sc == 0x20200: pass # greating
+      status = 0
+      if sc == 0x20200: pass # greeting
       elif sc == 0x13050100: # open
         try: out_args[0].cast('I')[0] = TINYFD if (name:=in_args[3].tobytes()[:-1].decode()).startswith("tinylib") else os.open(name, os.O_RDONLY)
         except OSError: out_args[0].cast('i')[0] = -1 # not an error status: this DSP waits forever after any, even with no outputs
@@ -232,9 +256,8 @@ class RPCListener(threading.Thread):
       elif sc == 0x9010000: # seek
         if (fd:=in_args[0].cast('I')[0]) == TINYFD:
           assert in_args[0].cast('I')[2] == qcom_dsp.APPS_STD_SEEK_SET, "Supported only SEEK_SET"
-          res, self.iface.binded_lib_off = 0, in_args[0].cast('I')[1]
-        else: res = os.lseek(fd, in_args[0].cast('I')[1], in_args[0].cast('I')[2])
-        status = 0 if res >= 0 else res
+          self.iface.binded_lib_off = in_args[0].cast('I')[1]
+        else: os.lseek(fd, in_args[0].cast('I')[1], in_args[0].cast('I')[2])
       elif sc == 0x4010200: # read
         if (fd:=in_args[0].cast('I')[0]) == TINYFD:
           buf = self.iface.binded_lib[self.iface.binded_lib_off:self.iface.binded_lib_off+in_args[0].cast('I')[1]]
@@ -258,7 +281,27 @@ def MOCKIface(dev:DSPDevice, device_id:int):
 class DSPDevice(Compiled):
   renderers = [DSPRenderer]
   ifaces = [FastRPCIface, MOCKIface]
+  timestamp_divider = 1.0 # us
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    super().__init__(device, DSPAllocator(self), DSPProgram)
+    super().__init__(device, DSPAllocator(self), None)
+    self.libs = dict[tuple[bytes, ...], int]() # the open libraries by their objects, the last used one is at the end
+    self.batches = weakref.WeakKeyDictionary[Buffer, tuple[bytes, ...]]() # each live batch's handle buffer, its library stays open
+    Compiled.link_bufs |= {to_name(device, "fd"): self.iface.rpc_fd, to_name(device, "error"): lambda b: self.error_state}
+    Compiled.pm_link += PatternMatcher([
+      (UPat(Ops.BUFFER, name="b").store(UPat(Ops.LINEAR, name="objs")), lambda b, objs, d=self: d.load(b.buffer, tuple(o.arg for o in objs.src)))])
+
+  def load(self, buf:Buffer, objs:tuple[bytes, ...]) -> UOp|None: # open a batch's library, its handle goes to buf
+    if buf.device != self.device: return None
+    if (handle:=self.libs.pop(objs, None)) is None:
+      if len(self.libs) == MAX_LIBS:
+        unused = next((l for l in self.libs if l not in self.batches.values()), None)
+        if unused is None: raise RuntimeError(f"{MAX_LIBS} batches are in use")
+        self.iface.close_lib(self.libs.pop(unused))
+      handle = self.iface.open_lib(objs)
+    self.libs[objs], self.batches[buf] = handle, objs
+    buf.host.view(fmt='I')[0] = handle
+    return UOp(Ops.NOOP)
+
+  def on_device_hang(self): pass # synchronize raises what failed
