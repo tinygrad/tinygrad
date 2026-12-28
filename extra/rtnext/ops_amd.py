@@ -649,9 +649,11 @@ class AMDAllocator(Allocator['AMDDevice']):
 @dataclass(frozen=True)
 class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; eop:Buffer|None # noqa: E702
 
+def _mock(iface, name=None): return type(name or f"MOCK{iface.__name__}", (iface,), {})
+
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
-  ifaces = [PCIIface, USBIface]
+  ifaces = [PCIIface, USBIface, _mock(PCIIface)]
   timestamp_divider = 100.0  # AMD GPU clock: ticks/us
   sleep_timeout_ms = 200
 
