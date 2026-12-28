@@ -118,10 +118,13 @@ class DSPCompiler(ClangCompiler):
 
   def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
 
+MAX_LIBS = 100 # the DSP hangs at about 240 open libraries + mapped chunks, at most 120 chunks fit
+
 class FastRPCIface:
   count = 1
 
   def __init__(self, dev:DSPDevice, device_id:int):
+    self.libs = dict[bytes, int]() # open libraries, least recently used first
     self.ion_fd, self.rpc_fd = os.open('/dev/ion', os.O_RDONLY), os.open('/dev/adsprpc-smd', os.O_RDONLY | os.O_NONBLOCK)
     shell = pathlib.Path('/dsp/cdsp/fastrpc_shell_3').read_bytes()
     shell_fd, shell_addr = self.ion_alloc(sz:=round_up(len(shell), 0x1000))
@@ -151,6 +154,13 @@ class FastRPCIface:
       raise
     return BufferStorage(addr, None, MMIOInterface(host_addr, size))
 
+  def get_lib(self, lib:bytes) -> int:
+    if (handle:=self.libs.pop(lib, None)) is None:
+      if len(self.libs) == MAX_LIBS: self.close_lib(self.libs.pop(next(iter(self.libs))))
+      handle = self.open_lib(lib)
+    self.libs[lib] = handle
+    return handle
+
   def open_lib(self, lib):
     self.binded_lib, self.binded_lib_off = lib, 0
     # the DSP knows a library by its name, opening the name of one that is still open gives that one
@@ -170,11 +180,8 @@ class FastRPCIface:
     # signals wait for the end, the driver would finish an interrupted call later, into memory that is freed by then
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.Signals)
     try:
-      handle = self.open_lib(lib)
-      inv = qcom_dsp.struct_fastrpc_ioctl_invoke(handle=handle, sc=rpc_sc(method=2, ins=1, outs=1, fds=len(fds)), pra=pra)
-      try: qcom_dsp.FASTRPC_IOCTL_INVOKE_ATTRS(self.rpc_fd, fds=in_fds, attrs=attrs, inv=inv)
-      finally:
-        with contextlib.suppress(OSError): self.close_lib(handle)
+      inv = qcom_dsp.struct_fastrpc_ioctl_invoke(handle=self.get_lib(lib), sc=rpc_sc(method=2, ins=1, outs=1, fds=len(fds)), pra=pra)
+      qcom_dsp.FASTRPC_IOCTL_INVOKE_ATTRS(self.rpc_fd, fds=in_fds, attrs=attrs, inv=inv)
     except OSError as e: raise RuntimeError("DSP call failed") from e # BEAM skips a kernel with a RuntimeError
     finally: signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     return ret[0]
