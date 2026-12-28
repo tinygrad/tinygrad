@@ -354,7 +354,7 @@ Compiled.pm_encode += PatternMatcher([
   (UPat(Ops.SINK, name="fn").f(Ops.GETADDR, name="g"), lambda fn, g: # the address of a function is that of its program
    g.replace(src=(compile_on(fn.call(), g.arg)[0].body,))),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
-  (UPat.sink(UPat(Ops.CALL, name="call"), arg=KernelInfo("asm24_run_submit")).call(UPat(name="q")),
+  (UPat.sink(UPat(Ops.SINK).call(name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")),
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
    .after(allow_any_len=True, name="s"), usb_copy_submit),
