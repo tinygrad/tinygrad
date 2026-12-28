@@ -96,13 +96,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       else:
         assert x is not None
         xq, xds = _q8(x.reshape(1, in_f), 1, in_loc, ax=0 if (w_ax == 1 and sharded) else None)
-      if w_ax == 1 and sharded:
-        k_q = DK.cdna_sdot4_gemv_dec(out_loc, in_loc, qt, rb, out_half=1)
-        (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), dtypes.half, ax=0),), raw, xq, xds, luts[qt])
-        return o.sum(0).reshape(1, 1, out_f)
       k_q = DK.cdna_sdot4_gemv_dec(out_loc, in_loc, qt, rb)
-      (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), ax=2 if w_ax == 0 else None),), raw, xq, xds, luts[qt])
-      return o
+      (o,) = ops.run_uop(k_q, (_alloc((1, 1, out_loc), ax=0 if (w_ax == 1 and sharded) else (2 if w_ax == 0 else None)),),
+                         raw, xq, xds, luts[qt])
+      return o.sum(0).reshape(1, 1, out_f) if (w_ax == 1 and sharded) else o
     if x is None: return None
     k_q = DK.cdna_quant_gemv_dec(out_loc, in_loc, qt, rb)
     x_in = x.float().reshape(1, in_f).contiguous()
@@ -218,12 +215,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     rb = int(prod(int(d) for d in p0[1].uop.max_shard_shape))
     if _can_sdot4(p0[0], D):
       xq, xds = q8 if q8 is not None else _q8(h.reshape(1, D), 1, D)
-      if emit_q8 and p0[3] % 32 == 0:
-        kd = DK.cdna_sdot4_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim, emit_q8=1)
-        oxq, oxds = ops.run_uop(kd, _q8_alloc(1, p0[3] // 32), p0[1], p1[1], xq, xds, luts[p0[0]])
-        return oxq, oxds
-      kd = DK.cdna_sdot4_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim)
-      return ops.run_uop(kd, (_alloc((1, 1, p0[3])),), p0[1], p1[1], xq, xds, luts[p0[0]])[0]
+      eq8_s = int(emit_q8 and p0[3] % 32 == 0)
+      kd = DK.cdna_sdot4_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim, emit_q8=eq8_s)
+      outs = ops.run_uop(kd, _q8_alloc(1, p0[3] // 32) if eq8_s else (_alloc((1, 1, p0[3])),), p0[1], p1[1], xq, xds, luts[p0[0]])
+      return (outs[0], outs[1]) if eq8_s else outs[0]
     kd = DK.cdna_quant_gemv_dec(p0[3], D, p0[0], rb, dual_swiglu=1, limit=sw_lim)
     return ops.run_uop(kd, (_alloc((1, 1, p0[3])),), p0[1], p1[1], h.float().reshape(1, D).contiguous(), luts[p0[0]])[0]
 
@@ -242,17 +237,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     K = int(sel.shape[-1])
     if _can_sdot4(mp0[0], in_e):
       xq, xds = q8 if q8 is not None else _q8(h.reshape(1, in_e), 1, in_e)
-      if emit_q8 and out_e % 32 == 0:
-        kd = DK.cdna_sdot4_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
-                                    local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim, emit_q8=1)
-        oxq, oxds = ops.run_uop(kd, _q8_alloc(K, out_e // 32, ax=0 if ep else None),
-                                mp0[1], mp1[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
-        return oxq, oxds
+      eq8_m = int(emit_q8 and out_e % 32 == 0)
       kd = DK.cdna_sdot4_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
-                                  local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim)
-      (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
+                                  local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim, emit_q8=eq8_m)
+      outs = ops.run_uop(kd, _q8_alloc(K, out_e // 32, ax=0 if ep else None) if eq8_m else (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
                          mp0[1], mp1[1], xq, xds, sel.cast(dtypes.int32).flatten(), luts[mp0[0]])
-      return o.reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
+      return (outs[0], outs[1]) if eq8_m else outs[0].reshape((ndev, 1, 1, K, out_e) if ep else (1, 1, K, out_e))
     kd = DK.cdna_quant_gemv_dec(out_e, in_e, mp0[0], rb, k_slots=K, use_sel=1, ndev=ndev if ep else 1,
                                 local_experts=loc_e, x_share=K, dual_swiglu=1, limit=sw_lim)
     (o,) = ops.run_uop(kd, (_alloc((1, 1, K, out_e), ax=0 if ep else None),),
@@ -403,9 +393,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if (mp0 is not None and mp1 is not None and mp0[0] == mp1[0]
         and weights[bp + "ffn_gate_exps.weight"].uop.axis in (None, 0) and _can_sdot4(mp0[0], D)):
       return True
-    p0, p1 = packed.get(bp + "ffn_gate_shexp.weight"), packed.get(bp + "ffn_up_shexp.weight")
-    return (p0 is not None and p1 is not None and p0[0] == p1[0] and p0[4] is None and p1[4] is None
-            and p0[2] == D and p0[3] == p1[3] and _can_sdot4(p0[0], D))
+    return _uses_q8_lin(bp + "ffn_gate_shexp.weight") or _uses_q8_lin(bp + "ffn_up_shexp.weight")
 
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
@@ -634,8 +622,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if ep_red:
           if is_cdna and D % 4 == 0:
             loc_e = c.num_experts // ndev
-            k_ps = DK.cdna_moe_prob_sum(D, c.num_experts_per_tok, T_pad, ndev, loc_e, x_down.dtype, probs.dtype, dtypes.half)
-            (xs,) = ops.run_uop(k_ps, (_alloc((1, T_pad, 1, D), dtypes.half, ax=0),), x_down, sel.cast(dtypes.int32), probs, T)
+            k_ps = DK.cdna_moe_prob_sum(D, c.num_experts_per_tok, T_pad, ndev, loc_e, x_down.dtype, probs.dtype, dtypes.float32)
+            (xs,) = ops.run_uop(k_ps, (_alloc((1, T_pad, 1, D), ax=0),), x_down, sel.cast(dtypes.int32), probs, T)
             x_down = xs.sum(0).reshape(1, T_pad, 1, D)
           else:
             x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
@@ -649,7 +637,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       else:
         if sh_res is not None: sh_mid = sh_res
         else:
-          sg_e, su_e = _lin(p + "ffn_gate_shexp.weight", h, T), _lin(p + "ffn_up_shexp.weight", h, T)
+          sg_e, su_e = _lin(p + "ffn_gate_shexp.weight", h, T, h_q8), _lin(p + "ffn_up_shexp.weight", h, T, h_q8)
           if is_cdna and c.shared_expert_dim % 4 == 0:
             sh_dt = dtypes.half if (T_pad >= 16 and T_pad % 16 == 0) else dtypes.float32
             k_sh = DK.clamped_swiglu(c.shared_expert_dim, 1, T_pad, sw_lim, sg_e.dtype, su_e.dtype, sh_dt)

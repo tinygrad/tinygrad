@@ -806,16 +806,18 @@ def _sdot4_dot_group(rq:UOp, base:UOp, sub:UOp, lane:UOp, qt:int, g_use:UOp,
 @functools.cache
 def cdna_sdot4_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:int=1, k_slots:int=1,
                         use_sel:int=0, ndev:int=1, local_experts:int=1, x_share:int=1,
-                        dual_swiglu:int=0, limit:float=0.0, emit_q8:int=0, out_half:int=0) -> UOp:
+                        dual_swiglu:int=0, limit:float=0.0, emit_q8:int=0) -> UOp:
   # CDNA3 native wave64 v_dot4_i32_i8 (sdot4) decode GEMV with 8-lane cooperative loads, LDS IQ grids, & optional fused Q8_1 output.
   assert qt in CDNA_SDOT4_QUANTS and in_f % 32 == 0 and out_f % groups == 0 and (qt == Q8_0 or in_f % 256 == 0)
-  assert (groups == 1 or not use_sel) and (use_sel or k_slots == 1) and k_slots % x_share == 0
+  assert (groups == 1 or not use_sel) and (use_sel or k_slots == 1) and k_slots % x_share == 0 and local_experts >= 1
+  assert raw_bytes >= (local_experts if use_sel else 1) * out_f * (in_f * QUANT_SIZES[qt] // 256)
   out_g, gc = out_f // groups, in_f // 32
   assert not emit_q8 or (out_g % 32 == 0 and dual_swiglu)
   n_batch = groups if groups > 1 else k_slots
   x_rows = groups if groups > 1 else (k_slots // x_share)
   use_lds_grid = qt in (IQ1_S, IQ2_XXS)
 
+  # MI300X occupancy heuristics (~304 CUs / 8 XCDs): split-K when output WGs < 128 (emit_q8) or row waves < 1536 (target >= 1200).
   if emit_q8:
     # Exact wg_rows = 32 -> 1 Q8_1 group of 32 consecutive output rows per WG (eliminates separate cdna_quant_q8_1 launch!).
     if use_lds_grid:
@@ -867,7 +869,6 @@ def cdna_sdot4_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:in
   threads = w_rows * waves_k * 64
 
   s_i = itertools.count()
-  out_dt = dtypes.half if out_half else dtypes.float32
   out: UOp|None = None
   out_xq: UOp|None = None
   out_xds: UOp|None = None
@@ -877,7 +878,7 @@ def cdna_sdot4_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:in
     out_xds = _p(next(s_i), (q8_r, q8_g, 2), dtypes.float32)
   else:
     out_shape = (1, 1, groups, out_g) if groups > 1 else ((1, 1, k_slots, out_g) if use_sel else (1, 1, out_g))
-    out = _p(next(s_i), out_shape, out_dt)
+    out = _p(next(s_i), out_shape, dtypes.float32)
   raw0 = _p(next(s_i), (raw_bytes,), dtypes.uint8)
   raw1 = _p(next(s_i), (raw_bytes,), dtypes.uint8) if dual_swiglu else None
   xq_p = _p(next(s_i), (x_rows, gc, 8), dtypes.uint32)
@@ -965,9 +966,8 @@ def cdna_sdot4_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:in
   sts = []
   for r in range(rpw):
     row_o = (row_base + r).valid(ok_wr)
-    vo = vals_r[r].cast(out_dt) if out_half else vals_r[r]
-    if groups > 1 or use_sel: sts.append(out[0, 0, b_i, row_o].store(vo))
-    else: sts.append(out[0, 0, row_o].store(vo))
+    if groups > 1 or use_sel: sts.append(out[0, 0, b_i, row_o].store(vals_r[r]))
+    else: sts.append(out[0, 0, row_o].store(vals_r[r]))
   return UOp.group(*sts).end(lane, wave_k, w_row, gid).sink(
     arg=KernelInfo(name="cdna_dual_sdot4_dec" if dual_swiglu else "cdna_sdot4_dec", opts_to_apply=()))
 
