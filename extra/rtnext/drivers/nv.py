@@ -6,7 +6,7 @@ from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, host_of
 from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_down, round_up
-from tinygrad.runtime.autogen import libc, pci, nv, nv_570 as nv_gpu, nv_regs
+from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
 from extra.rtnext.support.system import ErrorState, mem_load, mem_store, sleep, wait_cond, pci_cfg, pci_reset, host_paddrs
@@ -68,8 +68,9 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
 
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
-  hdr = s.index(State.pci_hdr.offset)
-  s = s.after(UOp.ccall(libc.pread, UOp.const(cfg, dtypes.int32), hdr, UOp.const(State.pci_hdr.size, dtypes.uint64), UOp.const(0, dtypes.int64)))
+  for i in range(16):
+    s, word = pci_cfg(s, cfg, i * 4, 4)
+    s = mem_store(s, s.bitcast(dtypes.uint32), State.pci_hdr.offset // 4 + i, word)
   return s.after(mmu_invalidate(s, chip)).sink() # pages of the last process
 
 def nv_init(iface:Any):
