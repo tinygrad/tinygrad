@@ -207,6 +207,7 @@ class CStyleLanguage(Renderer):
     else: return f"{self[u]}"
   def render_access(self, u:UOp): return f"*{self.render_ptr(u)}"
   def render_cast(self, u:UOp, val:str) -> str: return f"({self.render_type(u)})({val})"
+  def render_local(self, u:UOp, val:str) -> str: return f"{self.render_type(u)} {self[u]} = {val}"
 
   # LEGACY
   def render_dtype(self, dt:DType, mutable=True) -> str:
@@ -264,7 +265,7 @@ class CStyleLanguage(Renderer):
         r[u] = l
       else:
         if u.op not in {Ops.RANGE, Ops.BUFFER, Ops.BINARY} and u.dtype != dtypes.void:
-          l = f"{self.render_type(u)} {r[u]} = {l}" + (";" if u.op is not Ops.SPECIAL else "")
+          l = self.render_local(u, l) + (";" if u.op is not Ops.SPECIAL else "")
         elif u.op is Ops.CAST: l += ";"  # a discarded value renders as a bare statement
         kernel.append("\n".join("  "*depth + line for line in l.split("\n")))
         if prefix: c[prefix] += 1  # if it was used, increment
