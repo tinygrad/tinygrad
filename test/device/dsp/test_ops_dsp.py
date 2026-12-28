@@ -3,7 +3,7 @@ import numpy as np
 from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
-from tinygrad.uop.ops import UOp, KernelInfo
+from tinygrad.uop.ops import Ops, UOp, KernelInfo
 from tinygrad.runtime.ops_dsp import map_src
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
@@ -34,6 +34,13 @@ class TestDSPCompiler(unittest.TestCase):
       a, b = [Tensor(x, dtype=dt).realize() for x in zip(*pairs)]
       self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
       self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
+
+  def test_c_kernel(self):
+    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+    def kernel(o, i):
+      sink = UOp.sink(o, i, arg=KernelInfo("f"))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src)))
+    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3]), fxn=kernel)[0].tolist(), [2, 3, 4])
 
   def test_stack_frame(self):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
@@ -76,7 +83,7 @@ class TestDSPDevice(unittest.TestCase):
 
   def test_failed_map(self):
     # a library that fails doesn't run in place of the next kernel
-    lib = Device.default.compiler.compile(map_src)
+    lib = (c:=Device.default.compiler).link([c.compile(map_src)])
     with open(os.devnull) as f, self.assertRaises(RuntimeError): Device.default.iface.exec_lib(lib, struct.pack("I", 4096), fds=(f.fileno(),))
     self.assertEqual((Tensor([1]) + 1).tolist(), [2])
 
