@@ -1,4 +1,4 @@
-// what the DSP's system does for a kernel, included after it. https://gpages.juszkiewicz.com.pl/syscalls-table/syscalls.html
+// what the DSP's system does for a kernel, compiled after its entry. https://gpages.juszkiewicz.com.pl/syscalls-table/syscalls.html
 static long syscall(long r0, long r1, long r2, long r3, long r4, long r5, long r6) {
   long retval;
   __asm__ volatile("r0 = %1; r1 = %2; r2 = %3; r3 = %4; r4 = %5; r5 = %6; r6 = %7; trap0(#1); %0 = r0" : "=r" (retval)

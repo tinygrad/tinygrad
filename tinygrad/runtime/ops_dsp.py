@@ -1,10 +1,10 @@
 from __future__ import annotations
-import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, struct, signal, time
+import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, struct, subprocess, signal, time
 from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, Program
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.uop.ops import Ops, UOp
-from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, Target, unwrap
+from tinygrad.uop.ops import Ops
+from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, diskcache, Target, unwrap
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.autogen import libc, qcom_dsp
@@ -13,30 +13,39 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
 class DSPRenderer(ClangRenderer):
-  kernel_typedef = "__attribute__((noinline)) void"
   packed_args = False
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 
-  def __init__(self, target:Target): self.target, self.compiler = target, DSPCompiler(mock=target.interface == "MOCK")
-
-  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str:
-    msrc = ['''/* DSP boilerplate */ struct dcvs_v2_req { int type; int _pad; _Bool dcvs_enable; char dcvs_option; _Bool set_latency; int latency;
-      _Bool set_dcvs_params; short _pad2; char target_corner; char min_corner; char max_corner; int _pad3[3];};''','int HAP_power_set(void*, void*);',
-            remote_arg, 'int qurt_mem_cache_cleaninvall(void);', 'unsigned long long HAP_perf_get_time_us(void);',
-            'int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {', 'if ((sc>>24) != 2) return 0;',
-            'struct dcvs_v2_req req = {.type=7, .dcvs_enable=0, .set_latency=1, .latency=100, .set_dcvs_params=1, .target_corner = 6 /* TURBO */};',
-            'HAP_power_set((void*)handle, (void*)&req);']
-    args = [f"*({self._render_dtype(p.dtype) if p.addrspace is AddrSpace.ALU else 'void*'}*)(pra[0].buf.pv+{i*8})" for i,(_,(p,_)) in enumerate(bufs)]
-    # the caches aren't coherent with the CPU. before the kernel too, a prefetch of the last one can end after its flush
-    msrc += ["qurt_mem_cache_cleaninvall();", "unsigned long long start = HAP_perf_get_time_us();"]
-    msrc += [f"{function_name}({', '.join(args)});"]
-    msrc += ["*(unsigned long long *)(pra[1].buf.pv) = HAP_perf_get_time_us() - start;", "qurt_mem_cache_cleaninvall();"]
-    msrc += ["return 0; }"]
-    if self.target.interface == "MOCK": msrc += [f'#include "{pathlib.Path(__file__).parents[2]}/test/mockgpu/dsp.c"']
-    return '\n'.join(msrc)
+  def __init__(self, target:Target): self.target, self.compiler = target, DSPCompiler()
 
   def supported_dtypes(self): return super().supported_dtypes() - {dtypes.half}
+
+# a kernel's library has this too, an RPC calls it and it calls the kernel
+def entry_src(name:str, signature:tuple) -> str:
+  types = [DSPRenderer.type_map[dt] if a is AddrSpace.ALU else "void*" for _,a,dt,_ in signature]
+  args = [f"*({t}*)(pra[0].buf.pv+{i*8})" for i,t in enumerate(types)]
+  return remote_arg + f'''
+struct dcvs_v2_req {{ int type; int _pad; _Bool dcvs_enable; char dcvs_option; _Bool set_latency; int latency; _Bool set_dcvs_params; short _pad2;
+  char target_corner; char min_corner; char max_corner; int _pad3[3]; }};
+int HAP_power_set(void*, void*);
+int qurt_mem_cache_cleaninvall(void);
+unsigned long long HAP_perf_get_time_us(void);
+__attribute__((visibility("hidden"))) void {name}({', '.join(types) or 'void'});
+int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {{
+  if (sc >> 24 == 2) {{
+    struct dcvs_v2_req req = {{.type=7, .dcvs_enable=0, .set_latency=1, .latency=100, .set_dcvs_params=1, .target_corner = 6 /* TURBO */}};
+    HAP_power_set((void*)handle, (void*)&req);
+    // the caches aren't coherent with the CPU. before the kernel too, a prefetch of the last one can end after its flush
+    qurt_mem_cache_cleaninvall();
+    unsigned long long start = HAP_perf_get_time_us();
+    {name}({', '.join(args)});
+    *(unsigned long long*)pra[1].buf.pv = HAP_perf_get_time_us() - start;
+    qurt_mem_cache_cleaninvall();
+  }}
+  return 0;
+}}
+'''
 
 # a library that maps memory, it stays mapped when this closes
 map_src = remote_arg + '''
@@ -57,7 +66,9 @@ def rpc_prep_args(ins=None, outs=None, in_fds=None):
   return pra, fds, attrs, (ins, outs)
 
 class DSPProgram(Program['DSPDevice']):
-  def __init__(self, dev:DSPDevice, obj:TinyELF, links=None): self.dev, self.lib, self.signature = dev, obj.lib, obj.signature
+  def __init__(self, dev:DSPDevice, obj:TinyELF, links=None):
+    self.dev, self.signature = dev, obj.signature
+    self.lib = dev.iface.link(entry_src(obj.name, obj.signature), obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw):
     data = b"".join(struct.pack(unwrap(dt.fmt) if a is AddrSpace.ALU else 'Q', x).ljust(8, b'\0') for x,(_,a,dt,_) in zip(args, self.signature))
@@ -87,20 +98,24 @@ class DSPAllocator(Allocator['DSPDevice']):
   def _free(self, storage:BufferStorage, options:BufferSpec): self.freed.append(storage)
 
 class DSPCompiler(Compiler):
-  def __init__(self, mock:bool=False):
-    # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
-    # https://github.com/llvm/llvm-project/issues/157597
-    link_args = "-static" if mock else "-shared -Wl,-z,separate-code,-z,max-page-size=4096"
-    self.args = f"{link_args} --target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
-    super().__init__(None if mock else "compile_dsp")
+  args = "--target=hexagon -mcpu=hexagonv65 -mhvx=v65 -mhvx-length=128b"
+  def __init__(self): super().__init__("compile_dsp_obj")
 
   def compile(self, src:str) -> bytes:
     # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
-    # TODO: remove file write. sadly clang doesn't like the use of /dev/stdout here
-    with tempfile.NamedTemporaryFile(delete=True) as f:
-      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -Wframe-larger-than=14336 -fno-stack-protector -x c -fPIC " +
-             f"-ffreestanding -nostdlib - -o {f.name}", input=src.encode())
-      return pathlib.Path(f.name).read_bytes()
+    cmd = f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -Wframe-larger-than=14336 -fno-stack-protector -x c -fPIC -ffreestanding -c - -o -"
+    ret = subprocess.run(cmd.split(), input=src.encode(), capture_output=True)
+    if ret.returncode != 0: raise RuntimeError(f"clang failed\n{ret.stderr.decode()}")
+    return ret.stdout
+
+  # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
+  # https://github.com/llvm/llvm-project/issues/157597
+  @diskcache
+  def link(self, objs:list[bytes], link_args:str="-shared -Wl,-z,separate-code,-z,max-page-size=4096") -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+      for i, obj in enumerate(objs): pathlib.Path(d, f"{i}.o").write_bytes(obj)
+      system(f"{getenv('CC','clang')} {self.args} {link_args} -fuse-ld=lld -nostdlib -o {d}/lib {' '.join(f'{d}/{i}.o' for i in range(len(objs)))}")
+      return pathlib.Path(d, "lib").read_bytes()
 
   def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
 
@@ -118,6 +133,8 @@ class FastRPCIface:
     qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=3, sc=rpc_sc(method=3, ins=0, outs=0))
     RPCListener(self).start()
 
+  def link(self, entry:str, obj:bytes) -> bytes: return (c:=DSPCompiler()).link([c.compile_cached(entry), obj])
+
   def ion_alloc(self, size:int) -> tuple[int, int]:
     b = qcom_dsp.ION_IOC_ALLOC(self.ion_fd, len=size, align=0x200, heap_id_mask=1<<qcom_dsp.ION_SYSTEM_HEAP_ID, flags=qcom_dsp.ION_FLAG_CACHED)
     fd = qcom_dsp.ION_IOC_SHARE(self.ion_fd, handle=b.handle).fd
@@ -127,7 +144,7 @@ class FastRPCIface:
   def alloc(self, size:int) -> BufferStorage:
     fd, host_addr = self.ion_alloc(size)
     try:
-      addr = self.exec_lib(DSPCompiler().compile_cached(map_src), struct.pack("I", size), fds=(fd,))
+      addr = self.exec_lib((c:=DSPCompiler()).link([c.compile_cached(map_src)]), struct.pack("I", size), fds=(fd,))
       if addr in (0, 0xffffffff): raise RuntimeError(f"can't map {size} bytes on the DSP")
     except Exception:
       libc.munmap(host_addr, size)
