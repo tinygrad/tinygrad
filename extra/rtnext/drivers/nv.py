@@ -71,12 +71,11 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   for i in range(16):
     s, word = pci_cfg(s, cfg, i * 4, 4)
     s = mem_store(s, s.bitcast(dtypes.uint32), State.pci_hdr.offset // 4 + i, word)
-  return s.sink()
+  return s.after(mmu_invalidate(s, chip)).sink() # pages of the last process
 
 def nv_init(iface:Any):
   iface.run(nv_init_state)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
-  iface.run(mmu_invalidate) # pages of the last process
 
   bars = struct.unpack_from("<IQQ", iface.state.pci_hdr, pci.PCI_BASE_ADDRESS_0) # bar 0 is 32 bit, bar 1 and bar 3 are 64 bit
   iface.bar_addrs = [addr & pci.PCI_BASE_ADDRESS_MEM_MASK for addr in bars]
