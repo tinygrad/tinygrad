@@ -3,14 +3,15 @@ import os, mmap, array, ctypes, fcntl
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import DEV, round_up, to_tuple, temp
+from tinygrad.device import Buffer, BufferSpec, BufferStorage, host_of
+from tinygrad.helpers import DEV, round_up, to_tuple, temp, getenv, pluralize
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear
 from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.support import c
+from tinygrad.runtime.support.memory import MMIOInterface
 
 # *** uops helpers
 
@@ -51,6 +52,13 @@ def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a 
   found = [(int(row[0], 16), device) for row in rows if int(row[1][:4], 16) == vendor and (device:=int(row[1][4:], 16)) in devices]
   return [(f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found]
 
+def filter_visible_devices(devs, device):
+  assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
+  if '-' in (idstr:=DEV.target(device).indices)[1:]: ids = list(range(int(idstr.split('-')[0]), int(idstr.split('-')[1])+1))
+  else: ids = [int(x) for x in idstr.split(',') if x.strip()]
+  assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
+  return [devs[x] for x in ids] if ids else devs
+
 def flock_acquire(name:str) -> int: # the process holds it until it exits
   os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
 
@@ -63,7 +71,7 @@ def flock_acquire(name:str) -> int: # the process holds it until it exits
 
   return lock_fd
 
-def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its config space, and its bars
+def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its config space, and its bars: meta is the address on the bus
   # sysfs gives a device to its user: no driver on it, no functions next to it, enabled
   sysfs = f"/sys/bus/pci/devices/{pcibus}"
   for path, value in [("driver/unbind", pcibus), *[(f"../{pcibus[:-1]}{fn}/remove", "1") for fn in range(1, 8)], ("enable", "1")]:
@@ -76,7 +84,7 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     if not flags & 0x200: continue # io ports
     fd, size = os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), end - start + 1
     addr = libc.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, 0)
-    bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
+    bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
 @uopfunc
