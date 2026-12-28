@@ -57,11 +57,6 @@ def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.d
 # **** boot and finalization
 
 @uopfunc
-def nv_probe(s:UOp, chip:str) -> UOp: # a gpu that was not finalized has its wpr2 up, only a reset takes it down
-  s, wpr2 = RREG32(s, REGS[chip]["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  return s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64))).sink()
-
-@uopfunc
 def nv_init_state(s:UOp, chip:str) -> UOp:
   regs, cfg = REGS[chip], s.cfield(State.cfg).load()
   s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
@@ -70,6 +65,9 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   else: # the boot progress is readable once its mask says so
     s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
     s = wait_cond(s, lambda s: RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05"][0]), 0xff, 0xff, err="gpu is not ready after the reset")
+
+  s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
+  s = s.after(s.cfield(State.wpr2).store(wpr2.cast(dtypes.uint64)))
 
   # Vram, and the header of the pci device: the gsp wants to know its ids and bars
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
@@ -80,11 +78,11 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   return s.sink()
 
 def nv_init(iface:Any):
-  iface.run(nv_probe)
-  if iface.state.wpr2:
+  iface.run(nv_init_state)
+  if iface.state.wpr2: # up on a gpu that was not finalized, only a reset takes it down
     pci_reset(iface.name)
     time.sleep(0.1) # until the device can respond again
-  iface.run(nv_init_state)
+    iface.run(nv_init_state)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
   iface.run(mmu_invalidate) # without a reset, the mmu still has the pages of the process before this one
 
