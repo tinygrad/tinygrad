@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_do
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from extra.rtnext.support.system import ErrorState, mem_load, mem_store, sleep, wait_cond, pci_cfg, pci_reset, host_paddrs
+from extra.rtnext.support.system import ErrorState, mem_load, mem_store, sleep, wait_cond, fd_read, fd_write, pci_reset, host_paddrs
 
 # **** gpus
 
@@ -59,8 +59,8 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
   s = UOp.cond(wpr2.ne(0), lambda s: sleep(pci_reset(s, s.cfield(State.reset).load()), 0.1), s) # not finalized
 
-  s, cmd = pci_cfg(s, cfg, pci.PCI_COMMAND, 2)
-  s, _ = pci_cfg(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER)
+  s, cmd = fd_read(s, cfg, pci.PCI_COMMAND, 2)
+  s = s.after(fd_write(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER))
   if chip == "gb202": s = wait_cond(s, lambda s: RREG32(s, regs["NV_THERM_I2CS_SCRATCH"]), value=0xff, err="gpu is not ready after the reset")
   else:
     s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
@@ -69,7 +69,7 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
   for i in range(16):
-    s, word = pci_cfg(s, cfg, i * 4, 4)
+    s, word = fd_read(s, cfg, i * 4, 4)
     s = mem_store(s, s.bitcast(dtypes.uint32), State.pci_hdr.offset // 4 + i, word)
   return s.after(mmu_invalidate(s, chip)).sink() # pages of the last process
 
