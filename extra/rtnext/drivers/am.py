@@ -1,17 +1,15 @@
 from __future__ import annotations
 import array, ctypes, functools
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any
 from tinygrad.uop.ops import UOp, uopfunc
-from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.dtype import dtypes
 from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
-from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from tinygrad.codegen.hcq2 import get_time_ms
-from extra.rtnext.support.system import mem_load, mem_store, mem_copy, sleep, pci_cfg
+from extra.rtnext.support.system import ErrorState, mem_load, mem_store, mem_copy, sleep, fd_read, fd_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -43,9 +41,9 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 # **** state: what the programs know only when they run. python reads it too
 
-class State(c.Struct):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("err", "ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")] + [("err_msg", ctypes.c_char * 64)]
+class State(ErrorState):
+  _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
@@ -165,10 +163,10 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
 
 # **** access
 
-def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return pci_cfg(s, s.cfield(State.cfg).load(), off, size)
+def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return fd_read(s, s.cfield(State.cfg).load(), off, size)
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
-  return RCFG(pci_cfg(s, s.cfield(State.cfg).load(), off, size, val)[0], off, size)[0]
+  return RCFG(s.after(fd_write(s, s.cfield(State.cfg).load(), off, size, val)), off, size)[0]
 
 # registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
@@ -192,22 +190,6 @@ def WREG32_AID(s:UOp, reg:AMDReg, val:int, aid:int) -> UOp: # of another aid: BI
   if hi32(addr) > 0: s = mem_store(s, mmio_for(s), 0x11, hi32(addr))
   s = mem_store(s, mmio_for(s), 0xf, val)
   return mem_store(s, mmio_for(s), 0x11, 0) if hi32(addr) > 0 else s
-
-def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
-  start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
-  loop = UOp.loop(next(UOp.unique_num), s, start)
-  read, val = cb(s.after(loop))
-  polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
-  alive = s.after(polled).cfield(State.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
-  s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
-  if not err: return s
-
-  # The first error stays, the waits after it do not wait
-  failed = miss.after(s).index(0).load() & s.cfield(State.err).load().eq(0)
-  words, at = memoryview(err.encode().ljust(State.err_msg.size, b"\0")).cast("I"), State.err_msg.offset // 4
-  def fail(s:UOp) -> UOp:
-    return s.after(s.cfield(State.err).store(1), *[s.bitcast(dtypes.uint32).index(at + i).store(word) for i, word in enumerate(words)])
-  return UOp.cond(failed, fail, s)
 
 def wait_reg(s:UOp, reg:AMDReg, mask:int, value:int, **kwargs) -> UOp:
   return wait_cond(s, lambda s: RREG32(s, reg), mask, value, **kwargs)
