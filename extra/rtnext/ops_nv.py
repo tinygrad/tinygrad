@@ -559,9 +559,10 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
   def rm_alloc(self, parent, clss, params=None, root=None) -> int: return gsp_rm_alloc(self, parent, clss, params)
   def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params)
 
-  def alloc(self, size:int, host=False, uncached=False, **kwargs) -> BufferStorage: # vram, always
+  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
     va = VRAM[host or uncached] + (paddr:=self.vram.alloc(size:=round_up(size, 0x1000)))
-    return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr, length=size, dmaOffset=va), self.bars[1].host.view(paddr, size))
+    view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
+    return BufferStorage(va, nv_gpu.NVOS46_PARAMETERS(hMemory=paddr, length=size, dmaOffset=va), view)
 
   def free(self, storage:BufferStorage): self.vram.free(storage.buf % VRAM[0])
 

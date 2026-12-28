@@ -90,6 +90,7 @@ def nv_init(iface:Any):
   if iface.state.wpr2: pci_reset(iface.name)
   iface.run(nv_wait_for_reset)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
+  iface.run(mmu_invalidate) # without a reset, the mmu still has the pages of the process before this one
 
   iface.handles, iface.rpc_seq, iface.chan_runlists = itertools.count(0xcf000000), itertools.count(), {}
 
