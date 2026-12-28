@@ -166,6 +166,13 @@ def _check_col_slices(n:int, cr:int=4) -> list[tuple[int, int]]:
 def _assert_close(got:np.ndarray, ref:np.ndarray, rtol:float, atol:float) -> None:
   np.testing.assert_allclose(got, ref, rtol=rtol, atol=max(atol, rtol * float(np.max(np.abs(ref))) if ref.size else atol))
 
+def _check_gemm_tiles(out:np.ndarray, x:np.ndarray, w:np.ndarray, k:int, rtol:float, atol:float) -> None:
+  # Check the center of each 64x64 tile without expanding the repeating inputs.
+  def centers(data:np.ndarray, idx:np.ndarray) -> np.ndarray:
+    return data.reshape(-1)[(idx[:, None] * k + np.arange(k)) % data.size]
+  rows, cols = (np.arange(32, size, 64) for size in out.shape)
+  _assert_close(out[np.ix_(rows, cols)], centers(x, rows) @ centers(w, cols).T, rtol, atol)
+
 class _BenchWorkspace:
   """Reusable GPU scratch workspace: 1 compiled uint8 tiler + pooled nonuniform/output buffers -> zero setup compiles."""
   MAX_TILE_SRC = 65536
@@ -545,6 +552,10 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
             got_c = np.concatenate([got_c, np.concatenate([out_np[m - 8:, s:s + cnt] for s, cnt in col_slices], axis=1)], axis=0)
             ref_c = np.concatenate([ref_c, xt @ w_ref.T], axis=0)
           _assert_close(got_c, ref_c, rtol=rtol, atol=atol)
+          if is_gemm and m > 128:
+            w = _dequant_rows_np(tile_np, qtype, 0, 1, tile_np.size, tile_np.size * k // row_bytes)
+            xs = x_np_z if x_np_z is not None else _nonuniform_lut(eff_xdt, 0.5, 0.013, 0.3, 0.15)[0]
+            _check_gemm_tiles(out_np, xs, w, k, rtol, atol)
         else:
           gs, rs = [], []
           for g_i in (0, groups - 1):
