@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
-from tinygrad.runtime.support.system import FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
+from tinygrad.runtime.support.system import System, FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_linear
@@ -535,6 +535,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
     self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
+    System.flock_acquire(f"nv_{self.name}.lock")
 
     # the registers of the gpu and its state: python and the programs share them
     cfg, self.bars = pci_open(self.name)
