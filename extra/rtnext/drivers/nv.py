@@ -293,8 +293,8 @@ def falcon_resume_gsp(s:UOp, chip:str, libos_args:int) -> UOp: # the gsp asks fo
   s = WREG32_PAIR(s, regs["NV_PGSP_FALCON_MAILBOX0"], regs["NV_PGSP_FALCON_MAILBOX1"], libos_args)
   s = falcon_start_cpu(s, chip, SEC2)
   s = wait_reg(s, regs["NV_PGC6_BSI_SECURE_SCRATCH_14"], "SEC2 didn't hand off", boot_stage_3_handoff=1)
-  s = wait_cond(s, lambda s: RREG32(s, regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2)), value=0, timeout_ms=0, err="Falcon SEC2 failed to execute")
-  return s.sink()
+  mailbox = regs["NV_PFALCON_FALCON_MAILBOX0"].with_base(SEC2)
+  return wait_cond(s, lambda s: RREG32(s, mailbox), value=0, timeout_ms=0, err="Falcon SEC2 failed to execute").sink()
 
 # imem and dmem are the code and the data of an image: where they are in it, their physical and virtual address in the falcon, the size
 def falcon_fwsec_image(iface:Any) -> tuple: # the firmware in the vbios that sets up the wpr2, with its command
