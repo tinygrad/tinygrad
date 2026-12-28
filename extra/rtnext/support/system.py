@@ -76,7 +76,9 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
   sysfs = f"/sys/bus/pci/devices/{pcibus}"
   for path, value in [("driver/unbind", pcibus), *[(f"../{pcibus[:-1]}{fn}/remove", "1") for fn in range(1, 8)], ("enable", "1")]:
     if os.path.exists(f"{sysfs}/{path}"): open(f"{sysfs}/{path}", "w").write(value)
-  open("/proc/sys/vm/compact_unevictable_allowed", "w").write("0") # the locked pages it is given stay where they are
+  # the locked pages it is given stay where they are
+  if open(knob:="/proc/sys/vm/compact_unevictable_allowed").read().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
+  if open(knob).read().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
 
   # start, end and flags of each bar are a row of resource
   bars, rows = {}, [[int(x, 16) for x in line.split()] for line in open(f"{sysfs}/resource").read().splitlines()[:6]]
