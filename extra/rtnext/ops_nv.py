@@ -8,7 +8,7 @@ from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAl
 from tinygrad.runtime.support.system import FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import lower_linear, compile_linear
+from tinygrad.codegen.compile import lower_linear
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace
@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen import nv_570, mesa
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs
+from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_link
 from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, VRAM_UNCACHED, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
@@ -547,8 +547,7 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
     nv_init(self)
 
   def run(self, fn, *args): # a program of nv, on this gpu
-    call = UOp.sink(fn(state_for(self.host_dev), self.chip, *args), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call()
-    run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
+    run_linear(host_link(fn(state_for(self.host_dev), self.chip, *args)), update_stats=False)
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"nv {self.name}: {self.state.err_msg.decode()}")
 
