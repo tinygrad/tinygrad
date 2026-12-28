@@ -2207,11 +2207,6 @@ def _lds_st1(ptr:UOp, v:UOp, sink_r:UOp, *deps:UOp) -> UOp:
   st = _nat("({{ *({0}) = ({1}); 0; }})", dtypes.int32, ptr, v, inline=False)
   return (sink_r.after(*deps) if deps else sink_r)[0].store(st)
 
-def _lds_flag(ptr:UOp, v:UOp, sink_r:UOp, *deps:UOp) -> UOp:
-  # many threads may set the same flag, relaxed atomic makes that not a race. it's the same ds_store_b32 as _lds_st1
-  st = _nat("({{ __atomic_store_n(({0}), ({1}), __ATOMIC_RELAXED); 0; }})", dtypes.int32, ptr, v, inline=False)
-  return (sink_r.after(*deps) if deps else sink_r)[0].store(st)
-
 def _lds_st2(ptr:UOp, v0:UOp, v1:UOp, sink_r:UOp, *deps:UOp) -> UOp:
   st = _nat("({{ typedef unsigned int _u2 __attribute__((ext_vector_type(2))); "
             "*((_u2*)(__builtin_assume_aligned(({0}), 8))) = (_u2){{(unsigned int)({1}), (unsigned int)({2})}}; 0; }})",
@@ -2250,7 +2245,7 @@ def _rdna4_quant_x_rm_lg_kernel(xt:UOp, xsc:UOp, x:UOp, *, valid_tokens:UOp|None
   sink_q = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   s0_q = sink_q[0].store(UOp.const(0, dtypes.int32))
   r_l0 = UOp.range(lane.eq(0).cast(dtypes.weakint), 15)
-  st_wl = _lds_st1(w_lds.after(r_l0)[wave], rm, sink_q, s0_q, st_reg, r_l0).end(r_l0)
+  st_wl = _lds_st1(w_lds[wave], rm, sink_q, s0_q, st_reg, r_l0).end(r_l0)
   w_r = w_lds.after(_lds_barrier(sink_q, st_wl, bid=1))
   rma_buf = UOp.alloc((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   rma_0 = rma_buf.after(rma_buf[0].store(z32))
@@ -2359,10 +2354,10 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
   s0_init = UOp.group(sink_r[0].store(UOp.const(0, dtypes.int32)), g_lds_m) if bk == 128 else sink_r[0].store(UOp.const(0, dtypes.int32))
   r_it1 = UOp.range((tid < nbuf * bn).cast(dtypes.weakint), 20)
   p_rt = tid.minimum(nbuf * bn - 1)
-  st_rt0 = _lds_st1(sRatioTag.after(r_it1)[p_rt // bn, p_rt % bn], z_u, sink_r, s0_init, r_it1).end(r_it1)
+  st_rt0 = _lds_st1(sRatioTag[p_rt // bn, p_rt % bn], z_u, sink_r, s0_init, r_it1).end(r_it1)
   r_it2 = UOp.range((tid < nbuf * wn).cast(dtypes.weakint), 21)
   p_fl = tid.minimum(nbuf * wn - 1)
-  st_fl0 = _lds_st1(sFlag.after(r_it2)[p_fl // wn, p_fl % wn], z_u, sink_r, s0_init, r_it2).end(r_it2)
+  st_fl0 = _lds_st1(sFlag[p_fl // wn, p_fl % wn], z_u, sink_r, s0_init, r_it2).end(r_it2)
   init_done = _lds_barrier(sink_r, s0_init, acc.store(acc.const_like(0.0)), ref_r[0].store(z_u), st_rt0, st_fl0, bid=1)
   tid_k = wave_mn * 32 + lane
   bn_i, bg = tid_k // 4, tid_k % 4
@@ -2657,7 +2652,7 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
     r_u = UOp.range((upd & bg.eq(0)).cast(dtypes.weakint), rid + 4)
     st_u = UOp.group(_lds_st1(rat_d.after(f_done, r_u)[bn_i], rat_v, sink_r, f_done, r_u),
                      _lds_st1(rtag_d.after(f_done, r_u)[bn_i], tag, sink_r, f_done, r_u),
-                     _lds_flag(flg_d.after(f_done, r_u)[buf_i, bn_i // (tn * 16)], tag, sink_r, f_done, r_u)).end(r_u)
+                     _lds_st1(flg_d.after(f_done, r_u)[buf_i, bn_i // (tn * 16)], tag, sink_r, f_done, r_u)).end(r_u)
     ref_st = UOp.group(ref_r.after(f_done)[0].store(new_r_u), st_u)
     if bk == 64:
       is_sp = (ggml_type in (MXFP4, Q4_K, Q5_K, IQ4_XS, IQ4_NL)) if isinstance(ggml_type, int) else (
