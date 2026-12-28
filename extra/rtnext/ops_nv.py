@@ -567,9 +567,11 @@ class PCIIface: # the gpu of a pci device: nv boots it, python and the programs 
 
   def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
 
-  def map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
-    if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-    paddrs = host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))
+  def map(self, buf:Buffer) -> BufferStorage: # memory of the host or of another gpu, through its bar
+    size = round_up(buf.nbytes, 0x1000)
+    if buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
+    elif buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
+    else: paddrs = host_paddrs(buf._buf, size)
     ptes = array.array('Q', [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
     return BufferStorage(va, len(ptes))
