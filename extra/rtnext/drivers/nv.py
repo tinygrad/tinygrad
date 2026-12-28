@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import DEBUG, ceildiv, fetch, getbits, hi32, lo32, round_up
+from tinygrad.helpers import DEBUG, ceildiv, fetch, hi32, lo32, round_up
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
@@ -19,20 +19,18 @@ CLASSES = {"gb202": (nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A, nv_gpu.BLACKWELL_COMPUTE
 
 @dataclass(frozen=True)
 class NVReg:
-  base:int; off:Any; fields:dict[str, tuple[int, int]] # noqa: E702
+  base:int
+  off:Any # a function of the index for an array
+  fields:dict[str, tuple[int, int]]
 
   @property
   def addr(self) -> int: return self.base + self.off
   def __getitem__(self, idx:int) -> NVReg: return replace(self, off=self.off(idx))
-  def with_base(self, base:int) -> NVReg: return replace(self, base=base + self.base)
-  def mask(self, *names) -> int:
-    return functools.reduce(int.__or__, (((1 << (self.fields[nm][1] - self.fields[nm][0] + 1)) - 1) << self.fields[nm][0] for nm in names), 0)
   def encode(self, **fields) -> int: return functools.reduce(int.__or__, (value << self.fields[name][0] for name, value in fields.items()), 0)
-  def decode(self, val) -> dict: return {name: getbits(val, start, end) for name, (start, end) in self.fields.items()}
 
 @functools.cache
 def regs_for(chip:str) -> dict[str, Any]: # a later header overrides the ones before it
-  headers = [("nv_ref", "regs"), ("dev_fb", "tu102"), ("dev_gc6_island", "ga102"), ("dev_therm", "gb202"), ("dev_mmu", "gh100"), ("dev_gsp", "ga102"),
+  headers = [("dev_fb", "tu102"), ("dev_gc6_island", "ga102"), ("dev_therm", "gb202"), ("dev_mmu", "gh100"), ("dev_gsp", "ga102"),
     ("dev_falcon_v4", "gh100"), ("dev_vm", "tu102"), ("dev_vm", "gh100"), ("dev_fsp_pri", "gh100"), ("dev_bus", "tu102")]
   regs = {k: v for name, arch in headers for k, v in getattr(getattr(nv_regs, name), arch).items()}
   return {k: NVReg(*v) if isinstance(v, tuple) else v for k, v in regs.items()}
@@ -115,10 +113,6 @@ def RREG32(s:UOp, reg:NVReg) -> tuple[UOp, UOp]: return mem_load(s, mmio_for(s),
 
 def WREG32(s:UOp, reg:NVReg, val:UOp|int=0, **fields) -> UOp: return mem_store(s, mmio_for(s), reg.addr // 4, val | reg.encode(**fields))
 
-def WREG32_FIELD(s:UOp, reg:NVReg, **fields) -> UOp:
-  s, val = RREG32(s, reg)
-  return WREG32(s, reg, val & (~reg.mask(*fields) & 0xffffffff), **fields)
-
 def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
   start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
   loop = UOp.loop(next(UOp.unique_num), s, start)
@@ -159,7 +153,7 @@ LEVELS = {"gb202": ((56, 2), (47, 512), (38, 512), (29, 512))} # the upper table
 def mmu_invalidate(s:UOp, chip:str) -> UOp:
   reg = regs_for(chip)["NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE"]
   s = WREG32(s, reg, all_va=1, all_pdb=1, sys_membar=1, trigger=1)
-  return wait_reg(s, reg, reg.mask("trigger"), 0, err="mmu invalidate timeout").sink()
+  return wait_reg(s, reg, reg.encode(trigger=1), 0, err="mmu invalidate timeout").sink()
 
 def mmu_pte(chip:str, paddr:int, table=False, dual=False, system=False, uncached=False) -> int: # dual: 16 bytes, for big and small pages
   regs, small = regs_for(chip), "_small" if dual else ""
@@ -199,8 +193,8 @@ def fsp_boot_gsp(s:UOp, chip:str, payload:bytes) -> UOp:
   s = wait_cond(s, responded, err="fsp did not respond to the message")
   s, head = RREG32(WREG32(s, regs["NV_PFSP_EMEMC"][0], aincr=1), regs["NV_PFSP_MSGQ_HEAD"][0])
   s = WREG32(s, regs["NV_PFSP_MSGQ_TAIL"][0], head)
-  hwcfg2 = regs["NV_PFALCON_FALCON_HWCFG2"].with_base(0x110000)
-  return wait_reg(s, hwcfg2, hwcfg2.mask("riscv_br_priv_lockdown"), 0, err="gsp is locked down").sink()
+  hwcfg2 = replace(regs["NV_PFALCON_FALCON_HWCFG2"], base=0x110000)
+  return wait_reg(s, hwcfg2, hwcfg2.encode(riscv_br_priv_lockdown=1), 0, err="gsp is locked down").sink()
 
 def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes: # the fmc, the firmware that starts the gsp, and what it gets
   bar1, fw = iface.state.bar1, nv_fw(f"{iface.chip}-fmc-570.190.bin", "e0950cdd16fe7045adbce11543f5b6d13146fca89e78158a9ab07d28dcbe576a")
@@ -355,15 +349,14 @@ def gsp_init_wpr_meta(iface:Any) -> int:
   sections = {sh.name: sh.content for sh in elf_loader(fw)[1]}
   signature, image = vram_init(iface, sections[f".fwsignature_{iface.chip[:4]}x"]), sections[".fwimage"]
 
-  # Radix3: three levels of page addresses, then the image
+  # Radix3: three levels of page addresses, then the image. The pages of a level are in a row, after the level above it
   npages = [ceildiv(len(image), 0x1000)]
   for _ in range(3): npages.insert(0, ceildiv(npages[0], 512))
-  radix3, first = iface.vram.alloc(sum(npages) * 0x1000), 0
-  for level, count in enumerate(npages[1:]):
-    first += npages[level]
-    addrs = array.array('Q', [bar1 + radix3 + (first + i) * 0x1000 for i in range(count)]).tobytes()
-    iface.bars[1].host[(off:=radix3 + (first - npages[level]) * 0x1000):off + len(addrs)] = addrs
-  iface.bars[1].host[(off:=radix3 + first * 0x1000):off + len(image)] = image
+  radix3, levels = iface.vram.alloc(sum(npages) * 0x1000), b""
+  for count in npages[1:]:
+    first = bar1 + radix3 + round_up(len(levels) + count * 8, 0x1000)
+    levels += array.array('Q', range(first, first + count * 0x1000, 0x1000)).tobytes().ljust(round_up(count * 8, 0x1000), b"\0")
+  iface.bars[1].host[radix3:radix3 + len(levels) + len(image)] = levels + image
 
   fw = nv_fw(f"{iface.chip}-bootloader-570.190.bin", "e5e505fb453bcd618a4966464aa601e97a1ced2b1d450cab5bcb69e4043dc7f2")
   hdr = nv.struct_nvfw_bin_hdr.from_buffer_copy(fw)
@@ -380,13 +373,12 @@ def gsp_send_system_info(iface:Any):
     gpuPhysInstAddr=state.bar3, pciConfigMirrorBase=0x92000, pciConfigMirrorSize=0x1000, nvDomainBusDeviceFunc=(bus << 8) | (dev << 3) | fn,
     bIsPassthru=1, PCIDeviceID=state.ids, PCISubDeviceID=state.subsystem_ids, PCIRevisionID=state.revision, maxUserVa=0x7ffffffff000)))
 
-  registry, entries, names = {'RMForcePcieConfigSave': 0x1, 'RMSecBusResetEnable': 0x1}, b"", b""
-  names_off = ctypes.sizeof(nv.PACKED_REGISTRY_TABLE) + ctypes.sizeof(nv.PACKED_REGISTRY_ENTRY) * len(registry)
-  for name, val in registry.items():
-    entries += bytes(nv.PACKED_REGISTRY_ENTRY(nameOffset=names_off + len(names), type=nv.REGISTRY_TABLE_ENTRY_TYPE_DWORD, data=val, length=4))
-    names += name.encode() + b"\0"
-  header = nv.PACKED_REGISTRY_TABLE(size=names_off + len(names), numEntries=len(registry))
-  gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_SET_REGISTRY, bytes(header) + entries + names)
+  names = b"RMForcePcieConfigSave\0RMSecBusResetEnable\0" # both are 1
+  names_off = ctypes.sizeof(nv.PACKED_REGISTRY_TABLE) + ctypes.sizeof(nv.PACKED_REGISTRY_ENTRY) * 2
+  entries = [nv.PACKED_REGISTRY_ENTRY(nameOffset=names_off + off, type=nv.REGISTRY_TABLE_ENTRY_TYPE_DWORD, data=1, length=4)
+    for off in (0, names.index(b"RMSec"))]
+  header = nv.PACKED_REGISTRY_TABLE(size=names_off + len(names), numEntries=len(entries))
+  gsp_send(iface, nv.NV_VGPU_MSG_FUNCTION_SET_REGISTRY, bytes(header) + b"".join(map(bytes, entries)) + names)
 
 def gsp_init_golden_image(iface:Any):
   alloc, control = [functools.partial(fn, iface, client=PRIV_ROOT) for fn in (gsp_rm_alloc, gsp_rm_control)]
