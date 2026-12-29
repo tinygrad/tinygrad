@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Any, Callable, Iterator, NamedTuple, cast
-import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, select
+import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, select, fcntl
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -763,7 +763,7 @@ class PCIIface:
     self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
     # the memory of the gpu, and its state: python and the programs share it
-    flock_acquire(f"am_{self.name}.lock")
+    fcntl.lockf(lock_fd:=flock_acquire(f"am_{self.name}.lock"), fcntl.LOCK_EX) # am_smi does not read a gpu that boots
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
     self.bars = pci_open(self.name, self.state, 0, "bus") # no flr on amd
@@ -778,6 +778,7 @@ class PCIIface:
     self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.run(am_init_state)
     self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
+    fcntl.lockf(lock_fd, fcntl.LOCK_UN)
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
     linear = host_link(fn(state_for(self.host_dev), self.arch, *args))

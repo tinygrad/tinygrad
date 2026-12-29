@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import ctypes, pathlib
+import ctypes, fcntl, pathlib
 from tinygrad.device import Buffer, Compiled, Device, host_of
 from tinygrad.engine.realize import exec_kernel, ExecContext
 from tinygrad.helpers import to_name
@@ -21,7 +21,7 @@ if __name__ == "__main__":
 
   states = {}
   for i, (name, _) in enumerate(gpus):
-    flock_acquire(f"am_{name}.lock")
+    fcntl.lockf(flock_acquire(f"am_{name}.lock"), fcntl.LOCK_EX)
     state = Buffer(host_of(), size:=ctypes.sizeof(State), initial_value=bytes(size))
     states[host:=Device.canonicalize(f"{host_of()}:{i}")] = State.from_address(state.host.addr)
     bars = pci_open(name, states[host], 0, "bus")
