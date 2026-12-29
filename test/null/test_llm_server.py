@@ -373,8 +373,7 @@ class TestLLMServer(unittest.TestCase):
     h = Mock(path="/v1/chat/completions", headers={"Content-Length":str(len(raw))}, rfile=io.BytesIO(raw), server=self.server,
              send_data=lambda data, status_code=200: sent.append((status_code, json.loads(data))))
     h.run_model = lambda *a, **kw: Handler.run_model(h, *a, **kw)
-    with patch.object(self.server, "submit", side_effect=lambda req: (setattr(self, "_last_req", req), req.out.put(300), req.out.put(None))):
-      Handler.do_POST(h)
+    with patch.object(self.server, "submit", side_effect=lambda req: (req.out.put(300), req.out.put(None))): Handler.do_POST(h)
     return sent[-1]
 
   def test_thinking_control(self):
@@ -401,9 +400,10 @@ class TestLLMServer(unittest.TestCase):
         self.assertEqual((code, data["error"]["type"]), (400, "invalid_request_error"))
 
   def test_temperature(self):
-    with patch.object(self.server, "temperature", 0.7):
+    from tinygrad.llm.serve import Request
+    with patch.object(self.server, "temperature", 0.7), patch("tinygrad.llm.serve.Request", wraps=Request) as req_cls:
       for extra, expected in (({}, 0.7), ({"temperature":None}, 0.7), ({"temperature":0}, 0.0)):
-        self.assertEqual((self._post(extra)[0], self._last_req.temperature, type(self._last_req.temperature)), (200, expected, float))
+        self.assertEqual((self._post(extra)[0], t := req_cls.call_args.kwargs["temperature"], type(t)), (200, expected, float))
 
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
