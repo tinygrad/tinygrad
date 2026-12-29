@@ -140,7 +140,7 @@ class AMUSBDriver(AMDriver):
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: return [(PCIBUS, PCI_DEVICE)]
 
-def pci_open(pcibus:str, state, reset_method:str="") -> dict[int, Buffer]:
+def pci_open(pcibus:str, state, vram_bar:int, reset_method:str="") -> dict[int, Buffer]:
   from test.mockgpu.mockgpu import MockFileIOInterface
   bars = {}
   for i, size in ((0, VRAM_SIZE), (2, DOORBELL_SIZE), (5, MMIO_SIZE)):

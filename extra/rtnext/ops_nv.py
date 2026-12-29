@@ -12,7 +12,7 @@ from tinygrad.codegen.compile import lower_linear
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap
+from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap, pluralize
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
@@ -532,6 +532,7 @@ class PCIIface:
   def __init__(self, dev, dev_id):
     gpus = pci_list(0x10de, tuple(high << 8 | low for high in PCI_IDS for low in range(0x100)))
     gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
+    if dev_id >= len(gpus): raise RuntimeError(f"NV:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
     self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
@@ -539,7 +540,7 @@ class PCIIface:
 
     state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
-    self.bars = pci_open(self.name, self.state)
+    self.bars = pci_open(self.name, self.state, 1)
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot

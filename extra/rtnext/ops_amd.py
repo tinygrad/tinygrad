@@ -7,7 +7,7 @@ from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, 
 from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
-from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, ProfileEvent, lo32, prod, colored, ContextVar, VIZ
+from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, ProfileEvent, lo32, prod, colored, ContextVar, VIZ, pluralize
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc, libusb
@@ -758,6 +758,7 @@ class PCIIface:
   def __init__(self, dev:AMDDevice, dev_id:int):
     self.dev, self.report = dev, list[str]()
     gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
+    if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
@@ -765,7 +766,7 @@ class PCIIface:
     flock_acquire(f"am_{self.name}.lock")
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
-    self.bars = pci_open(self.name, self.state, "bus") # no flr on amd
+    self.bars = pci_open(self.name, self.state, 0, "bus") # no flr on amd
 
     # what the programs link to
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
@@ -784,7 +785,8 @@ class PCIIface:
     if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
 
   def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer|None, idx:int) -> Buffer: # its doorbell. sdma has no eop
-    args = (ring._buf, ring.nbytes, gart._buf + rptr, gart._buf + wptr)
+    ring_va, gart_va = ring.get_buf(self.dev.device), gart.get_buf(self.dev.device)
+    args = (ring_va, ring.nbytes, gart_va + rptr, gart_va + wptr)
     if eop is None: self.run(sdma_setup_ring, *args, idx)
     else: self.run(gfx_setup_ring, *args, eop._buf, eop.nbytes, idx)
     doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA if eop is None else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
@@ -825,7 +827,7 @@ class USBIface(PCIIface):
   def host_unmap(self, paddr:int, size:int): pass
 
   def __init__(self, dev:AMDDevice, dev_id:int):
-    self.count, self.host = 1, Device.canonicalize(f"ASM24:{dev_id}")
+    self.dev, self.count, self.host = dev, 1, Device.canonicalize(f"ASM24:{dev_id}")
     self.name, node = self.host, Device[self.host]
     self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
     dev.error_state = node.error_state
@@ -936,8 +938,9 @@ class AMDDevice(Compiled):
     if name in self.queues: return self.queues[name]
     rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
     spec = BufferSpec(uncached=True, cpu_access=True)
-    ring = Buffer(self.device, RING_SIZE, options=spec, preallocate=True, allocator=self.allocator)
-    gart = Buffer(self.device, 0x100, options=spec, initial_value=bytes(0x100), allocator=self.allocator)
+    ring_dev, allocator = (self.device, self.allocator) if isinstance(self.iface, (KFDIface, USBIface)) else (host_of(), None)
+    ring = Buffer(ring_dev, RING_SIZE, options=spec, preallocate=True, allocator=allocator)
+    gart = Buffer(ring_dev, 0x100, options=spec, initial_value=bytes(0x100), allocator=allocator)
     eop = Buffer(self.device, 0x1000, preallocate=True, allocator=self.allocator) if name.startswith("COMPUTE") else None
     doorbell = self.iface.create_queue(*(params:=(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))))
     put_value = Buffer(self.props.get("host", host_of()), 8, initial_value=bytes(8))
