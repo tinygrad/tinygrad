@@ -326,6 +326,9 @@ def load_const(x:UOp) -> UOp:
       ({1,2,3} if op in X86GroupOp.Rm1st and n>3 else set())
   return x.replace(src=(x.body,)+tuple(s if i in immediate and is_imm(s) else mov_op(s) for i,s in enumerate(x.src_without_body)))
 
+def binary_ops(dtype:DType|tuple[DType, ...], instructions:dict[Ops, X86Ops]):
+  return [(UPat(op, dtype, (UPat.var("a"), UPat.var("b"))), lambda a,b,ins=ins: a.ins(ins, b)) for op,ins in instructions.items()]
+
 isel_matcher = PatternMatcher([
   (UPat.var("x").backedge(UPat.var("y"), UPat.var("m", dtypes.bool)), lambda x,y,m: y.ins(X86Ops.JNE, x, test_gate(m), dtype=dtypes.void)),
   # function abi constraints
@@ -383,21 +386,11 @@ isel_matcher = PatternMatcher([
   (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda a,b: shift(X86Ops.SHL, a, b)),
   (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SHR, a, b)),
   (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SAR, a, b)),
-  (UPat.var("a", dtypes.ints) + UPat.var("b"), lambda a,b: a.ins(X86Ops.ADD, b)),
-  (UPat.var("a", dtypes.ints) * UPat.var("b"), lambda a,b: a.ins(X86Ops.IMUL, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) & UPat.var("b"), lambda a,b: a.ins(X86Ops.AND, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) | UPat.var("b"), lambda a,b: a.ins(X86Ops.OR, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) ^ UPat.var("b"), lambda a,b: a.ins(X86Ops.XOR, b)),
-  (UPat(Ops.SUB, dtypes.ints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.SUB, b)),
+  *binary_ops(dtypes.ints, {Ops.ADD:X86Ops.ADD, Ops.MUL:X86Ops.IMUL, Ops.SUB:X86Ops.SUB}),
+  *binary_ops(dtypes.ints+(dtypes.bool,), {Ops.AND:X86Ops.AND, Ops.OR:X86Ops.OR, Ops.XOR:X86Ops.XOR}),
   # float binary
-  (UPat.var("a", dtypes.float32) + UPat.var("b"), lambda a,b: a.ins(X86Ops.VADDSS, b)),
-  (UPat.var("a", dtypes.float64) + UPat.var("b"), lambda a,b: a.ins(X86Ops.VADDSD, b)),
-  (UPat.var("a", dtypes.float32) * UPat.var("b"), lambda a,b: a.ins(X86Ops.VMULSS, b)),
-  (UPat.var("a", dtypes.float64) * UPat.var("b"), lambda a,b: a.ins(X86Ops.VMULSD, b)),
-  (UPat(Ops.SUB, dtypes.float32, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VSUBSS, b)),
-  (UPat(Ops.SUB, dtypes.float64, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VSUBSD, b)),
-  (UPat(Ops.FDIV, dtypes.float32, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VDIVSS, b)),
-  (UPat(Ops.FDIV, dtypes.float64, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VDIVSD, b)),
+  *binary_ops(dtypes.float32, {Ops.ADD:X86Ops.VADDSS, Ops.MUL:X86Ops.VMULSS, Ops.SUB:X86Ops.VSUBSS, Ops.FDIV:X86Ops.VDIVSS}),
+  *binary_ops(dtypes.float64, {Ops.ADD:X86Ops.VADDSD, Ops.MUL:X86Ops.VMULSD, Ops.SUB:X86Ops.VSUBSD, Ops.FDIV:X86Ops.VDIVSD}),
   # casts
   (UPat.var("y", dtypes.float32).cast(dtypes.float16, name="x"), lambda y,x: y.ins(X86Ops.VCVTPS2PH, UOp.cconst(4, dtypes.u8), dtype=x.dtype)),
   (UPat.var("y", dtypes.float16).cast(dtypes.float32, name="x"), lambda y,x: y.ins(X86Ops.VCVTPH2PS, dtype=x.dtype)),
@@ -505,7 +498,7 @@ pre_regalloc_matcher = PatternMatcher([
 # ***** post register allocation *****
 # final rewrite to match the isa spec
 post_regalloc_matcher = PatternMatcher([
-  (UPat(Ops.SINK, name="x"), lambda x: (x, [x.ins(X86Ops.RET, *x.src, dtype=x.dtype)])),
+  (UPat(Ops.SINK, name="x"), lambda x: (x, [x.ins(X86Ops.RET)])),
   # an END jumps back to its loop's LABEL and labels the loop's exit
   (UPat(Ops.END, name="x"), lambda x: (x, [x.src[1].ins(X86Ops.JMP, dtype=dtypes.void), label(label(x.src[1]))])),
   (UPat(tuple(set(Ops)-{Ops.CALL}), name="x"), lambda x: (x, [])),
