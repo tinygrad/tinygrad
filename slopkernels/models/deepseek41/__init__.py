@@ -381,7 +381,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return rmsnorm(x_in, w, c.norm_eps).cast(out_dt)
 
   last_kv_src = c.kv_source_layers[-1] if c.kv_source_layers else -1
-  can_yoco = (is_cdna and not sharded and 0 <= last_kv_src < c.n_blk - 1
+  can_yoco = (is_cdna and 0 <= last_kv_src < c.n_blk - 1
               and all(li <= last_kv_src for li in c.ple_layers)
               and all(c.compress_ratios[i] in (0, c.compress_ratios[last_kv_src]) for i in range(last_kv_src + 1, c.n_blk)))
   yoco_replay = round_up(S + 1, 32) if S >= 32 else round_up(S + 1, 16)
