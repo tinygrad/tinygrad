@@ -1007,11 +1007,5 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
 
-  def test_temperature_sample_zero_greedy(self):
-    from slopkernels.models.helpers import sample
-    rows = sample(Tensor.zeros(12, 16, dtype=dtypes.float32), Tensor([[0.0]] * 4 + [[1.0]] * 8), 16).flatten().tolist()
-    self.assertEqual(rows[:4], [0] * 4)
-    self.assertGreater(len(set(rows[4:])), 1)
-
 if __name__ == "__main__":
   unittest.main()

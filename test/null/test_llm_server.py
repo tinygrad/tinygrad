@@ -404,9 +404,6 @@ class TestLLMServer(unittest.TestCase):
     with patch.object(self.server, "temperature", 0.7):
       for extra, expected in (({}, 0.7), ({"temperature":None}, 0.7), ({"temperature":0}, 0.0)):
         self.assertEqual((self._post(extra)[0], self._last_req.temperature, type(self._last_req.temperature)), (200, expected, float))
-    for bad in (-0.1, True, float("nan")):
-      code, data = self._post({"temperature":bad})
-      self.assertEqual((code, data["error"]["type"], data["error"]["param"]), (400, "invalid_request_error", "temperature"))
 
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""

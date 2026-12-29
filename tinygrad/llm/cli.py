@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, argparse, ast, functools, json, math, pathlib, time, re
+import sys, argparse, ast, functools, json, pathlib, time, re
 from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import nn, Device, Tensor
 from tinygrad.engine.jit import jit_load, jit_save
@@ -87,10 +87,8 @@ def main():
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
-  parser.add_argument("--temperature", "-t", type=float, default=None, help="Sampling temperature (default: GGUF general.sampling.temp or 0.0)")
+  parser.add_argument("--temperature", "-t", type=float, help="Sampling temperature (default: GGUF general.sampling.temp or 0.0)")
   args = parser.parse_args()
-  if args.temperature is not None and (not math.isfinite(args.temperature) or args.temperature < 0):
-    parser.error("temperature must be a non-negative finite number")
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
   # load the model

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import math, queue
+import queue
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, cast
 from tinygrad import Tensor, UOp, dtypes
@@ -16,7 +16,6 @@ class Request:
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
                temperature:float=0.0, log_prefix:str=""):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
-    if not math.isfinite(temperature) or temperature < 0: raise ValueError("temperature must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
     self.disconnected, self.max_tokens, self.temperature, self.log_prefix = disconnected, max_tokens, float(temperature), log_prefix
     self.generated: list[int] = []
