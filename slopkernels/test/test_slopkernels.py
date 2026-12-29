@@ -225,13 +225,43 @@ class TestSlopKernelsUIR(unittest.TestCase):
           for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
         info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
         got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info,
-                    B=B, cache_rows=S, H_KV=HKV, G=H//HKV, d_blks=D//64, n_blks=N//64,
+                    B=B, cache_rows=S, H_KV=HKV, G=H//HKV, d_blks=D//64, n_blks=N//64, C=min(max(1, max(8, 64//(B*HKV))), 64, N//64),
                     valid_kv_offset=1, arch=tgt[0]).numpy()
         ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
         np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
     from tinygrad.llm import ops
     oversized = _rt(np.zeros((65,2,HKV,N,D),dtype=np.float16))
     self.assertIsNone(ops.flash_attn(_rt(q_np[:1]),oversized,(0,),sw=0,causal=True,ring=0,cache_slots=(2,)))
+
+  def test_slot_flash_decode_single_chunk(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(124)
+    B, S, H, HKV, N, D = 2, 3, 2, 1, 64, 64
+    positions, slots = [0, N-1], [2, 0]
+    q_np = rng.standard_normal((B,H,1,D)).astype(np.float16)
+    kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+    kv_np[:,1] = np.nan
+    for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
+    info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
+    got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info,
+                B=B, cache_rows=S, H_KV=HKV, G=H//HKV, d_blks=1, n_blks=1, C=1, valid_kv_offset=1, arch=tgt[0]).numpy()
+    ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
+    np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
+
+  def test_slot_flash_decode_direct(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(125)
+    B, S, H, HKV, N, D = 32, 32, 1, 1, 128, 64
+    positions, slots = [(i*17+5)%N for i in range(B)], [(i*7)%S for i in range(B)]
+    q_np = rng.standard_normal((B,H,1,D)).astype(np.float16)
+    kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+    for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
+    info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
+    kw = dict(B=B, cache_rows=S, H_KV=HKV, G=1, d_blks=1, n_blks=2, C=2, valid_kv_offset=1, arch=tgt[0])
+    self.assertEqual(unwrap(slopkernels.get("amd_flash_decode_slots")).specialize(**kw).arg.name, "flash_decode_direct")
+    got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info, **kw).numpy()
+    ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
+    np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
 
   def test_slot_flash_prefill(self):
     dev, tgt = self._require_amd(no_cdna=True)

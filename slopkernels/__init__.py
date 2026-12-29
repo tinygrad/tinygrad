@@ -318,9 +318,14 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
 
 def _b_flash_decode_slots() -> UOp:
-  B, S, H_KV, G, db, nb = _t("B", 1, 64), _t("cache_rows", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("n_blks", 1, 65536)
+  B, S, H_KV, G, db, C, nb = (
+    _t("B", 1, 64), _t("cache_rows", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16),
+    _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536))
   voff, H, D, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _t("arch", 9, 12) >= 11
   info = _p(3, (2, B), "i32")
+  bhkv = B * H_KV
+  c_eff = (bhkv <= 4).where(((bhkv <= 2) & (nb >= 512) & (db <= 2)).where(48, ((nb >= 128) & (db <= 2)).where(16, C)),
+                            (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
   b1 = G * (D * 2 + 8)
   use_g4_big = (G > 8) & (G % 4).eq(0) & (db >= 2)
   b1_d = use_g4_big.where(b1 // 4, ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
@@ -328,11 +333,33 @@ def _b_flash_decode_slots() -> UOp:
   waves_d = (16 * b1_d <= 65536).where(
     16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
   gs_d = (use_g4_big & (waves_d >= 4)).where(4, ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1))
+  use_g4_s = use_g4_big & (c_eff < 24)
+  b1_s = (use_g4_s | (db.eq(2) & (G % 4).eq(0) & c_eff.eq(12))).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
+  w_cap_s = (c_eff >= 24).where(8, 16)
+  waves_s = (16 * b1_s <= 65536).where(
+    16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
+  gs_s = ((G % 4).eq(0) & (waves_s >= 4) & (use_g4_s | ((waves_s >= 16) & db.eq(2) & c_eff.eq(12)))).where(
+    4, ((G % 2).eq(0) & (waves_s >= 2) & (db >= 2)).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
-  return _amd._amd_flash_attention_decode_partial(
+  k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, 1, D), "f32"), None, _p(1, (B, H, 1, D), "f16"), _p(2, (2, S, H_KV, nb * 64, D), "f16"),
-    valid_kv_len=UOp.const(0, dtypes.weakint), positions=info[0] + voff, cache_slots=info[1], d_blks=db, group=G, waves=waves_d,
-    g_split=gs_d, lanes_per_tok=lpt, causal=1, dpp=dpp)
+    valid_kv_len=UOp.const(0, dtypes.weakint), positions=info[0], position_offset=voff, cache_slots=info[1],
+    d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt, causal=1, dpp=dpp)
+  # Device-side positions select each row's live chunks; the fixed launch cap needs no extra scalar kernel argument.
+  k_part = _amd._amd_flash_attention_decode_partial(
+    _p(0, (B, H, c_eff, D), "f16"), _p(1, (B, H, c_eff, 2), "f32"), _p(2, (B, H, 1, D), "f16"), _p(3, (2, S, H_KV, nb * 64, D), "f16"),
+    valid_kv_len=UOp.const(0, dtypes.weakint), positions=_p(4, (2, B), "i32")[0], position_offset=voff, cache_slots=_p(4, (2, B), "i32")[1],
+    d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff, causal=1, dpp=dpp)
+  k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, 1, D), "f32"), _p(1, (B, H, c_eff, D), "f16"), _p(2, (B, H, c_eff, 2), "f32"),
+                                           valid_kv_len=UOp.const(0, dtypes.weakint), c_cap=c_eff, epl=4, causal=1, dpp=dpp, all_chunks=True)
+  k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, 1, D), "f32"), _p(1, (B, H, c_eff, D), "f16"), _p(2, (B, H, c_eff, 2), "f32"),
+                                           valid_kv_len=UOp.const(0, dtypes.weakint), c_cap=c_eff, epl=2, causal=1, dpp=dpp, all_chunks=True)
+  partial, stats = UOp.alloc((B, H, c_eff, D), dtypes.half, slot=0), UOp.alloc((B, H, c_eff, 2), dtypes.float32, slot=1)
+  cp = k_part.call(partial, stats, _p(1, (B, H, 1, D), "f16"), _p(2, (2, S, H_KV, nb * 64, D), "f16"), info)
+  k_split = UOp(Ops.WHERE, src=((db % 2).eq(0),
+                                UOp.sink(k_comb4.call(_p(0, (B, H, 1, D), "f32"), partial.after(cp), stats.after(cp))),
+                                UOp.sink(k_comb2.call(_p(0, (B, H, 1, D), "f32"), partial.after(cp), stats.after(cp)))))
+  return UOp(Ops.WHERE, src=(C.eq(1) | ((bhkv >= 32) & G.eq(1)), k_direct, k_split))
 
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)

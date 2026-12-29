@@ -213,8 +213,9 @@ def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, s
     if cache_slots:
       rows = [Tensor.stack(*(Tensor(x) for x in values)) for values in (start_pos, cache_slots)]
       info = Tensor.stack(*rows).cast(dtypes.int32).to(q_in.device).contiguous()
+      c = min(max(1, max(8, 64 // (sh_b * sh_hkv))), 64, ceildiv(N_phys, 64))
       attn = _run_kernel("amd_flash_decode_slots", q_shard, q_in.device, q_in, kv, info, axis=q_axis,
-                         B=sh_b, cache_rows=sh_s, H_KV=sh_hkv, G=group, d_blks=D // 64, n_blks=N_phys // 64,
+                         B=sh_b, cache_rows=sh_s, H_KV=sh_hkv, G=group, d_blks=D // 64, n_blks=N_phys // 64, C=c,
                          valid_kv_offset=1, arch=target[0])
     else:
       sw_eff = sw + sh_m - 1 if sw and not causal else sw
