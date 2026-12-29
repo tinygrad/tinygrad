@@ -867,7 +867,7 @@ class AMDAllocator(Allocator['AMDDevice']):
   def __init__(self, dev:AMDDevice):
     super().__init__(dev)
     dev.iface.vram, self.host_ptes = gmc_init_pages(dev.iface)
-    self.window = TLSFAllocator(dev.iface.host_size, base=HOST, block_size=0x1000)
+    self.window = TLSFAllocator(dev.iface.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
