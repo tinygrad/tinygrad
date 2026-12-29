@@ -181,7 +181,12 @@ class Handler(VizHandler):
     if self.path == "/v1/chat/completions":
       # render and tokenize
       normalize_messages(body["messages"])
-      rendered = self.server.template.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, preserve_thinking=True)
+      try:
+        kw = {"preserve_thinking":True, **{k:v for k in ("enable_thinking", "reasoning_effort", "preserve_thinking") if (v:=body.get(k)) is not None}}
+        if (ct := body.get("chat_template_kwargs")) is not None: kw = {**kw, **ct}
+        rendered = self.server.template.render(**kw, messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True)
+      except Exception as e:
+        return self.send_data(json.dumps({"error":{"message":str(e), "type":"invalid_request_error"}}).encode(), status_code=400)
       ids: list[int] = self.server.tok.encode(rendered)
       log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
       if len(ids) >= self.server.model.max_context:
