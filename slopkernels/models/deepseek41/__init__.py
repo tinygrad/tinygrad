@@ -2,6 +2,7 @@ from __future__ import annotations
 import functools, math
 from typing import Callable
 from tinygrad import Tensor, TinyJit, UOp, dtypes
+from tinygrad.engine.jit import _TinyJit
 from tinygrad.helpers import ceildiv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
@@ -36,6 +37,61 @@ def _sink_attn(q:Tensor, k:Tensor, v:Tensor, mask:Tensor, sink:Tensor) -> Tensor
 def _swiglu(gate:Tensor, up:Tensor, limit:float|None) -> Tensor:
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
   return gate * gate.sigmoid().contiguous() * up
+
+class _DeepSeek41Runner(LLMRunner):
+  def __init__(self, *args, yoco_prod:dict[int, _TinyJit]|None=None, yoco_tail:dict[int, _TinyJit]|None=None,
+               yoco_replay:int=0, yoco_sw:int=0, **kwargs):
+    super().__init__(*args, **kwargs)
+    self._yoco_prod, self._yoco_tail = yoco_prod or {}, yoco_tail or {}
+    self._yoco_replay, self._yoco_sw = yoco_replay, yoco_sw
+
+  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+    if not self._yoco_prod:
+      yield from super().generate(tokens, chunk_size=chunk_size, temperature=temperature)
+      return
+    max_cs = self._buckets[-1] if self._buckets else 1
+    chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
+    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
+    v_sp_tail = UOp.variable("start_pos_tail", 0, self.max_context - 1)
+    v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
+    temp = Tensor([temperature])
+    start_pos = self.get_start_pos(tokens)
+    self._cached_tokens = [] if self.recurrent else self._cached_tokens[:start_pos]
+    if start_pos == 0: self._ring_hwm = 0
+    out, prompt_len = None, len(tokens)
+    while len(tokens) < self.max_context:
+      n_toks = min(chunk_size, len(tokens) - start_pos)
+      prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+      cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+      for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+      rem_after = prompt_len - (start_pos + n_toks)
+      if prefill and n_toks == cs and rem_after >= self._yoco_replay and cs in self._yoco_prod:
+        inp = Tensor([tokens[start_pos:start_pos + cs]], dtype="int32")
+        self._ring_hwm = max(self._ring_hwm, start_pos + cs)
+        self._yoco_prod[cs](inp, v_start_pos.bind(start_pos)).realize()
+        start_pos += cs
+        continue
+      if prefill and n_toks == cs and 0 <= rem_after < self._yoco_replay and cs in self._yoco_tail:
+        inp = Tensor([tokens[start_pos:start_pos + cs]], dtype="int32")
+        self._ring_hwm = max(self._ring_hwm, start_pos + cs)
+        out = self._yoco_tail[cs](inp, temp, v_start_pos.bind(start_pos), v_sp_tail.bind(start_pos + cs - self._yoco_replay)).realize()
+        start_pos += cs
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      else:
+        if out is None or start_pos < prompt_len:
+          inp = Tensor([tokens[start_pos:start_pos + n_toks] + [0] * (cs - n_toks)], dtype="int32")
+          if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+        else: inp = out
+        self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+        out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
+        start_pos += n_toks
+        if start_pos < len(tokens): continue
+        step = [int(out.item())]
+      for tok in step:
+        tokens.append(tok)
+        self._cached_tokens = tokens[:-1]
+        yield tok
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
           ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None) -> LLMRunner:
@@ -324,7 +380,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       return ops.run_uop(k_n, (_alloc((1, T_pad, D_n), out_dt),), x_in.contiguous(), ww, T)[0]
     return rmsnorm(x_in, w, c.norm_eps).cast(out_dt)
 
-  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+  last_kv_src = c.kv_source_layers[-1] if c.kv_source_layers else -1
+  can_yoco = (is_cdna and not sharded and 0 <= last_kv_src < c.n_blk - 1
+              and all(li <= last_kv_src for li in c.ple_layers)
+              and all(c.compress_ratios[i] in (0, c.compress_ratios[last_kv_src]) for i in range(last_kv_src + 1, c.n_blk)))
+  yoco_replay = round_up(S + 1, 32) if S >= 32 else round_up(S + 1, 16)
+
+  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, yoco_mode:int=0, yoco_tail:int=0,
+            yoco_sp_tail:int|UOp|None=None) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
     symbolic = isinstance(T, UOp)
     t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
@@ -406,6 +469,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           ik_roped = apply_rope_last(ik_raw.unsqueeze(1), freqs_pad).squeeze(1)
           index_k = _update_1d(idx_k_caches[i], ik_roped[:, :T] if symbolic else ik_roped, pos)
         picked_idx, picked_mask, cand = None, None, None
+        if yoco_mode == 1 and i == last_kv_src:
+          assert pools is not None and index_k is not None
+          return Tensor(pools.uop.after(index_k.uop))[:, :1, :1].sum().cast(dtypes.int32).to(tokens.device)
+        if yoco_mode == 2 and i == last_kv_src and 0 < yoco_tail < T_pad and not symbolic:
+          sl0 = T_pad - yoco_tail
+          x, h = x[:, sl0:].contiguous(), h[:, sl0:].contiguous()
+          if pre is not None and pre.ndim >= 2 and int(pre.max_shape[1]) == T_pad: pre = pre[:, sl0:].contiguous()
+          if post is not None and post.ndim >= 2 and int(post.max_shape[1]) == T_pad: post = post[:, sl0:].contiguous()
+          if comb is not None and comb.ndim >= 2 and int(comb.max_shape[1]) == T_pad: comb = comb[:, sl0:].contiguous()
+          pos = yoco_sp_tail if yoco_sp_tail is not None else (pos + sl0)
+          T, T_pad = yoco_tail, yoco_tail
+          q_pos = Tensor(pos).reshape(1, 1, 1, 1) + Tensor.arange(T_pad).to(dev).reshape(1, 1, T_pad, 1)
+          freqs_pad = frq[(Tensor(pos) + Tensor.arange(T_pad).to(dev)).clamp(max_=flen - 1)]
       elif not r:
         picked_idx, picked_mask, cand = None, None, None
 
@@ -568,4 +644,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)
 
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches, ple_writes=ple_writes)
+  yoco_prod: dict[int, _TinyJit] = {}
+  yoco_tail_jits: dict[int, _TinyJit] = {}
+  if can_yoco:
+    _ytemp0 = Tensor([0.0], device=dev).realize()
+    for cs in cs_list:
+      if cs >= 32: yoco_prod[cs] = TinyJit(lambda toks, sp: _step(toks, _ytemp0, sp, yoco_mode=1))
+      if cs > yoco_replay:
+        yoco_tail_jits[cs] = TinyJit(lambda toks, tmp, sp, sp2, rt=yoco_replay: _step(toks, tmp, sp, yoco_mode=2, yoco_tail=rt, yoco_sp_tail=sp2))
+  return _DeepSeek41Runner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches,
+                           ple_writes=ple_writes, yoco_prod=yoco_prod, yoco_tail=yoco_tail_jits, yoco_replay=yoco_replay, yoco_sw=S)
