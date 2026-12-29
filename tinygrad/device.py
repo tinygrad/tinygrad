@@ -213,7 +213,6 @@ class Buffer:
 
   def _host_mv(self) -> memoryview|None:
     if self.is_allocated() and hasattr(host:=self.get_storage().host, 'mv'): return unwrap(host).view(fmt='B').mv
-    if self.is_allocated() and hasattr(self.allocator, '_as_buffer'): return self.allocator._as_buffer(self._buf)
     return None
 
   def as_memoryview(self, allow_zero_copy=False) -> memoryview:
