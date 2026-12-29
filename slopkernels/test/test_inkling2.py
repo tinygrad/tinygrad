@@ -120,6 +120,38 @@ def _make_inkling2_entries(rng:np.random.Generator, ctx:int=128, smoke:bool=Fals
         add_f(p + f"loop_{n}_ctrl_gain.weight", (D, gate_rank), 0.0, 0.1)
   return kv, entries, w_ref
 
+def _make_dflash_entries(rng:np.random.Generator, D:int=64, V:int=60, ctx:int=24, targets:tuple[int, ...]=(0, 2, 3)):
+  H, H_kv, D_h, H_ffn, R, n_blk, block_size, sw = 2, 1, 64, 64, 32, 2, 8, 17
+  kv = {
+    "general.architecture": "dflash", "dflash.block_count": n_blk, "dflash.block_size": block_size,
+    "dflash.embedding_length": D, "dflash.feed_forward_length": H_ffn,
+    "dflash.attention.head_count": H, "dflash.attention.head_count_kv": H_kv, "dflash.attention.key_length": D_h,
+    "dflash.attention.layer_norm_rms_epsilon": 1e-6, "dflash.attention.sliding_window": sw,
+    "dflash.attention.sliding_window_pattern": [True, False], "dflash.rope.dimension_count": D_h,
+    "dflash.rope.freq_base": 1000000.0, "dflash.context_length": ctx, "dflash.target_layers": list(targets),
+  }
+  entries, _, add_q, add_f = _fake_gguf_builders(rng)
+  add_f("token_embd_norm.weight", (D,))
+  add_f("output_norm.weight", (D,))
+  add_f("mask_embd.weight", (block_size - 1, D), 0.0, 0.1, bf16=True)
+  add_f("markov_ctx_norm.weight", (D,))
+  add_f("markov_ctx_mix.weight", (len(targets),), 0.25, 0.1)
+  add_f("markov_w1.weight", (V, R), 0.0, 0.1, bf16=True)
+  add_f("markov_w2.weight", (V, R), 0.0, 0.1, bf16=True)
+  add_f("markov_w2.bias", (V,), 0.0, 0.05)
+  add_f("joint_proj.weight", (3 * R, 2 * R + 2 * D), 0.0, 0.1, bf16=True)
+  add_f("joint_proj.bias", (3 * R,), 0.0, 0.05)
+  for j in range(n_blk):
+    p, proj = f"blk.{j}.", (add_q if j == 0 else lambda n, sh: add_f(n, sh, 0.0, 0.08, bf16=True))
+    add_f(p + "ctx_mix.weight", (len(targets),), 0.25, 0.1)
+    for k in ("ctx_norm", "attn_norm", "ffn_norm"): add_f(p + k + ".weight", (D,))
+    for k in ("attn_q_norm", "attn_k_norm", "attn_k_ctx_norm"): add_f(p + k + ".weight", (D_h,))
+    for k, sh in (("attn_q", (H * D_h, D)), ("attn_k", (H_kv * D_h, D)), ("attn_v", (H_kv * D_h, D)),
+                  ("attn_k_ctx", (H_kv * D_h, D)), ("attn_v_ctx", (H_kv * D_h, D)), ("attn_output", (D, H * D_h)),
+                  ("ffn_gate", (H_ffn, D)), ("ffn_up", (H_ffn, D)), ("ffn_down", (D, H_ffn))):
+      proj(p + k + ".weight", sh)
+  return kv, entries
+
 def _spy_logits(vocab_size:int):
   orig, buf = inkling2_mod.sample, Tensor.empty(1, vocab_size, dtype=dtypes.float32).realize()
   def _s(lg:Tensor, temp:Tensor, vs:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
@@ -195,6 +227,62 @@ class TestInkling2(unittest.TestCase):
     # verify cs=1 sequential matches spec
     np.testing.assert_allclose(cs1_lg, ref_lg[len(short) - 1], rtol=2e-2, atol=5e-2)
     self.assertLess(float(ref_lg[len(short) - 1].max() - ref_lg[len(short) - 1, cs1_tok]), 0.05)
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_inkling2_dflash_equiv_to_slop1(self):
+    if _amd_rdna_target() is None: self.skipTest("AMD RDNA3/4 HIP renderer required")
+    ctx, n_draft = 72, 3
+    kv, entries, _ = _make_inkling2_entries(np.random.default_rng(11), ctx=ctx, smoke=True)
+    dkv, dentries = _make_dflash_entries(np.random.default_rng(17), ctx=ctx, targets=(0, 2, 3))
+    prompt = [int(x) for x in np.random.default_rng(23).integers(0, 60, size=56)]
+    with Context(DEV="CPU", SLOP=1):
+      base_m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx)
+      base_gen = base_m.generate(list(prompt), temperature=0.0)
+      base_toks = [next(base_gen) for _ in range(12)]
+    # Steer markov_w1 -> joint_proj -> markov_w2 to exercise full (n=3), partial (n=1), and zero (n=0) draft acceptance
+    V, R, D = 60, 32, 64
+    w1, w2, jp = np.zeros((V, R), np.float32), np.zeros((V, R), np.float32), np.zeros((3 * R, 2 * R + 2 * D), np.float32)
+    for slot, (src_t, dst_t) in enumerate(((base_toks[0], base_toks[1]), (base_toks[1], base_toks[2]))):
+      w1[src_t, slot], jp[2 * R + slot, R + slot], w2[dst_t, slot] = 10.0, 10.0, 80.0
+    for nm, arr in (("markov_w1.weight", w1), ("markov_w2.weight", w2), ("joint_proj.weight", jp)):
+      u16 = (arr.view(np.uint32) >> 16).astype(np.uint16)
+      dentries[nm] = (Tensor(u16.view(np.uint8).reshape(-1), device="CPU"), arr.shape, 30)
+
+    def _trace_spec(m:LLMRunner):
+      rec, orig = [], m.spec_jit
+      assert orig is not None
+      def _wrap(*args):
+        res = orig(*args)
+        rec.append(tuple(map(int, res.flatten().data())))
+        return res
+      m.spec_jit = _wrap  # type: ignore[assignment]
+      return rec, orig
+
+    with Context(SLOP=2):
+      m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=n_draft)
+      assert isinstance(m, LLMRunner) and m.spec_jit is not None
+      self.assertEqual((sorted(m.jits), m.ring, len(m.caches)), ([1, 32], 64, 3 * 5 + 2 + 1))
+      m.warmup()
+      self.assertEqual(m.spec_jit.cnt, 2)
+      rec_buf, orig_jit = _trace_spec(m)
+      gen = m.generate(list(prompt), temperature=0.0)
+      got = [next(gen) for _ in range(12)]
+      got_rec = list(rec_buf)
+      self.assertGreaterEqual(orig_jit.cnt, 5)
+      prev_cnt = orig_jit.cnt
+      sgen = m.generate(list(prompt), temperature=0.7)
+      samp = [next(sgen) for _ in range(4)]
+      self.assertGreater(orig_jit.cnt, prev_cnt)
+      self.assertTrue(all(0 <= t < V for t in samp))
+    with Context(DEV="CPU", SLOP=1):
+      ref_m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=n_draft)
+      ref_rec, _ = _trace_spec(ref_m)
+      ref_gen = ref_m.generate(list(prompt), temperature=0.0)
+      ref = [next(ref_gen) for _ in range(12)]
+    self.assertEqual(got, base_toks)
+    self.assertEqual(got, ref)
+    self.assertEqual(got_rec, ref_rec)
+    self.assertTrue({0, 1, n_draft}.issubset({r[-1] for r in got_rec}), f"expected full/partial/zero acceptance, got {got_rec}")
 
 if __name__ == "__main__":
   unittest.main()

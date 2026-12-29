@@ -3,7 +3,25 @@ import itertools
 from typing import Callable
 from tinygrad import Tensor, UOp
 from tinygrad.engine.jit import _TinyJit
+from tinygrad.llm import ops
 from tinygrad.nn.state import get_state_dict
+
+# Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
+def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
+
+def _argmax(x:Tensor, keepdim:bool=False) -> Tensor:
+  return ret if (ret := ops.argmax(x, keepdim=keepdim)) is not None else x.argmax(-1, keepdim=keepdim)
+
+def _sample(logits:Tensor, temperature:Tensor, keepdim:bool=False) -> Tensor:
+  return _argmax((temperature > 0).where(_gumbel(logits), logits), keepdim=keepdim)
+
+def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
+  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
+  target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
+  residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
+  sampled = _argmax(greedy.where(logits, _gumbel(residual)))
+  accepted = greedy.where(sampled[:, :-1] == draft_tokens, Tensor.rand_like(target_p) * draft_p < target_p)
+  return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
@@ -11,7 +29,9 @@ class LLMRunner:
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
-    self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
+    use_spec = spec_jit is not None and max_context > n_draft + 2
+    self.ple_writes, self.vocab_size = ple_writes or [], vocab_size
+    self.spec_jit, self.n_draft = (spec_jit, n_draft) if use_spec else (None, 0)
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
@@ -26,7 +46,7 @@ class LLMRunner:
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
       for i in range(2):
-        next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
+        list(zip(range(2 if cs == 1 and self.spec_jit is not None else 1), self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs)))
         self._cached_tokens.clear()
       if prefill != 1 and cs >= prefill: break
 

@@ -1,14 +1,15 @@
 from __future__ import annotations
 import functools, math
+from typing import Callable
 from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
-from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.runner import LLMRunner, _sample, _verify_draft
 from tinygrad.uop.ops import Ops
 from slopkernels.models.helpers import embed, kv_update, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.specs.inkling2 import Inkling2Config
-from slopkernels.specs.ops import rmsnorm
+from slopkernels.specs.ops import apply_rope, finalize_logits, rmsnorm, rope_freqs
 
 def _clip_norm(x:Tensor, limit:float) -> Tensor:
   return x * (limit / x.square().sum(-1, keepdim=True).sqrt().maximum(limit))
@@ -21,7 +22,7 @@ def _topk_idx(x:Tensor, k:int) -> Tensor:
   vals = idx.reshape(1, 1, n).cast(x.dtype).expand(x.shape)
   return x.const_like(0).scatter(-1, cmp.sum(-1).cast(dtypes.int32), vals)[:, :, n - k:].cast(dtypes.int32)
 
-def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
+def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None, n_draft:int=3) -> LLMRunner:
   c, dev = Inkling2Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   if isinstance(dev, tuple): raise NotImplementedError("tensor parallel is not supported for relative attention")
   weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk}
@@ -33,7 +34,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   for k in dense_ws: weights[k] = weights[k].contiguous()
   _lin = make_lin(weights, packed)
 
-  cs_list, _, max_phys = prefill_sizes(c.max_context, chunk_sizes)
+  cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes)
   ring_n = round_up(max(c.sw * 2, c.sw + max(cs_list, default=1)), 64) if c.sw > 0 else max_phys
   ring = ring_n if any(c.swa_layers) and ring_n < c.max_context else 0
   conv_ring = (c.conv_kernel - 1) + max(32, max(cs_list, default=1))
@@ -52,7 +53,85 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   prelude_slots = [_make_slot(i) for i in range(c.loop_start if has_loop else c.n_blk)]
   loop_passes = [[_make_slot(i) for i in range(c.loop_start, c.loop_end)] for _ in range(c.loop_count)] if has_loop else []
   epilogue_slots = [_make_slot(i) for i in range(c.loop_end, c.n_blk)] if has_loop else []
-  Tensor.realize(*caches, *(weights[k] for k in dense_ws))
+
+  has_dflash = "dflash.block_count" in kv and c.max_context > n_draft + 2
+  d_freqs: Tensor|None = None
+  dflash_cache_ctx: Callable[[list[Tensor], int|UOp], list[Tensor]]|None = None
+  dflash_draft: Callable[[UOp, UOp, Tensor], tuple[Tensor, Tensor]]|None = None
+  if has_dflash:
+    d_n_blk, d_block_size = kv["dflash.block_count"], kv["dflash.block_size"]
+    assert 0 < n_draft < d_block_size
+    d_h, d_kv, d_hd = kv["dflash.attention.head_count"], kv["dflash.attention.head_count_kv"], kv["dflash.attention.key_length"]
+    d_eps, d_targets = kv["dflash.attention.layer_norm_rms_epsilon"], tuple(kv["dflash.target_layers"])
+    d_sw = kv.get("dflash.attention.sliding_window", 0)
+    d_pat = tuple(kv.get("dflash.attention.sliding_window_pattern", ()))
+    d_swa = tuple(bool(x) for x in d_pat[:d_n_blk]) if d_pat else (bool(d_sw),) * d_n_blk
+    d_ring_n = round_up(max(d_sw * 2, d_sw + max((*cs_list, n_draft + 1))), 64) if d_sw > 0 else max_phys
+    d_ring = d_ring_n if any(d_swa) and d_ring_n < c.max_context else 0
+    d_kvs = [Tensor.zeros(2, 1, d_kv, d_ring if d_ring and d_swa[j] else max_phys, d_hd, dtype=dtypes.half, device=dev) for j in range(d_n_blk)]
+    m_len = min(round_up(max(32, max(cs_list, default=1), d_block_size) + 1, 64), c.max_context)
+    m_ring = m_len if m_len < c.max_context else 0
+    markov_ctx = Tensor.zeros(1, 1, 1, m_len, c.dim, dtype=dtypes.half, device=dev)
+    d_rank = int(weights["dflash.markov_w1.weight"].shape[1])
+    d_qk_norm = int(weights[qn].shape[0]) if (qn := "dflash.blk.0.attn_q_norm.weight") in weights else 0
+    d_rope_dim = kv.get("dflash.rope.dimension_count", d_hd)
+    d_freqs = rope_freqs(d_rope_dim, max(flen, c.max_context + n_draft), kv.get("dflash.rope.freq_base", 10000.0), dev) if d_rope_dim else None
+    caches.extend((*d_kvs, markov_ctx))
+
+    def _dflash_cache_ctx(hiddens:list[Tensor], sp:int|UOp) -> list[Tensor]:
+      feats = Tensor.stack(*(s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[idx] for idx in d_targets)), dim=-1)
+      T = feats.shape[1]
+      updates: list[Tensor] = []
+      for j in range(d_n_blk):
+        dp = f"dflash.blk.{j}."
+        ctx = rmsnorm((feats * weights[dp + "ctx_mix.weight"].float()).sum(-1), weights[dp + "ctx_norm.weight"], d_eps)
+        k = rmsnorm(_lin(dp + "attn_k_ctx.weight", ctx).reshape(1, T, d_kv, d_hd).transpose(1, 2), weights[dp + "attn_k_ctx_norm.weight"], d_eps)
+        if d_freqs is not None: k = apply_rope(k, d_freqs[sp:sp + T])
+        v = _lin(dp + "attn_v_ctx.weight", ctx).reshape(1, T, d_kv, d_hd).transpose(1, 2)
+        updates.append(kv_update(d_kvs[j], Tensor.stack(k, v), sp, d_ring if d_swa[j] else 0))
+      markov = rmsnorm((feats * weights["dflash.markov_ctx_mix.weight"].float()).sum(-1), weights["dflash.markov_ctx_norm.weight"], d_eps)
+      return updates + [kv_update(markov_ctx, markov.reshape(1, 1, 1, T, c.dim), sp, m_ring)]
+
+    def _dflash_draft(anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> tuple[Tensor, Tensor]:
+      anchor, V, temp = Tensor(anchor_id, dtype=dtypes.int32, device=dev).reshape(1), n_draft + 1, temperature.to(dev).float()
+      t_div = (temp > 0).where(temp.maximum(1e-12), 1.0)
+      x = rmsnorm(embed(weights["token_embd.weight"], anchor).float(), weights["dflash.token_embd_norm.weight"], d_eps).cat(
+        weights["dflash.mask_embd.weight"][:n_draft].float(), dim=0).unsqueeze(0)
+      for j in range(d_n_blk):
+        dp, is_dswa = f"dflash.blk.{j}.", d_swa[j]
+        h = rmsnorm(x, weights[dp + "attn_norm.weight"], d_eps)
+        q, k, v = _lin(dp + "attn_q.weight", h), _lin(dp + "attn_k.weight", h), _lin(dp + "attn_v.weight", h)
+        if d_qk_norm and d_qk_norm != d_hd:
+          q, k = rmsnorm(q, weights[dp + "attn_q_norm.weight"], d_eps), rmsnorm(k, weights[dp + "attn_k_norm.weight"], d_eps)
+        q = q.reshape(1, V, d_h, d_hd).transpose(1, 2)
+        k, v = k.reshape(1, V, d_kv, d_hd).transpose(1, 2), v.reshape(1, V, d_kv, d_hd).transpose(1, 2)
+        if d_qk_norm == d_hd:
+          q, k = rmsnorm(q, weights[dp + "attn_q_norm.weight"], d_eps), rmsnorm(k, weights[dp + "attn_k_norm.weight"], d_eps)
+        if d_freqs is not None: q, k = apply_rope(q, d_freqs[anchor_pos:anchor_pos + V]), apply_rope(k, d_freqs[anchor_pos:anchor_pos + V])
+        d_ring_j, d_sw_j = (d_ring, d_sw) if is_dswa else (0, 0)
+        ckv = kv_update(d_kvs[j], Tensor.stack(k, v), anchor_pos, d_ring_j).transpose(0, 1)
+        attn = unwrap(ops.flash_attn(q, ckv, (anchor_pos,), sw=d_sw_j, causal=False, ring=d_ring_j)).transpose(1, 2).reshape(1, V, -1)
+        x = x + _lin(dp + "attn_output.weight", attn).float()
+        hf = rmsnorm(x, weights[dp + "ffn_norm.weight"], d_eps)
+        x = x + _lin(dp + "ffn_down.weight", _lin(dp + "ffn_gate.weight", hf).float().silu() * _lin(dp + "ffn_up.weight", hf).float()).float()
+      h = rmsnorm(x[:, 1:], weights["dflash.output_norm.weight"], d_eps)
+      logits = _lin("output.weight", h).float()
+      mp = (anchor_pos - 1) % int(markov_ctx.shape[3])
+      ctx = markov_ctx[0, 0, :, mp:mp + 1].float().squeeze(1)
+      state, drafts, probs = Tensor.zeros(1, d_rank, device=dev), [anchor], []
+      for k_i in range(n_draft):
+        inp = state.cat(embed(weights["dflash.markov_w1.weight"], drafts[-1]).float(), h[:, k_i], ctx, dim=-1)
+        gate, cand, markov = _lin("dflash.joint_proj.weight", inp, bias=weights["dflash.joint_proj.bias"]).float().chunk(3, dim=-1)
+        state = (cs := cand.tanh()) + gate.sigmoid() * (state - cs)
+        bias = _lin("dflash.markov_w2.weight", markov.tanh(), bias=weights["dflash.markov_w2.bias"]).float().pad(
+          (None, (0, int(logits.shape[-1]) - c.vocab_size)))
+        col = (finalize_logits(logits[:, k_i] + bias, c.vocab_size, c.logit_scale, c.logit_softcap) / t_div).contiguous()
+        probs.append(col.softmax(-1))
+        drafts.append(_sample(col, temp))
+      return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
+
+    dflash_cache_ctx, dflash_draft = _dflash_cache_ctx, _dflash_draft
+  Tensor.realize(*caches, *(weights[k] for k in dense_ws), *([d_freqs] if d_freqs is not None else []))
 
   def _res_mix(xs:Tensor, qw:Tensor|None, n_q:int=1) -> Tensor:
     if qw is None:
@@ -140,19 +219,39 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     ffn_out = _conv(fp_st, (dn * probs.unsqueeze(-1)).sum(-2), weights[p + "ffn_post_conv.weight"], sp)
     return x[:, :, :-1].cat(x[:, :, -1:] + ffn_out.unsqueeze(2), dim=2)
 
-  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     t_in = tokens.to(dev)
     x = rmsnorm(embed(weights["token_embd.weight"], t_in).float(), weights["token_embd_norm.weight"], c.norm_eps).unsqueeze(2)
-    for slot in prelude_slots: x = _run_slot(slot, x, None, start_pos)
+    hiddens: list[Tensor]|None = [] if has_dflash else None
+    for slot in prelude_slots:
+      if hiddens is not None: hiddens.append(x)
+      x = _run_slot(slot, x, None, start_pos)
     if loop_passes:
       prelude, h, prev_pass = x, x, None
       for p_idx, pass_slots in enumerate(loop_passes):
         if p_idx > 0: prev_pass, h = h[:, :, prelude.shape[2]:], prelude
-        for slot in pass_slots: h = _run_slot(slot, h, prev_pass, start_pos)
+        for slot in pass_slots:
+          if hiddens is not None: hiddens.append(h)
+          h = _run_slot(slot, h, prev_pass, start_pos)
       x = h
-      for slot in epilogue_slots: x = _run_slot(slot, x, None, start_pos)
-    h_out = rmsnorm(_res_mix(x[:, -1:], weights["output_res_query.weight"]), weights["output_norm.weight"], c.norm_eps)
-    lg = _lin("output.weight", h_out).float()[:, 0]
-    return sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap).to(tokens.device)
+      for slot in epilogue_slots:
+        if hiddens is not None: hiddens.append(x)
+        x = _run_slot(slot, x, None, start_pos)
+    h_out = rmsnorm(_res_mix(x if has_dflash else x[:, -1:], weights["output_res_query.weight"]), weights["output_norm.weight"], c.norm_eps)
+    if draft_probs is None:
+      lg = _lin("output.weight", h_out[:, -1:] if has_dflash else h_out).float()[:, 0]
+      out = sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap)
+    else:
+      temp = temperature.to(dev).float()
+      lg = finalize_logits(_lin("output.weight", h_out), c.vocab_size, c.logit_scale, c.logit_softcap) / (temp > 0).where(temp.maximum(1e-12), 1.0)
+      out = _verify_draft(lg, draft_probs, t_in, temp)
+    if hiddens is not None and dflash_cache_ctx is not None: Tensor.realize(out, *dflash_cache_ctx(hiddens + [h_out], start_pos))
+    return out.to(tokens.device)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring, recurrent=True, caches=caches)
+  def _spec_step(anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
+    draft_tokens, draft_probs = unwrap(dflash_draft)(anchor_id, anchor_pos, temperature)
+    Tensor.realize(draft_tokens, draft_probs)
+    return _step(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
+
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring, recurrent=True, caches=caches,
+                   spec_jit=TinyJit(_spec_step) if has_dflash else None, n_draft=n_draft if has_dflash else 0, vocab_size=c.vocab_size)
