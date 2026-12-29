@@ -20,7 +20,7 @@ from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, h
 from tinygrad.runtime.ops_asm24 import ASM24Device, usb_open
 from tinygrad.runtime.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, VERSIONS
-from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, PSP_MSG1
+from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, PSP_MSG1, VRAM_USED
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
@@ -754,6 +754,7 @@ class PCIIface:
   host_size, copy, can_recover = HOST_SIZE, int(not getenv("AMD_DISABLE_SDMA")), True
   host_paddrs, host_unmap = staticmethod(host_paddrs), staticmethod(host_unmap)
   target_props:dict[str, Any] = {} # its arch says it all
+  vram_used:Any
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     self.dev, self.report = dev, list[str]()
@@ -778,6 +779,8 @@ class PCIIface:
     self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.run(am_init_state)
     self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
+    self.vram_used = self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
+    self.vram_used[0] = 0
     fcntl.lockf(lock_fd, fcntl.LOCK_UN)
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
@@ -844,6 +847,7 @@ class USBIface(PCIIface):
     # the 8051 has no room for the large data of its programs: it is in vram, past what a boot uses
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
     self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
+    self.vram_used = [0]
     self.run(am_init_state)
     blocks = am_init_blocks(self.arch, bool(self.state.partial))
     # all are built before one compiles: that moves the numbers of the loops, and their cache keys
@@ -877,12 +881,15 @@ class AMDAllocator(Allocator['AMDDevice']):
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
+    self.dev.iface.vram_used[0] += size // 0x1000
     cpu_access = options.host or options.cpu_access or not self.dev.props["copy"]
     return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size) if cpu_access else None)
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
-    self.dev.iface.vram.free(storage.meta)
+    vram = self.dev.iface.vram
+    self.dev.iface.vram_used[0] -= vram.blocks[storage.meta - vram.base][0] // 0x1000
+    vram.free(storage.meta)
 
   def _map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it, or memory of another gpu
     iface, peer, size, system = self.dev.iface, Device[buf.device], round_up(buf.nbytes, 0x1000), True
