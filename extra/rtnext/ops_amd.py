@@ -757,15 +757,16 @@ class PCIIface:
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     self.dev, self.report = dev, list[str]()
-    gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
+    pci_ids = tuple(pci_id for pci_id, arch in PCI_IDS.items() if DEV.target("AMD").arch in ("", arch))
+    gpus = filter_visible_devices(pci_list(0x1002, pci_ids), "AMD")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
-    self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
+    self.arch, self.host_dev = PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
     # the memory of the gpu, and its state: python and the programs share it
     flock_acquire(f"am_{self.name}.lock")
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
-    self.bars = pci_open(self.name, self.state, "bus") # no flr on amd
+    self.bars = pci_open(self.name, self.state, 0, "bus") # no flr on amd
 
     # what the programs link to
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state

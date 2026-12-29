@@ -539,7 +539,7 @@ class PCIIface:
 
     state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
-    self.bars = pci_open(self.name, self.state)
+    self.bars = pci_open(self.name, self.state, 1)
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot

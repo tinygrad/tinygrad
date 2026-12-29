@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, array, ctypes, fcntl, contextlib, functools, struct
+import os, mmap, array, ctypes, fcntl, contextlib, functools, struct, pathlib
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
@@ -73,9 +73,9 @@ class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg.
   _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")]
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
-  rows = [line.split() for line in open("/proc/bus/pci/devices").read().splitlines()]
+  rows = [line.split() for line in pathlib.Path("/proc/bus/pci/devices").read_text().splitlines()]
   found = [(int(row[0], 16), device) for row in rows if int(row[1][:4], 16) == vendor and (device:=int(row[1][4:], 16)) in devices]
-  return [(f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found]
+  return sorted((f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found)
 
 def filter_visible_devices(devs, device):
   assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
@@ -96,7 +96,7 @@ def flock_acquire(name:str) -> int: # the process holds it until it exits
 
   return lock_fd
 
-def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Buffer]: # its bars: meta is the address on the bus
+def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -> dict[int, Buffer]: # its bars: meta is the address on the bus
   sysfs = f"/sys/bus/pci/devices/{pcibus}"
   if (iommu:=os.path.exists(f"{sysfs}/iommu_group")) and not os.path.exists("/sys/module/vfio_pci"):
     raise RuntimeError("IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
@@ -109,6 +109,9 @@ def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Bu
   else: steps += [("driver_override", "vfio-pci"), ("subsystem/drivers_probe", pcibus), *[("reset_method", reset_method)] * bool(reset_method)]
   for path, value in steps:
     with open(f"{sysfs}/{path}", "w") as file: file.write(value)
+  with contextlib.suppress(OSError):
+    sizes = int((resize:=pathlib.Path(f"{sysfs}/resource{vram_bar}_resize")).read_text(), 16)
+    resize.write_text(str(sizes.bit_length() - 1))
   if iommu:
     state.vfio, state.irq = vfio_open(pcibus), os.eventfd(0)
     state.cfg, state.cfg_off = state.vfio, vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40 # VFIO_PCI_OFFSET_SHIFT is 40
@@ -119,11 +122,11 @@ def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Bu
     state.cfg = os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC)
     if os.path.exists(f"{sysfs}/reset"): state.reset = os.open(f"{sysfs}/reset", os.O_WRONLY)
     # the locked pages it is given stay where they are
-    if open(knob:="/proc/sys/vm/compact_unevictable_allowed").read().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
-    if open(knob).read().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
+    if (knob:=pathlib.Path("/proc/sys/vm/compact_unevictable_allowed")).read_text().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
+    if knob.read_text().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
 
   # start, end and flags of each bar are a row of resource
-  bars, rows = {}, [[int(x, 16) for x in line.split()] for line in open(f"{sysfs}/resource").read().splitlines()[:6]]
+  bars, rows = {}, [[int(x, 16) for x in line.split()] for line in pathlib.Path(f"{sysfs}/resource").read_text().splitlines()[:6]]
   for i, (start, end, flags) in enumerate(rows):
     if not flags & 0x200: continue # io ports
     fd, off = (state.vfio, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
