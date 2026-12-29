@@ -57,8 +57,8 @@ def block_128x128_gemm(lane:UOp, wave_m:UOp, wave_n:UOp, c:UOp, a:UOp, b:UOp) ->
     A_store = A_local.reshape(-1, THREADS_PER_BLOCK)[:, tid].store(a[k_tile].reshape(-1, THREADS_PER_BLOCK)[:, tid])
     B_store = B_local.reshape(-1, THREADS_PER_BLOCK)[:, tid].store(b[k_tile].reshape(-1, THREADS_PER_BLOCK)[:, tid])
 
-    barrier = UOp.barrier(A_store, B_store)
-    A_local, B_local = A_local.after(barrier), B_local.after(barrier)
+    # NOTE: no explicit barrier needed, the AFTER on the LOCAL buffers implies it in late codegen
+    A_local, B_local = A_local.after(A_store, B_store), B_local.after(A_store, B_store)
 
     @call(UOp.range(BLOCK_K, 101))
     def inner_reduce(k:UOp):
@@ -77,7 +77,8 @@ def block_128x128_gemm(lane:UOp, wave_m:UOp, wave_n:UOp, c:UOp, a:UOp, b:UOp) ->
       # NOTE: acc.after(k) makes the accumulator load loop-carried on k
       return acc.store(acc.after(k) + (a_frag * b_frag))
 
-    return inner_reduce().barrier()
+    # NOTE: no explicit barrier needed, the AFTER on the LOCAL buffers implies it in late codegen
+    return inner_reduce()
 
   # run the matmul
   acc = acc.after(tile_reduce())

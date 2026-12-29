@@ -27,7 +27,7 @@ from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.late.linearizer import add_control_flow, do_split_ends, pm_split_ends, linearize
+from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -228,31 +228,15 @@ pm_expand_value_bitcast = PatternMatcher([
   (UPat(Ops.BITCAST, name="bc"), lambda bc: None if in_memory(bc) else expand_bitcast(bc)),
 ])
 
-def add_local_buffer(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], x:UOp):
-  slots, war_bufs = ctx
+def add_local_buffer(ctx, x:UOp):
   upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
-  buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(slots), addrspace=x.arg.addrspace)
-  buf = buf.substitute({buf.base: (buf_uop:=buf.base.replace(op=Ops.BUFFER))})
-  st = buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
-  if x.arg.addrspace is AddrSpace.LOCAL:
-    st = st.barrier()
-    for r in x.ranges:
-      if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0): war_bufs.setdefault(r, set()).add(buf_uop)
-  return buf.after(st).index(*upstream_locals)
-
-def add_stage_war_barrier(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], end:UOp):
-  war_bufs = ctx[1]
-  rngs = [r for r in end.ended_ranges if r in war_bufs]
-  if not rngs or end.src[0].op is Ops.BARRIER: return None
-  if end.op is Ops.END and len(end.src) > 2: return do_split_ends(end)
-  if not any(b in end.src[0].backward_slice for r in rngs for b in war_bufs[r]): return None
-  return end.replace(src=(end.src[0].barrier(*end.src[2:]),)+end.src[1:])
+  buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(ctx), addrspace=x.arg.addrspace)
+  return buf.after(buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])).index(*upstream_locals)
 
 pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
-  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_stage_war_barrier),
   # buffer and alloc are treated the same way, cannocalize to one op
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx[0])))),
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
 def guard_zero_divisor(u:UOp, a:UOp, b:UOp) -> UOp|None:
@@ -266,6 +250,37 @@ pm_prepare_alu = PatternMatcher([
   # float ALUs need a float operand: the decomps expand SIN/LOG2/EXP2 into float polynomials and assert one
   (UPat((Ops.SIN, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
+])
+
+def _is_local_store(x:UOp): return x.op is Ops.STORE and x.src[0].addrspace is AddrSpace.LOCAL
+
+def add_raw_barrier(after:UOp):
+  # loads from a LOCAL buffer that depend (via AFTER) on stores to LOCAL memory need a workgroup barrier
+  if after.addrspace is not AddrSpace.LOCAL: return None
+  # one toposort over all the deps
+  deps = UOp.sink(*after.src[1:]).toposort(gate=lambda x: x.op is not Ops.BARRIER)
+  if not any(_is_local_store(x) for x in deps): return None
+  return after.src[0].after(UOp(Ops.BARRIER, src=after.src[1:]))
+
+def ends_in_barrier(x:UOp) -> bool:
+  # An inner barrier covers the loop exit only if the loop runs and the barrier stays inside it.
+  while x.op is Ops.END and x.src[1].src[0].vmin > 0 and x.src[1] in x.src[0].ranges: x = x.src[0]
+  return x.op is Ops.BARRIER and x.arg is None
+
+def add_war_barrier(end:UOp):
+  # pm_split_ends has already separated the loops. BACKEDGE also evaluates a condition before repeating.
+  body, r, *cond = end.src
+  if r.axis_type not in (AxisType.WEAK, AxisType.LOOP) or r.vmax <= 0 or (not cond and ends_in_barrier(body)): return None
+  # AFTER chains can reach earlier loops. Both accesses must belong to this loop and the same buffer.
+  stores = {x.buf_uop for x in end.backward_slice if _is_local_store(x) and r in x.ranges}
+  if not stores or not any(x.op is Ops.LOAD and r in x.ranges and x.src[0].buf_uop in stores for x in end.backward_slice): return None
+  return end.replace(src=(body.barrier(*cond), r, *cond))
+
+pm_raw_barriers = PatternMatcher([(UPat(Ops.AFTER, name="after"), add_raw_barrier)])
+pm_war_barriers = PatternMatcher([
+  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
+  # A newly inserted loop barrier can also cover the load immediately after the loop.
+  (UPat(Ops.BARRIER, src=(UPat(Ops.END, name="end"),), name="b"), lambda b,end: end if b.arg is None and ends_in_barrier(end) else None),
 ])
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
@@ -308,7 +323,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
 
   # add locals
-  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=(slots, {}), name="add local buffers")
+  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, name="add local buffers")
 
   # group GPU dimensions early so their index arithmetic goes through normal lowering
   sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
@@ -370,11 +385,17 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # commit every const still bare so no renderer reads one
   sink = graph_rewrite(sink, pm_cast_const, name="cast consts", walk=True)
 
+  # Order local loads before control flow adds unrelated dependencies to range bounds.
+  sink = graph_rewrite(sink, pm_raw_barriers, name="add implicit RAW barriers")
+
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
   # this was the linearizer
   sink = add_control_flow(sink)
+
+  # Loop-carried dependencies need the enclosing ranges added by control flow.
+  sink = graph_rewrite(sink, pm_war_barriers, name="add implicit WAR barriers", walk=True)
 
   # put the variables in slots
   num_params = max([x.arg.slot + 1 for x in sink.toposort() if x.op is Ops.PARAM and x.arg.slot != -1], default=0)
