@@ -165,7 +165,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     # The stack is 155 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c2x --nogcse --noinvariant -Dinline="
+    flags = "--model-large --stack-auto --xstack --std-c2x --noinvariant -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
