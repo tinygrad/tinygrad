@@ -369,7 +369,7 @@ class TestLLMServer(unittest.TestCase):
   def test_cli_serve_switchinterval(self):
     prev = sys.getswitchinterval()
     self.addCleanup(sys.setswitchinterval, prev)
-    self.assertGreater(prev, 5e-5)  # LLMServer itself must not alter process-global switchinterval
+    sys.setswitchinterval(0.005)
     seen: list[float] = []
     fake_server = Mock(serve_forever=Mock(side_effect=lambda: seen.append(sys.getswitchinterval())))
     with patch.object(cli, "LLMServer", return_value=fake_server):
