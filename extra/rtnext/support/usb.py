@@ -406,7 +406,7 @@ class ASM24Device(Compiled):
              libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0x3FFF, 1, (ctypes.c_ubyte * 1)(0x22), 1, 1000),
              libusb.libusb_control_transfer(handle, *RUN.to_bytes(2, "little"), 0x3FFF, ARGS, None, 0, 30000)]
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
-    super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
+    super().__init__(device, ASM24Allocator(self), None, arch="mcs51", props={"copy": 0})
 
     self.handle = handle
     self.code_alloc = BumpAllocator(0xC000, base=0x4000)
