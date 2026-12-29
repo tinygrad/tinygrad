@@ -69,8 +69,8 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 
 # *** pci
 
-class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. reset is the reset file of sysfs, irq the eventfd of vfio, or 0
-  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "reset", "irq")]
+class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
+  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")]
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
   rows = [line.split() for line in open("/proc/bus/pci/devices").read().splitlines()]
@@ -110,10 +110,11 @@ def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Bu
   for path, value in steps:
     with open(f"{sysfs}/{path}", "w") as file: file.write(value)
   if iommu:
-    state.cfg, state.cfg_off, state.irq = vfio_open(pcibus), vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40, os.eventfd(0) # VFIO_PCI_OFFSET_SHIFT is 40
+    state.vfio, state.irq = vfio_open(pcibus), os.eventfd(0)
+    state.cfg, state.cfg_off = state.vfio, vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40 # VFIO_PCI_OFFSET_SHIFT is 40
     irqs = vfio.struct_vfio_irq_set(index=vfio.VFIO_PCI_MSI_IRQ_INDEX, flags=vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER,
                                     argsz=ctypes.sizeof(vfio.struct_vfio_irq_set) + 4, count=1)
-    vfio.VFIO_DEVICE_SET_IRQS(state.cfg, bytes(irqs) + struct.pack("i", state.irq))
+    vfio.VFIO_DEVICE_SET_IRQS(state.vfio, bytes(irqs) + struct.pack("i", state.irq))
   else:
     state.cfg = os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC)
     if os.path.exists(f"{sysfs}/reset"): state.reset = os.open(f"{sysfs}/reset", os.O_WRONLY)
@@ -125,7 +126,7 @@ def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Bu
   bars, rows = {}, [[int(x, 16) for x in line.split()] for line in open(f"{sysfs}/resource").read().splitlines()[:6]]
   for i, (start, end, flags) in enumerate(rows):
     if not flags & 0x200: continue # io ports
-    fd, off = (state.cfg, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
+    fd, off = (state.vfio, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
     addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
     bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
   return bars
@@ -156,10 +157,10 @@ def cfg_write(s:UOp, off:UOp|int, size:int, val:UOp|int) -> UOp:
 
 @uopfunc
 def pci_reset(s:UOp) -> UOp:
-  cfg, reset = s.cfield(PCIDevState.cfg).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
+  vfio_dev, reset = s.cfield(PCIDevState.vfio).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
   _, base, nr, _ = vfio.VFIO_DEVICE_RESET.args
   request = UOp.const(base << 8 | nr, dtypes.uint32)
-  s = UOp.cond(reset.eq(0), lambda s: s.after(UOp.ccall(libc.dll.ioctl, cfg.after(s), request, UOp.const(0, dtypes.uint64))), s)
+  s = UOp.cond(vfio_dev.ne(0), lambda s: s.after(UOp.ccall(libc.dll.ioctl, vfio_dev.after(s), request, UOp.const(0, dtypes.uint64))), s)
   return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
