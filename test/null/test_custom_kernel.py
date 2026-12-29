@@ -79,7 +79,7 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(len([u for u in to_program(ast, ren).src[1].src if u.op is Ops.WMMA]), 1)
 
   def test_stage_local_barrier_split_loop(self):
-    # t%2 splits the t loop. LOCAL STAGE inside t needs both a RAW barrier and a WAR barrier at the end of t
+    # t%2 splits the t loop. LOCAL STAGE inside t needs a barrier before its store (WAR) and one after (RAW)
     def kernel(C:UOp, A:UOp) -> UOp:
       l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
       v = A[t%2, l].load().stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index((l+1)%4)
@@ -90,7 +90,7 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 2)
 
   def test_stage_local_barrier_inner_loop_load(self):
-    # LOCAL STAGE is loaded inside the k loop. the end of the t loop still needs a WAR barrier, and it leaves no range open
+    # the load is inside k, but the store and its WAR barrier belong in t
     def kernel(C:UOp, A:UOp) -> UOp:
       l, t, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1), UOp.range(4, 2)
       v = A[t, l].load().stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index(k).reduce(k, arg=Ops.ADD)
@@ -110,6 +110,16 @@ class TestCustomKernel(unittest.TestCase):
     prg = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100")))
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 1)
+
+  def test_stage_local_barrier_loop_bound(self):
+    # k may run zero times, so the explicit barrier in k can't be the WAR barrier: t needs its own
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
+      k = UOp.range(A[t, l].stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index(0) & 3, 2)
+      return C[t, k, l].store(1).barrier().end(t, k, l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(8, 4, 4), Tensor.empty(8, 4, dtype=dtypes.int), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([len(u.ranges) for u in uops if u.op is Ops.BARRIER], [1, 1, 2])
 
   def test_explicit_local_barriers(self):
     # Raw LOCAL buffers do not get implicit barriers; only explicit .barrier() calls are emitted
