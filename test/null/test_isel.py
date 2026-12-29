@@ -4,6 +4,7 @@ from tinygrad.helpers import Target, Context
 from tinygrad.codegen import to_program, pack_args
 from tinygrad.uop import Ops
 from tinygrad.uop.ops import UOp, dtypes, graph_rewrite, ProgramInfo, KernelInfo
+from tinygrad.renderer import CompileError
 from tinygrad.renderer.x86 import X86Renderer, X86Ops
 
 # INDEX on a register value with a constant index extracts a single element (the old GEP)
@@ -13,6 +14,11 @@ class TestIselX86(unittest.TestCase):
   def isel_rewrite(self, x:UOp):
     x = pack_args(x, ProgramInfo.from_sink(x).params)
     return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, bottom_up=True)
+
+  def test_reject_source(self):
+    sink = UOp.sink(arg=KernelInfo("foo"))
+    prg = UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(sink,)), UOp(Ops.SOURCE, arg="void foo(void) {}")))
+    with self.assertRaisesRegex(CompileError, "can't compile source code"): to_program(prg, X86Renderer(Target(device="CPU", arch="x86_64")))
 
   def test_cmove(self):
     a = UOp.variable("a", 0, 0, dtypes.int32)
