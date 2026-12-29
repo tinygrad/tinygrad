@@ -33,7 +33,7 @@ NAVI = dict(gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x240880
 @functools.cache
 def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the registers of each are its own
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
-  return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch == "gfx950" else NAVI)[ip]]
+  return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
 def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
@@ -240,7 +240,7 @@ def fw_ips(arch:str) -> list[tuple[list[int], memoryview]]:
       add(blob, hdr.data_offset_bytes, hdr.data_size_bytes, f"RS64_{name}_P0_STACK")
 
   # IMU
-  if arch != "gfx950":
+  if not arch.startswith("gfx9"):
     blob, hdr = fw_blob(f"{gc}_imu.bin", am.struct_imu_firmware_header_v1_0)
     add(blob, off:=hdr.header.ucode_array_offset_bytes, hdr.imu_iram_ucode_size_bytes, "IMU_I")
     add(blob, off + hdr.imu_iram_ucode_size_bytes, hdr.imu_dram_ucode_size_bytes, "IMU_D")
@@ -263,7 +263,7 @@ def fw_ips(arch:str) -> list[tuple[list[int], memoryview]]:
 @uopfunc
 def soc_init_hw(s:UOp, arch:str) -> UOp:
   nbio = ip_for(arch, "nbio")
-  if arch == "gfx950":
+  if arch.startswith("gfx9"):
     s = WREG32(s, nbio.regXCC_DOORBELL_FENCE, 0x0) # every xcc is alive
     for aid in range(1, 4): s = WREG32_AID(s, nbio.regXCC_DOORBELL_FENCE, nbio.regXCC_DOORBELL_FENCE.encode(shub_slv_mode=1), aid)
     s = WREG32(s, nbio.regBIFC_GFX_INT_MONITOR_MASK, 0x7ff)
@@ -272,7 +272,7 @@ def soc_init_hw(s:UOp, arch:str) -> UOp:
   return WREG32(s, nbio.regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN, 0x1).sink()
 
 def soc_set_clockgating_state(s:UOp, arch:str) -> UOp:
-  if arch == "gfx950": return s
+  if arch.startswith("gfx9"): return s
   return WREG32_FIELD(s, ip_for(arch, "hdp").regHDP_MEM_POWER_CTRL, atomic_mem_power_ctrl_en=1, atomic_mem_power_ds_en=1)
 
 @uopfunc
@@ -280,7 +280,7 @@ def soc_doorbell_enable(s:UOp, arch:str, port:int, awid=0, awaddr_31_28_value=0,
   reg = getattr(ip_for(arch, "nbio"), f"{'regGDC_S2A0_S2A' if arch.startswith('gfx12') else 'regS2A'}_DOORBELL_ENTRY_{port}_CTRL")
   val = reg.encode(**{f"s2a_doorbell_port{port}_enable":1, f"s2a_doorbell_port{port}_awid":awid, f"s2a_doorbell_port{port}_range_size":size,
     f"s2a_doorbell_port{port}_awaddr_31_28_value":awaddr_31_28_value, f"s2a_doorbell_port{port}_range_offset":offset})
-  return (WREG32_AID(s, reg, val, aid) if arch == "gfx950" else WREG32(s, reg, val)).sink()
+  return (WREG32_AID(s, reg, val, aid) if arch.startswith("gfx9") else WREG32(s, reg, val)).sink()
 
 # **** gmc
 
@@ -296,7 +296,7 @@ def gmc_init_state(s:UOp, arch:str) -> UOp:
 
   # A hive has multiple XGMI regions; single-node parts (like MI350P) may still program LFB_SIZE with region 0 only
   hive = paddr_base = UOp.const(0, dtypes.uint64)
-  if arch == "gfx950":
+  if arch.startswith("gfx9"):
     s, cntl = RREG32(s, gc.regGCMC_VM_XGMI_LFB_CNTL)
     s, size = RREG32(s, gc.regGCMC_VM_XGMI_LFB_SIZE)
     lfb = gc.regGCMC_VM_XGMI_LFB_CNTL.decode(cntl) | gc.regGCMC_VM_XGMI_LFB_SIZE.decode(size)
@@ -312,7 +312,7 @@ def gmc_pf_status_reg(arch:str) -> AMDReg:
 
 @uopfunc
 def gmc_init_hw(s:UOp, arch:str, ip:str="mmhub") -> UOp:
-  gfx9, mtype_uc = arch == "gfx950", import_soc(VERSIONS[arch]["gc"]).MTYPE_UC
+  gfx9, mtype_uc = arch.startswith("gfx9"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC
   kinds = ['pde0', 'dummy_page', 'range', 'valid', 'read', 'write', 'execute']
   faults = {f'{x}_protection_fault_enable_{y}':1 for x in kinds for y in ['interrupt', 'default']}
   paddr_base = s.cfield(State.paddr_base).load()
@@ -375,13 +375,13 @@ def gmc_flush_tlb(s:UOp, arch:str) -> UOp:
     s = WREG32(s, mm.regMMVM_INVALIDATE_ENG17_SEM, 0x0)
 
     # Invalidate the reserved cache, read back to ensure the invalidation is complete
-    if arch != "gfx950":
+    if not arch.startswith("gfx9"):
       s = WREG32_FIELD(s, mm.regMMVM_L2_BANK_SELECT_RESERVED_CID2, reserved_cache_private_invalidation=1)
       s, _ = RREG32(s, mm.regMMVM_L2_BANK_SELECT_RESERVED_CID2)
   return s.sink()
 
 def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False) -> int:
-  gfx9, gfx12, mtype = arch == "gfx950", arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
+  gfx9, gfx12, mtype = arch.startswith("gfx9"), arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
   flags = am.AMDGPU_PTE_VALID | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
   flags |= (am.AMDGPU_PTE_MTYPE_VG10 if gfx9 else am.AMDGPU_PTE_MTYPE_GFX12 if gfx12 else am.AMDGPU_PTE_MTYPE_NV10)(0, mtype)
 
@@ -398,7 +398,7 @@ VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 
 
 def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
   state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
-  phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch == "gfx950" else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
+  phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
 
   # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
@@ -440,13 +440,13 @@ def smu_init_hw(s:UOp, arch:str) -> UOp:
 
 @uopfunc
 def smu_mode1_reset(s:UOp, arch:str) -> UOp:
-  if arch == "gfx950": return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GfxDriverReset, 1).sink()
+  if arch.startswith("gfx9"): return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GfxDriverReset, 1).sink()
   return smu_send_msg(s, arch, __DEBUGSMC_MSG_Mode1Reset:=2, debug=True).sink()
 
 @uopfunc
 def smu_set_soft_freq(s:UOp, arch:str, clk:int, lo:UOp|int, hi:UOp|int) -> UOp:
   s = s.after(smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetSoftMinByFreq, (clk << 16) | lo, timeout_ms=20, err=""))
-  return (s if arch == "gfx950" else smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetSoftMaxByFreq, (clk << 16) | hi)).sink()
+  return (s if arch.startswith("gfx9") else smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetSoftMaxByFreq, (clk << 16) | hi)).sink()
 
 @uopfunc
 def smu_set_dpm_level(s:UOp, arch:str, clk:int, idx:UOp) -> UOp: # pin a clock to the frequency of a dpm level
@@ -456,7 +456,7 @@ def smu_set_dpm_level(s:UOp, arch:str, clk:int, idx:UOp) -> UOp: # pin a clock t
 @uopfunc
 def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequency, a negative level counts from the top
   smu = smu_for(arch)
-  for clk in [smu.PPCLK_UCLK, smu.PPCLK_FCLK, smu.PPCLK_SOCCLK] + ([smu.PPCLK_GFXCLK] if arch != "gfx950" else []):
+  for clk in [smu.PPCLK_UCLK, smu.PPCLK_FCLK, smu.PPCLK_SOCCLK] + ([smu.PPCLK_GFXCLK] if not arch.startswith("gfx9") else []):
     if level is None:
       s = s.after(smu_set_soft_freq(s, arch, clk, 0, 0xffff))
       continue
@@ -489,7 +489,7 @@ def gfx_init_hw(s:UOp, arch:str) -> UOp:
   # Wait for RLC autoload to complete, then init the gc hub
   def autoload(s:UOp) -> tuple[UOp, UOp]:
     s, cp_stat = RREG32(s, gc.regCP_STAT)
-    if arch == "gfx950": return s, cp_stat.eq(0)
+    if arch.startswith("gfx9"): return s, cp_stat.eq(0)
     s, bootload = RREG32(s, gc.regRLC_RLCS_BOOTLOAD_STATUS)
     return s, cp_stat.eq(0) | (bootload & gc.regRLC_RLCS_BOOTLOAD_STATUS.fields_mask('bootload_complete')).eq(0)
   s = wait_cond(s, autoload, err="rlc autoload timeout")
@@ -513,12 +513,12 @@ def gfx_init_gc(s:UOp, arch:str) -> UOp:
   for gc in gcs: s = WREG32(s, gc.regRLC_CNTL, 0x1)
   for gc in gcs: s = WREG32_FIELD(s, gc.regRLC_SRM_CNTL, srm_enable=1, auto_incr_addr=1)
   for gc in gcs: s = WREG32(s, gc.regRLC_SPM_MC_CNTL, 0xf)
-  if arch != "gfx950":
+  if not arch.startswith("gfx9"):
     s = s.after(soc_doorbell_enable(s, arch, port=0, awid=0x3, awaddr_31_28_value=0x3))
     s = s.after(soc_doorbell_enable(s, arch, port=3, awid=0x6, awaddr_31_28_value=0x3))
 
   for xcc, gc in enumerate(gcs):
-    if arch == "gfx950":
+    if arch.startswith("gfx9"):
       s = WREG32(s, gc.regGB_ADDR_CONFIG, 0x2a114042) # Golden value for mi300/mi350
       s = WREG32_FIELD(s, gc.regTCP_UTCL1_CNTL2, spare=1)
     s = WREG32_FIELD(s, gc.regGRBM_CNTL, read_timeout=0xff)
@@ -526,7 +526,7 @@ def gfx_init_gc(s:UOp, arch:str) -> UOp:
     # Apertures of every vmid: LDS 0x10000000'00000000 (4GB), Scratch 0x20000000'00000000 (4GB)
     for vmid in range(16):
       s = WREG32(s, gc.regGRBM_GFX_CNTL, vmid=vmid)
-      s = WREG32(s, gc.regSH_MEM_CONFIG, **({'retry_disable':1} if arch == "gfx950" else {'initial_inst_prefetch':3}),
+      s = WREG32(s, gc.regSH_MEM_CONFIG, **({'retry_disable':1} if arch.startswith("gfx9") else {'initial_inst_prefetch':3}),
         address_mode=soc.SH_MEM_ADDRESS_MODE_64, alignment_mode=soc.SH_MEM_ALIGNMENT_MODE_UNALIGNED)
       s = WREG32(s, gc.regSH_MEM_BASES, shared_base=0x1, private_base=0x2)
     s = WREG32(s, gc.regGRBM_GFX_CNTL)
@@ -537,7 +537,7 @@ def gfx_init_gc(s:UOp, arch:str) -> UOp:
 
   # Start the mec, then set 1 partition on bare metal
   s = s.after(gfx_enable_mec(s, arch))
-  if arch != "gfx950": return s.sink()
+  if not arch.startswith("gfx9"): return s.sink()
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SRIOV_SPATIAL_PART)
   cmd.cmd.cmd_spatial_part.mode = 1
   return psp_ring_submit(s, arch, cmd).sink()
@@ -575,8 +575,8 @@ def gfx_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int,
       cp_mqd_control=gc.regCP_MQD_CONTROL.encode(priv_state=1), cp_hqd_vmid=0,
       cp_hqd_eop_base_addr_lo=lo32(eop_addr>>8), cp_hqd_eop_base_addr_hi=hi32(eop_addr>>8),
       cp_hqd_eop_control=gc.regCP_HQD_EOP_CONTROL.encode(eop_size=(eop_size//4).bit_length()-2),
-      **({'compute_tg_chunk_size':1, 'compute_current_logic_xcc_id':xcc, 'cp_mqd_stride_size':0x1000} if arch == "gfx950" else {}))
-    for se in range(4 if arch == "gfx950" else 8): setattr(mqd, f'compute_static_thread_mgmt_se{se}', 0xffffffff)
+      **({'compute_tg_chunk_size':1, 'compute_current_logic_xcc_id':xcc, 'cp_mqd_stride_size':0x1000} if arch.startswith("gfx9") else {}))
+    for se in range(4 if arch.startswith("gfx9") else 8): setattr(mqd, f'compute_static_thread_mgmt_se{se}', 0xffffffff)
     mqd_paddr = MQDS + 0x1000 * (len(gcs) * queue + xcc)
     mqd_mc = s.cfield(State.mc_base).load() + mqd_paddr
     s = mem_copy(s, vram_for(s), mqd_paddr, bytes(mqd), [(mqd_t.cp_mqd_base_addr_lo.offset, mqd_mc)])
@@ -593,7 +593,7 @@ def gfx_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int,
 
 @uopfunc
 def gfx_set_clockgating_state(s:UOp, arch:str) -> UOp:
-  gfx9 = arch == "gfx950"
+  gfx9 = arch.startswith("gfx9")
   if arch == "gfx1100": s = WREG32(s, ip_for(arch, "mmhub").regMM_ATC_L2_MISC_CG, enable=1, mem_ls_enable=1)
   s = s.after(gfx_rlc_safe_mode(s, arch, enter=True))
   for gc in ips_for(arch, "gc"):
@@ -618,20 +618,20 @@ def gfx_rlc_safe_mode(s:UOp, arch:str, enter:bool) -> UOp:
 @uopfunc
 def gfx_enable_mec(s:UOp, arch:str) -> UOp:
   for gc in ips_for(arch, "gc"):
-    if arch == "gfx950": s = WREG32(s, gc.regCP_MEC_CNTL, 0x0)
+    if arch.startswith("gfx9"): s = WREG32(s, gc.regCP_MEC_CNTL, 0x0)
     else: s = WREG32_FIELD(s, gc.regCP_MEC_RS64_CNTL, mec_pipe0_reset=0, mec_pipe0_active=1, mec_halt=0)
   return sleep(s, 0.05).sink() # Wait for MEC to be ready
 
 @uopfunc
 def gfx_halt_engines(s:UOp, arch:str) -> UOp:
   for gc in ips_for(arch, "gc"):
-    if arch == "gfx950": s = WREG32_FIELD(s, gc.regCP_MEC_CNTL, mec_me1_halt=1, mec_me2_halt=1)
+    if arch.startswith("gfx9"): s = WREG32_FIELD(s, gc.regCP_MEC_CNTL, mec_me1_halt=1, mec_me2_halt=1)
     else: s = WREG32_FIELD(s, gc.regCP_MEC_RS64_CNTL, mec_halt=1)
   return s.sink()
 
 @uopfunc
 def gfx_config_mec(s:UOp, arch:str) -> UOp:
-  if arch == "gfx950":
+  if arch.startswith("gfx9"):
     for gc in ips_for(arch, "gc"):
       s = WREG32_FIELD(s, gc.regCP_MEC_CNTL, mec_invalidate_icache=1, mec_me1_pipe0_reset=1, mec_me2_pipe0_reset=1, mec_me1_halt=1,
                        mec_me2_halt=1)
@@ -680,7 +680,7 @@ def ih_init_hw(s:UOp, arch:str) -> UOp:
     s = WREG32(s, getattr(ih, f"regIH_RB_RPTR{suf}"), 0)
     s = WREG32(s, getattr(ih, f"regIH_DOORBELL_RPTR{suf}"), enable=0)
 
-  if arch != "gfx950":
+  if not arch.startswith("gfx9"):
     s = WREG32_FIELD(s, ih.regIH_STORM_CLIENT_LIST_CNTL, client18_is_storm_client=1)
     s = WREG32_FIELD(s, ih.regIH_INT_FLOOD_CNTL, flood_cntl_enable=1)
     s = WREG32_FIELD(s, ih.regIH_MSI_STORM_CTRL, delay=3)
@@ -724,15 +724,15 @@ def ih_drain(s:UOp, arch:str) -> UOp: # what is new in the ring, the last page f
 def ih_sources(arch:str) -> dict[int, dict[int, str]]: # the names of the sources of interrupts, by client
   def srcs(pref:str, ver:int) -> dict[int, str]:
     return {getattr(am, k): k[off+9:] for k in dir(am) if k.startswith(f'{pref}_{ver}') and (off:=k.find('__SRCID__')) != -1}
-  if arch != "gfx950": return {k: srcs('GFX', VERSIONS[arch]["gc"][0]) for k in (am.SOC21_IH_CLIENTID_GRBM_CP, am.SOC21_IH_CLIENTID_GFX)}
+  if not arch.startswith("gfx9"): return {k: srcs('GFX', VERSIONS[arch]["gc"][0]) for k in (am.SOC21_IH_CLIENTID_GRBM_CP, am.SOC21_IH_CLIENTID_GFX)}
   gfx_clients = [am.SOC15_IH_CLIENTID_GRBM_CP, *[getattr(am, f'SOC15_IH_CLIENTID_SE{i}SH') for i in range(4)]]
   return {**{k: srcs('GFX', 9) for k in gfx_clients}, **{getattr(am, f'SOC15_IH_CLIENTID_SDMA{i}'): srcs('SDMA0', 4) for i in range(8)}}
 
 def ih_interrupt_handler(iface:Any) -> list[str]: # print what the gpu interrupted for, and mark a fault. iface runs the programs of its gpu
   iface.run(ih_drain)
   report = list[str]()
-  state, soc21, rptr, ring = iface.state, iface.arch != "gfx950", iface.state.ih_rptr, iface.bars[0].host.view(IH_RINGS[0][0], IH_RING_SIZE, fmt='I')
-  clients = am.enum_soc21_ih_clientid if soc21 else am.enum_soc15_ih_clientid
+  state, rptr, ring = iface.state, iface.state.ih_rptr, iface.bars[0].host.view(IH_RINGS[0][0], IH_RING_SIZE, fmt='I')
+  clients = am.enum_soc21_ih_clientid if (soc21:=not iface.arch.startswith("gfx9")) else am.enum_soc15_ih_clientid
   while rptr != state.ih_wptr:
     entry = [ring[(rptr + i) % (IH_RING_SIZE // 4)] for i in range(8)]
     rptr = (rptr + 8) % (IH_RING_SIZE // 4)
@@ -768,24 +768,24 @@ def ih_interrupt_handler(iface:Any) -> list[str]: # print what the gpu interrupt
 # **** sdma
 
 def sdma_reg(arch:str, name:str, idx:int) -> AMDReg: # a register of an engine: an instance of the sdma block on mi3xx, a part of the gc on navi
-  if arch == "gfx950": return getattr(ips_for(arch, "sdma")[idx], f"regSDMA_{name}")
+  if arch.startswith("gfx9"): return getattr(ips_for(arch, "sdma")[idx], f"regSDMA_{name}")
   return getattr(ip_for(arch, "gc"), f"regSDMA{idx}_{name}")
 
 @uopfunc
 def sdma_init_hw(s:UOp, arch:str) -> UOp:
   gfx12 = arch.startswith("gfx12")
   for idx in range(len(ips_for(arch, "sdma"))):
-    if arch != "gfx950":
+    if not arch.startswith("gfx9"):
       s = WREG32_FIELD(s, sdma_reg(arch, "WATCHDOG_CNTL", idx), queue_hang_count=100) # 10s, 100ms per unit
       s = WREG32_FIELD(s, sdma_reg(arch, "UTCL1_CNTL", idx), resp_mode=3, redo_delay=9)
       s = WREG32_FIELD(s, sdma_reg(arch, "UTCL1_PAGE", idx), rd_l2_policy=2, wr_l2_policy=3, # rd=noa, wr=bypass
                        **({} if gfx12 else {'llc_noalloc':1}))
       s = WREG32_FIELD(s, sdma_reg(arch, "MCU_CNTL" if gfx12 else "F32_CNTL", idx), halt=0, **{"reset" if gfx12 else "th1_reset": 0})
-    s = WREG32_FIELD(s, sdma_reg(arch, "CNTL", idx), trap_enable=1, **({'utc_l1_enable':1} if arch == "gfx950" else {}))
+    s = WREG32_FIELD(s, sdma_reg(arch, "CNTL", idx), trap_enable=1, **({'utc_l1_enable':1} if arch.startswith("gfx9") else {}))
 
   # Doorbells of the engines, in every aid on mi3xx
   doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 * 2
-  if arch != "gfx950": return soc_doorbell_enable(s, arch, port=2, awid=0xe, awaddr_31_28_value=0x3, offset=doorbell, size=20 * 2).sink()
+  if not arch.startswith("gfx9"): return soc_doorbell_enable(s, arch, port=2, awid=0xe, awaddr_31_28_value=0x3, offset=doorbell, size=20 * 2).sink()
   for idx in range(len(ips_for(arch, "sdma"))):
     port, awid, awaddr = [(1, 0xe, 0x1), (2, 0x8, 0x2), (5, 0x9, 0x8), (6, 0xa, 0x9)][idx % 4]
     entry = getattr(ip_for(arch, "nbio"), f"regDOORBELL0_CTRL_ENTRY_{idx + 1}")
@@ -794,24 +794,24 @@ def sdma_init_hw(s:UOp, arch:str) -> UOp:
   return s.sink()
 
 def sdma_halt_engines(s:UOp, arch:str) -> UOp:
-  if arch == "gfx950": return s
+  if arch.startswith("gfx9"): return s
   for idx in range(len(ips_for(arch, "sdma"))):
     s = WREG32_FIELD(s, sdma_reg(arch, "MCU_CNTL" if arch.startswith("gfx12") else "F32_CNTL", idx), halt=1)
   return s
 
 @uopfunc
 def sdma_fini_hw(s:UOp, arch:str) -> UOp:
-  queue, soft_reset = "GFX" if arch == "gfx950" else "QUEUE0", ip_for(arch, "gc").regGRBM_SOFT_RESET
+  queue, soft_reset = "GFX" if arch.startswith("gfx9") else "QUEUE0", ip_for(arch, "gc").regGRBM_SOFT_RESET
   for idx in range(len(ips_for(arch, "sdma"))):
     for name, field in [("RB_CNTL", "rb_enable"), ("IB_CNTL", "ib_enable"), ("DOORBELL", "enable"), ("DOORBELL_OFFSET", "offset")]:
       s = WREG32_FIELD(s, sdma_reg(arch, f"{queue}_{name}", idx), **{field: 0})
-  if arch == "gfx950": return s.sink()
+  if arch.startswith("gfx9"): return s.sink()
   s = WREG32(s, soft_reset, soft_reset_sdma0=1, soft_reset_sdma1=1)
   return WREG32(sleep(s, 0.01), soft_reset, 0x0).sink()
 
 @uopfunc
 def sdma_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int, wptr_addr:int, idx:int) -> UOp:
-  queue, doorbell = "GFX" if arch == "gfx950" else "QUEUE0", am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA
+  queue, doorbell = "GFX" if arch.startswith("gfx9") else "QUEUE0", am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA
   def reg(name:str) -> AMDReg: return sdma_reg(arch, f"{queue}_{name}", idx)
 
   s = s.after(gmc_flush_hdp(s, arch)) # it polls the write pointer, which is in vram
@@ -855,12 +855,12 @@ def psp_init_blocks(arch:str) -> list[tuple]:
   # The toc gives the tmr size, SMU fw should be loaded before TMR
   blocks:list[tuple] = [(psp_init_ring,)]
   if am.PSP_FW_TYPE_PSP_TOC in fw_sos(arch): blocks += [(psp_load_toc,)]
-  if arch != "gfx950": blocks += [(psp_load_ip_fw, am.GFX_FW_TYPE_SMU, fw_smu(arch))]
+  if not arch.startswith("gfx9"): blocks += [(psp_load_ip_fw, am.GFX_FW_TYPE_SMU, fw_smu(arch))]
   if not arch.startswith("gfx12"): blocks += [(psp_setup_tmr,)]
 
   # Firmware of the other blocks, then the rlc starts with it
   blocks += [(psp_load_ip_fw, fw_type, blob) for fw_types, blob in fw_ips(arch) for fw_type in fw_types]
-  if arch == "gfx950": return blocks + [(psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, fw_sos(arch)[am.PSP_FW_TYPE_PSP_RL])]
+  if arch.startswith("gfx9"): return blocks + [(psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, fw_sos(arch)[am.PSP_FW_TYPE_PSP_RL])]
   return blocks + [(psp_autoload_rlc,)]
 
 @uopfunc
@@ -934,7 +934,7 @@ def psp_load_toc(s:UOp, arch:str) -> UOp: # TMR is the size the toc asks for
 def psp_setup_tmr(s:UOp, arch:str) -> UOp:
   cmd, tmr_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SETUP_TMR), am.struct_psp_gfx_cmd_setup_tmr
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
-  if arch == "gfx950": return psp_ring_submit(s, arch, cmd).sink() # no toc, no tmr of ours
+  if arch.startswith("gfx9"): return psp_ring_submit(s, arch, cmd).sink() # no toc, no tmr of ours
   mc_base, paddr_base, tmr_size = [s.cfield(field).load() for field in (State.mc_base, State.paddr_base, State.tmr_size)]
   return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY + tmr_t.buf_phy_addr_lo.offset, mc_base + TMR),
     (PSP_CMD_BODY + tmr_t.system_phy_addr_lo.offset, paddr_base + TMR), (PSP_CMD_BODY + tmr_t.buf_size.offset, tmr_size.cast(dtypes.uint32))]).sink()
