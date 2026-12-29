@@ -30,8 +30,8 @@ PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 
 RING_SIZE, SDMA_MAX_COPY = 16 << 20, 1 << 30
 # of an xcc: shader engines, cus, cus of a shader array
-CUS = {"gfx950": dict(se=4, cu=36, cu_per_sa=9), "gfx1100": dict(se=6, cu=96, cu_per_sa=8), "gfx1102": dict(se=2, cu=32, cu_per_sa=8),
-       "gfx1200": dict(se=2, cu=32, cu_per_sa=8), "gfx1201": dict(se=4, cu=64, cu_per_sa=8)}
+CUS = {"gfx942": dict(se=4, cu=40, cu_per_sa=10), "gfx950": dict(se=4, cu=36, cu_per_sa=9), "gfx1100": dict(se=6, cu=96, cu_per_sa=8),
+       "gfx1102": dict(se=2, cu=32, cu_per_sa=8), "gfx1200": dict(se=2, cu=32, cu_per_sa=8), "gfx1201": dict(se=4, cu=64, cu_per_sa=8)}
 
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
 WAIT_REG_MEM_FUNCTION_EQ  = 3 # ==

@@ -13,9 +13,10 @@ from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, mem_co
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
-PCI_IDS = {0x744c: "gfx1100", 0x7480: "gfx1102", 0x7550: "gfx1201", 0x7551: "gfx1201", 0x7590: "gfx1200", 0x75a0: "gfx950"}
+PCI_IDS = {0x744c: "gfx1100", 0x7480: "gfx1102", 0x7550: "gfx1201", 0x7551: "gfx1201", 0x7590: "gfx1200", 0x74a1: "gfx942", 0x75a0: "gfx950"}
 
 VERSIONS:dict[str, dict[str, tuple[int, int, int]]] = {
+  "gfx942": dict(gc=(9,4,3), sdma=(4,4,2), mp=(13,0,6), nbio=(7,9,0), hdp=(4,4,2), mmhub=(1,8,0), osssys=(4,4,2)),
   "gfx950": dict(gc=(9,5,0), sdma=(4,4,4), mp=(13,0,12), nbio=(7,9,1), hdp=(4,4,2), mmhub=(1,8,1), osssys=(4,4,2)),
   "gfx1100": dict(gc=(11,0,0), sdma=(6,0,0), mp=(13,0,0), nbio=(4,3,0), hdp=(6,0,0), mmhub=(3,0,0), osssys=(6,0,0)),
   "gfx1102": dict(gc=(11,0,2), sdma=(6,0,2), mp=(13,0,7), nbio=(4,3,1), hdp=(6,0,1), mmhub=(3,0,2), osssys=(6,0,2)),
@@ -218,6 +219,12 @@ def fw_gfx(arch:str, name:str) -> tuple:
 def fw_ips(arch:str) -> list[tuple[list[int], memoryview]]:
   gc, ret = "gc_%d_%d_%d" % VERSIONS[arch]["gc"], []
   def add(blob:memoryview, off:int, size:int, *types:str): ret.append(([getattr(am, f"GFX_FW_TYPE_{t}") for t in types], blob[off:off+size]))
+
+  # P2S table
+  if arch == "gfx942":
+    blob, hdr = fw_blob("smu_%d_%d_%d.bin" % VERSIONS[arch]["mp"], versioned_header="struct_smc_firmware_header")
+    for table in (am.struct_smc_soft_pptable_entry * hdr.pptable_count).from_buffer(blob[hdr.pptable_entry_offset:]):
+      if table.id == (__P2S_TABLE_ID_X:=0x50325358): add(blob, table.ppt_offset_bytes, table.ppt_size_bytes, "P2S_TABLE")
 
   # SDMA
   blob, hdr = fw_blob("sdma_%d_%d_%d.bin" % VERSIONS[arch]["sdma"], versioned_header="struct_sdma_firmware_header")
@@ -527,7 +534,7 @@ def gfx_init_gc(s:UOp, arch:str) -> UOp:
     for vmid in range(16):
       s = WREG32(s, gc.regGRBM_GFX_CNTL, vmid=vmid)
       s = WREG32(s, gc.regSH_MEM_CONFIG, **({'retry_disable':1} if arch.startswith("gfx9") else {'initial_inst_prefetch':3}),
-        address_mode=soc.SH_MEM_ADDRESS_MODE_64, alignment_mode=soc.SH_MEM_ALIGNMENT_MODE_UNALIGNED)
+        **({'f8_mode':1} if arch == "gfx942" else {}), address_mode=soc.SH_MEM_ADDRESS_MODE_64, alignment_mode=soc.SH_MEM_ALIGNMENT_MODE_UNALIGNED)
       s = WREG32(s, gc.regSH_MEM_BASES, shared_base=0x1, private_base=0x2)
     s = WREG32(s, gc.regGRBM_GFX_CNTL)
 
@@ -822,7 +829,7 @@ def sdma_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int
   s = WREG32_FIELD(s, reg("DOORBELL_OFFSET"), offset=doorbell * 2)
   s = WREG32_FIELD(s, reg("DOORBELL"), enable=1)
   s = WREG32(s, reg("MINOR_PTR_UPDATE"), 0x0)
-  poll = {"gfx1100": {'f32_wptr_poll_enable':1}, "gfx950": {}}.get(arch, {'mcu_wptr_poll_enable':1})
+  poll = {"gfx1100": {'f32_wptr_poll_enable':1}, "gfx942": {}, "gfx950": {}}.get(arch, {'mcu_wptr_poll_enable':1})
   s = WREG32(s, reg("RB_CNTL"), **poll, rb_vmid=0, rptr_writeback_enable=1, rptr_writeback_timer=4, rb_enable=1, rb_priv=1,
              rb_size=(ring_size//4).bit_length()-1)
   return WREG32_FIELD(s, reg("IB_CNTL"), ib_enable=1).sink()
