@@ -471,7 +471,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         picked_idx, picked_mask, cand = None, None, None
         if yoco_mode == 1 and i == last_kv_src:
           assert pools is not None and index_k is not None
-          return Tensor(pools.uop.after(index_k.uop))[:, :1, :1].sum().cast(dtypes.int32).to(tokens.device)
+          return (pools[:, :1, :1].sum() + index_k[:, :1, :1].sum()).cast(dtypes.int32).to(tokens.device)
         if yoco_mode == 2 and i == last_kv_src and 0 < yoco_tail < T_pad and not symbolic:
           sl0 = T_pad - yoco_tail
           x, h = x[:, sl0:].contiguous(), h[:, sl0:].contiguous()
