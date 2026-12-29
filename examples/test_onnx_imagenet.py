@@ -26,9 +26,8 @@ from tinygrad.helpers import fetch, getenv
 def imagenet_dataloader(cnt=0):
   input_mean = Tensor([0.485, 0.456, 0.406]).reshape(1, -1, 1, 1)
   input_std = Tensor([0.229, 0.224, 0.225]).reshape(1, -1, 1, 1)
-  files = get_val_files()
-  random.shuffle(files)
-  files = files[:cnt]
+  # the same pictures every run
+  files = random.Random(0).sample(sorted(get_val_files()), cnt)
   cir = get_imagenet_categories()
   for fn in files:
     img = Image.open(fn)
@@ -74,6 +73,7 @@ if __name__ == "__main__":
     t = p.to('cpu').argmax().item()
     hit += y==t
     print(f"target: {y:3d}  pred: {t:3d}  acc: {hit/(i+1)*100:.2f}%")
+  assert hit*100 >= (min_acc:=getenv("ASSERT_MIN_ACC", 0))*cnt, f"{hit} of {cnt} right, expected {min_acc}%"
 
   MS_TARGET = 13.4
   print(f"need {GlobalCounters.global_ops/1e9*(1000/MS_TARGET):.2f} GFLOPS for {MS_TARGET:.2f} ms")
