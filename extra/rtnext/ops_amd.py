@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Any, Callable, Iterator, NamedTuple, cast
-import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit
+import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, select
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -795,6 +795,9 @@ class PCIIface:
     return list(range(start, start + size, 0x1000)), not self.state.hive
 
   def sleep(self, timeout:int):
+    if self.state.irq:
+      (poller:=select.poll()).register(self.state.irq, select.POLLIN)
+      if poller.poll(timeout): os.read(self.state.irq, 8)
     self.report = ih_interrupt_handler(self)
     if self.state.fault: raise RuntimeError("Device is in error state")
 
