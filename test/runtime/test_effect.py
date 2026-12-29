@@ -216,7 +216,7 @@ class TestEffectOrder(unittest.TestCase):
     def kernel(C:UOp) -> UOp:
       t = UOp.range(8, 0, AxisType.LOCAL)
       tmp = UOp.placeholder((8,), dtypes.int, slot=0, addrspace=AddrSpace.LOCAL)
-      st = tmp[t].store(t.cast(dtypes.int)).end(t)
+      st = tmp[t].store(t.cast(dtypes.int)).end(t).barrier()
       return C[t].store(tmp.after(st)[7-t]).end(t).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(8, dtype=dtypes.int), fxn=kernel)[0].tolist(), [7-i for i in range(8)])
 
@@ -227,7 +227,7 @@ class TestEffectOrder(unittest.TestCase):
       t0, t1 = UOp.range(4, 0, AxisType.LOCAL), UOp.range(2, 1, AxisType.LOCAL)
       i = t0*2+t1
       tmp = UOp.placeholder((8,), dtypes.int, slot=0, addrspace=AddrSpace.LOCAL)
-      st = tmp[i].store(i.cast(dtypes.int)).end(t0, t1)
+      st = tmp[i].store(i.cast(dtypes.int)).end(t0, t1).barrier()
       return C[i].store(tmp.after(st)[t0*2+1-t1]).end(t0, t1).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(8, dtype=dtypes.int), fxn=kernel)[0].tolist(), [i^1 for i in range(8)])
 

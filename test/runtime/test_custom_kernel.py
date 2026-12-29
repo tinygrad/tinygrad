@@ -875,7 +875,8 @@ class TestUnshardStore(unittest.TestCase):
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
       frag = UOp.placeholder((8,), dtypes.float32, 0, addrspace).unshard((0,), (ty,))
-      return C.store(frag.after(frag.store(A))).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
+      st = frag.store(A).barrier() if addrspace is AddrSpace.LOCAL else frag.store(A)
+      return C.store(frag.after(st)).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
     a = Tensor.arange(64, dtype=dtypes.float32)
     out = _run_fragment_kernel(self, kernel, (64,), inputs=(a,))
     np.testing.assert_equal(out, a.numpy())
