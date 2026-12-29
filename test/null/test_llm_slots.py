@@ -73,7 +73,7 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIn(1, {len(rows) for rows in adapter.decode_calls})
     self.assertTrue(all(len(rows) == len(set(rows)) for rows in adapter.decode_calls))
 
-  def test_stable_decode_reuses_output_and_temperature(self):
+  def test_stable_decode_reuses_output_and_generation_params(self):
     model = self.model(1)
     adapter = ModelAdapter(model, prefill_chunk=3)
     sched = Scheduler(adapter, prefill_chunk=3)

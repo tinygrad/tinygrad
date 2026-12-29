@@ -220,7 +220,7 @@ class ModelAdapter:
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
     self._clock = 0
     self._last_decode: tuple[tuple[Request, ...], Tensor]|None = None
-    self._last_temperature: tuple[tuple[float, ...], Tensor]|None = None
+    self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
     self._clock += 1
@@ -291,9 +291,9 @@ class ModelAdapter:
       else Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
     positions = tuple(req.n for req in reqs)
     temperatures = tuple(req.temperature for req in reqs)
-    if self._last_temperature is None or self._last_temperature[0] != temperatures:
-      self._last_temperature = (temperatures, Tensor([temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures]))
-    out = self.model(tokens, positions, self._last_temperature[1], cache_slots=tuple(state.id for state in states)).realize()
+    if self._generation_params is None or self._generation_params[0] != temperatures:
+      self._generation_params = (temperatures, Tensor([temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures]))
+    out = self.model(tokens, positions, self._generation_params[1], cache_slots=tuple(state.id for state in states)).realize()
     self._last_decode = (batch, out)
     decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
     assert len(decoded) == len(reqs)
