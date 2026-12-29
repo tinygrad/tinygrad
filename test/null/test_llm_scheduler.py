@@ -40,6 +40,7 @@ class FakeState:
   restored: bool = False
 
 class FakeFixedSlotAdapter:
+  prefill_chunk = 2048
   def __init__(self, slots:int=2, max_context:int=64, cache_entries:int=8, recurrent:bool=False,
                scripts:dict[tuple[int, ...], list[int]]|None=None):
     self.slots, self.max_context, self.cache_entries, self.recurrent = slots, max_context, cache_entries, recurrent

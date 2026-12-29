@@ -76,6 +76,7 @@ def main():
   parser.add_argument("--model", "-m", default=list(models.keys())[0],
                       help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
+  parser.add_argument("--slots", type=int, default=0, help="Number of cache slots")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
@@ -113,10 +114,11 @@ def main():
       spec_jit = jits.pop("spec", None)
       model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
                         ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=len(kv['tokenizer.ggml.tokens']))
-    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
+    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard, max_slots=args.slots)
     else:
       draft = ggufs[1] if args.draft else None
-      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens)
+      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
+                                        max_slots=args.slots)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "

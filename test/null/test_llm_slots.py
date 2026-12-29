@@ -77,7 +77,7 @@ class FixedSlotTest(unittest.TestCase):
     model = self.model(1)
     model.warmup()  # legacy rollout uses temperature shape (1,), which the slotted B=1 path must match
     adapter = ModelAdapter(model)
-    sched = Scheduler(adapter, prefill_chunk=adapter.prefill_chunk)
+    sched = Scheduler(adapter)
     req = Request([1], max_tokens=2)
     expected = self.reference(model, [1], 2)
     sched.submit(req)

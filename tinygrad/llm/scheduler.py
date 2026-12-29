@@ -14,15 +14,16 @@ class StepResult:
 
 class Request:
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
-               temperature:float=0.0):
+               temperature:float=0.0, log_prefix:str=""):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
-    self.disconnected, self.max_tokens, self.temperature = disconnected, max_tokens, temperature
+    self.disconnected, self.max_tokens, self.temperature, self.log_prefix = disconnected, max_tokens, temperature, log_prefix
     self.generated: list[int] = []
     self.history = self.ids.copy()
     self.n = 0
     self.state: Any = None  # opaque adapter-owned execution/cache state
     self.finish_reason = "stop"
+    self.cached_tokens: int|None = None
     self.error: Exception|None = None
     self.out: queue.Queue[int|None] = queue.Queue()
     self.done = False
@@ -35,7 +36,7 @@ class Request:
 
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int|None=None, is_end:Callable[[int], bool]|None=None):
-    adapter_chunk = getattr(adapter, "prefill_chunk", 2048)
+    adapter_chunk = adapter.prefill_chunk
     if prefill_chunk is not None and prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if prefill_chunk is not None and prefill_chunk > adapter_chunk: raise ValueError("prefill_chunk exceeds adapter capacity")
     self.adapter, self.prefill_chunk, self.is_end = adapter, adapter_chunk if prefill_chunk is None else prefill_chunk, is_end or (lambda _: False)
@@ -75,6 +76,20 @@ class Scheduler:
     req.out.put(None)
     if self.failed is not None: raise self.failed
 
+  def cancel_all(self) -> None:
+    requests = []
+    while True:
+      try: requests.append(self.waiting.get_nowait())
+      except queue.Empty: break
+    requests += [*self.pending, *self.filling, *self.decoding]
+    self.pending.clear()
+    self.filling.clear()
+    self.decoding.clear()
+    for req in requests:
+      try: self._finish(req, keep=False, error=RuntimeError("scheduler stopped"))
+      except Exception as e:
+        if e is not self.failed: raise
+
   def _cancel_disconnected(self) -> bool:
     cancelled = False
     for req in [*self.pending, *self.filling, *self.decoding]:
@@ -103,6 +118,7 @@ class Scheduler:
       if req.state is None or not 0 <= req.n <= target or (not req.generated and req.n == target):
         self._finish(req, keep=False, error=RuntimeError("adapter returned an invalid initial cache frontier"))
       else:
+        if req.cached_tokens is None: req.cached_tokens = req.n
         # A fully restored resumed request can go straight to decode; an initial prompt must produce its first token in prefill.
         (self.decoding if req.n == target else self.filling).append(req)
       admitted = True
