@@ -73,7 +73,7 @@ from tinygrad.llm.serve import LLMServer
 
 def serve(port:int, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:Any):
   # lower GIL switch interval so short C/syscall releases during GPU polling don't starve HTTP streaming threads
-  sys.setswitchinterval(min(sys.getswitchinterval(), 5e-5))
+  if sys.getswitchinterval() > 5e-5: sys.setswitchinterval(5e-5)
   LLMServer(('', port), model, model_name, tok, template).serve_forever()
 
 def main():
