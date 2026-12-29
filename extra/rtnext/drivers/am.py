@@ -48,7 +48,7 @@ class State(PCIDevState):
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
-def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 17,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
+def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 19,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
 def vram_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram")).replace(arg=replace(m.arg, volatile=True))
 
 # boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
@@ -164,7 +164,7 @@ def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return cfg_read(s, off, s
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
   return RCFG(s.after(cfg_write(s, off, size, val)), off, size)[0]
 
-# registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
+# registers after the mmio bar (2MB on mi3xx) are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
   if (addr:=reg.addr[0]) < mmio_for(s).max_numel(): return mem_load(s, mmio_for(s), addr)
   return mem_load(mem_store(s, mmio_for(s), 0x14, addr * 4), mmio_for(s), 0x15)
