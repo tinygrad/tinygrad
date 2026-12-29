@@ -32,6 +32,7 @@ class TestDSPCompiler(unittest.TestCase):
       vals = [v for v in (dt.min, -7, -1, 0, 1, 3, 100, dt.max) if v >= dt.min]
       # dt.min // -1 doesn't fit in dt
       pairs = [(a, b) for a in vals for b in vals if b != 0 and (a, b) != (dt.min, -1)]
+      pairs = (pairs * 1024)[:1024]
       a, b = [Tensor(x, dtype=dt).realize() for x in zip(*pairs)]
       self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
       self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
@@ -102,12 +103,15 @@ class TestDSPBatch(unittest.TestCase):
       for v in vals * 2: self.assertEqual(f(x, k.bind(UOp.const(v))).tolist(), [(y + v) * 2 for y in (2, 3)], dt)
 
   def test_live_library_stays_open(self): # the other batches close each other's
-    f, x = TinyJit(lambda x: (x * 2).realize()), Tensor([1, 2, 3]).realize()
-    with patch("tinygrad.runtime.ops_dsp.MAX_LIBS", 2), patch.dict(Device.default.libs, clear=True):
-      for _ in range(3): f(x)
-      for i in range(1, 4): self.assertEqual((x + i).tolist(), [1 + i, 2 + i, 3 + i])
-      self.assertEqual(len(Device.default.libs), 2)
-      self.assertEqual(f(x).tolist(), [2, 4, 6])
+    f, x, dev = TinyJit(lambda x: (x * 2).realize()), Tensor([1, 2, 3]).realize(), Device.default
+    for _ in range(3): f(x)
+    limit = max(len(dev.libs), len(set(dev.batches.values())) + 1) # at least one library can close
+    with patch("tinygrad.runtime.ops_dsp.MAX_LIBS", limit), patch.object(dev.iface, "close_lib", wraps=dev.iface.close_lib) as close:
+      for i in range(1, limit + 1): self.assertEqual((x + i).tolist(), [1 + i, 2 + i, 3 + i])
+    close.assert_called()
+    self.assertEqual(len(dev.libs), limit)
+    self.assertLessEqual(set(dev.batches.values()), dev.libs.keys())
+    self.assertEqual(f(x).tolist(), [2, 4, 6])
 
 @unittest.skipIf(Device.DEFAULT != "DSP" or DEV.interface == "MOCK", "needs a real DSP")
 class TestDSPDevice(unittest.TestCase):
