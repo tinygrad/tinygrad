@@ -343,8 +343,8 @@ class TestFastIdiv(unittest.TestCase):
       uops = to_uops_list([a], ren=Device[Device.DEFAULT].renderer)
       Device[Device.DEFAULT].renderer.render(uops)
       ops = [x.op for x in uops]
-      self.assertIn(Ops.SHR, ops, f"For dtype={dt} divison by power of two did not simplify to shift")
-      self.assertNotIn(Ops.TRUNCDIV, ops, f"For dtype={dt} divison by power of two did not simplify to shift")
+      self.assertIn(Ops.SHR, ops, f"For dtype={dt} division by power of two did not simplify to shift")
+      self.assertNotIn(Ops.TRUNCDIV, ops, f"For dtype={dt} division by power of two did not simplify to shift")
 
   def test_floormod_power_of_two(self):
     # MOD by a power of two lowers to AND (correct floor mod for any sign in two's complement)

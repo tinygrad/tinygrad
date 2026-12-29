@@ -1595,7 +1595,7 @@ class TestUOpBecome(unittest.TestCase):
     add = (a+b).reshape(8, 2)
     check_schedule(add, 1)
     assert UPat(Ops.BUFFER).match(add.uop.base, {})
-    # the shape is preserverd in the becomes_map.
+    # the shape is preserved in the becomes_map.
     self.assertEqual(add.uop.shape, (8, 2))
     assert add.uop is not add.uop.base
 

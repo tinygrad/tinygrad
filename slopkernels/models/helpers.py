@@ -46,6 +46,6 @@ def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softc
     k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)
     return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device),),
                        lg.contiguous(), temperature.to(lg.device).float().reshape(1), seed, cnt)[0]
-  logits = finalize_logits(lg, vocab_size, scale, softcap) / temperature.float().maximum(1e-12)
-  gumbel = logits - Tensor.rand_like(logits).maximum(1e-12).log().neg().log()
-  return (ret if (ret := ops.argmax(gumbel, keepdim=True)) is not None else gumbel.argmax(-1, keepdim=True)).cast(dtypes.int32)
+  logits, temp = finalize_logits(lg, vocab_size, scale, softcap), temperature.to(lg.device).float()
+  scores = (temp > 0).where(logits / temp.maximum(1e-12) - Tensor.rand_like(logits).maximum(1e-12).log().neg().log(), logits)
+  return (ret if (ret := ops.argmax(scores, keepdim=True)) is not None else scores.argmax(-1, keepdim=True)).cast(dtypes.int32)

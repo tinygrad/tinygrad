@@ -565,6 +565,11 @@ class TestCustomKernel(unittest.TestCase):
     with Context(CHECK_OOB=0):
       self.assertEqual(Tensor.custom_kernel(a, b, c, fxn=kernel)[1].tolist(), [12])
 
+  def test_unsigned_index_wrap(self):
+    def kernel(o, x, j): return UOp.sink(o[0].store(x[j[0]-1]), o[1].store(x[j[1]+1]), arg=KernelInfo(opts_to_apply=()))
+    x, j = Tensor.arange(261).contiguous(), Tensor([5, 255], dtype=dtypes.uint8)
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(x, j, fxn=kernel)[0].tolist(), [4, 0])
+
   def test_index_vector_bitcast_widen(self):
     def kernel(A:UOp, B:UOp): return B[0].store(A.index().load().bitcast(dtypes.int32)[1]).sink(arg=KernelInfo(opts_to_apply=()))
     _, b = Tensor.custom_kernel(Tensor([1, 2, -3, 4], dtype=dtypes.int16).contiguous(), Tensor.zeros(1, dtype=dtypes.int32).contiguous(), fxn=kernel)
@@ -650,7 +655,7 @@ class TestCustomKernelArgs(unittest.TestCase):
         self.assertEqual(run_kernel_args(out, f"add_var_{n_slot}_1"), ["n" if i == n_slot else None for i in range(3)])
         self.assertEqual(out.tolist(), [6, 7, 8, 9])
 
-  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isnt the default")
+  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isn't the default")
   def test_scalar_arg_first_other_device(self):
     srcs = [Tensor(Variable("n", 0, 100, dtypes.int).bind(5), device="PYTHON"), Tensor.empty(4, dtype=dtypes.int, device="PYTHON"),
             Tensor([1, 2, 3, 4], dtype=dtypes.int, device="PYTHON").realize()]
@@ -875,7 +880,8 @@ class TestUnshardStore(unittest.TestCase):
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
       frag = UOp.placeholder((8,), dtypes.float32, 0, addrspace).unshard((0,), (ty,))
-      return C.store(frag.after(frag.store(A))).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
+      st = frag.store(A).barrier() if addrspace is AddrSpace.LOCAL else frag.store(A)
+      return C.store(frag.after(st)).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
     a = Tensor.arange(64, dtype=dtypes.float32)
     out = _run_fragment_kernel(self, kernel, (64,), inputs=(a,))
     np.testing.assert_equal(out, a.numpy())

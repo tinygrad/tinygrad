@@ -325,7 +325,7 @@ class Darknet:
           conv_biases = conv_biases.reshape(shape=tuple(conv.bias.shape))
           # Copy
           conv.bias = conv_biases
-        # Load weighys for conv layers
+        # Load weights for conv layers
         num_weights = math.prod(conv.weight.shape)
         conv_weights = Tensor(weights[ptr:ptr+num_weights].astype(np.float32))
         ptr += num_weights

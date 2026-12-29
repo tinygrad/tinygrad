@@ -69,7 +69,7 @@ class X86Ops(FastEnum):
   CMOVNE = auto()
   VBLENDVPS = auto(); VBLENDVPD = auto()
   # jumps
-  JNE = auto(); JGE = auto(); JMP = auto()
+  JNE = auto(); JGE = auto(); JAE = auto(); JMP = auto()
   # vectorize / gep
   VINSERTPS = auto(); VPSRLDQ = auto()
   VPEXTRW = auto(); VPEXTRD = auto()
@@ -106,10 +106,10 @@ class X86GroupOp:
               X86Ops.VCVTPS2PH, X86Ops.VPEXTRW, X86Ops.VPEXTRD}
 
   # X86Ops that read flags
-  ReadFlags = {X86Ops.CMOVNE, X86Ops.SETB, X86Ops.SETL, X86Ops.SETE, X86Ops.SETNE, X86Ops.JNE, X86Ops.JGE}
+  ReadFlags = {X86Ops.CMOVNE, X86Ops.SETB, X86Ops.SETL, X86Ops.SETE, X86Ops.SETNE, X86Ops.JNE, X86Ops.JGE, X86Ops.JAE}
 
   # X86Ops that jump, their first src is what the LABEL they jump to marks
-  Jump = {X86Ops.JNE, X86Ops.JGE, X86Ops.JMP}
+  Jump = {X86Ops.JNE, X86Ops.JGE, X86Ops.JAE, X86Ops.JMP}
 
   # X86Ops whose first src is the rm field. a TwoAddress op drops its first src in encode, so its Rm2nd src ends up first
   Rm1st = {X86Ops.MOV, X86Ops.VMOVSS, X86Ops.VMOVSD, X86Ops.VMOVUPS, X86Ops.MOVZX, X86Ops.MOVSX, X86Ops.MOVSXD, X86Ops.VMOVD, X86Ops.VMOVQ,
@@ -265,7 +265,9 @@ def fold_address(x:UOp) -> tuple[UOp, UOp, UOp]:
   scale = 1 if base in (RSP, RDI) else base.dtype.itemsize
   sz = UOp.cconst(base.dtype.itemsize, dtypes.u32)
   if idx.op is Ops.ADD and is_imm(c:=idx.src[1]) and dtypes.i32.min <= (disp:=c.src[0].val * scale) <= dtypes.i32.max:
-    return (_cast(idx.src[0]), _disp(disp), sz)
+    # the address adds in 64 bits, so a narrower sum only folds if it can't wrap in its own dtype
+    if idx.dtype is dtypes.uint64 or idx.vmax == idx.src[0].vmax + c.src[0].val:
+      return (_cast(idx.src[0]), _disp(disp), sz)
   if is_imm(idx):
     v = idx.src[0].val
     if dtypes.i32.min <= (disp:=v*scale) <= dtypes.i32.max: return (UOp.cconst(0, dtypes.u64), _disp(disp), sz)
@@ -485,11 +487,11 @@ def label(x:UOp) -> UOp: return x.ins(X86Ops.LABEL, dtype=dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.cconst(0, dtypes.i32).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
-  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JGE, c)]
+  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
+  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JAE if x.dtype in dtypes.uints else X86Ops.JGE, c)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
-  inc = c.ins(X86Ops.ADDi, UOp.cconst(1, dtypes.i32), regs=regs(c.src[0]))
+  inc = c.ins(X86Ops.ADDi, unwrap(to_imm(UOp.cconst(1, c.dtype))), regs=regs(c.src[0]))
   return (end:=x.replace(src=(x.src[0], c.src[1]))), [inc, end]
 
 pre_regalloc_matcher = PatternMatcher([
@@ -663,6 +665,7 @@ encodings = {
   # jumps are encoded with a placeholder which gets patched later once the real offset is known
   X86Ops.JNE: lambda x: bytes([0x0F, 0x85]) + int(0).to_bytes(4),
   X86Ops.JGE: lambda x: bytes([0x0F, 0x8D]) + int(0).to_bytes(4),
+  X86Ops.JAE: lambda x: bytes([0x0F, 0x83]) + int(0).to_bytes(4),
   X86Ops.JMP: lambda x: bytes([0xE9]) + int(0).to_bytes(4),
   X86Ops.RET: lambda x: bytes([0xC3]),
 }
