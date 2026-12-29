@@ -97,6 +97,7 @@ def _buffer(b:UOp, inputs:tuple[UOp, ...]) -> Buffer: return cast(Buffer, _resol
 
 def exec_copy(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   dest, src = [_buffer(b, ctx.input_uops).ensure_allocated() for b in get_call_arg_uops(call)[:2]]
+  src.allocator._prefetch(src._buf)
   if dest.get_storage().host is not None and src.get_storage().host is not None:
     for b in (dest, src): b.allocator.dev.synchronize()
     with cpu_profile(f"{src.device} -> {dest.device}", f"{src.device}:COPY"): dest.host[:] = src.host[:]
