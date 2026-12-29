@@ -27,7 +27,7 @@ from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.late.linearizer import add_control_flow, do_split_ends, pm_split_ends, linearize
+from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -162,7 +162,7 @@ def fix_group_for_reduce(x:UOp):
   reduce_weak = [x.replace(arg=(AxisType.WEAK, x.axis_id[0]+100, *x.axis_id[1:])) for x in reduce_gfr]
   buf = ret.stage(*reduce_gfr, arg=StageOpts(None, AddrSpace.LOCAL)).index(*reduce_weak)
 
-  # do the final reduce (if/barrier are added in gpudims step)
+  # do the final reduce (the if is added in gpudims step, the barriers in add_local_buffer)
   # NOTE: we remove all horizontal reduces here, they remain in the first reduce
   return buf.reduce(*reduce_weak, arg=(x.arg[0], 0))
 
@@ -224,23 +224,17 @@ pm_expand_value_bitcast = PatternMatcher([
 ])
 
 def add_local_buffer(ctx, x:UOp):
-  upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
+  is_local = x.arg.addrspace is AddrSpace.LOCAL
+  ranges = x.ranges if is_local else ()
+  upstream_locals = [u for u in ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)]
   buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(ctx), addrspace=x.arg.addrspace)
-  st = buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
-  return buf.after(st.barrier() if x.arg.addrspace is AddrSpace.LOCAL else st).index(*upstream_locals)
-
-def add_stage_war_barrier(end:UOp):
-  rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0)]
-  if not rngs: return None
-  body, *rest = end.src
-  cond = end.src[2:] if end.op is Ops.BACKEDGE else ()
-  if body.op is Ops.BARRIER and all(c in body.backward_slice for c in cond): return None
-  if not any(u.op is Ops.STAGE and u.arg.addrspace is AddrSpace.LOCAL and any(r in u.ranges for r in rngs) for u in end.backward_slice): return None
-  if end.op is Ops.END and len(rest) > 1: return do_split_ends(end)
-  return end.replace(src=(body.barrier(*cond), *rest))
+  # all threads must finish reading the previous iteration before this one overwrites it
+  loops = [u for u in ranges if u.axis_type in (AxisType.WEAK, AxisType.LOOP)]
+  dest = buf.after(UOp.barrier(*loops)) if loops else buf
+  st = dest.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
+  return buf.after(st.barrier() if is_local else st).index(*upstream_locals)
 
 pm_add_local_buffers = PatternMatcher([
-  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_stage_war_barrier),
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
   # buffer and alloc are treated the same way, cannocalize to one op
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
@@ -299,7 +293,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
 
   # add locals
-  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, bottom_up=True, name="add local buffers")
+  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, name="add local buffers")
 
   # group GPU dimensions early so their index arithmetic goes through normal lowering
   sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
