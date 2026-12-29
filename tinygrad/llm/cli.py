@@ -158,7 +158,10 @@ def main():
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template, temperature=temperature).serve_forever()
+  if args.serve:
+    # lower GIL switch interval to prevent HTTP streaming thread starvation
+    sys.setswitchinterval(5e-4)
+    LLMServer(('', args.serve), model, model_name, tok, template, temperature=temperature).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
