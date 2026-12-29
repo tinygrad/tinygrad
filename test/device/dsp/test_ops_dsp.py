@@ -136,6 +136,11 @@ class TestDSPPrefetch(unittest.TestCase):
     for step, row in ((0, 1), (7, 8), (16, 16)): # the last step has no next one
       self.assertEqual(start.src[1].substitute({r: r.const_like(step)}).ssimplify(), row*4097)
 
+  def test_flipped_outer_loop(self):
+    (start,) = self.starts(Tensor.empty(17, 4097).flip(0) + 1)
+    (r,) = start.ranges
+    self.assertEqual(start.src[1].substitute({r: r.const_like(0)}).ssimplify(), 15*4097 - 8192//4)
+
   def test_flipped_inner_loop(self): # the loads of a step go down, a fetch goes up from the lowest one
     (start,) = self.starts(Tensor.empty(17, 4096).flip(1) + 1)
     (r,) = start.ranges
@@ -174,6 +179,10 @@ class TestDSPMemory(unittest.TestCase):
     a, b = [Tensor(np.full(41 << 20, i, dtype=np.uint8)).realize() for i in (1, 2)]
     self.assertIsNot(a.uop.base.buffer.meta, b.uop.base.buffer.meta)
     self.assertEqual((a[-4:] + b[-4:]).tolist(), [3] * 4)
+
+  def test_vector_reads_are_mapped(self):
+    Buffer("DSP", 1, preallocate=True)
+    for heap, host in Device.default.allocator.chunks: self.assertLessEqual(heap.size + 128, host.nbytes)
 
   def test_kernel_with_many_buffers(self):
     self.assertEqual(sum(Tensor([i, 2 * i]).realize() for i in range(40)).tolist(), [780, 1560])

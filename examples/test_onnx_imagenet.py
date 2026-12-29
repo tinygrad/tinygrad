@@ -3,7 +3,7 @@ import numpy as np
 from extra.datasets.imagenet import get_imagenet_categories, get_val_files, center_crop
 from examples.benchmark_onnx import load_onnx_model
 from PIL import Image
-from tinygrad import Tensor, dtypes, GlobalCounters
+from tinygrad import Tensor, GlobalCounters
 from tinygrad.engine.jit import jit_save
 from tinygrad.helpers import fetch, getenv
 
@@ -24,8 +24,8 @@ from tinygrad.helpers import fetch, getenv
 # VIZ=1 python3 examples/benchmark_onnx.py /tmp/model.quant.onnx
 
 def imagenet_dataloader(cnt=0):
-  input_mean = Tensor([0.485, 0.456, 0.406]).reshape(1, -1, 1, 1)
-  input_std = Tensor([0.229, 0.224, 0.225]).reshape(1, -1, 1, 1)
+  input_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, -1, 1, 1)
+  input_std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, -1, 1, 1)
   # the same pictures every run
   files = random.Random(0).sample(sorted(get_val_files()), cnt)
   cir = get_imagenet_categories()
@@ -33,9 +33,9 @@ def imagenet_dataloader(cnt=0):
     img = Image.open(fn)
     img = img.convert('RGB') if img.mode != "RGB" else img
     img = center_crop(img)
-    img = np.array(img)
-    img = Tensor(img).permute(2,0,1).reshape(1,3,224,224)
-    img = ((img.cast(dtypes.float32)/255.0) - input_mean) / input_std
+    # numpy, so that only the model runs on the device
+    img = np.array(img, dtype=np.float32).transpose(2,0,1).reshape(1,3,224,224)
+    img = Tensor((img/255.0 - input_mean) / input_std)
     y = cir[fn.split("/")[-2]]
     yield img,y
 

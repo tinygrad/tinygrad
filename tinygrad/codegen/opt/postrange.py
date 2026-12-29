@@ -100,7 +100,7 @@ class Scheduler:
       is_reduce = rng in self.reduce_ranges
       if new_type is AxisType.UPCAST:
         if is_reduce: check(amt <= 32, "don't unroll more than 32")
-        else: check(self.ren.target.device == "DSP" or amt <= 16, "don't upcast more than 16")
+        else: check(bool(self.ren.vector_dtypes) or amt <= 16, "don't upcast more than 16")
       # prevents METAL compiler hangs
       if self.reduceop is not None and ((new_type is AxisType.LOCAL and is_reduce) or self.group_for_reduces):
         upcast_local_sz = prod([self.full_shape[a] for a in self.axes_of(AxisType.UPCAST, reduce=False)+self.axes_of(AxisType.WARP, AxisType.LOCAL)])
@@ -177,7 +177,8 @@ class Scheduler:
           if DEBUG >= 3:
             print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges]}",
                               f"{[(x.axis_id,x.vmax+1) for x in in1_ranges]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")
-          if not len(in0_ranges) or not len(in1_ranges) or not len(red_ranges): continue
+          # a one-row tile also fits a vector times a matrix, with no M range to split
+          if not in0_ranges and tc.dims[1] == 1: in0_ranges = [UOp.range(1, -1)]
 
           # pick ranges
           # NOTE: in1 and in0 are switched because tc.dims is (N, M, K)

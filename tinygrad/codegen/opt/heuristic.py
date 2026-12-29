@@ -2,7 +2,7 @@ import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
-from tinygrad.codegen.late.coalesce import dsp_lanes, image_valid_dims
+from tinygrad.codegen.late.coalesce import vector_lanes, image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
@@ -109,13 +109,24 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       to_upcast.append(axis)
   for axis in to_upcast[::-1]: k.apply_opt(Opt(OptOps.SPLIT, axis, (0, AxisType.UPCAST)))
 
-  # on DSP an axis that every access walks in order, or doesn't use, becomes one vector register of the narrowest type
-  if k.ren.target.device == "DSP" and k.upcast_size() == 1:
-    for axis, n in itertools.product(k.upcastable_dims(), dsp_lanes(*(types:={b.dtype for b in k.bufs}))):
+  # with vector registers an axis that every access walks in order, or doesn't use, becomes one vector register of the narrowest type
+  if k.ren.vector_dtypes and k.upcast_size() == 1:
+    types = [b.dtype for b in reversed(k.bufs)]
+    for axis, n in itertools.product(axes:=k.upcastable_dims(), lanes:=vector_lanes(k.ren, *types)):
       if n*min(dt.itemsize for dt in types) > 128 or k.full_shape[axis]%n != 0: continue
       if any(t is not k.rngs[axis] and k.rngs[axis] in t.ranges for b in k.bufs for t in b.src[1].get_idx().split_uop(Ops.ADD)): continue
       k.apply_opt(Opt(OptOps.SPLIT, axis, (n, AxisType.UPCAST)))
+      if k.ren.vector_bytes and (axes:=k.upcastable_dims(reduce=True)) and k.full_shape[axes[-1]] <= 8:
+        k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (0, AxisType.UPCAST)))
       return k
+
+    # a widening operation can fill one input register across several trailing axes
+    if k.ren.vector_bytes and lanes and len(axes) == k.shape_len and len(types) == 2 and types[0].itemsize > types[1].itemsize:
+      n = k.ren.vector_bytes//types[1].itemsize
+      for axis in reversed(axes[:-1]):
+        if (tail:=prod(k.full_shape[axis+1:])) >= n or n%tail or k.full_shape[axis]%(n//tail): continue
+        for i,r in enumerate(k.rngs[axis:]): k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(r), (n//tail if i == 0 else 0, AxisType.UPCAST)))
+        return k
 
   # potentially do more upcasts of non reduce axes based on a heuristic
   upcasted_axis: set[int] = set()
@@ -150,8 +161,11 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     if (axes:=k.upcastable_dims(reduce=True)) and (k.upcast_size() <= 4 or not k.axes_of(AxisType.UPCAST, reduce=True)) and k.upcast_size() < 64:
       if (s:=k.full_shape[axes[-1]]) <= 32:
         k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (0, AxisType.UPCAST)))
-        # if it's small, upcast a second reduce dimension too
-        if (axes:=k.upcastable_dims(reduce=True)) and s <= 3 and k.full_shape[axes[-1]] <= 3:
+        # unroll whole vectors together, or both dimensions of a small reduction
+        if (axes:=k.upcastable_dims(reduce=True)) and k.ren.vector_bytes and s*min(b.dtype.itemsize for b in k.bufs) == k.ren.vector_bytes:
+          if (unroll:=next((n for n in range(8,1,-1) if k.full_shape[axes[-1]]%n == 0), None)):
+            k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (unroll, AxisType.UPCAST)))
+        elif axes and s <= 3 and k.full_shape[axes[-1]] <= 3:
           k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (0, AxisType.UPCAST)))
       elif k.full_shape[axes[-1]] % 4 == 0:
         k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))

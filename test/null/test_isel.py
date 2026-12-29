@@ -13,7 +13,8 @@ def lane(y:UOp, i:int) -> UOp: return y.index(UOp.cconst(i, dtypes.int))
 class TestIselX86(unittest.TestCase):
   def isel_rewrite(self, x:UOp):
     x = pack_args(x, ProgramInfo.from_sink(x).params)
-    return graph_rewrite(x, X86Renderer(Target(device="CPU", arch="x86_64")).isel_matcher, bottom_up=True)
+    ren = X86Renderer(Target(device="CPU", arch="x86_64"))
+    return graph_rewrite(x, ren.isel_matcher, ctx=ren, bottom_up=True)
 
   def test_reject_source(self):
     sink = UOp.sink(arg=KernelInfo("foo"))
@@ -62,6 +63,19 @@ class TestIselX86(unittest.TestCase):
       sink = to_program(t.schedule_linear().src[-1].src[0], renderer).src[0]
       for u in sink.toposort():
         if u.op is Ops.BITCAST: self.assertEqual(u.dtype.itemsize, u.src[0].dtype.itemsize)
+
+  def test_unsupported(self):
+    x = UOp.param(1, dtypes.float, 1)[0]
+    with Context(SPEC=0), self.assertRaisesRegex(RuntimeError, "no instruction for Ops.SPECIAL"):
+      to_program(UOp.param(0, dtypes.int, 4)[UOp.special(4, "gidx0")].store(x.cast(dtypes.int)).sink(arg=KernelInfo(opts_to_apply=())),
+                 X86Renderer(Target(device="CPU", arch="x86_64")))
+
+  @Context(DISABLE_FAST_IDIV=1)
+  def test_native_idiv(self):
+    out, i = UOp.param(0, dtypes.int, 13), UOp.range(13, 0)
+    sink = out[i].store(i//7).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    lin = to_program(sink, X86Renderer(Target(device="CPU", arch="x86_64"))).src[1]
+    self.assertIn(X86Ops.IDIV, [u.body.arg.code for u in lin.src])
 
   def test_int64_range_bound_not_imm32(self):
     c, o, i = UOp.param(0, dtypes.int32, 4), UOp.range(2, 0), UOp.range(2**31, 1, dtype=dtypes.int64)

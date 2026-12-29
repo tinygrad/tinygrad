@@ -12,7 +12,7 @@ from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
 from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
 from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage, CompileError
-from tinygrad.renderer.x86 import ISARenderer
+from tinygrad.renderer.isa import ISARenderer, LinearContext
 from tinygrad.dtype import dtypes, AddrSpace
 
 # import all pattern matchers here
@@ -28,8 +28,8 @@ from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_s
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
-from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
-from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
+from tinygrad.codegen.late.regalloc import regalloc
+from tinygrad.codegen.late.coalesce import vector_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
@@ -40,9 +40,12 @@ pm_number_params = PatternMatcher([
   (UPat(Ops.PARAM, name="x"), do_number_param),
 ])
 
-def build_range_map(sink:UOp) -> dict[tuple, int]:
+def build_range_map(sink:UOp, ren:Renderer) -> dict[tuple, int]:
   topo = sink.toposort()
   upcasts = [x.arg for x in topo if x.op is Ops.RANGE and x.axis_type is AxisType.UPCAST]
+  if ren.vector_bytes:
+    reduced = {r.arg for x in topo if x.op is Ops.REDUCE for r in x.src[1:]}
+    upcasts.sort(key=lambda a: a not in reduced)  # keep output lanes contiguous across the reduction
   # the output of a WMMA with one thread is a vector, its axes are the last ones, in its order
   lanes = [a for x in topo if x.op is Ops.WMMA and x.arg[2] == 1 and x.arg[3] for a,s in x.arg[3][2] if s > 1]
   return {a:i for i,a in enumerate([a for a in upcasts if a not in lanes]+lanes)}
@@ -93,8 +96,9 @@ def split_leading_axes(b:UOp, axis:int=-1):
 
 pat_wmma = UPat(Ops.WMMA, name="wmma")
 pm_wmma_add = PatternMatcher([
-  (pat_wmma + UPat.var("add"),
-   lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
+  # the core starts from 0, that becomes the value it is added to
+  (pat_wmma + UPat.var("add"), lambda add, wmma: wmma.replace(src=(*wmma.src[:2],
+   add.cast(wmma.dtype) if (acc:=wmma.src[2]).vmin == acc.vmax == 0 and add.shape[-len(acc.shape):] == acc.shape else acc+add))),
   # push permute/reshape to the other side of the add. a larger add stays outside, it would repeat the WMMA
   ((UPat(Ops.PERMUTE, src=(UPat.any(pat_wmma, UPat(Ops.RESHAPE, src=(pat_wmma, UPat()))), UPat()), name="permute") + UPat.var("add")).named("x"),
    lambda x,wmma,permute,add: (wmma + add.expand(x.shape).permute(argsort(permute.marg)).reshape(wmma.shape))
@@ -119,10 +123,13 @@ def index_lanes(x:UOp) -> list[UOp]:
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
 def vectorize_alu(ren:Renderer, u:UOp):
-  if ren.target.device != "DSP" or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return None
-  lanes = dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
-  # an operand that has to be built from computed lanes costs more than the vector op saves
-  if any(x.op is Ops.STACK and not all_same(x.src) and not all(y.op is Ops.LOAD for y in x.src) for x in u.src): return None
+  if u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return None
+  lanes = vector_lanes(ren, u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
+  # building a vector from computed scalars is expensive, a multidimensional stack can split into whole vectors
+  if any(x.op is Ops.STACK and (not ren.vector_bytes or x.ndim == 1) and not all_same(x.src) and
+         not all(y.op is Ops.LOAD for y in x.src) for x in u.src): return None
+  # a const has no width of its own, it takes the one of the vector
+  u = u.replace(src=tuple(x.cast(u.dtype) if x.dtype in dtypes.weaks else x for x in u.src))
   # the trailing axes that fill a vector become one, the leading axes are split
   for i in reversed(range(u.ndim)):
     if prod(u.max_shape[i:]) in lanes:
@@ -294,7 +301,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink, ren), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
@@ -443,12 +450,8 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   prg = prg.replace(src=(lst[-1],))
   # isa renderers need to allocate registers
   if isinstance(ctx, ISARenderer):
-    lin_ctx = ctx.linear_ctx_type(ctx, lst)
-    lst = line_rewrite(lst, ctx.pre_regalloc_matcher, lin_ctx)
-    regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst)
-    lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
-    lst = lin_ctx.insert_linearized(lst)
-    lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
+    lin_ctx = LinearContext(ctx, lst)
+    lst = regalloc(lin_ctx, line_rewrite(lst, ctx.pre_regalloc_matcher, lin_ctx))
   return prg.replace(src=prg.src + (UOp(Ops.LINEAR, src=tuple(lst)),))
 
 def do_assemble(ctx:Renderer, prg:UOp) -> UOp:
@@ -501,7 +504,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
       full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
-      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
+      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, ctx=renderer, name="instruction selection", bottom_up=True)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))

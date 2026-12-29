@@ -5,9 +5,10 @@ from tinygrad.device import Buffer, BufferStorage, MMIOInterface, BufferSpec, Co
 from tinygrad.renderer import TinyELF, tc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.codegen.hcq2 import cstruct, patch, get_call_kernel_args
+from tinygrad.codegen.hcq2 import cstruct, patch, get_call_kernel_args, layout_args
 from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, diskcache, Target, to_name
 from tinygrad.renderer.cstyle import ClangRenderer
+from tinygrad.renderer.hexagon import HexagonRenderer, pm_prefetch
 from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.compiler_cpu import ClangCompiler
@@ -15,30 +16,6 @@ from tinygrad.runtime.autogen import libc, qcom_dsp
 if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-import
 
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
-
-L2_SIZE = 1 << 20 # inferred from times on the chip
-
-def prefetch(x:UOp, r:UOp) -> UOp|None:
-  # the DSP fetches nothing ahead by itself, so each step of an outermost loop asks for the memory of the next step
-  if x.ranges or any(s.op is Ops.CALL for s in x.src[0].src): return None # not outermost, or already done
-  # the last load of each buffer, if its index doesn't depend on memory
-  loads = {i.src[0]: i.src[1] for u in x.toposort() if u.op is Ops.LOAD and
-           not (i:=u.src[0]).op_in_backward_slice_with_self(Ops.LOAD, Ops.STORE)}
-  fetches, size = [], 0
-  for b, idx in loads.items():
-    first = idx.substitute({q: q.const_like(0) for q in idx.ranges if q is not r})
-    # how far the inner loops go below (a flip) and above the first load, without the range of variables
-    base, step = [i.substitute({r: r.const_like(0)}).simplify() for i in (first, idx)]
-    below, above = step.vmin - base.vmin, step.vmax - base.vmax
-    size += (span:=(above - below)*b.dtype.itemsize)
-    lines = (span + 8192) // 128 # 8 KB is memory latency (.6 us) * bandwidth (13 GB/s)
-    # the start has to be mapped, and a padded load can be outside of the buffer
-    start = first.substitute({r: (r + 1).minimum(r.src[0] - 1)}, walk=True) + below
-    start = start.maximum(0).minimum(min(b.max_numel() - 1, idx.dtype.max))
-    fetches.append(UOp.native(f"__builtin_HEXAGON_Y5_l2fetch({{0}}, {128<<32 | 128<<16 | lines}ll);", fmt=True).call(b.index(start)))
-  # if this step and the next don't fit in the cache, a fetch pushes out what is in use
-  if 2*size > L2_SIZE: return None
-  return UOp.group(x.src[0], *fetches).end(r)
 
 def render_narrow_stack(ctx, x:UOp) -> str|None:
   # clang 20 can be wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
@@ -52,7 +29,8 @@ def render_narrow_stack(ctx, x:UOp) -> str|None:
 class DSPRenderer(ClangRenderer):
   packed_args = False
   tensor_cores = tc.hexagon
-  extra_matcher = PatternMatcher([(UPat().end(UPat(Ops.RANGE, name="r"), name="x"), prefetch)]) + ClangRenderer.extra_matcher
+  extra_matcher = pm_prefetch + ClangRenderer.extra_matcher
+  vector_dtypes = tuple(dt for dt in dtypes.ints if dt.itemsize <= 4)
   string_rewrite = PatternMatcher([
     # vdmpy adds the products too, but saturates
     (UPat(Ops.WMMA, name="x"), lambda ctx,x:
@@ -62,6 +40,9 @@ class DSPRenderer(ClangRenderer):
   ]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
+
+  def l2fetch(self, ptr:UOp, lines:int) -> UOp:
+    return UOp.native(f"__builtin_HEXAGON_Y5_l2fetch({{0}}, {128<<32 | 128<<16 | lines}ll);", fmt=True).call(ptr)
 
   def __init__(self, target:Target): self.target, self.compiler = target, DSPCompiler()
 
@@ -124,6 +105,12 @@ def dsp_compute_submit(s:UOp, q:UOp) -> UOp:
   for u in cmds: # the DSP runs them in order
     if u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
       name = (obj:=TinyELF.from_program(u.body)).name
+      if obj.lib[:4] != libc.ELFMAG.encode(): # machine code, it takes the address of its packed args
+        name, words = f"kernel_{u.body.key.hex()}", ",".join(map(str, memoryview(obj.lib).cast("I")))
+        objs[name] = replace(obj, lib=DSPCompiler().compile_cached(f'__asm__(".globl {name}\\n{name}: .word {words}");'))
+        calls.append(f'__attribute__((visibility("hidden"))) void {name}(void*); {name}(pra[0].buf.pv+{8 * len(args)});')
+        args += layout_args(get_call_kernel_args(u, u.body, devs), 8 * len(args))
+        continue
       if objs.setdefault(name, obj) != obj: # kernels can share a name, a library can't have it twice
         name = f"kernel_{u.body.key.hex()}"
         objs[name] = replace(obj, lib=DSPCompiler().compile_cached(f"#pragma redefine_extname {obj.name} {name}\n{u.body.src[2].arg}"))
@@ -161,8 +148,9 @@ class DSPAllocator(Allocator['DSPDevice']):
     while self.freed: (storage:=self.freed.pop()).meta.free(storage.buf)
     for chunk in self.chunks:
       with contextlib.suppress(MemoryError): return self._suballoc(*chunk, size)
-    mem = self.dev.iface.alloc(sz:=round_up(size + size // 16, 16 << 20)) # TLSF looks for up to 1/16 more
-    self.chunks.append(chunk:=(TLSFAllocator(sz, base=mem.buf), mem.host))
+    mem = self.dev.iface.alloc(sz:=round_up(size + size // 16 + 128, 16 << 20)) # TLSF looks for up to 1/16 more
+    # a load of a few lanes reads a whole vector register, that has to be mapped behind the last buffer too
+    self.chunks.append(chunk:=(TLSFAllocator(sz - 128, base=mem.buf), mem.host))
     return self._suballoc(*chunk, size)
 
   def _suballoc(self, heap:TLSFAllocator, host:MMIOInterface, size:int) -> BufferStorage:
@@ -315,7 +303,7 @@ def MOCKIface(dev:DSPDevice, device_id:int):
   return MOCKIface(dev, device_id)
 
 class DSPDevice(Compiled):
-  renderers = [DSPRenderer]
+  renderers = [DSPRenderer, HexagonRenderer]
   ifaces = [FastRPCIface, MOCKIface]
   timestamp_divider = 1.0 # us
 

@@ -105,14 +105,15 @@ pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
-def dsp_lanes(*dts:DType) -> list[int]:
-  # a register has 128 bytes and holds ints of up to 32 bits. clang can't build some vectors of less than half a register
-  if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in dts): return []
+def vector_lanes(ren:Renderer, *dts:DType) -> list[int]:
+  # a widening cast can unpack a narrower integer load directly into a vector
+  if ren.vector_bytes and len(dts) == 2 and dts[1] in dtypes.ints and dts[0].itemsize == 2*dts[1].itemsize: dts = dts[:1]
+  # clang can't build some vectors of less than half a register
+  if any(dt not in ren.vector_dtypes for dt in dts): return []
   return [n for n in (128, 64, 32) if all(n*dt.itemsize >= 64 for dt in dts)]
 
 def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   if getenv("DMC"): return sink
-  is_dsp = ctx.target.device == "DSP"
 
   # collect
   memory: defaultdict[tuple[Ops, UOp, UOp|None, UOp, object, int|tuple[int, int]], dict[int, list[UOp]]] = defaultdict(dict)
@@ -125,8 +126,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
       assert len(u.src) == (2 if u.op is Ops.STORE else 1), "memory coalescing does not support gated loads/stores"
       assert u.src[0].op is Ops.INDEX, f"memory coalescing should be on INDEX, not {u.src[0].op}"
       buf, idx_u = u.src[0].src
-      # REG lanes are scalars, except on DSP where a vector ALU uses them together
-      if buf.addrspace == AddrSpace.REG and not is_dsp: continue
+      # REG lanes are scalars, except with vector registers where a vector ALU uses them together
+      if buf.addrspace == AddrSpace.REG and not ctx.vector_dtypes: continue
       if buf.buf_uop.op is Ops.PARAM and buf.buf_uop.arg.volatile: continue # volatile accesses never merge
       idx, valid = idx_u.get_idx(), idx_u.get_valid()
       if idx.is_invalid: continue
@@ -142,9 +143,9 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   # build replacements
   replacements = {}
   for (op,buf,_,_,ld_arg,_),offsets in memory.items():
-    if is_dsp:
+    if ctx.vector_dtypes:
       # one vector register, or half of one
-      lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
+      lengths = [n for n in vector_lanes(ctx, buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
@@ -155,7 +156,10 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
       while len(full_grp):
         # the group starts at its first access's index, valid included
         offset = full_grp[0][0].src[0].src[1]
-        length = next((l for l in lengths if l <= len(full_grp) and (is_dsp or offset.get_idx().divides(l) is not None)), 1)
+        length = next((l for l in lengths if l <= len(full_grp) and (ctx.vector_dtypes or offset.get_idx().divides(l) is not None)), 1)
+        # a load into a vector register can use a few of its lanes
+        if length == 1 and ctx.vector_bytes and op is Ops.LOAD and offset is offset.get_idx() and len(full_grp) in vector_lanes(ctx):
+          length = len(full_grp)
         grp, full_grp = full_grp[:length], full_grp[length:]
         assert op is not Ops.STORE or all(len(g) == 1 for g in grp), "attempting multiple stores"
         if length == 1: continue

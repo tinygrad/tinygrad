@@ -109,6 +109,8 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  vector_bytes: int = 0 # set with a vector_matcher, vector BUFFERs then live in registers
+  vector_dtypes: tuple[DType, ...] = () # what a vector register holds, it has 128 bytes
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims
