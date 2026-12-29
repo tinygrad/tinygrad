@@ -1354,7 +1354,7 @@ def cdna_moe_iq1s_i8_mfma(out_f:int, in_f:int, m_tot:int, max_tiles:int, loc_e:i
   idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
   tok_in_tile = tok_idx[(t_off + tid).maximum(0).minimum(max_t)].load()
   idx_r = idx_lds.after(idx_lds[tid.valid(tid < bm)].store((tid < t_cnt).where(tok_in_tile, UOp.const(0, dtypes.int32))).barrier())
-  g_use = _sdot4_grid_lds(grid, IQ1_S, tid, 256)
+  g_use = _sdot4_grid_lds(grid, IQ1_S, tid, 256) if dual_swiglu else grid
 
   a_xq_lds = UOp.alloc((bm, 8, 8), dtypes.uint32, addrspace=AddrSpace.LOCAL)
   a_xds_lds = UOp.alloc((bm, 8, 2), dtypes.float32, addrspace=AddrSpace.LOCAL)
@@ -1672,3 +1672,77 @@ def cdna_dense_gemm_f32(out_f:int, in_f:int, M:int, w_dt:DType, x_dt:DType, roun
       s_val = _w64_reduce(af[b, r].load(), lane, Ops.ADD)
       stores.append(out[0, m0 + b, (n0 + r).valid(lane.eq(0))].store(s_val))
   return UOp.group(*stores).end(lane, gid).sink(arg=KernelInfo(name="cdna_dense_gemm_f32", opts_to_apply=()))
+
+@functools.cache
+def cdna_q8_0_i8_mfma(out_f:int, in_f:int, raw_bytes:int, M:int, tm:int=4, tn:int=2) -> UOp:
+  # Native CDNA3 INT8 MFMA (v_mfma_i32_16x16x32_i8) Q8_0 GEMM for prefill projections.
+  assert in_f % 256 == 0 and out_f % 64 == 0 and M % (tm * 16) == 0
+  gc, n_sb = in_f // 32, in_f // 256
+  bm, bn = tm * 16, 4 * 16 * tn
+  m_blks, n_blks = M // bm, (out_f + bn - 1) // bn
+
+  out = _p(0, (1, M, out_f), dtypes.float32)
+  raw = _p(1, (raw_bytes,), dtypes.uint8)
+  xq_p = _p(2, (M, gc, 8), dtypes.uint32)
+  xds_p = _p(3, (M, gc, 2), dtypes.float32)
+
+  gid = UOp.range(m_blks * n_blks, 0, AxisType.GLOBAL)
+  wave = UOp.range(4, 1, AxisType.LOCAL)
+  lane = UOp.range(64, -1, AxisType.WARP)
+  tid = wave * 64 + lane
+  col, grp = lane % 16, lane // 16
+  mb, nb = gid // n_blks, gid % n_blks
+  m0 = mb * bm
+
+  a_xq_lds = UOp.alloc((bm, 8, 8), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  a_xd_lds = UOp.alloc((bm, 8), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  acc = _reg((tm, tn, 4), 0.0)
+  c0 = UOp.alloc((tm, tn, 4), dtypes.int32, addrspace=AddrSpace.REG)
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+
+  sb = UOp.range(n_sb, 10)
+  n_xq4 = bm * 16
+  la = UOp.range((n_xq4 + 255) // 256, 11)
+  li = tid + la * 256
+  ok_l, li_s = li < n_xq4, li.minimum(n_xq4 - 1)
+  ar, sub_l, half_l = li_s // 16, (li_s % 16) // 2, li_s % 2
+  xv4 = _amd_load(xq_p[m0 + ar, sb * 8 + sub_l, half_l * 4], 4)
+  st_xq = UOp.group(*(a_xq_lds.after(sb)[ar.valid(ok_l), sub_l, half_l * 4 + j].store(xv4[j]) for j in range(4))).end(la)
+
+  n_ds = bm * 8
+  ld = UOp.range((n_ds + 255) // 256, 12)
+  di = tid + ld * 256
+  ok_ds, di_s = di < n_ds, di.minimum(n_ds - 1)
+  dr, dsub = di_s // 8, di_s % 8
+  st_ds = a_xd_lds.after(sb)[dr.valid(ok_ds), dsub].store(xds_p[m0 + dr, sb * 8 + dsub, 0].load()).end(ld)
+  lds_done = UOp.group(st_xq, st_ds).barrier()
+  aq_r, ad_r = a_xq_lds.after(lds_done), a_xd_lds.after(lds_done)
+
+  rq = raw.bitcast(dtypes.uint16)
+  row_u16 = gc * 17
+  sub = UOp.range(8, 13)
+  upds = []
+  wt = lds_done
+  for nj_i in range(tn):
+    gn = (nb * bn + (wave * tn + nj_i) * 16 + col).minimum(out_f - 1)
+    base = gn.cast(dtypes.int64) * row_u16 + (sb * 8 + sub).cast(dtypes.int64) * 17
+    d_w = _half(rq[base].load())
+    w2 = _ld_ua(rq[base + 1 + grp * 4], 2, stream=False)
+    b_val = _u32x2_to_i64(w2[0], w2[1])
+    for ti_i in range(tm):
+      av = _u32x2_to_i64(aq_r[ti_i * 16 + col, sub, grp * 2].load(), aq_r[ti_i * 16 + col, sub, grp * 2 + 1].load())
+      wt = _mfma_i8_step(av, b_val, c0.after(wt)[ti_i, nj_i, 0], tok_r, wt)
+      cf = c0.after(wt)
+      for r in range(4):
+        inc = cf[ti_i, nj_i, r].load().float() * d_w * ad_r[ti_i * 16 + grp * 4 + r, sub].load()
+        upds.append(acc[ti_i, nj_i, r].store(acc.after(sb, sub)[ti_i, nj_i, r].load() + inc))
+  loop_done = UOp.group(*upds).end(sub).barrier().end(sb)
+  af = acc.after(loop_done)
+  sts = []
+  for ti_i in range(tm):
+    for nj_i in range(tn):
+      gn_o = nb * bn + (wave * tn + nj_i) * 16 + col
+      ok_n = gn_o < out_f
+      for r in range(4):
+        sts.append(out[0, m0 + ti_i * 16 + grp * 4 + r, gn_o.minimum(out_f - 1).valid(ok_n)].store(af[ti_i, nj_i, r].load()))
+  return UOp.group(*sts).end(lane, wave, gid).sink(arg=KernelInfo(name="cdna_q8_0_i8_mfma", opts_to_apply=()))

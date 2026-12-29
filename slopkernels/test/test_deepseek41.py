@@ -538,7 +538,7 @@ class TestDeepSeek41L1Kernels(unittest.TestCase):
   def test_l1_cdna_int8_mfma_embed_dense_and_moe(self):
     _require_amd(self)
     dev = Tensor.empty(1).device
-    from slopkernels.src.amd_gguf import IQ1_S, IQ2_XXS, Q6_K, QUANT_SIZES
+    from slopkernels.src.amd_gguf import IQ1_S, IQ2_XXS, Q6_K, Q8_0, QUANT_SIZES
     from tinygrad.llm.gguf import ggml_data_to_tensor
     rng = np.random.default_rng(1234)
     def _alloc(sh, dt=dtypes.float32): return UOp.new_buffer(dev, int(np.prod(sh)), dt).reshape(sh)
@@ -588,6 +588,23 @@ class TestDeepSeek41L1Kernels(unittest.TestCase):
       ref_qn = np.einsum("mgi,goi->mgo", x_q, w_q_ref)
       rel = float(np.linalg.norm(got_qn - ref_qn) / (np.linalg.norm(ref_qn) + 1e-6))
       assert rel < 0.02, f"cdna_q6k_i8_mfma groups={groups} rel err {rel:.4f}"
+
+    # 3b) cdna_q8_0_i8_mfma
+    M_8, out_8, in_8 = 64, 64, 256
+    q8_b = QUANT_SIZES[Q8_0]
+    raw_8 = rng.integers(0, 256, size=(out_8 * (in_8 // 256) * q8_b,), dtype=np.uint8)
+    raw_8.reshape(-1, 34)[:, 0:2] = np.frombuffer(np.float16(0.1).tobytes(), dtype=np.uint8)
+    t_raw_8 = Tensor(raw_8, device=dev)
+    w_8_ref = ggml_data_to_tensor(t_raw_8, out_8 * in_8, Q8_0).reshape(out_8, in_8).float().numpy()
+    x_8 = rng.standard_normal((M_8, in_8)).astype(np.float32) * 0.25
+    xq8, xds8 = ops.run_uop(DK.cdna_quant_q8_1(M_8, in_8, dtypes.float32),
+                            (_alloc((M_8, in_8 // 32, 8), dtypes.uint32), _alloc((M_8, in_8 // 32, 2), dtypes.float32)),
+                            Tensor(x_8, device=dev))
+    (got_8,) = ops.run_uop(DK.cdna_q8_0_i8_mfma(out_8, in_8, int(raw_8.size), M_8, tm=4, tn=2),
+                           (_alloc((1, M_8, out_8)),), t_raw_8, xq8, xds8)
+    ref_8 = x_8 @ w_8_ref.T
+    rel8 = float(np.linalg.norm(got_8.numpy()[0] - ref_8) / (np.linalg.norm(ref_8) + 1e-6))
+    assert rel8 < 0.02, f"cdna_q8_0_i8_mfma rel err {rel8:.4f}"
 
     # 4) cdna_moe_sdot4_batched (IQ1_S + IQ2_XXS) and cdna_moe_iq1s_i8_mfma (IQ1_S)
     def _rand_iq(qt:int, n_e:int, out_f:int, in_f:int) -> np.ndarray:
