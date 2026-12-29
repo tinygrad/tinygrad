@@ -296,7 +296,7 @@ def sqtt_start(devs:tuple[str, ...], slot:UOp) -> list[sint]:
         pkts += wreg(gc.regSQ_THREAD_TRACE_BUF0_SIZE, gc.regSQ_THREAD_TRACE_BUF0_SIZE.encode(size=win >> 12) | buf0_hi)
         pkts += wreg(gc.regSQ_THREAD_TRACE_BUF0_BASE, buf0_lo)
       # NOTE: SQTT can only trace instructions on one simd per se, this selects the simd in first wgp in first sa.
-      # For RGP to display instruction trace it has to see it on first SE. Howerver ACE/MEC/whatever does the dispatching starting with second se,
+      # For RGP to display instruction trace it has to see it on first SE. However ACE/MEC/whatever does the dispatching starting with second se,
       # and on amdgpu/non-AM it also does weird things with dispatch order inside se: around 7 times out of 10 it starts from the last cu, but
       # sometimes not, especially if the kernel has more than one wavefront which means that kernels with small global size might get unlucky and
       # be dispatched on something else and not be seen in instruction tracing tab. You can force the wavefronts of a kernel to be dispatched on the

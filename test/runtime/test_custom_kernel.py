@@ -650,7 +650,7 @@ class TestCustomKernelArgs(unittest.TestCase):
         self.assertEqual(run_kernel_args(out, f"add_var_{n_slot}_1"), ["n" if i == n_slot else None for i in range(3)])
         self.assertEqual(out.tolist(), [6, 7, 8, 9])
 
-  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isnt the default")
+  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isn't the default")
   def test_scalar_arg_first_other_device(self):
     srcs = [Tensor(Variable("n", 0, 100, dtypes.int).bind(5), device="PYTHON"), Tensor.empty(4, dtype=dtypes.int, device="PYTHON"),
             Tensor([1, 2, 3, 4], dtype=dtypes.int, device="PYTHON").realize()]

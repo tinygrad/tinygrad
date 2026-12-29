@@ -154,7 +154,7 @@ class PageTableTraverseContext:
       pt, pte_idx, pte_covers = self.pt_stack[-1]
 
       # create_pts goes down until the page covers the request.
-      # free_pts goes down to the table, it assumses all entries are valid on the range (and validates that)
+      # free_pts goes down to the table, it assumes all entries are valid on the range (and validates that)
       # inspect just visits any valid ranges and yields them.
       if self.create_pts:
         assert paddr is not None, "paddr must be provided when allocating new page tables"

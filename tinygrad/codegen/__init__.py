@@ -236,7 +236,7 @@ def add_local_buffer(ctx, x:UOp):
 
 pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
-  # buffer and alloc are treated the same way, cannocalize to one op
+  # buffer and alloc are treated the same way, canonicalize to one op
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 

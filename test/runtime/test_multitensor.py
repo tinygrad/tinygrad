@@ -844,7 +844,7 @@ class TestShrinkMultiTensorShardedAxis(unittest.TestCase):
     t.shard_([f"{Device.DEFAULT}:{i}" for i in range(4)], axis=0)
 
     with self.assertRaises(RuntimeError):
-      # sharded axis shrink on non-device boundry is not allowed
+      # sharded axis shrink on non-device boundary is not allowed
       a = t.shrink(((0, 3), (0, 8))).contiguous()
       a.schedule_linear()
     a = t.shrink(((0, 2), (2, 4)))

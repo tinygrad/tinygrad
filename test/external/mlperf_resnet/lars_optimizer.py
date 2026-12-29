@@ -75,7 +75,7 @@ class LARSOptimizer(optimizer_v2.OptimizerV2):
         learning rate.
       momentum: A floating point value. Momentum hyperparameter.
       weight_decay: A floating point value. Weight decay hyperparameter.
-      eeta: LARS coefficient as used in the paper. Dfault set to LARS
+      eeta: LARS coefficient as used in the paper. Default set to LARS
         coefficient from the paper. (eeta / weight_decay) determines the highest
         scaling factor in LARS.
       epsilon: Optional epsilon parameter to be set in models that have very
