@@ -397,8 +397,10 @@ class Tensor(Mixin):
     if isinstance(device, str) and is_disk_device(device):
       if isinstance(self.device, tuple): raise RuntimeError("gather to a single device before storing to DISK")
       if self.grad is not None: raise RuntimeError("tensor and gradient need separate DISK destinations; use explicit STOREs")
-      dst = self.uop.empty_like(device=device)
-      ret = Tensor(dst.after(dst.store(self.uop.cast(dst.dtype))))
+      src, dst = self.uop, self.uop.empty_like(device=device)
+      # DISK can't hold a temporary or run a kernel, so a view of DISK goes through the CPU
+      if src.on_disk() and not src.has_buffer_identity(after_ok=True): src = src.copy_to_device("CPU")
+      ret = Tensor(dst.after(dst.store(src.cast(dst.dtype))))
     elif self.uop.on_creation_device(): ret = Tensor(self.uop.clone(device))
     else: ret = Tensor(self.uop.copy_to_device(device))
     if self.grad is not None: ret.grad = self.grad.to(device, force=force)
