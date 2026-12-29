@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Any, Callable, Iterator, NamedTuple, cast
-import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit
+import os, array, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, select
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -16,7 +16,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
-from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_link, filter_visible_devices
+from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, VERSIONS
@@ -751,7 +751,8 @@ class KFDIface:
 # the gpu of a pci device: am boots it, python and the programs of am share its state
 
 class PCIIface:
-  host_size, host_paddrs, copy, can_recover = HOST_SIZE, staticmethod(host_paddrs), int(not getenv("AMD_DISABLE_SDMA")), True
+  host_size, copy, can_recover = HOST_SIZE, int(not getenv("AMD_DISABLE_SDMA")), True
+  host_paddrs, host_unmap = staticmethod(host_paddrs), staticmethod(host_unmap)
   target_props:dict[str, Any] = {} # its arch says it all
 
   def __init__(self, dev:AMDDevice, dev_id:int):
@@ -762,9 +763,9 @@ class PCIIface:
 
     # the memory of the gpu, and its state: python and the programs share it
     flock_acquire(f"am_{self.name}.lock")
-    cfg, self.bars = pci_open(self.name)
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
+    self.bars = pci_open(self.name, self.state, "bus") # no flr on amd
 
     # what the programs link to
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
@@ -772,7 +773,7 @@ class PCIIface:
     Compiled.link_bufs[to_name(self.host_dev, "am_mmio")] = self.bars[5]
 
     # boot
-    self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
+    self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.run(am_init_state)
     self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
 
@@ -790,10 +791,13 @@ class PCIIface:
     return self.bars[2].view(8, doorbell * 8).ensure_allocated()
 
   def p2p_paddrs(self, paddr:int, size:int) -> tuple[list[int], bool]: # its vram, for another gpu: over xgmi in a hive, else system memory
-    start = paddr + (self.state.paddr_base if self.state.hive else self.bars[0].meta)
+    start = paddr + (self.state.paddr_base if self.state.hive else bus_addr(self.bars[0]))
     return list(range(start, start + size, 0x1000)), not self.state.hive
 
   def sleep(self, timeout:int):
+    if self.state.irq:
+      (poller:=select.poll()).register(self.state.irq, select.POLLIN)
+      if poller.poll(timeout): os.read(self.state.irq, 8)
     self.report = ih_interrupt_handler(self)
     if self.state.fault: raise RuntimeError("Device is in error state")
 
@@ -818,6 +822,7 @@ class USBIface(PCIIface):
   host_size, copy, can_recover = 2 << 20, 0, False # kernels copy, its sdma is not used
 
   def host_paddrs(self, addr:int, size:int) -> list[int]: return list(range(addr, addr + size, 0x1000))
+  def host_unmap(self, paddr:int, size:int): pass
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     self.count, self.host = 1, Device.canonicalize(f"ASM24:{dev_id}")
@@ -881,11 +886,13 @@ class AMDAllocator(Allocator['AMDDevice']):
     flags = gmc_pte(iface.arch, 0, am.AMDGPU_VM_PTB, 0, system=system, uncached=True, snooped=True)
     ptes = array.array('Q', [paddr | flags for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
-    return BufferStorage(va, len(ptes))
+    return BufferStorage(va, (len(ptes), None if isinstance(peer, AMDDevice) else paddrs[0]))
 
   def _unmap(self, mapping:BufferStorage):
-    self.write_ptes(mapping.buf, array.array('Q', bytes(mapping.meta * 8)))
+    pages, paddr = mapping.meta
+    self.write_ptes(mapping.buf, array.array('Q', bytes(pages * 8)))
     self.dev.iface.run(gmc_flush_tlb)
+    if paddr is not None: self.dev.iface.host_unmap(paddr, pages * 0x1000)
     self.window.free(mapping.buf)
 
   def write_ptes(self, va:int, ptes:array.array): # one write, whatever the size

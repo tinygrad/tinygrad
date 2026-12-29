@@ -9,7 +9,7 @@ from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from extra.rtnext.support.system import ErrorState, mem_load, mem_store, mem_copy, sleep, fd_read, fd_write, wait_cond
+from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -41,8 +41,8 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 # **** state: what the programs know only when they run. python reads it too
 
-class State(ErrorState):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
+class State(PCIDevState):
+  _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
     "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
 
 # what the programs link to: the state of a gpu, and its memory
@@ -158,10 +158,10 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
 
 # **** access
 
-def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return fd_read(s, s.cfield(State.cfg).load(), off, size)
+def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return cfg_read(s, off, size)
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
-  return RCFG(s.after(fd_write(s, s.cfield(State.cfg).load(), off, size, val)), off, size)[0]
+  return RCFG(s.after(cfg_write(s, off, size, val)), off, size)[0]
 
 # registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
