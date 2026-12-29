@@ -164,7 +164,6 @@ def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return cfg_read(s, off, s
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
   return RCFG(s.after(cfg_write(s, off, size, val)), off, size)[0]
 
-# registers after the mmio bar (2MB on mi3xx) are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:
   if (addr:=reg.addr[0]) < mmio_for(s).max_numel(): return mem_load(s, mmio_for(s), addr)
   return mem_load(mem_store(s, mmio_for(s), 0x14, addr * 4), mmio_for(s), 0x15)
