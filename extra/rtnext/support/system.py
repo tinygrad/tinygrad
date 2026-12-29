@@ -127,7 +127,7 @@ def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Bu
   return bars
 
 @functools.cache
-def bus_addr(bar:Buffer) -> int: # for another gpu. an iova is mapped on first use: slow for a large bar
+def bus_addr(bar:Buffer) -> int: # an iova is mapped on first use: slow for a large bar
   return vfio_map(bar._buf, bar.nbytes, bar.nbytes) if vfio_fds else bar.meta
 
 @uopfunc

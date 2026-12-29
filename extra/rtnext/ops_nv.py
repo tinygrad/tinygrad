@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen import nv_570, mesa
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_link
+from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_unmap, host_link
 from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, VRAM_UNCACHED, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
@@ -567,15 +567,17 @@ class PCIIface:
 
   def map(self, buf:Buffer) -> BufferStorage:
     size = round_up(buf.nbytes, 0x1000)
-    if buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
+    if peer:=buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
     elif buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
     else: paddrs = host_paddrs(buf._buf, size)
     ptes = array.array('Q', [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
-    return BufferStorage(va, len(ptes))
+    return BufferStorage(va, (len(ptes), None if peer else paddrs[0]))
 
   def unmap(self, mapping:BufferStorage):
-    self.write_ptes(mapping.buf, array.array('Q', [0] * mapping.meta))
+    pages, paddr = mapping.meta
+    self.write_ptes(mapping.buf, array.array('Q', [0] * pages))
+    if paddr is not None: host_unmap(paddr, pages * 0x1000)
     self.window.free(mapping.buf)
 
   def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too

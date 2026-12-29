@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_do
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, sleep, wait_cond, cfg_read, cfg_write, pci_reset, host_paddrs
+from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, sleep, wait_cond, cfg_read, cfg_write, pci_reset, bus_addr, host_paddrs
 
 # **** gpus
 
@@ -77,8 +77,7 @@ def nv_init(iface:Any):
   iface.run(nv_init_state)
   iface.vram, iface.host_ptes = mmu_init_pages(iface)
 
-  bars = struct.unpack_from("<IQQ", iface.state.pci_hdr, pci.PCI_BASE_ADDRESS_0) # bar 0 is 32 bit, bar 1 and bar 3 are 64 bit
-  iface.bar_addrs = [addr & pci.PCI_BASE_ADDRESS_MEM_MASK for addr in bars]
+  iface.bar_addrs = [bus_addr(iface.bars[i]) for i in (0, 1, 3)]
   iface.handles, iface.rpc_seq, iface.chan_runlists, iface.fault = itertools.count(0xcf000000), itertools.count(), {}, False
 
   iface.libos_args, wpr_meta = gsp_init_libos_args(iface), gsp_init_wpr_meta(iface)
