@@ -190,9 +190,16 @@ class PM4Executor(AMDQueue):
     _ = self._next_dword() # flags
 
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
-    args_addr = self.gpu.regs[regCOMPUTE_USER_DATA_0] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + 1] << 32)
-    lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
     rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
+    # ops_amd writes the user SGPRs ending with the kernarg ptr, preceded by the dispatch ptr when enabled.
+    # rsrc2's user_sgpr_count does not match the written count on every arch, so count the written regs (cleared after each dispatch).
+    written = [addr - regCOMPUTE_USER_DATA_0 for addr, se in self.gpu.regs.regs
+               if se == 0 and regCOMPUTE_USER_DATA_0 <= addr < regCOMPUTE_USER_DATA_0 + 16]
+    n_user = max(written) + 1 if written else 2
+    def user_data_pair(i): return self.gpu.regs[regCOMPUTE_USER_DATA_0 + i] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + i + 1] << 32)
+    args_addr = user_data_pair(max(n_user - 2, 0))
+    dispatch_addr = user_data_pair(n_user - 4) if n_user >= 4 else 0
+    lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
 
     prg_sz = 0
     for st,sz in sorted(self.gpu.mapped_ranges):
@@ -210,7 +217,8 @@ class PM4Executor(AMDQueue):
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, dispatch_ptr=dispatch_addr, kernarg_sgpr=max(n_user - 2, 0))
+    for k in [k for k in self.gpu.regs.regs if regCOMPUTE_USER_DATA_0 <= k[0] < regCOMPUTE_USER_DATA_0 + 16]: del self.gpu.regs.regs[k]
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
 
   def _exec_indirect_buffer(self, n):
