@@ -43,7 +43,7 @@ class LLMRunner:
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
-    temp = Tensor([temperature])
+    temp = Tensor([float(temperature)])
     start_pos = self.get_start_pos(tokens)
     self._cached_tokens = [] if self.recurrent else self._cached_tokens[:start_pos]
     if start_pos == 0: self._ring_hwm = 0

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, html, json, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
+import functools, html, json, math, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
 from tinygrad.helpers import DEBUG, colored, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -196,9 +196,12 @@ class Handler(VizHandler):
           status_code=400)
 
       # reply
+      temp = self.server.temperature if (raw_temp := body.get("temperature")) is None else raw_temp
+      if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp) or temp < 0:
+        return self.send_data(json.dumps({"error":{"message":"temperature must be a non-negative finite number", "type":"invalid_request_error",
+                                                   "param":"temperature"}}).encode(), status_code=400)
       max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=float(body.get("temperature", 0.0)),
-                    log_prefix=log_prefix)
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temp, log_prefix=log_prefix)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -228,8 +231,10 @@ class Handler(VizHandler):
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
-    self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
+               temperature:float=0.0):
+    if not math.isfinite(temperature) or temperature < 0: raise ValueError("temperature must be nonnegative")
+    self.model, self.model_name, self.tok, self.template, self.temperature = model, model_name, tok, template, float(temperature)
     self.scheduler = None
     if isinstance(model, Transformer) and model.config.max_slots > 0:
       self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)

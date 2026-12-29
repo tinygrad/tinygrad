@@ -208,6 +208,12 @@ class SchedulerRequestTest(unittest.TestCase):
     self.assertIsNone(req.max_tokens)
     self.assertEqual(req.temperature, 0.0)
 
+  def test_request_temperature_validation(self):
+    req = Request([1], temperature=1)
+    self.assertEqual((req.temperature, type(req.temperature)), (1.0, float))
+    for bad in (-0.1, float("nan"), float("inf")):
+      with self.assertRaises(ValueError): Request([1], temperature=bad)
+
   def test_immediate_limits_terminate_once_without_adapter_ownership(self):
     adapter = FakeFixedSlotAdapter(max_context=4)
     sched = Scheduler(adapter, is_end=lambda t:t == 999)

@@ -172,15 +172,19 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_temperature_passed_to_forward(self):
     """Temperature from generate should be passed through to __call__."""
+    from tinygrad import dtypes
     model = Transformer(TEST_CONFIG)
     captured_temps = []
     def mock_call(self, tokens, start_pos, temperature, **kwargs):
-      captured_temps.append(float(temperature.item()))
+      captured_temps.append((temperature.dtype, float(temperature.item())))
       return Tensor([[42]])
     with patch.object(Transformer, '__call__', mock_call):
-      gen = model.generate([1, 2, 3], temperature=0.6)
-      next(gen)
-    self.assertAlmostEqual(captured_temps[-1], 0.6, places=5)
+      for t in (0.6, 1):
+        model._cached_tokens.clear()
+        next(model.generate([1, 2, 3], temperature=t))
+    self.assertEqual([dt for dt, _ in captured_temps], [dtypes.default_float, dtypes.default_float])
+    self.assertAlmostEqual(captured_temps[0][1], 0.6, places=5)
+    self.assertEqual(captured_temps[1][1], 1.0)
 
 if __name__ == '__main__':
   unittest.main()

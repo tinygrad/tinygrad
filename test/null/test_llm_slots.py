@@ -247,4 +247,13 @@ class FixedSlotTest(unittest.TestCase):
     with self.assertRaisesRegex(AssertionError, "recurrent"):
       ModelAdapter(recurrent)
 
+  def test_temperature_zero_greedy(self):
+    from tinygrad.llm.model import tempered_logits, _sample
+    cfg = replace(CONFIG, vocab_size=8, max_context=8)
+    logits = Tensor.arange(8).eq(1).where(2e30, 1e30) * (Tensor.arange(16) < 4).reshape(16, 1)
+    temps = (Tensor.arange(16) >= 8).float().reshape(16, 1)
+    rows = _sample(tempered_logits(logits, temps, cfg), temps).tolist()
+    self.assertEqual(rows[:8], [1] * 4 + [0] * 4)
+    self.assertGreater(len(set(rows[8:])), 1)
+
 if __name__ == "__main__": unittest.main()
