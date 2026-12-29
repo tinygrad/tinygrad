@@ -317,6 +317,23 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   if rel: return k_split
   return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
 
+def _b_flash_decode_slots() -> UOp:
+  B, S, H_KV, G, db, nb = _t("B", 1, 64), _t("cache_rows", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("n_blks", 1, 65536)
+  voff, H, D, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _t("arch", 9, 12) >= 11
+  info = _p(3, (2, B), "i32")
+  b1 = G * (D * 2 + 8)
+  use_g4_big = (G > 8) & (G % 4).eq(0) & (db >= 2)
+  b1_d = use_g4_big.where(b1 // 4, ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1))
+  w_cap_d = (db.eq(1) | (db >= 4)).where(16, 8)
+  waves_d = (16 * b1_d <= 65536).where(
+    16, (8 * b1_d <= 65536).where(8, (4 * b1_d <= 65536).where(4, (2 * b1_d <= 65536).where(2, 1)))).minimum(w_cap_d)
+  gs_d = (use_g4_big & (waves_d >= 4)).where(4, ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1))
+  lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
+  return _amd._amd_flash_attention_decode_partial(
+    _p(0, (B, H, 1, D), "f32"), None, _p(1, (B, H, 1, D), "f16"), _p(2, (2, S, H_KV, nb * 64, D), "f16"),
+    valid_kv_len=UOp.const(0, dtypes.weakint), positions=info[0] + voff, cache_slots=info[1], d_blks=db, group=G, waves=waves_d,
+    g_split=gs_d, lanes_per_tok=lpt, causal=1, dpp=dpp)
+
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)
   mb, qfe, W, ring, E = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1), _t("window", 0, 65536), _t("ring", 0, 1), _t("extent", 0, 65536)
@@ -330,6 +347,18 @@ def _b_fa(rdna4:bool) -> UOp:
   k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4, q_len=ql,
                                     window=W, ring=ring, extent=E, rel=rel, sink=sink)
   return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4) & W.eq(0) & E.eq(0), k_sm, k_gen))
+
+def _b_fa_slots() -> UOp:
+  S, H, H_KV, db, nb, voff = (_t("cache_rows", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256),
+                              _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0))
+  mb, qfe = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1)
+  vkl, ql, slot, D = _v(3, "valid_kv_len"), _v(4, "q_len"), _v(5, "cache_slot"), db * 64
+  args = (_p(0, (1, H, mb * 32, D), "f32").reshape((H, mb * 32, D)),
+          _p(1, (1, H, mb * 32, D), "f16").reshape((H, mb * 32, D)), _p(2, (2, S, H_KV, nb * 32, D), "f16"))
+  vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
+  k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=True, q_len=ql, cache_slot=slot)
+  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=True, q_len=ql, cache_slot=slot)
+  return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
 
 def _b_hc() -> UOp:
   tok, feats, iters, dpp = _t("tokens"), _t("features", 32), _t("iters", 1, 64), _t("arch", 9, 12) >= 11
@@ -396,8 +425,10 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
-  "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
+  "amd_flash_decode": _b_flash_decode, "amd_flash_decode_slots": _b_flash_decode_slots,
+  "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
+  "rdna4_flash_attn_slots": _b_fa_slots,
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,

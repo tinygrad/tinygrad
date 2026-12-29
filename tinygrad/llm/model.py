@@ -146,7 +146,8 @@ def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=Fal
   x = (x1 * cos - x2 * sin).cat(x2 * cos + x1 * sin, dim=-1)
   return x.rearrange("b h t (two d) -> b h t (d two)", two=2) if interleaved else x
 
-def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:int=0, cache_slots:StartPos=()) -> Tensor:
+def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:int=0, cache_slots:StartPos=(),
+                  gather_slots:bool=True) -> Tensor:
   assert not ring or value.max_shape[dim] <= ring, "chunk too big for the ring cache"
   assert not cache_slots or not ring, "cache slots do not support ring caches"
   def store(c:Tensor, v:Tensor, pos:int|UOp) -> UOp:
@@ -162,7 +163,8 @@ def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:
   else:
     stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
   assigned = Tensor(cache.uop.after(*stores))
-  return Tensor.cat(*(assigned[slot:slot+1] for slot in cache_slots), dim=0) if cache_slots else assigned
+  if not cache_slots or not gather_slots: return assigned
+  return Tensor.cat(*(assigned[slot:slot+1] for slot in cache_slots), dim=0)
 
 def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -> Tensor:
   end = ssimplify(smax(start_pos) + n_tokens)
@@ -669,12 +671,14 @@ class TransformerBlock(FFNBlock):
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring
     assert not ring or (len(start_pos) == 1 and x.max_shape[1] + sw <= ring), "chunk too big for the SWA ring cache"
-    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring, cache_slots)
-    # optional custom flash attention speedup on the KV cache; slotted caches use the generic logical-row path
-    if not cache_slots and idx_mask is None and not hasattr(self, 'attn_sinks') and \
-        (attn := ops.flash_attn(q, assigned_kv, start_pos, sw=sw, causal=causal, ring=ring)) is not None:
+    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring, cache_slots,
+                                  gather_slots=False)
+    # optional custom flash attention speedup on the updated physical KV cache
+    if idx_mask is None and not hasattr(self, 'attn_sinks') and \
+        (attn := ops.flash_attn(q, assigned_kv, start_pos, sw=sw, causal=causal, ring=ring, cache_slots=cache_slots)) is not None:
       attn = attn.transpose(1, 2).reshape(B, T, -1)
       return self.attn_output(attn if gate is None else (attn * gate.sigmoid()))
+    if cache_slots: assigned_kv = Tensor.cat(*(assigned_kv[slot:slot+1] for slot in cache_slots), dim=0)
     assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
