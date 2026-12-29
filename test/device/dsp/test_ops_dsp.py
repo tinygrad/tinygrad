@@ -1,10 +1,11 @@
-import os, struct, subprocess, sys, unittest
+import os, signal, subprocess, sys, unittest
+from unittest.mock import patch
 import numpy as np
 from tinygrad import Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
-from tinygrad.uop.ops import UOp, KernelInfo
-from tinygrad.runtime.ops_dsp import map_src
+from tinygrad.uop.ops import Ops, UOp, KernelInfo
+from tinygrad.runtime.ops_dsp import DSPCompiler
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPVector(unittest.TestCase):
@@ -35,10 +36,22 @@ class TestDSPCompiler(unittest.TestCase):
       self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
       self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
 
+  def test_c_kernel(self):
+    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+    def kernel(o, i):
+      sink = UOp.sink(o, i, arg=KernelInfo("f"))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src)))
+    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3]), fxn=kernel)[0].tolist(), [2, 3, 4])
+
+  def test_link_flags_in_cache_key(self):
+    lib = (c:=DSPCompiler()).link(objs:=[c.compile("int entry(void) { return 0; }")])
+    c.args.append("-s")
+    self.assertNotEqual(c.link(objs), lib)
+
   def test_stack_frame(self):
     def compile_frame(size): Device.default.compiler.compile(f"int f(int i) {{ volatile char x[{size}]; x[i] = 1; return x[i]; }}")
     compile_frame(4096)
-    with self.assertRaisesRegex(RuntimeError, "stack frame size"): compile_frame(16384)
+    with self.assertRaises(subprocess.CalledProcessError): compile_frame(16384)
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPMemory(unittest.TestCase):
@@ -66,6 +79,27 @@ class TestDSPMemory(unittest.TestCase):
       x.uop.base.buffer.as_memoryview(allow_zero_copy=True)[:] = bytes([i]) * (1 << 20)
       np.testing.assert_equal(f(x).numpy(), i + 1)
 
+@unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
+class TestDSPBatch(unittest.TestCase):
+  def test_same_name_different_signature(self): # the kernels only differ in the type of an argument
+    outs = [Tensor([1, 2, 3], dtype=dt).realize() + UOp.variable(n, 1, 9, dt).bind(5) for n, dt in (("a", dtypes.int), ("b", dtypes.uint))]
+    Tensor.realize(*outs)
+    self.assertEqual([o.tolist() for o in outs], [[6, 7, 8]] * 2)
+
+  def test_scalars(self): # a jitted batch gets new ones
+    for dt, vals in ((dtypes.int8, (-3, 5)), (dtypes.int, (-7000, 9)), (dtypes.long, (-2**40, 7)), (dtypes.float, (1.5, -.25))):
+      x, k = Tensor([2, 3], dtype=dt).realize(), UOp.variable("k", min(vals), max(vals), dt)
+      f = TinyJit(lambda x, k: ((x + k).contiguous() * 2).realize())
+      for v in vals * 2: self.assertEqual(f(x, k.bind(UOp.const(v))).tolist(), [(y + v) * 2 for y in (2, 3)], dt)
+
+  def test_live_library_stays_open(self): # the other batches close each other's
+    f, x = TinyJit(lambda x: (x * 2).realize()), Tensor([1, 2, 3]).realize()
+    with patch("tinygrad.runtime.ops_dsp.MAX_LIBS", 2), patch.dict(Device.default.libs, clear=True):
+      for _ in range(3): f(x)
+      for i in range(1, 4): self.assertEqual((x + i).tolist(), [1 + i, 2 + i, 3 + i])
+      self.assertEqual(len(Device.default.libs), 2)
+      self.assertEqual(f(x).tolist(), [2, 4, 6])
+
 @unittest.skipIf(Device.DEFAULT != "DSP" or DEV.interface == "MOCK", "needs a real DSP")
 class TestDSPDevice(unittest.TestCase):
   def test_missing_signature(self):
@@ -74,11 +108,16 @@ class TestDSPDevice(unittest.TestCase):
     ret = subprocess.run([sys.executable, "-c", code], timeout=60, capture_output=True, text=True)
     self.assertRegex(ret.stderr, "Cannot open lib: .*signature")
 
+  def test_signal_during_a_call(self): # waits for its end
+    x = Tensor.full((1 << 22,), 2).contiguous().realize()
+    self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, lambda *_: None))
+    self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+    signal.setitimer(signal.ITIMER_REAL, .001, .001)
+    for _ in range(3): self.assertEqual(x.sum().item(), 1 << 23)
+
   def test_failed_map(self):
-    # a library that fails doesn't run in place of the next kernel
-    lib = Device.default.compiler.compile(map_src)
-    with open(os.devnull) as f, self.assertRaises(RuntimeError): Device.default.iface.exec_lib(lib, struct.pack("I", 4096), fds=(f.fileno(),))
-    self.assertEqual((Tensor([1]) + 1).tolist(), [2])
+    with open(os.devnull) as f, self.assertRaises(RuntimeError): Device.default.iface.map(f.fileno(), 4096)
+    self.assertEqual((Tensor([1]) + 1).tolist(), [2]) # the DSP still works
 
 if __name__ == "__main__":
   unittest.main()

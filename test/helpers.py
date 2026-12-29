@@ -155,6 +155,6 @@ def to_uops_list(u:list[UOp], ren=None) -> list[UOp]:
   return ret
 
 def needs_devices(n:int):
-  # Only these backends use the device suffix to index a physical accelerator. CPU, Metal, etc. open logical devices.
+  # These backends can't open more devices than they count. CPU, Metal, etc. open logical devices.
   device = Device.DEFAULT
-  return unittest.skipIf(device in ("AMD", "NV", "CUDA", "HIP", "CL") and Device[device].count() < n, f"needs {n} {device} devices")
+  return unittest.skipIf(device in ("AMD", "NV", "CUDA", "HIP", "CL", "DSP") and Device[device].count() < n, f"needs {n} {device} devices")

@@ -3,10 +3,10 @@ from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
 from tinygrad.device import Compiled, ProfileGraphEvent, host_of
-from tinygrad.helpers import Context, unwrap, to_tuple
+from tinygrad.helpers import Context, GlobalCounters, unwrap, to_tuple, perf_counter_us
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
-from tinygrad.engine.realize import run_linear, link_linear
+from tinygrad.engine.realize import run_linear, link_linear, track_stats, ExecContext
 from tinygrad.codegen.compile import compile_linear, lower_and_compile, lower_call
 import tinygrad.codegen.hcq2 as hcq2
 from tinygrad.codegen.hcq2 import HCQInfo, get_call_arg_uops
@@ -221,6 +221,11 @@ class TestHCQ2Profile(unittest.TestCase):
     self.assertEqual([e.device for e in ev.ents], ["NULL"] * n)
     self.assertEqual([en - st for st, en in ranges], [1] * n, "NULL emulates 1us per kernel")
     self.assertEqual(ranges, sorted(ranges))
+
+  def test_time_sum(self): # is the time of the kernels, the submitter can wait for them
+    GlobalCounters.reset()
+    track_stats(ExecContext(), compiled_chain(2)[1].src[0].without_after, perf_counter_us(), [5.0, 1.0, 2.0])
+    self.assertEqual(GlobalCounters.time_sum_s, 3.0)
 
   def test_slots_addressed_by_the_device(self):
     pm = PatternMatcher([(UPat((Ops.LOAD, Ops.STORE), src=(UPat(Ops.INDEX, src=(UPat.var("buf"), UPat())),), allow_any_len=True),
