@@ -757,11 +757,10 @@ class PCIIface:
 
   def __init__(self, dev:AMDDevice, dev_id:int):
     self.dev, self.report = dev, list[str]()
-    pci_ids = tuple(pci_id for pci_id, arch in PCI_IDS.items() if DEV.target("AMD").arch in ("", arch))
-    gpus = filter_visible_devices(pci_list(0x1002, pci_ids), "AMD")
+    gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
     if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
-    self.arch, self.host_dev = PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
+    self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
     # the memory of the gpu, and its state: python and the programs share it
     flock_acquire(f"am_{self.name}.lock")
