@@ -1,16 +1,17 @@
 from __future__ import annotations
-import os, mmap, array, ctypes
+import os, mmap, array, ctypes, fcntl
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.device import Buffer, BufferSpec, host_of
-from tinygrad.helpers import round_up, to_tuple
+from tinygrad.device import Buffer, BufferSpec, BufferStorage, host_of
+from tinygrad.helpers import DEV, round_up, to_tuple, temp, getenv, pluralize
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear
 from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.support import c
+from tinygrad.runtime.support.memory import MMIOInterface
 
 # *** uops helpers
 
@@ -51,12 +52,33 @@ def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a 
   found = [(int(row[0], 16), device) for row in rows if int(row[1][:4], 16) == vendor and (device:=int(row[1][4:], 16)) in devices]
   return [(f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found]
 
-def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its config space, and its bars
+def filter_visible_devices(devs, device):
+  assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
+  if '-' in (idstr:=DEV.target(device).indices)[1:]: ids = list(range(int(idstr.split('-')[0]), int(idstr.split('-')[1])+1))
+  else: ids = [int(x) for x in idstr.split(',') if x.strip()]
+  assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
+  return [devs[x] for x in ids] if ids else devs
+
+def flock_acquire(name:str) -> int: # the process holds it until it exits
+  os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
+
+  # Avoid O_CREAT because we don't want to re-create/replace an existing file (triggers extra perms checks) when opening as non-owner.
+  if os.path.exists(lock_name:=temp(name)): lock_fd = os.open(lock_name, os.O_RDWR)
+  else: lock_fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+
+  try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except OSError: raise RuntimeError(f"Failed to acquire lock file {name}. `sudo lsof {lock_name}` may help identify the process holding the lock.")
+
+  return lock_fd
+
+def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its config space, and its bars: meta is the address on the bus
   # sysfs gives a device to its user: no driver on it, no functions next to it, enabled
   sysfs = f"/sys/bus/pci/devices/{pcibus}"
   for path, value in [("driver/unbind", pcibus), *[(f"../{pcibus[:-1]}{fn}/remove", "1") for fn in range(1, 8)], ("enable", "1")]:
     if os.path.exists(f"{sysfs}/{path}"): open(f"{sysfs}/{path}", "w").write(value)
-  open("/proc/sys/vm/compact_unevictable_allowed", "w").write("0") # the locked pages it is given stay where they are
+  # the locked pages it is given stay where they are
+  if open(knob:="/proc/sys/vm/compact_unevictable_allowed").read().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
+  if open(knob).read().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
 
   # start, end and flags of each bar are a row of resource
   bars, rows = {}, [[int(x, 16) for x in line.split()] for line in open(f"{sysfs}/resource").read().splitlines()[:6]]
@@ -64,7 +86,7 @@ def pci_open(pcibus:str) -> tuple[int, dict[int, Buffer]]: # the fd of its confi
     if not flags & 0x200: continue # io ports
     fd, size = os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), end - start + 1
     addr = libc.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, 0)
-    bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
+    bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
   return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), bars
 
 @uopfunc
@@ -144,3 +166,5 @@ def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
+
+if DEV.interface.startswith("MOCK"): from test.mockgpu.am.amdriver import pci_list, pci_open, host_paddrs # noqa: F401,F811

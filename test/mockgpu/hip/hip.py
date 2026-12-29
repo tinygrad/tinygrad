@@ -1,8 +1,8 @@
 # the hip api on top of mock cuda, kernels run on the amd emulator
-import ctypes
+import ctypes, sys
+from tinygrad.device import Device
 from tinygrad.helpers import Context
 from tinygrad.runtime.autogen import hip, libc
-from tinygrad.runtime.ops_amd import _amd_program_image
 from tinygrad.runtime.ops_hip import HIPIFY
 from tinygrad.runtime.support.elf import elf_loader
 from test.mockgpu.cuda import cuda as mc
@@ -19,7 +19,8 @@ mc.run_kernel = run_kernel
 def hipModuleLoadData(module, image):
   elf = libc.Elf64_Ehdr.from_address(image) # the section headers end the elf
   lib = ctypes.string_at(image, elf.e_shoff + elf.e_shnum * elf.e_shentsize)
-  with Context(DEV="AMD::gfx1100"): data, img = _amd_program_image("AMD", lib)
+  ops_amd = sys.modules[Device.get_class("AMD").__module__]
+  with Context(DEV="AMD::gfx1100"): data, img = ops_amd._amd_program_image("AMD", lib)
   text = next(sh.header for sh in elf_loader(lib)[1] if sh.name == ".text")
   buf = ctypes.create_string_buffer(img, len(img))
   programs[ctypes.addressof(buf)] = (buf, data, text.sh_addr + text.sh_size)

@@ -82,20 +82,15 @@ def am_init_state(s:UOp, arch:str) -> UOp:
   partial = ver.eq(VERSION) & clean
   return s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64))).sink()
 
-# The blocks of a boot, a program and its args each: a host with no room for all of them runs one at a time
+# The blocks of a boot in order, a program and its args each: a host with no room for all of them runs one at a time
 # A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps the first ones
-def am_init_blocks(arch:str) -> tuple[list[tuple], list[tuple]]:
+def am_init_blocks(arch:str, partial:bool) -> list[tuple]:
   full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
-  return full, [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
+  return ([] if partial else full) + [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
 
 @uopfunc
-def am_init(s:UOp, arch:str) -> UOp:
-  s, (full, rest) = s.after(am_init_state(s, arch)), am_init_blocks(arch)
-  partial = s.cfield(State.partial).load().ne(0)
-
-  # It ends at the first block that fails
-  for init_hw, *args in full: s = UOp.cond(s.cfield(State.err).load().eq(0) & partial.logical_not(), lambda s: init_hw(s, arch, *args), s)
-  for init_hw, *args in rest: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch, *args), s)
+def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one program: it ends at the first that fails
+  for init_hw, *args in blocks: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch, *args), s)
   return s.sink()
 
 @uopfunc
@@ -128,7 +123,7 @@ def am_fini(s:UOp, arch:str) -> UOp:
 @uopfunc
 def am_recover(s:UOp, arch:str) -> UOp:
   for recover_hw in [gfx_reset_mec, sdma_fini_hw, sdma_init_hw]: s = s.after(recover_hw(s, arch))
-  return s.after(s.cfield(State.fault).store(0)).sink()
+  return s.after(s.cfield(State.fault).store(s.cfield(State.err).load())).sink() # recovered, unless a block failed
 
 @uopfunc
 def am_reset(s:UOp, arch:str) -> UOp:
@@ -733,8 +728,9 @@ def ih_sources(arch:str) -> dict[int, dict[int, str]]: # the names of the source
   gfx_clients = [am.SOC15_IH_CLIENTID_GRBM_CP, *[getattr(am, f'SOC15_IH_CLIENTID_SE{i}SH') for i in range(4)]]
   return {**{k: srcs('GFX', 9) for k in gfx_clients}, **{getattr(am, f'SOC15_IH_CLIENTID_SDMA{i}'): srcs('SDMA0', 4) for i in range(8)}}
 
-def ih_interrupt_handler(iface:Any): # print what the gpu interrupted for, and mark a fault. iface runs the programs of its gpu
+def ih_interrupt_handler(iface:Any) -> list[str]: # print what the gpu interrupted for, and mark a fault. iface runs the programs of its gpu
   iface.run(ih_drain)
+  report = list[str]()
   state, soc21, rptr, ring = iface.state, iface.arch != "gfx950", iface.state.ih_rptr, iface.bars[0].host.view(IH_RINGS[0][0], IH_RING_SIZE, fmt='I')
   clients = am.enum_soc21_ih_clientid if soc21 else am.enum_soc15_ih_clientid
   while rptr != state.ih_wptr:
@@ -745,27 +741,29 @@ def ih_interrupt_handler(iface:Any): # print what the gpu interrupted for, and m
     ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
     src_name = ih_sources(iface.arch).get(client, {}).get(src, '')
     if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: continue
-    print(f"am {iface.name}: IH ({rptr:#x}/{state.ih_wptr:#x}) client={clients.get(client)} src={src_name}({src}) "
-          f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{', '.join(f'{x:#x}' for x in ctx)}]")
+    report.append(f"IH ({rptr:#x}/{state.ih_wptr:#x}) client={clients.get(client)} src={src_name}({src}) "
+                  f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{', '.join(f'{x:#x}' for x in ctx)}]")
     if src_name == "SQ_INTERRUPT_ID":
       enc_type = getbits(ctx[1], 6, 7) if soc21 else getbits(ctx[0], 26, 27)
       err_type = getbits(ctx[0], 21, 24) if soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
       err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
-      print(f"am {iface.name}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
+      report.append(f"sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
       state.fault |= enc_type == 2
     else: state.fault = 1
   if state.pf_status:
-    print(f"am {iface.name}: GCVM_L2_PROTECTION_FAULT_STATUS: {gmc_pf_status_reg(iface.arch).decode(state.pf_status)} {state.pf_addr:#x}")
+    report.append(f"GCVM_L2_PROTECTION_FAULT_STATUS: {gmc_pf_status_reg(iface.arch).decode(state.pf_status)} {state.pf_addr:#x}")
 
   # Fatal hardware errors: dump the aca banks
   if state.ras:
-    print(f"am {iface.name}: fatal hardware error detected: {'RAS_CNTLR ' * (state.ras & 1)}{'RAS_ATHUB_ERR_EVENT' * (state.ras >> 1)}")
+    report.append(f"fatal hardware error detected: {'RAS_CNTLR ' * (state.ras & 1)}{'RAS_ATHUB_ERR_EVENT' * (state.ras >> 1)}")
     hwid_names = {v:k.removesuffix('_HWID') for k,v in vars(am).items() if k.endswith('_HWID') and isinstance(v, int)}
     for regs in smu_aca_read_banks(iface, ue=True) + smu_aca_read_banks(iface, ue=False):
       acatyp = 'Uncorrectable' if (regs[1] >> 61) & 1 and (regs[1] >> 57) & 1 else 'Correctable'
       hwname = f'{hwid_names.get((regs[5] >> 32) & 0xFFF, "")} ({(regs[5] >> 32) & 0xFFF:#03x})'
-      print(f"am {iface.name}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{x:#x}' for x in regs)}]")
+      report.append(f"{acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{x:#x}' for x in regs)}]")
     state.fault = 1
+  for msg in report: print(f"am {iface.name}: {msg}")
+  return report
 
 # **** sdma
 
@@ -816,6 +814,7 @@ def sdma_setup_ring(s:UOp, arch:str, ring_addr:int, ring_size:int, rptr_addr:int
   queue, doorbell = "GFX" if arch == "gfx950" else "QUEUE0", am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA
   def reg(name:str) -> AMDReg: return sdma_reg(arch, f"{queue}_{name}", idx)
 
+  s = s.after(gmc_flush_hdp(s, arch)) # it polls the write pointer, which is in vram
   s = WREG32(s, reg("MINOR_PTR_UPDATE"), 0x1)
   for name, val in [("RB_RPTR", 0), ("RB_WPTR", 0), ("RB_BASE", ring_addr >> 8)]: s = WREG32_PAIR(s, reg(name), reg(f"{name}_HI"), val)
   for name, val in [("RB_RPTR_ADDR", rptr_addr), ("RB_WPTR_POLL_ADDR", wptr_addr)]:
