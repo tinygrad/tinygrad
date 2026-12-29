@@ -6,7 +6,6 @@ from tinygrad import Tensor, Device, dtypes
 from tinygrad.helpers import Context
 from tinygrad.nn import BatchNorm, ConvTranspose1d, Conv2d, LSTMCell, RMSNorm
 from tinygrad.nn.state import load_state_dict
-from tinygrad.renderer.ptx import PTXRenderer
 from test.helpers import needs_devices
 
 class TestNN(unittest.TestCase):
@@ -15,7 +14,6 @@ class TestNN(unittest.TestCase):
     self.assertEqual(RMSNorm(1)(x).dtype, x.dtype)
 
   @unittest.skipUnless(dtypes.float64 in Device[Device.DEFAULT].renderer.supported_dtypes(), "requires float64")
-  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does not support sqrt.approx.f64")
   def test_rmsnorm_float64(self):
     for affine in (False, True):
       rn = RMSNorm(3, eps=1e-5, elementwise_affine=affine)
