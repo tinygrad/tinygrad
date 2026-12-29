@@ -219,6 +219,8 @@ class ModelAdapter:
     self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
     self._clock = 0
+    self._last_decode: tuple[tuple[Request, ...], Tensor]|None = None
+    self._last_temperature: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
     self._clock += 1
@@ -284,10 +286,15 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
-    tokens = Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
+    batch = tuple(reqs)
+    tokens = self._last_decode[1] if self._last_decode is not None and self._last_decode[0] == batch \
+      else Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
     positions = tuple(req.n for req in reqs)
-    temperature = Tensor([reqs[0].temperature] if len(reqs) == 1 else [[req.temperature] for req in reqs])
-    out = self.model(tokens, positions, temperature, cache_slots=tuple(state.id for state in states)).realize()
+    temperatures = tuple(req.temperature for req in reqs)
+    if self._last_temperature is None or self._last_temperature[0] != temperatures:
+      self._last_temperature = (temperatures, Tensor([temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures]))
+    out = self.model(tokens, positions, self._last_temperature[1], cache_slots=tuple(state.id for state in states)).realize()
+    self._last_decode = (batch, out)
     decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
     assert len(decoded) == len(reqs)
     results = []
@@ -300,6 +307,7 @@ class ModelAdapter:
 
   def release(self, req:Request, *, keep:bool) -> None:
     state = self._state(req)
+    if self._last_decode is not None and req in self._last_decode[0]: self._last_decode = None
     if keep:
       assert state.tokens[:req.n] == req.history[:req.n], "request cache frontier is inconsistent"
       state.tokens = state.tokens[:req.n]

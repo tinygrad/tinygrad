@@ -73,6 +73,27 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIn(1, {len(rows) for rows in adapter.decode_calls})
     self.assertTrue(all(len(rows) == len(set(rows)) for rows in adapter.decode_calls))
 
+  def test_stable_decode_reuses_output_and_temperature(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model, prefill_chunk=3)
+    sched = Scheduler(adapter, prefill_chunk=3)
+    original_rollout, calls = model.rollout_jits[1], []
+    def rollout(*args):
+      out = original_rollout(*args)
+      calls.append((args[0], args[1], out))
+      return out
+    model.rollout_jits[1] = rollout
+    req = Request([1,2,3], max_tokens=4)
+    expected = self.reference(model, req.ids, 4)
+    sched.submit(req)
+    self.run_until_done(sched, [req])
+    self.assertIsNone(req.error)
+    self.assertEqual(req.generated, expected)
+    self.assertEqual(len(calls), 3)
+    for previous, current in zip(calls, calls[1:]):
+      self.assertIs(current[0], previous[2])
+      self.assertIs(current[1], calls[0][1])
+
   def test_legacy_warmup_then_slotted_decode(self):
     model = self.model(1)
     model.warmup()  # legacy rollout uses temperature shape (1,), which the slotted B=1 path must match
