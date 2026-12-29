@@ -1,12 +1,15 @@
 from __future__ import annotations
+import array
 import itertools
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from types import SimpleNamespace
 
-from tinygrad import Context, Tensor
+from tinygrad import Context, Device, Tensor
+from tinygrad.device import Buffer
 from tinygrad.llm.model import Transformer, TransformerConfig
-from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter
+from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter, _new_decode_tokens
 from tinygrad.nn.state import get_state_dict, load_state_dict
 
 CONFIG = TransformerConfig(num_blocks=1, dim=8, hidden_dim=16, n_heads=2, n_kv_heads=1, norm_eps=1e-5,
@@ -73,7 +76,27 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIn(1, {len(rows) for rows in adapter.decode_calls})
     self.assertTrue(all(len(rows) == len(set(rows)) for rows in adapter.decode_calls))
 
-  def test_stable_decode_reuses_output_and_generation_params(self):
+  def test_decode_token_upload_without_zero_copy(self):
+    with patch.object(Buffer, "_host_mv", return_value=None): write, tokens = _new_decode_tokens(2, Device.DEFAULT)
+    for values in ([3,7], [4,9]):
+      write(memoryview(array.array('i', values)))
+      self.assertEqual(tokens.tolist(), [[values[0]], [values[1]]])
+
+  def test_decode_error_synchronizes_token_device(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model, prefill_chunk=3)
+    req = Request([1,2,3], max_tokens=4)
+    self.assertTrue(adapter.attach(req))
+    result = adapter.prefill(req, len(req.ids))
+    req.n, req.generated, req.history = result.n, req.generated + result.tokens, req.history + result.tokens
+    def fail(*args): raise RuntimeError("decode failed")
+    model.rollout_jits[1] = fail
+    device = Device[Device.DEFAULT]
+    with patch.object(device, "synchronize", wraps=device.synchronize) as synchronize:
+      with self.assertRaisesRegex(RuntimeError, "decode failed"): adapter.decode([req])
+      synchronize.assert_called()
+
+  def test_decode_reuses_batch_token_buffer_and_generation_params(self):
     model = self.model(1)
     adapter = ModelAdapter(model, prefill_chunk=3)
     sched = Scheduler(adapter, prefill_chunk=3)
@@ -90,8 +113,8 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIsNone(req.error)
     self.assertEqual(req.generated, expected)
     self.assertEqual(len(calls), 3)
-    for previous, current in zip(calls, calls[1:]):
-      self.assertIs(current[0], previous[2])
+    for current in calls:
+      self.assertIs(current[0], calls[0][0])
       self.assertIs(current[1], calls[0][1])
 
   def test_legacy_warmup_then_slotted_decode(self):

@@ -1,11 +1,31 @@
 from __future__ import annotations
+import array
 import queue
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, cast
-from tinygrad import Tensor, UOp, dtypes
+from tinygrad import Device, Tensor, UOp, dtypes
+from tinygrad.device import Buffer, BufferSpec
 
 if TYPE_CHECKING:
   from tinygrad.llm.model import Transformer
+
+def _new_decode_tokens(batch_size:int, device:str) -> tuple[Callable[[memoryview], None], Tensor]:
+  # OpenCL host allocations are anonymous CPU mappings, not device cl_mem objects.
+  host_ok = device.split(':')[0] in {'AMD', 'CPU', 'PYTHON', 'CUDA', 'NV', 'METAL'}
+  options = BufferSpec(host=True, cpu_access=True) if host_ok else BufferSpec()
+  buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=options).ensure_allocated()
+  if host_ok and buf._host_mv() is not None:
+    host = buf.as_memoryview(allow_zero_copy=True).cast('i')
+    def write(data:memoryview) -> None: host[:] = data
+  else:
+    if host_ok:
+      buf.deallocate()
+      buf = Buffer(device, batch_size * dtypes.int32.itemsize).ensure_allocated()
+    def write(data:memoryview) -> None:
+      staging = Buffer("PYTHON", data.nbytes, initial_value=data.cast('B').tobytes())
+      buf.copy_from(staging)
+      Device[buf.device].synchronize()
+  return write, Tensor(UOp.from_buffer(buf, dtypes.int32).reshape((batch_size, 1)))
 
 @dataclass
 class StepResult:
@@ -219,7 +239,7 @@ class ModelAdapter:
     self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
     self._clock = 0
-    self._last_decode: tuple[tuple[Request, ...], Tensor]|None = None
+    self._decode_tokens: dict[int, tuple[Callable[[memoryview], None], Tensor]] = {}
     self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
@@ -286,16 +306,22 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
-    batch = tuple(reqs)
-    tokens = self._last_decode[1] if self._last_decode is not None and self._last_decode[0] == batch \
-      else Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
+    if (batch_size := len(reqs)) not in self._decode_tokens:
+      self._decode_tokens[batch_size] = _new_decode_tokens(batch_size, Device.DEFAULT)
+    write, tokens = self._decode_tokens[batch_size]
+    # The blocking output readback below completes all readers before the next full-row write.
+    write(memoryview(array.array('i', [req.history[-1] for req in reqs])))
     positions = tuple(req.n for req in reqs)
     temperatures = tuple(req.temperature for req in reqs)
     if self._generation_params is None or self._generation_params[0] != temperatures:
       self._generation_params = (temperatures, Tensor([temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures]))
-    out = self.model(tokens, positions, self._generation_params[1], cache_slots=tuple(state.id for state in states)).realize()
-    self._last_decode = (batch, out)
-    decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
+    try:
+      out = self.model(tokens, positions, self._generation_params[1], cache_slots=tuple(state.id for state in states)).realize()
+      decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
+    except Exception:
+      # A later request must not overwrite host tokens while a failed asynchronous submission is still in flight.
+      Device[cast(str, tokens.device)].synchronize()
+      raise
     assert len(decoded) == len(reqs)
     results = []
     for req, state, token in zip(reqs, states, decoded):
@@ -307,7 +333,6 @@ class ModelAdapter:
 
   def release(self, req:Request, *, keep:bool) -> None:
     state = self._state(req)
-    if self._last_decode is not None and req in self._last_decode[0]: self._last_decode = None
     if keep:
       assert state.tokens[:req.n] == req.history[:req.n], "request cache frontier is inconsistent"
       state.tokens = state.tokens[:req.n]
