@@ -129,7 +129,7 @@ class TestEncodingsX86(unittest.TestCase):
   # test two address instruction with fused load works
   def test_two_address_load(self):
     address = (RSI, UOp.cconst(10, dtypes.i8), UOp.cconst(4, dtypes.u8))
-    cmove = RDI.ins(X86Ops.CMOVNE, *address, dtype=dtypes.i32, regs=(RAX,))
+    cmove = RAX.ins(X86Ops.CMOVNE, RDI, *address, dtype=dtypes.i32, regs=(RAX,))
     # cmovne eax, dword ptr [rdi + rsi*4 + 0xa]
     self.assertEqual(bytes.fromhex(self.encode(cmove)), bytes.fromhex("0F 45 44 B7 0A"))
 
@@ -147,7 +147,7 @@ class TestEncodingsX86(unittest.TestCase):
 
   # cmoves have the cmp as the last src even though it is not explicitly used, the cmp doesn't define a reg and is ignored in the encoding
   def test_cmove_ignore_cmp(self):
-    cmove = RAX.cast(dtypes.i32).ins(X86Ops.CMOVNE, RAX.ins(X86Ops.CMP, dtype=dtypes.void), regs=(RDX,))
+    cmove = RDX.cast(dtypes.i32).ins(X86Ops.CMOVNE, RAX, RAX.ins(X86Ops.CMP, dtype=dtypes.void), regs=(RDX,))
     # cmovne edx, eax
     self.assertEqual(bytes.fromhex(self.encode(cmove)), bytes.fromhex("0F 45 D0"))
 
