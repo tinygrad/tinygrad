@@ -438,7 +438,7 @@ class CUDARenderer(CStyleLanguage):
   kernel_typedef = "extern \"C\" __global__ void __launch_bounds__({launch_bounds})"
   smem_prefix = "__shared__ __align__(16) "
   smem_prefix_for_cast = False
-  barrier = {None: "__syncthreads();", "system": "__threadfence_system();"}
+  barrier = {None: "__syncthreads();", "system": "__threadfence_system();", "warp": "__syncwarp();"}
   float4 = "make_float4"
   gep_arr_threshold = 8
   code_for_workitem = {"g": lambda x: f"blockIdx.{chr(120+int(x))}", "l": lambda x: f"threadIdx.{chr(120+int(x))}"}
@@ -549,7 +549,9 @@ class HIPRenderer(CStyleLanguage):
   smem_prefix = "__attribute__((shared, aligned(16)))"
   smem_prefix_for_cast: bool = False
   barrier = {None: '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");' + '__builtin_amdgcn_s_barrier();' + \
-                   '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");', "system": '__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");'}
+                   '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");', "system": '__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");',
+             # a wave runs in lockstep, this only stops the compiler from reordering
+             "warp": '__builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");'}
   float4 = "make_float4"
   type_map = {**CStyleLanguage.type_map, **{d: ("hip_fp8", "hip_bf8")[fp8_index(d)] for d in dtypes.fp8s}}
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16, *dtypes.fp8s))

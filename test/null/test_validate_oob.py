@@ -327,5 +327,69 @@ class TestShiftBounds(unittest.TestCase):
         self.assertFalse(validate_index_with_z3(9, idx, UOp.const(True)))
         self.assertTrue(validate_index_with_z3(9, idx, count >= 0))
 
+  def test_large_shift_is_not_assumed_safe(self):
+    n = Variable("n", 0, 8, dtypes.int8)
+    for op in (Ops.SHL, Ops.SHR):
+      self.assertFalse(validate_index_with_z3(128, UOp.const(1, dtypes.int8).alu(op, n), UOp.const(True)))
+      self.assertTrue(validate_index_with_z3(128, UOp.const(1, dtypes.int8).alu(op, n), n < 7))
+
+class TestUndefined(unittest.TestCase):
+  def _check(self, size, idx, safe_if):
+    self.assertFalse(validate_index_with_z3(size, idx, UOp.const(True)))
+    self.assertTrue(validate_index_with_z3(size, idx, safe_if))
+
+  def test_signed_overflow(self):
+    a, m, d = UOp.variable("a", 126, 127, dtypes.int8), UOp.variable("m", 10, 20, dtypes.int8), UOp.variable("d", -128, -127, dtypes.int8)
+    self._check(128, a+1, a < 127)
+    self.assertFalse(validate_index_with_z3(1, (a+1) & 7, a >= 127))
+    self._check(128, m*m, m <= 11)
+    self._check(128, d.alu(Ops.TRUNCDIV, d.const_like(-1)), d > -128)
+
+  def test_signed_shl_overflow(self):
+    x, n = UOp.variable("x", 0, 64, dtypes.int8), UOp.variable("n", 0, 7, dtypes.int8)
+    self._check(128, x << 7, x < 1)
+    self._check(128, x << n, (x < 2) & (n < 7))
+
+  def test_gate_with_different_ops(self):
+    # the PTX renderer changes a*2 to a<<1 and a*2+1 to a MULACC, the gate still has to hold for the index
+    a = UOp.variable("a", dtypes.int32.min, dtypes.int32.max, dtypes.int32)
+    shl, mulacc = a.alu(Ops.SHL, UOp.const(1, dtypes.uint32)), a.alu(Ops.MULACC, a.const_like(2), a.const_like(1))
+    self.assertTrue(validate_index_with_z3(8, mulacc, (shl > -2) & (shl < 7)))
+    self.assertFalse(validate_index_with_z3(8, mulacc, (shl > -2) & (shl < 9)))
+    self.assertFalse(validate_index_with_z3(8, mulacc, shl < 7))
+
+  def test_mulacc_overflow(self):
+    # a*2 is even, unless it overflows
+    a = UOp.variable("a", 0, 127, dtypes.int8)
+    self._check(1, a.alu(Ops.MULACC, a.const_like(2), a.const_like(0)) & 1, a < 64)
+
+  def test_undefined_values_are_unrelated(self):
+    # an overflow only depends on the exact result, but there is none when dividing by 0 or shifting too far
+    a, b, n = (UOp.variable(name, 0, vmax, dtypes.int8) for name,vmax in (("a", 3), ("b", 3), ("n", 100)))
+    for op,bad in ((Ops.SHL, n > 30), (Ops.TRUNCDIV, n < 1)):
+      self.assertFalse(validate_index_with_z3(1, (a.alu(op, n) & 1) - (b.alu(op, n) & 1), bad))
+
+  def test_unsigned_wraps(self):
+    u = UOp.variable("u", 254, 255, dtypes.uint8)
+    self.assertTrue(validate_index_with_z3(1, (u+1) & 7, u >= 255))
+
+  def test_bounds_after_overflow(self):
+    # a+1 can overflow, but vmin/vmax say that x is in [0, 1]
+    a = UOp.variable("a", 126, 127, dtypes.int8)
+    x = (a+1).cast(dtypes.int16) - 127
+    self.assertEqual((x.vmin, x.vmax), (0, 1))
+    self._check(2, x, a < 127)
+    self._check(6, x.const_like(5).alu(Ops.TRUNCMOD, x+1), a < 127)
+    self._check(3, UOp.range(2-x, 0, dtype=dtypes.int16), a < 127)
+    self._check(257, x.cast(dtypes.weakint)*256, a < 127)
+
+  def test_bool_alu(self):
+    a, b = UOp.variable("a", False, True, dtypes.bool), UOp.variable("b", False, True, dtypes.bool)
+    self.assertTrue(validate_index_with_z3(2, (a + b).cast(dtypes.int32), UOp.const(True)))
+    self.assertTrue(validate_index_with_z3(2, a.maximum(b).cast(dtypes.int32), UOp.const(True)))
+    self.assertTrue(validate_index_with_z3(2, (a < b).cast(dtypes.int32), UOp.const(True)))
+    self.assertTrue(validate_index_with_z3(1, (a < b).cast(dtypes.int32), a))
+    self.assertFalse(validate_index_with_z3(1, (a < b).cast(dtypes.int32), b))
+
 if __name__ == "__main__":
   unittest.main()

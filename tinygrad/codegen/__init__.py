@@ -5,7 +5,7 @@ from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB,
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
-from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
+from tinygrad.helpers import CHECK_RACES, MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
@@ -489,6 +489,9 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   elif ast.op is Ops.SINK:
     assert isinstance(ast.arg, KernelInfo), "requires KernelInfo on arg to to_program"
     full_sink = full_rewrite_to_sink(ast, renderer, optimize=not ast.arg.optimized)
+    if CHECK_RACES and full_sink.arg.kernel:
+      from tinygrad.uop.validate import validate_races
+      validate_races(full_sink, warp_size=renderer.warp_size)
     prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
     if full_sink.arg.estimates is None:
       full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
@@ -508,7 +511,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
                      DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS)
-to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
+to_program_context = (*to_program_config, SPEC, CHECK_OOB, CHECK_RACES, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
 

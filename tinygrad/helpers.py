@@ -288,6 +288,8 @@ SPEC = ContextVar("SPEC", 1)
 CHECK_OOB = ContextVar("CHECK_OOB", 0)
 # set to 1, this uses tuplize in the linearizer sort order
 TUPLE_ORDER = ContextVar("TUPLE_ORDER", 1)
+# prove with z3 that the threads of a kernel don't race when it's compiled. kernels from the cache are not checked, use SCACHE=0 for those
+CHECK_RACES = ContextVar("CHECK_RACES", 0)
 # set to 0 to disable the compiler cache
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs

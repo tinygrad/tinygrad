@@ -245,7 +245,7 @@ class CPULLVMRenderer(LLVMRenderer):
             (d != dtypes.bfloat16 or self.target.arch.startswith(("x86", "arm"))) and d not in dtypes.fp8s}
 
 barrier = {None: 'fence syncscope("workgroup") release\ntail call void @llvm.amdgcn.s.barrier()\nfence syncscope("workgroup") acquire\n',
-           "system": "  fence seq_cst"}
+           "system": "  fence seq_cst", "warp": '  fence syncscope("wavefront") acq_rel'}
 code_for_workitem = {"g": lambda x: f"tail call i32 @llvm.amdgcn.workgroup.id.{chr(120+int(x))}()",
                      "l": lambda x: f"tail call i32 @llvm.amdgcn.workitem.id.{chr(120+int(x))}()"}
 class AMDLLVMRenderer(LLVMRenderer):

@@ -10,7 +10,7 @@ from tinygrad.codegen.hcq2 import QueueRenderer, assemble, layout_args, pack_arg
 class NullRenderer(CStyleLanguage):
   has_local = False
   float4 = "float4"
-  barrier = {**CStyleLanguage.barrier, None: "// BARRIER"}
+  barrier = {**CStyleLanguage.barrier, None: "// BARRIER", "warp": "// WARP BARRIER"}
   type_map = {**CStyleLanguage.type_map, **{dt:dt.name for dt in dtypes.fp8s}}
   code_for_op = {**CStyleLanguage.code_for_op, Ops.THREEFRY: lambda a,b,dtype: f"threefry({a},{b})", Ops.MAX: lambda a,b,dtype: f"max({a},{b})"}
   def asm(self, prg: UOp) -> bytes:

@@ -1,7 +1,7 @@
 import unittest
 from tinygrad import Tensor, UOp, Device, GlobalCounters
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import KernelInfo
+from tinygrad.uop.ops import AxisType, KernelInfo
 from test.helpers import assert_kernel_count
 from test.runtime.test_custom_kernel import custom_add_one_kernel
 
@@ -98,6 +98,18 @@ class TestGatedIndexMovement(unittest.TestCase):
       return C[j].store(A.reshape(4, 4).index(ix, 0)).end(j).sink(arg=KernelInfo(opts_to_apply=()))
     a = Tensor([float(i+1) for i in range(16)]).realize()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(3, 2), a, fxn=kernel)[0].tolist(), [[1., 5.], [0., 5.], [0., 5.]])
+
+  @unittest.skipUnless(Device[Device.DEFAULT].renderer.has_local and Device[Device.DEFAULT].renderer.has_shared, "requires local/shared memory")
+  def test_gated_local_store_below_index(self):
+    # the 2d index of C depends on tmp, moving it through the reshape must keep the valid of the store to tmp
+    def kernel(C:UOp, A:UOp) -> UOp:
+      i = UOp.range(4, 0, AxisType.LOCAL)
+      tmp = UOp.alloc((1,), A.dtype, addrspace=AddrSpace.LOCAL)
+      j = tmp.after(tmp[UOp.const(0).valid(i.eq(0))].store(A[i].load()).barrier())[0].load().cast(dtypes.weakint) & 3
+      return C[i, j].store(1).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    a = Tensor([2, 0, 1, 3], dtype=dtypes.int).realize()
+    out = Tensor.custom_kernel(Tensor.zeros(4, 4, dtype=dtypes.int).contiguous(), a, fxn=kernel)[0]
+    self.assertEqual(out.tolist(), [[0, 0, 1, 0]]*4)
 
 # an invalid view has no contiguous offset
 @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
