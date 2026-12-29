@@ -365,6 +365,26 @@ class TestLLMServer(unittest.TestCase):
       self.client.chat.completions.create(model="test-model", messages=[{"role":"user","content":"Hello"}])
     self.assertEqual(threads, [self.server_thread])
 
+  def test_thinking_control(self):
+    import jinja2
+    from openai import BadRequestError
+    self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":"hi"}], extra_body={"enable_thinking":False})
+    template = jinja2.Template(
+      "{% if enable_thinking is defined and not enable_thinking %}<think></think>"
+      "{% elif reasoning_effort is defined and reasoning_effort == 'off' %}<think></think>{% else %}<think>{% endif %}")
+    with patch.object(self.server, "template", template):
+      r_on = self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":"hi"}])
+      r_off = self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":"hi"}], extra_body={"enable_thinking":False})
+      r_kw = self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":"hi"}],
+        extra_body={"reasoning_effort":"low", "chat_template_kwargs":{"reasoning_effort":"off"}})
+      self.assertTrue(getattr(r_on.choices[0].message, "reasoning_content", None))
+      self.assertIsNone(getattr(r_off.choices[0].message, "reasoning_content", None))
+      self.assertTrue(r_off.choices[0].message.content)
+      self.assertIsNone(getattr(r_kw.choices[0].message, "reasoning_content", None))
+      for bad in ({"chat_template_kwargs":["bad"]}, {"chat_template_kwargs":{"self":1}}):
+        with self.assertRaises(BadRequestError):
+          self.client.chat.completions.create(model="test", messages=[{"role":"user", "content":"hi"}], extra_body=bad)
+
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
 
