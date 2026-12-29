@@ -36,12 +36,21 @@ class TestDSPCompiler(unittest.TestCase):
       self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
       self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
 
-  def test_c_kernel(self):
-    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+  def run_c(self, src, out, x):
     def kernel(o, i):
       sink = UOp.sink(o, i, arg=KernelInfo("f"))
       return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src)))
-    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3]), fxn=kernel)[0].tolist(), [2, 3, 4])
+    return out.custom_kernel(x, fxn=kernel)[0].tolist()
+
+  def test_c_kernel(self):
+    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+    self.assertEqual(self.run_c(src, Tensor.empty(3, dtype=dtypes.int), Tensor([1, 2, 3])), [2, 3, 4])
+
+  def test_vector_mul_shift(self):
+    # hexagon-vector-combine keeps only 16 bits of the shifted product
+    src = """typedef short short_64 __attribute__((ext_vector_type(64))); typedef int int_64 __attribute__((aligned(128),ext_vector_type(64)));
+    void f(int_64* restrict o, short_64* restrict i) { int_64 x = __builtin_convertvector(*i, int_64); *o = (x * x) >> 1; }"""
+    self.assertEqual(self.run_c(src, Tensor.empty(64, dtype=dtypes.int), Tensor([1000]*64, dtype=dtypes.int16)), [500000]*64)
 
   def test_link_flags_in_cache_key(self):
     lib = (c:=DSPCompiler()).link(objs:=[c.compile("int entry(void) { return 0; }")])
