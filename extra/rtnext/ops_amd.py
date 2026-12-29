@@ -7,7 +7,7 @@ from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, 
 from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
-from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, ProfileEvent, lo32, prod, colored, ContextVar, VIZ
+from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, lo32, prod, colored, ContextVar, VIZ
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc, libusb
@@ -16,6 +16,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
+from tinygrad.runtime.support.amd import ProfileSQTTEvent, ProfilePMCEvent, PMCSample
 from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
@@ -36,15 +37,6 @@ CUS = {"gfx942": dict(se=4, cu=40, cu_per_sa=10), "gfx950": dict(se=4, cu=36, cu
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
 WAIT_REG_MEM_FUNCTION_EQ  = 3 # ==
 WAIT_REG_MEM_FUNCTION_GEQ = 5 # >=
-
-@dataclass(frozen=True)
-class ProfileSQTTEvent(ProfileEvent): device:str; kern:int; se:int; blob:bytes; itrace:bool; exec_tag:int # noqa: E702
-
-@dataclass(frozen=True)
-class PMCSample: name:str; block:str; xcc:int; inst:int; se:int; sa:int; wgp:int; off:int; size:int; regsample:str # noqa: E702
-
-@dataclass(frozen=True)
-class ProfilePMCEvent(ProfileEvent): device:str; kern:int; sched:list[PMCSample]; blob:bytes; exec_tag:int # noqa: E702
 
 # *****************
 # PM4

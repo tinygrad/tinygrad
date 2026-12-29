@@ -58,6 +58,7 @@ from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program, to_program_config
 from tinygrad.helpers import Context, DEV, to_mv, ContextVar
 from tinygrad.runtime.autogen import hsa
+import tinygrad.runtime.support.system # noqa: F401
 from test.mockgpu.lifter import CFGRegion, emit_instruction, emit_block, cfg_regions, emu_loop_active, pm_post_lift
 from tinygrad.viz.serve import amd_decode, get_cfg, COND_TAKEN, COND_NOT_TAKEN, get_elf_section
 

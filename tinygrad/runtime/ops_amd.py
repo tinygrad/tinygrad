@@ -6,7 +6,7 @@ from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layou
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
-from tinygrad.helpers import getenv, round_up, data64_le, PROFILE, ProfileEvent, lo32, prod, colored
+from tinygrad.helpers import getenv, round_up, data64_le, PROFILE, lo32, prod, colored
 from tinygrad.helpers import ceildiv, pluralize, ContextVar, VIZ, DEV
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
@@ -17,6 +17,7 @@ from tinygrad.runtime.support.memory import MMIOInterface, AddrSpace
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
+from tinygrad.runtime.support.amd import ProfileSQTTEvent, ProfilePMCEvent, PMCSample
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
@@ -31,15 +32,6 @@ SDMA_MAX_COPY = 1 << 30
 EVENT_INDEX_PARTIAL_FLUSH = 4 # based on a comment in nvd.h
 WAIT_REG_MEM_FUNCTION_EQ  = 3 # ==
 WAIT_REG_MEM_FUNCTION_GEQ = 5 # >=
-
-@dataclass(frozen=True)
-class ProfileSQTTEvent(ProfileEvent): device:str; kern:int; se:int; blob:bytes; itrace:bool; exec_tag:int # noqa: E702
-
-@dataclass(frozen=True)
-class PMCSample: name:str; block:str; xcc:int; inst:int; se:int; sa:int; wgp:int; off:int; size:int; regsample:str # noqa: E702
-
-@dataclass(frozen=True)
-class ProfilePMCEvent(ProfileEvent): device:str; kern:int; sched:list[PMCSample]; blob:bytes; exec_tag:int # noqa: E702
 
 # *****************
 # PM4

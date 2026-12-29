@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse, ctypes, struct, hashlib, pickle, code, typing, functools
 import tinygrad.runtime.autogen.sqtt as sqtt
 from tinygrad.device import ProfileEvent, ProfileDeviceEvent, ProfileProgramEvent
-from tinygrad.runtime.ops_amd import ProfileSQTTEvent
+from tinygrad.runtime.support.amd import ProfileSQTTEvent
 from tinygrad.helpers import round_up, flatten, all_same, temp, unwrap
 from dataclasses import dataclass
 
