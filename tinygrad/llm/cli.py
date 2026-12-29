@@ -158,7 +158,7 @@ def main():
   # start server
   if args.serve:
     # lower GIL switch interval to prevent HTTP streaming thread starvation
-    if sys.getswitchinterval() > 5e-5: sys.setswitchinterval(5e-5)
+    if sys.getswitchinterval() > 5e-4: sys.setswitchinterval(5e-4)
     LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
 
   # do benchmark
