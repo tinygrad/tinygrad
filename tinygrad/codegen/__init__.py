@@ -232,21 +232,24 @@ def add_local_buffer(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], x:UOp):
   slots, war_bufs = ctx
   upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
   buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(slots), addrspace=x.arg.addrspace)
-  buf = buf.substitute({buf.base: (buf_uop:=buf.base.replace(op=Ops.BUFFER))})
+  buf = buf.base.replace(op=Ops.BUFFER).reshape(buf.shape)
   st = buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
   if x.arg.addrspace is AddrSpace.LOCAL:
     st = st.barrier()
     for r in x.ranges:
-      if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0): war_bufs.setdefault(r, set()).add(buf_uop)
+      if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0): war_bufs.setdefault(r, set()).add(buf.base)
   return buf.after(st).index(*upstream_locals)
 
 def add_stage_war_barrier(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], end:UOp):
   war_bufs = ctx[1]
   rngs = [r for r in end.ended_ranges if r in war_bufs]
-  if not rngs or end.src[0].op is Ops.BARRIER: return None
-  if end.op is Ops.END and len(end.src) > 2: return do_split_ends(end)
-  if not any(b in end.src[0].backward_slice for r in rngs for b in war_bufs[r]): return None
-  return end.replace(src=(end.src[0].barrier(*end.src[2:]),)+end.src[1:])
+  if not rngs: return None
+  body, *rest = end.src
+  cond = end.src[2:] if end.op is Ops.BACKEDGE else ()
+  if body.op is Ops.BARRIER and all(c in body.backward_slice for c in cond): return None
+  if not any(b in end.backward_slice for r in rngs for b in war_bufs[r]): return None
+  if end.op is Ops.END and len(rest) > 1: return do_split_ends(end)
+  return end.replace(src=(body.barrier(*cond), *rest))
 
 pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
