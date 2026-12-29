@@ -660,7 +660,8 @@ def gfx_dequeue_hqd(s:UOp, arch:str, xcc:int) -> UOp:
   s = WREG32(s, gc.regSPI_COMPUTE_QUEUE_RESET, 0x1)
 
   # the kernel tolerates a timeout too; a wedged wave of a faulted gpu can survive RESET_WAVES
-  return UOp.cond(s.cfield(State.fault).load().eq(0), lambda s: wait_reg(s, gc.regCP_HQD_ACTIVE, 0x1, 0), s).sink()
+  timeout_ms = s.cfield(State.fault).load().eq(0).where(UOp.const(10000, dtypes.uint32), UOp.const(100, dtypes.uint32))
+  return wait_reg(s, gc.regCP_HQD_ACTIVE, 0x1, 0, timeout_ms=timeout_ms).sink()
 
 @uopfunc
 def gfx_dequeue_hqds(s:UOp, arch:str) -> UOp:
