@@ -399,6 +399,12 @@ class TestLLMServer(unittest.TestCase):
         code, data = self._post(bad)
         self.assertEqual((code, data["error"]["type"]), (400, "invalid_request_error"))
 
+  def test_temperature(self):
+    from tinygrad.llm.serve import Request
+    with patch.object(self.server, "temperature", 0.7), patch("tinygrad.llm.serve.Request", wraps=Request) as req_cls:
+      for extra, expected in (({}, 0.7), ({"temperature":None}, 0.7), ({"temperature":0}, 0.0)):
+        self.assertEqual((self._post(extra)[0], t := req_cls.call_args.kwargs["temperature"], type(t)), (200, expected, float))
+
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
 

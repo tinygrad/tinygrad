@@ -216,13 +216,16 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
   # mask instead of slicing so argmax keeps a splittable width
   if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
-  return logits / temperature.maximum(1e-12)
+  return logits / (temperature > 0).where(temperature.maximum(1e-12), 1.0)
 
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
 def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
 def _argmax(x:Tensor, keepdim:bool=False) -> Tensor:
   return ret if (ret := ops.argmax(x, keepdim=keepdim)) is not None else x.argmax(-1, keepdim=keepdim)
+
+def _sample(logits:Tensor, temperature:Tensor, keepdim:bool=False) -> Tensor:
+  return _argmax((temperature > 0).where(_gumbel(logits), logits), keepdim=keepdim)
 
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
   target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
@@ -753,7 +756,7 @@ class DFlash:
       state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
       bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
       probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_argmax(_gumbel(col)))
+      drafts.append(_sample(col, temperature))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
@@ -1266,7 +1269,7 @@ class Transformer(LLMRunner):
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    out = _sample(logits, temperature, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 

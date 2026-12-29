@@ -197,8 +197,8 @@ class Handler(VizHandler):
 
       # reply
       max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=float(body.get("temperature", 0.0)),
-                    log_prefix=log_prefix)
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens,
+                    temperature=self.server.temperature if (t := body.get("temperature")) is None else float(t), log_prefix=log_prefix)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -228,8 +228,9 @@ class Handler(VizHandler):
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
-    self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
+               temperature:float=0.0):
+    self.model, self.model_name, self.tok, self.template, self.temperature = model, model_name, tok, template, temperature
     self.scheduler = None
     if isinstance(model, Transformer) and model.config.max_slots > 0:
       self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)
