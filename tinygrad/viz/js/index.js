@@ -1160,6 +1160,11 @@ const deselect = (element) => {
 }
 const isExpanded = (el) => el?.classList.contains("expanded");
 
+const nextCtx = (curr, step) => {
+  for (let i=curr+step; i>=0 && i<ctxs.length; i+=step) if (select(i).ctx.getClientRects().length) return i;
+  return curr;
+};
+
 document.addEventListener("keydown", (event) => {
   const { currentCtx, currentStep, currentRewrite, expandSteps } = state;
   // up and down change the step or context from the list
@@ -1172,7 +1177,7 @@ document.addEventListener("keydown", (event) => {
       if (prev.step == null && isExpanded(step.parentElement)) prev = deselect(step.parentElement);
       return prev.step != null && !isExpanded(step) && setState({ currentRewrite:0, currentStep:prev.step });
     }
-    return setState({ currentStep:0, currentRewrite:0, currentCtx:Math.max(0, currentCtx-1), expandSteps:false });
+    return setState({ currentStep:0, currentRewrite:0, currentCtx:nextCtx(currentCtx, -1), expandSteps:false });
   }
   if (event.key == "ArrowDown") {
     event.preventDefault();
@@ -1180,7 +1185,7 @@ document.addEventListener("keydown", (event) => {
       const next = deselect(isExpanded(step) ? step.children[1] : step.nextElementSibling);
       return next.step != null && setState({ currentRewrite:0, currentStep:next.step });
     }
-    return setState({ currentStep:0, currentRewrite:0, currentCtx:Math.min(ctxs.length-1, currentCtx+1), expandSteps:false });
+    return setState({ currentStep:0, currentRewrite:0, currentCtx:nextCtx(currentCtx, 1), expandSteps:false });
   }
   // enter toggles focus on a single rewrite stage
   if (event.key == "Enter") {

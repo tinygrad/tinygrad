@@ -15,9 +15,9 @@ from tinygrad.uop.ops import PatternMatcher
 # **************** Device ****************
 
 ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "CPU", "DSP", "WEBGPU"]
-HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL"))
+HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL", "DSP"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
-UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
+UVM_DEVS = frozenset(("QCOM", "METAL", "CL", "DSP")) # cl uses host memcpys
 
 class _Device:
   def __init__(self) -> None:
@@ -37,6 +37,8 @@ class _Device:
     base = (__package__ or __name__).split('.')[0]  # tinygrad
     x = ix.split(":")[0].lower()
     if getenv("RTNEXT") and x == "amd": return importlib.import_module("extra.rtnext.ops_amd").AMDDevice
+    if getenv("RTNEXT") and x == "asm24": return importlib.import_module("extra.rtnext.support.usb").ASM24Device
+    if getenv("RTNEXT") and x == "nv": return importlib.import_module("extra.rtnext.ops_nv").NVDevice
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t

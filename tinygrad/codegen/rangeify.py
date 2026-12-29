@@ -37,21 +37,16 @@ def gate_index(idxs:tuple[UOp, ...], ret:UOp) -> UOp:
   gates = [g.get_valid() & g.get_idx() for r in idxs if (g:=r.get_valid()) is not UOp.const(True)]
   return UOp.uprod(*gates).where(ret, ret.dtype.const(0)) if gates else ret
 
-def convert_index_to_where(ind:UOp, x:UOp) -> UOp:
-  # the gates inside the index math are lifted out first
-  if x.op is not Ops.PAD: return gate_index(tuple(s.simplify() for s in ind.src[1:]), ind)
-  return gate_index(axes:=apply_movement_op(x.op, x.src[0].shape, x.marg, ind.src[1:]), x.src[0].index(*axes))
-
 def fold_invalid_after(x:UOp, ind:UOp, e:UOp, i:UOp) -> UOp|None:
   covered = all(r in UOp.sink(*ind.src[1:]).ranges for r in e.src[1:])
   return i if covered and resolve(UOp.const(1).uprod(*[r.src[0] for r in e.src[1:]]).eq(x.numel()), default=False) else None
 
-pm_convert_index_to_where = PatternMatcher([(UPat.var("x").index(name="ind", allow_any_len=True), convert_index_to_where)])
+# the gates inside the index math are lifted out first
+pm_convert_index_to_where = PatternMatcher([(UPat(Ops.INDEX, name="ind"), lambda ind: gate_index(tuple(s.simplify() for s in ind.src[1:]), ind))])
 
 pm_push_ranges = PatternMatcher([
   (UPat(Ops.STACK, name="x").index(name="ind", allow_any_len=True),
   lambda ind, x: _stack_select(ind.src[1], [s.index(*ind.src[2:]) for s in x.src])),
-  (UPat(Ops.PAD, name="x").index(name="ind", allow_any_len=True), convert_index_to_where),
   (UPat.var("x").after(UPat.var("x").index(name="ind", allow_any_len=True).store(invalid_pat).end(allow_any_len=True, name="e"))
   .index(allow_any_len=True), fold_invalid_after),
   (UPat.var("x").index(name="j", allow_any_len=True).index(name="i", allow_any_len=True), lambda i, j, x: x.index(*j.src[1:], *i.src[1:])),
@@ -59,7 +54,10 @@ pm_push_ranges = PatternMatcher([
   lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
   (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
   lambda ind, r, x: x.index(*ind.src[1:]).reduce(*r.src[1:], arg=r.arg)),
-  (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
+  # PAD is the only movement op that adds a gate
+  (UPat(Ops.PAD, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
+  lambda ind, m, x: gate_index(idxs:=apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]), x.index(*idxs))),
+  (UPat(GroupOp.Movement-{Ops.PAD}, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
   lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])
 
@@ -181,7 +179,15 @@ def remove_invariant_axes(ind, st, x):
   varying = [r if r in x.ranges else UOp.const(0) for r in st.src[1:]]
   return x.stage(*varying, arg=st.arg).index(*[sr if sr.op is Ops.CONST else ir for ir,sr in zip(ind.src[1:], varying)])
 
+def add_stage_ranges(st:UOp) -> UOp|None:
+  # a global STAGE can be its own kernel, so it has a dim for every range open in it, except DEVICE
+  # ranges are already pushed here, so the open ones are those the stage depends on
+  if st.arg is None or st.arg.addrspace is not AddrSpace.GLOBAL: return None
+  outer = [r for r in st.ranges if r.axis_type is not AxisType.DEVICE]
+  return st.replace(src=(st.src[0], *outer, *st.src[1:])).index(*outer) if outer else None
+
 pm_simplify_graph = PatternMatcher([
+  (UPat(Ops.STAGE, name="st"), add_stage_ranges),
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
   (UPat(GroupOp.Defines, name="x", src=(UPat(Ops.STACK, src=()),)), lambda x: x.replace(src=(UOp.const(1),)) if kernel_boundary(x) else None),

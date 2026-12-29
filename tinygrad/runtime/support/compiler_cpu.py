@@ -1,10 +1,10 @@
-import subprocess, tempfile, pathlib
+import subprocess, tempfile, pathlib, hashlib
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump
 from tinygrad.runtime.autogen import tcc
 
 class ClangCompiler(Compiler):
-  def __init__(self, arch:list[str], cachekey="compile_clang_obj"):
+  def __init__(self, arch:list[str], cachekey="compile_clang_obj", extra_options:list[str]=[]):
     assert len(arch) >= 2, f"invalid arch string: {','.join(arch)!r}, expected '<arch>,<cpu>,[<feats>]' (eg. 'x86_64,znver2')"
     self.arch, cpu, *feats = arch
     match self.arch:
@@ -13,14 +13,16 @@ class ClangCompiler(Compiler):
       # x18 is a reserved platform register. It is clobbered on context switch in macos and is used to store TEB pointer in windows on arm
       case "arm64": self.args = ["-ffixed-x18", "-mcpu=" + "+".join([cpu] + ["no"+f[1:] if f.startswith("-") else f for f in feats])]
       case "riscv64": self.args = ["-march=" + "_".join(["rv64g" if cpu == "native" else cpu] + feats)]
+      case "hexagon": self.args = [f"-mcpu={cpu}"] + [f"-m{f}" for f in feats]
       case _: raise RuntimeError(f"unsupported arch: {self.arch!r}")
-    super().__init__(f"{cachekey}_{'_'.join(arch)}")
+    # -fno-math-errno is required for __builtin_sqrt to become an instruction instead of a function call
+    self.cmd = [getenv("CC", 'clang'), '-c', '-x', 'c', '-O2', '-fPIC', '-ffreestanding', '-fno-math-errno', '-nostdlib', '-fno-ident',
+                f'--target={self.arch}-none-unknown-elf', *self.args, *extra_options, '-', '-o', '-']
+    super().__init__(f"{cachekey}_{self.arch}_{hashlib.sha256(' '.join(self.cmd).encode()).hexdigest()[:8]}")
 
   def compile(self, src:str) -> bytes:
     """Compile C source to ELF object file (before linking)."""
-    # -fno-math-errno is required for __builtin_sqrt to become an instruction instead of a function call
-    return subprocess.check_output([getenv("CC", 'clang'), '-c', '-x', 'c', '-O2', '-fPIC', '-ffreestanding', '-fno-math-errno', '-nostdlib',
-                                    '-fno-ident', f'--target={self.arch}-none-unknown-elf', *self.args, '-', '-o', '-'], input=src.encode('utf-8'))
+    return subprocess.check_output(self.cmd, input=src.encode('utf-8'))
 
   def disassemble(self, lib: bytes): cpu_objdump(lib)
 
