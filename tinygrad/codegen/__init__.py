@@ -228,34 +228,27 @@ pm_expand_value_bitcast = PatternMatcher([
   (UPat(Ops.BITCAST, name="bc"), lambda bc: None if in_memory(bc) else expand_bitcast(bc)),
 ])
 
-def add_local_buffer(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], x:UOp):
-  slots, war_bufs = ctx
+def add_local_buffer(ctx, x:UOp):
   upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
-  buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(slots), addrspace=x.arg.addrspace)
-  buf = buf.base.replace(op=Ops.BUFFER).reshape(buf.shape)
+  buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(ctx), addrspace=x.arg.addrspace)
   st = buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
-  if x.arg.addrspace is AddrSpace.LOCAL:
-    st = st.barrier()
-    for r in x.ranges:
-      if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0): war_bufs.setdefault(r, set()).add(buf.base)
-  return buf.after(st).index(*upstream_locals)
+  return buf.after(st.barrier() if x.arg.addrspace is AddrSpace.LOCAL else st).index(*upstream_locals)
 
-def add_stage_war_barrier(ctx:tuple[itertools.count, dict[UOp, set[UOp]]], end:UOp):
-  war_bufs = ctx[1]
-  rngs = [r for r in end.ended_ranges if r in war_bufs]
+def add_stage_war_barrier(end:UOp):
+  rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and (r.dtype is dtypes.void or r.vmax > 0)]
   if not rngs: return None
   body, *rest = end.src
   cond = end.src[2:] if end.op is Ops.BACKEDGE else ()
   if body.op is Ops.BARRIER and all(c in body.backward_slice for c in cond): return None
-  if not any(b in end.backward_slice for r in rngs for b in war_bufs[r]): return None
+  if not any(u.op is Ops.STAGE and u.arg.addrspace is AddrSpace.LOCAL and any(r in u.ranges for r in rngs) for u in end.backward_slice): return None
   if end.op is Ops.END and len(rest) > 1: return do_split_ends(end)
   return end.replace(src=(body.barrier(*cond), *rest))
 
 pm_add_local_buffers = PatternMatcher([
-  (UPat(Ops.STAGE, name="x"), add_local_buffer),
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_stage_war_barrier),
+  (UPat(Ops.STAGE, name="x"), add_local_buffer),
   # buffer and alloc are treated the same way, cannocalize to one op
-  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx[0])))),
+  (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
 def guard_zero_divisor(u:UOp, a:UOp, b:UOp) -> UOp|None:
@@ -311,7 +304,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
 
   # add locals
-  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=(slots, {}), name="add local buffers")
+  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, bottom_up=True, name="add local buffers")
 
   # group GPU dimensions early so their index arithmetic goes through normal lowering
   sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
