@@ -220,6 +220,7 @@ class Buffer:
     if (mv:=self._host_mv()) is not None:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
+      self.allocator._prefetch(self._buf)
       with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
@@ -289,6 +290,7 @@ class Allocator(Generic[DeviceType]):
   def _free(self, storage:BufferStorage, options:BufferSpec): pass  # if opaque is a Python object, you don't need a free
   def _copyin(self, dest, src:memoryview): raise NotImplementedError("need copyin")
   def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
+  def _prefetch(self, buf): pass  # called before all of buf is copied
   def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
   def _offset(self, buf, size:int, offset:int): return buf + offset
