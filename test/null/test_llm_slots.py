@@ -6,7 +6,7 @@ from unittest.mock import patch
 from dataclasses import replace
 from types import SimpleNamespace
 
-from tinygrad import Context, Device, Tensor
+from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.device import Buffer
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter, _new_decode_tokens
@@ -290,5 +290,15 @@ class FixedSlotTest(unittest.TestCase):
     recurrent = SimpleNamespace(config=SimpleNamespace(max_slots=1), recurrent=True)
     with self.assertRaisesRegex(AssertionError, "recurrent"):
       ModelAdapter(recurrent)
+
+  def test_temperature_zero_greedy(self):
+    from tinygrad.llm.model import tempered_logits, _sample
+    Tensor.manual_seed(0)
+    cfg = replace(CONFIG, vocab_size=8, max_context=8)
+    logits = Tensor([1e30, 2e30] + [1e30] * 6, dtype=dtypes.float32) * (Tensor.arange(16) < 4).cast(dtypes.float32).reshape(16, 1)
+    temps = (Tensor.arange(16) >= 8).cast(dtypes.float32).reshape(16, 1)
+    rows = _sample(tempered_logits(logits, temps, cfg), temps).tolist()
+    self.assertEqual(rows[:8], [1] * 4 + [0] * 4)
+    self.assertGreater(len(set(rows[8:])), 1)
 
 if __name__ == "__main__": unittest.main()

@@ -32,16 +32,26 @@ class TestDSPCompiler(unittest.TestCase):
       vals = [v for v in (dt.min, -7, -1, 0, 1, 3, 100, dt.max) if v >= dt.min]
       # dt.min // -1 doesn't fit in dt
       pairs = [(a, b) for a in vals for b in vals if b != 0 and (a, b) != (dt.min, -1)]
+      pairs = (pairs * 1024)[:1024]
       a, b = [Tensor(x, dtype=dt).realize() for x in zip(*pairs)]
       self.assertEqual((a // b).tolist(), [x // y for x,y in pairs], dt)
       self.assertEqual((a % b).tolist(), [x % y for x,y in pairs], dt)
 
-  def test_c_kernel(self):
-    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+  def run_c(self, src, out, x):
     def kernel(o, i):
       sink = UOp.sink(o, i, arg=KernelInfo("f"))
       return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(sink.toposort())), UOp(Ops.SOURCE, arg=src)))
-    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3]), fxn=kernel)[0].tolist(), [2, 3, 4])
+    return out.custom_kernel(x, fxn=kernel)[0].tolist()
+
+  def test_c_kernel(self):
+    src = "void f(int* restrict o, int* restrict i) { for (int j = 0; j < 3; j++) o[j] = i[j] + 1; }"
+    self.assertEqual(self.run_c(src, Tensor.empty(3, dtype=dtypes.int), Tensor([1, 2, 3])), [2, 3, 4])
+
+  def test_vector_mul_shift(self):
+    # hexagon-vector-combine keeps only 16 bits of the shifted product
+    src = """typedef short short_64 __attribute__((ext_vector_type(64))); typedef int int_64 __attribute__((aligned(128),ext_vector_type(64)));
+    void f(int_64* restrict o, short_64* restrict i) { int_64 x = __builtin_convertvector(*i, int_64); *o = (x * x) >> 1; }"""
+    self.assertEqual(self.run_c(src, Tensor.empty(64, dtype=dtypes.int), Tensor([1000]*64, dtype=dtypes.int16)), [500000]*64)
 
   def test_link_flags_in_cache_key(self):
     lib = (c:=DSPCompiler()).link(objs:=[c.compile("int entry(void) { return 0; }")])
@@ -93,12 +103,15 @@ class TestDSPBatch(unittest.TestCase):
       for v in vals * 2: self.assertEqual(f(x, k.bind(UOp.const(v))).tolist(), [(y + v) * 2 for y in (2, 3)], dt)
 
   def test_live_library_stays_open(self): # the other batches close each other's
-    f, x = TinyJit(lambda x: (x * 2).realize()), Tensor([1, 2, 3]).realize()
-    with patch("tinygrad.runtime.ops_dsp.MAX_LIBS", 2), patch.dict(Device.default.libs, clear=True):
-      for _ in range(3): f(x)
-      for i in range(1, 4): self.assertEqual((x + i).tolist(), [1 + i, 2 + i, 3 + i])
-      self.assertEqual(len(Device.default.libs), 2)
-      self.assertEqual(f(x).tolist(), [2, 4, 6])
+    f, x, dev = TinyJit(lambda x: (x * 2).realize()), Tensor([1, 2, 3]).realize(), Device.default
+    for _ in range(3): f(x)
+    limit = max(len(dev.libs), len(set(dev.batches.values())) + 1) # at least one library can close
+    with patch("tinygrad.runtime.ops_dsp.MAX_LIBS", limit), patch.object(dev.iface, "close_lib", wraps=dev.iface.close_lib) as close:
+      for i in range(1, limit + 1): self.assertEqual((x + i).tolist(), [1 + i, 2 + i, 3 + i])
+    close.assert_called()
+    self.assertEqual(len(dev.libs), limit)
+    self.assertLessEqual(set(dev.batches.values()), dev.libs.keys())
+    self.assertEqual(f(x).tolist(), [2, 4, 6])
 
 @unittest.skipIf(Device.DEFAULT != "DSP" or DEV.interface == "MOCK", "needs a real DSP")
 class TestDSPDevice(unittest.TestCase):

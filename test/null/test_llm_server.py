@@ -365,6 +365,46 @@ class TestLLMServer(unittest.TestCase):
       self.client.chat.completions.create(model="test-model", messages=[{"role":"user","content":"Hello"}])
     self.assertEqual(threads, [self.server_thread])
 
+  def _post(self, extra:dict) -> tuple[int, dict]:
+    import io
+    from tinygrad.llm.serve import Handler
+    raw = json.dumps({"model":"test", "messages":[{"role":"user", "content":"hi"}], **extra}).encode()
+    sent: list[tuple[int, dict]] = []
+    h = Mock(path="/v1/chat/completions", headers={"Content-Length":str(len(raw))}, rfile=io.BytesIO(raw), server=self.server,
+             send_data=lambda data, status_code=200: sent.append((status_code, json.loads(data))))
+    h.run_model = lambda *a, **kw: Handler.run_model(h, *a, **kw)
+    with patch.object(self.server, "submit", side_effect=lambda req: (req.out.put(300), req.out.put(None))): Handler.do_POST(h)
+    return sent[-1]
+
+  def test_thinking_control(self):
+    import jinja2
+    self.server.template.render(messages=[{"role":"user", "content":"hi"}], enable_thinking=False)
+    tmpl = jinja2.Template("{{ preserve_thinking }}|{{ reasoning_effort|default('') }}|"
+                           "{% if enable_thinking is defined and not enable_thinking %}<think></think>{% else %}<think>{% endif %}")
+    with patch.object(self.server, "template", tmpl), patch.object(self.mock_tok, "encode", return_value=[200, 201, 202]) as enc:
+      _, d_on = self._post({})
+      enc.assert_called_with("True||<think>")
+      self.assertIn("reasoning_content", d_on["choices"][0]["message"])
+      _, d_off = self._post({"enable_thinking":False, "reasoning_effort":"low",
+                             "chat_template_kwargs":{"reasoning_effort":"off", "preserve_thinking":False}})
+      enc.assert_called_with("False|off|<think></think>")
+      self.assertNotIn("reasoning_content", d_off["choices"][0]["message"])
+      self.assertTrue(d_off["choices"][0]["message"]["content"])
+
+  def test_thinking_errors_400(self):
+    import jinja2
+    tmpl = jinja2.Template("{{ reasoning_effort.lower() if reasoning_effort is defined else '' }}")
+    with patch.object(self.server, "template", tmpl):
+      for bad in ({"reasoning_effort":5}, {"chat_template_kwargs":["bad"]}):
+        code, data = self._post(bad)
+        self.assertEqual((code, data["error"]["type"]), (400, "invalid_request_error"))
+
+  def test_temperature(self):
+    from tinygrad.llm.serve import Request
+    with patch.object(self.server, "temperature", 0.7), patch("tinygrad.llm.serve.Request", wraps=Request) as req_cls:
+      for extra, expected in (({}, 0.7), ({"temperature":None}, 0.7), ({"temperature":0}, 0.0)):
+        self.assertEqual((self._post(extra)[0], t := req_cls.call_args.kwargs["temperature"], type(t)), (200, expected, float))
+
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
 

@@ -37,7 +37,7 @@ class Request:
                temperature:float=0.0, log_prefix:str=""):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
-    self.disconnected, self.max_tokens, self.temperature, self.log_prefix = disconnected, max_tokens, temperature, log_prefix
+    self.disconnected, self.max_tokens, self.temperature, self.log_prefix = disconnected, max_tokens, float(temperature), log_prefix
     self.generated: list[int] = []
     self.history = self.ids.copy()
     self.n = 0

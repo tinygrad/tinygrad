@@ -308,7 +308,7 @@ class TestUOpGraph(unittest.TestCase):
 
   def test_load_idx_becomes_int(self):
     # mnist indexing with split reduceop
-    # Make sure we are not doign math on the loaded index, which would promote it to long
+    # Make sure we are not doing math on the loaded index, which would promote it to long
     c0 = UOp.param(0, dtypes.uchar, 128000)
     c1 = UOp.range(UOp.const(512), 1, AxisType.WEAK)
     c2 = UOp.range(UOp.const(250), 2, AxisType.WEAK)

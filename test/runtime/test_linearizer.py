@@ -80,7 +80,7 @@ class TestLinearizer(unittest.TestCase):
     ranges = [i for i,u in enumerate(uops) if u.op is Ops.RANGE]
     # RANGE -> ALU -> RANGE -> ALU + LOAD -> STORE
     assert any(x.op in GroupOp.ALU for x in uops[ranges[0]:ranges[1]])
-    # the index of the load doesnt depend on the second range
+    # the index of the load doesn't depend on the second range
     assert any(x.op is Ops.LOAD for x in uops[ranges[0]:ranges[1]])
     assert any(x.op in {*GroupOp.ALU, Ops.LOAD} for x in uops[ranges[1]:])
 
@@ -255,7 +255,7 @@ def _helper_linearizer_opt_ast(realized_ast:UOp, real_bufs:list[Buffer], opts=[]
   else:
     for buf,want in zip(copyout_outputs(out_uops), wanna_output): np.testing.assert_allclose(buf, want, atol=atol, rtol=rtol)
 
-  # Check correctness of handcoded optimiztions.
+  # Check correctness of handcoded optimizations.
   if check_default_opt: check_opt(None)
   for x in opts: # Check custom transformations if any.
     check_opt(([Opt(OptOps.TC, 0, (TC_SELECT.value, TC_OPT.value, 1))] if apply_tc else [])+x)

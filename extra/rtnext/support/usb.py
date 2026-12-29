@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re, functools
 from dataclasses import replace
-from tinygrad.helpers import unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
+from tinygrad.helpers import DEV, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, NativeInfo, AxisType, uopfunc
 from tinygrad.device import Device, Compiled, Allocator, Buffer, BufferSpec, BufferStorage, host_of, is_iface_usb
@@ -165,7 +165,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
 class SDCCCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     # The stack is 155 bytes, no pass may spill
-    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c23 --nogcse --noinvariant -Dinline="
+    flags = "-mmcs51 --model-large --stack-auto --xstack --std-c2x --nogcse --noinvariant -Dinline="
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
       system(f"sdcc {flags} -c p.c -o p.rel", cwd=d)
@@ -406,7 +406,7 @@ class ASM24Device(Compiled):
              libusb.libusb_control_transfer(handle, *LOAD.to_bytes(2, "little"), 0x3FFF, 1, (ctypes.c_ubyte * 1)(0x22), 1, 1000),
              libusb.libusb_control_transfer(handle, *RUN.to_bytes(2, "little"), 0x3FFF, ARGS, None, 0, 30000)]
     if (code:=min(codes)) < 0: raise RuntimeError(f"usb controller: {ctypes.string_at(libusb.libusb_strerror(code)).decode()}")
-    super().__init__(device, ASM24Allocator(self), None, arch="mcs51")
+    super().__init__(device, ASM24Allocator(self), None, arch="mcs51", props={"copy": 0})
 
     self.handle = handle
     self.code_alloc = BumpAllocator(0xC000, base=0x4000)
@@ -444,3 +444,5 @@ def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16
+
+if DEV.interface == "MOCKUSB": from test.mockgpu.asm24 import ASM24Device # noqa: F811

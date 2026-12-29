@@ -5,7 +5,7 @@ from tinygrad.helpers import round_up
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
 from slopkernels.models import kernels as K
-from slopkernels.specs.ops import finalize_logits, linear
+from slopkernels.specs.ops import finalize_logits
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
   default_cs: tuple[int, ...] = ((64, 256) if max_context >= 512 else (32,) if max_context >= 32 else ())
@@ -31,12 +31,13 @@ def packed_weights(weights:dict[str, Tensor]) -> dict[str, tuple[int, Tensor, in
 
 def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None) -> Callable[..., Tensor]:
   packed = packed_weights(weights) if packed is None else packed
-  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
+  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None, bias:Tensor|None=None) -> Tensor:
     if (p := packed.get(key)) is not None:
-      if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4], valid_tokens=valid_tokens)) is not None:
+      if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3],
+                                shard_axis=p[4], bias=bias, valid_tokens=valid_tokens)) is not None:
         return o
-    elif (o := ops.linear_dense(weights[key], x)) is not None: return o
-    return linear(x, weights[key])
+    elif (o := ops.linear_dense(weights[key], x, bias=bias)) is not None: return o
+    return x.linear(weights[key].transpose(), bias)
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
@@ -46,6 +47,6 @@ def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softc
     k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)
     return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device),),
                        lg.contiguous(), temperature.to(lg.device).float().reshape(1), seed, cnt)[0]
-  logits = finalize_logits(lg, vocab_size, scale, softcap) / temperature.float().maximum(1e-12)
-  gumbel = logits - Tensor.rand_like(logits).maximum(1e-12).log().neg().log()
-  return (ret if (ret := ops.argmax(gumbel, keepdim=True)) is not None else gumbel.argmax(-1, keepdim=True)).cast(dtypes.int32)
+  logits, temp = finalize_logits(lg, vocab_size, scale, softcap), temperature.to(lg.device).float()
+  scores = (temp > 0).where(logits / temp.maximum(1e-12) - Tensor.rand_like(logits).maximum(1e-12).log().neg().log(), logits)
+  return (ret if (ret := ops.argmax(scores, keepdim=True)) is not None else scores.argmax(-1, keepdim=True)).cast(dtypes.int32)

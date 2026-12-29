@@ -157,7 +157,7 @@ class AMDDriver(VirtDriver):
         gpu.add_sdma_queue(struct.ring_base_address, struct.ring_size, struct.read_pointer_address, struct.write_pointer_address)
       elif struct.queue_type == kfd.KFD_IOC_QUEUE_TYPE_COMPUTE:
         gpu.add_pm4_queue(struct.ring_base_address, struct.ring_size, struct.read_pointer_address, struct.write_pointer_address)
-      else: raise RuntimeError("Unsuported, queue")
+      else: raise RuntimeError("Unsupported, queue")
 
       # Track writes to doorbell, calling callback
       struct.doorbell_offset = self._alloc_doorbell(struct.gpu_id)

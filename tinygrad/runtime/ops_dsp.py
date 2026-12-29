@@ -139,8 +139,10 @@ def link_objs(cmd:str, objs:list[bytes]) -> bytes:
 class DSPCompiler(ClangCompiler):
   def __init__(self):
     # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
+    # hexagon-vector-combine miscompiles vector (a*b) >> c. if a and b have 16 bits, it keeps only 16 bits of the result
     super().__init__(["hexagon", "hexagonv65", "hvx=v65", "hvx-length=128b"],
-                     extra_options=["-Wall", "-Werror", "-Wframe-larger-than=14336", "-fno-stack-protector"])
+                     extra_options=["-Wall", "-Werror", "-Wframe-larger-than=14336", "-fno-stack-protector",
+                                    "-mllvm", "-hexagon-vector-combine=0"])
 
   # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
   # https://github.com/llvm/llvm-project/issues/157597
