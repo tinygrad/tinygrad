@@ -118,7 +118,7 @@ class TestEncodingsX86(unittest.TestCase):
     # vblendvps xmm0, xmm0, xmm1, xmm2
     self.assertEqual(bytes.fromhex(self.encode(blend)), bytes.fromhex("C4 E3 79 4A C1 20"))
 
-  # when writting to mem the uop takes the store form where dtype is void and there's no definition
+  # when writing to mem the uop takes the store form where dtype is void and there's no definition
   def test_write_mem(self):
     address = (RSI, UOp.cconst(10, dtypes.i8), UOp.cconst(4, dtypes.u8))
     xmm0 = XMM[0].cast(dtypes.i32)

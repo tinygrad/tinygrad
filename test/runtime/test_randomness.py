@@ -66,7 +66,7 @@ class TestRandomness(unittest.TestCase):
     x = Tensor.rand((2, N, N), dtype=dtypes.float16)
     assert x.dtype == dtypes.float16
     nx = x.numpy()
-    # seed dependant, check output range is [0, 1)
+    # seed dependent, check output range is [0, 1)
     assert nx[nx == 1].size == 0
     assert nx[nx == 0].size > 0
     equal_distribution(lambda *x: Tensor.rand(*x, dtype=dtypes.float16), torch.rand, lambda x: np.random.rand(*x), shape=(2, N, N))

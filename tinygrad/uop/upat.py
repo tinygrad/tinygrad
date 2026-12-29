@@ -8,7 +8,7 @@ class UPatCompileError(Exception): pass
 # **** UPat compiled ****
 # This file builds an IR of match predicates and compiles them to Python source.
 # Ops used: NATIVE (format-string predicates and inline fragments), STORE (bind a matched UOp to a name),
-#           PYLITERAL (Python literal for NATIVE operands), AND/OR (clause combininers).
+#           PYLITERAL (Python literal for NATIVE operands), AND/OR (clause combiners).
 
 def _get_clause(self:UPat, base:UOp, depth=0) -> UOp:
   # an any with no alternatives never matches

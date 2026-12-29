@@ -98,7 +98,7 @@ class TestRawDiskBuffer(unittest.TestCase):
     t.bitcast(dtypes.float32).assign(Tensor.full((3, 4), 3.1415927, dtype=dtypes.float32)).realize()
     _test_bitcasted(t, dtypes.float32, 3.1415927)
     _test_bitcasted(t, dtypes.uint32, 0x40490FDB)
-    # doesn't suport normal cast
+    # doesn't support normal cast
     with self.assertRaisesRegex(RuntimeError, "DISK has no renderers"):
       Tensor.empty((4,), dtype=dtypes.int16, device=f"disk:{tmp}").cast(dtypes.float16).to(None).realize()
 
