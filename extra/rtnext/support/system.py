@@ -158,10 +158,8 @@ def cfg_write(s:UOp, off:UOp|int, size:int, val:UOp|int) -> UOp:
 def pci_reset(s:UOp) -> UOp:
   cfg, reset = s.cfield(PCIDevState.cfg).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
   _, base, nr, _ = vfio.VFIO_DEVICE_RESET.args
-  def vfio_reset(s:UOp) -> tuple[UOp, UOp]:
-    ret = UOp.ccall(libc.dll.ioctl, cfg.after(s), UOp.const(base << 8 | nr, dtypes.uint32), UOp.const(0, dtypes.uint64))
-    return s.after(ret), ret.cast(dtypes.uint32)
-  s = UOp.cond(reset.eq(0), lambda s: wait_cond(s, vfio_reset, value=0, timeout_ms=0, err="vfio did not reset the device"), s)
+  request = UOp.const(base << 8 | nr, dtypes.uint32)
+  s = UOp.cond(reset.eq(0), lambda s: s.after(UOp.ccall(libc.dll.ioctl, cfg.after(s), request, UOp.const(0, dtypes.uint64))), s)
   return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
