@@ -147,7 +147,7 @@ def am_mode1_reset(s:UOp, arch:str) -> UOp:
   # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled. Clocks of an am session go low, a timeout is fine
   s, ver = RREG32(s, ip_for(arch, "gc").regSCRATCH_REG7)
   s = s.after(gfx_dequeue_hqds(s, arch))
-  s = UOp.cond(ver.eq(VERSION), lambda s: smu_set_clocks(s, arch, 0), s)
+  s = UOp.cond((ver >> 28).eq(VERSION >> 28), lambda s: smu_set_clocks(s, arch, 0), s)
   s = s.after(s.cfield(State.err).store(0))
   for halt in [gfx_halt_engines, sdma_halt_engines]: s = s.after(halt(s, arch))
   s = sleep(s, 0.1)
