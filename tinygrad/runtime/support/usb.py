@@ -168,10 +168,10 @@ class CustomASM24Controller:
     """Write to chip XDATA via vendor control OUT (bRequest=0xE5). wValue=addr, wIndex=val."""
     for off, val in enumerate(data): self.usb.control_write(0xE5, value=base_addr + off, index=val)
 
-  def scsi_write(self, buf:bytes, slot_start:int=0):
+  def scsi_write(self, buf:bytes):
     """Write to SRAM via 0xF2 vendor command + bulk OUT."""
     buf_padded = buf + b'\x00' * (round_up(len(buf), 512) - len(buf))
-    self.usb.control_write(0xF2, value=len(buf_padded) // 512, index=(slot_start & 0xFF) | (ceildiv(len(buf_padded), 0x4000) << 8))
+    self.usb.control_write(0xF2, value=len(buf_padded) // 512, index=ceildiv(len(buf_padded), 0x4000) << 8)
     self.usb.bulk_write(buf_padded)
 
 class USBMMIOInterface(MMIOInterface):

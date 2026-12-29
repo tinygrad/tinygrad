@@ -67,8 +67,6 @@ class DiskAllocator(Allocator):
     return BufferStorage(opaque:=DiskBuffer(self.dev, size), None, MMIOInterface(mv_address(opaque._buf()), size))
 
   def _free(self, storage:BufferStorage, options): self.dev._might_close()
-  def _as_buffer(self, src:DiskBuffer): return src._buf()
-  def _copyin(self, dest:DiskBuffer, src:memoryview): dest._buf()[:] = src
   def _prefetch(self, buf:DiskBuffer):
     # OSX faults in an mmap slowly, F_RDADVISE reads the file ahead of the copy. its count is an int
     if not OSX or self.dev.fd is None: return
