@@ -80,7 +80,6 @@ def admin_submit(s:UOp, cmd:ctypes.Structure, prp1:UOp|int=0) -> UOp:
 
 @uopfunc
 def nvme_create_queue(s:UOp, qid:int) -> UOp:
-  flags = nvme.NVME_QUEUE_PHYS_CONTIG
-  cq = nvme.struct_nvme_create_cq(opcode=nvme.nvme_admin_create_cq, cqid=qid, qsize=ENTRIES - 1, cq_flags=flags)
-  sq = nvme.struct_nvme_create_sq(opcode=nvme.nvme_admin_create_sq, sqid=qid, qsize=ENTRIES - 1, sq_flags=flags, cqid=qid)
+  cq = nvme.struct_nvme_create_cq(opcode=nvme.nvme_admin_create_cq, cqid=qid, qsize=ENTRIES - 1, cq_flags=nvme.NVME_QUEUE_PHYS_CONTIG)
+  sq = nvme.struct_nvme_create_sq(opcode=nvme.nvme_admin_create_sq, sqid=qid, qsize=ENTRIES - 1, sq_flags=nvme.NVME_QUEUE_PHYS_CONTIG, cqid=qid)
   return admin_submit(admin_submit(s, cq, s.cfield(State.cq).load()), sq, s.cfield(State.sq).load()).sink()

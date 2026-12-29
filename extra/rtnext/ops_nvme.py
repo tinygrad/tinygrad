@@ -42,10 +42,11 @@ class PCIIface:
     err, self.state.err = self.state.err, 0
     if err: raise RuntimeError(f"nvme {self.name}: {self.state.err_msg.decode()}")
 
-  def create_queue(self, qid:int) -> dict[str, Buffer]: # a page each: sq, cq, and the commands its reader has sent
+  @functools.cache
+  def gpu_queue(self, gpu:int) -> dict[str, Buffer]: # a page each: sq, cq, and the commands the gpu has sent
     mem = Buffer(host_of(), 0x3000, initial_value=bytes(0x3000))
     self.state.sq, self.state.cq = host_paddrs(mem._buf, 0x2000)
-    self.run(nvme_create_queue, qid)
+    self.run(nvme_create_queue, qid:=gpu + 1)
     sq_db, cq_db = [self.bars[0].view(4, nvme.NVME_REG_DBS + (2 * qid + i) * self.state.db_stride) for i in range(2)]
     return {"sq": mem.view(0x1000, 0), "cq": mem.view(0x1000, 0x1000), "seq": mem.view(8, 0x2000), "sq_db": sq_db, "cq_db": cq_db}
 
@@ -53,7 +54,7 @@ class NVMEAllocator(Allocator['NVMEDevice']):
   lru = False
   def __init__(self, dev:NVMEDevice):
     super().__init__(dev)
-    self.prp_tables:dict[int, tuple[Buffer, int]] = {}
+    self.prp_tables:dict[int, Buffer] = {}
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: return BufferStorage(0)
 
@@ -72,12 +73,12 @@ class NVMEAllocator(Allocator['NVMEDevice']):
     table.host.view(0, 8 * len(entries), fmt='Q')[:] = array.array('Q', entries)
 
     # Root the table until _unmap; cyclic GC can finalize a Buffer held only by cached storage's metadata.
-    self.prp_tables[addr:=table.get_buf(buf.device)] = (table, table_pages[0])
-    return BufferStorage(addr)
+    self.prp_tables[table_pages[0]] = table
+    return BufferStorage(table.get_buf(buf.device), table_pages[0])
 
   def _unmap(self, storage:BufferStorage):
-    table, paddr = self.prp_tables.pop(storage.buf)
-    host_unmap(paddr, table.nbytes)
+    table = self.prp_tables.pop(storage.meta)
+    host_unmap(storage.meta, table.nbytes)
     table.deallocate()
 
 class NVMEDevice(Compiled):
@@ -86,12 +87,9 @@ class NVMEDevice(Compiled):
   def __init__(self, device:str):
     self.iface = self.nvme = self._select_iface(device)
     super().__init__(device, NVMEAllocator(self), None, props={"max_xfer": self.nvme.max_xfer, "lba_shift": self.nvme.lba_shift})
-    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.gpu_queue(i)[n] for i in range(16)
+    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.iface.gpu_queue(i)[n] for i in range(16)
                            for n in ("sq", "cq", "seq", "sq_db", "cq_db")}
   def synchronize(self, timeout:int|None=None): pass
-
-  @functools.cache
-  def gpu_queue(self, gpu:int) -> dict[str, Buffer]: return self.iface.create_queue(gpu + 1)
 
 # *****************
 # UOps implementation
