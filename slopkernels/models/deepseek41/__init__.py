@@ -9,7 +9,7 @@ from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import Ops
 from slopkernels import get as get_kernel
 from slopkernels.models.deepseek41 import kernels as DK
-from slopkernels.src.amd_gguf import Q6_K, Q8_0
+from slopkernels.src.amd_gguf import IQ1_S, IQ2_XXS, Q5_K, Q6_K, Q8_0
 from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.specs.deepseek41 import DeepSeek41Config, apply_rope_last, ple_hash_ids, yarn_rope_freqs
 from slopkernels.specs.ops import rmsnorm
@@ -52,7 +52,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   sw_lim = float(c.swiglu_limit or 0.0)
 
   # CDNA3 uses O(S+K_sel) sparse MFMA attention + fused MFMA indexer scores -> large prefill chunks fit easily at 64k.
-  default_cs: tuple[int, ...] = ((64, 256) if c.max_context > 262144 else (64, 256, 1024, 2048) if c.max_context >= 2048
+  default_cs: tuple[int, ...] = ((64, 256) if c.max_context > 262144
+                                 else (64, 256, 1024, 2048, 4096) if c.max_context >= 4096
+                                 else (64, 256, 1024, 2048) if c.max_context >= 2048
                                  else (64, 256, 1024) if c.max_context >= 1024
                                  else (64, 256) if c.max_context >= 512 else (32,) if c.max_context >= 32 else ()) if is_cdna else (
     (32,) if c.max_context >= 32 else ())
@@ -112,9 +114,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
             and w.dtype in (dtypes.half, dtypes.bfloat16, dtypes.float32)
             and int(w.shape[0]) % 8 == 0 and int(w.shape[1]) % 256 == 0):
         ww, rw = _unview_w(w)
-        k_d = DK.cdna_dense_gemm_f32(int(w.shape[0]), int(w.shape[1]), T_pad, ww.dtype, x.dtype, rw)
+        k_d = (DK.cdna_dense_gemm_mfma if (T_pad % 16 == 0 and int(w.shape[1]) % 64 == 0)
+               else DK.cdna_dense_gemm_f32)(int(w.shape[0]), int(w.shape[1]), T_pad, ww.dtype, x.dtype, rw)
         return ops.run_uop(k_d, (_alloc((1, T_pad, int(w.shape[0]))),), ww.contiguous(), x.contiguous())[0]
-      elif ((p := packed.get(key)) is not None and p[0] in (Q6_K, Q8_0)
+      elif ((p := packed.get(key)) is not None and p[0] in (Q5_K, Q6_K, Q8_0)
             and T_pad >= 16 and T_pad % 16 == 0 and p[4] in (None, 0, 1)):
         qt, raw, in_f, out_f, w_ax = p
         in_loc = in_f // (ndev if (w_ax == 1 and sharded) else 1)
@@ -126,6 +129,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           if q8 is not None and (ax_q is None) == (q8[0].uop.axis is None): xq, xds = q8
           else: xq, xds = _q8(x.reshape(T_pad, in_f), T_pad, in_loc, ax=ax_q)
           k_m = (DK.cdna_q6k_i8_mfma(out_loc, in_loc, rb, T_pad, tm=tm_v, tn=2) if qt == Q6_K
+                 else DK.cdna_q5k_i8_mfma(out_loc, in_loc, rb, T_pad, tm=tm_v, tn=2) if qt == Q5_K
                  else DK.cdna_q8_0_i8_mfma(out_loc, in_loc, rb, T_pad, tm=tm_v, tn=2))
           ax_o = 0 if (w_ax == 1 and sharded) else (2 if (w_ax == 0 and sharded) else None)
           (o,) = ops.run_uop(k_m, (_alloc((1, T_pad, out_loc), ax=ax_o),), raw, xq, xds)
@@ -151,7 +155,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         (o,) = ops.run_uop(k_g, (_alloc((1, 1, g_loc, out_loc // g_loc), ax=2 if p[4] == 0 else None),),
                            p[1], x.float().reshape(groups, p[2]).contiguous(), luts[p[0]])
         return o
-      if (is_cdna and p[0] == Q6_K and (p[4] is None or (p[4] == 0 and sharded and groups % ndev == 0 and x.uop.axis == 2))
+      if (is_cdna and p[0] in (Q5_K, Q6_K) and (p[4] is None or (p[4] == 0 and sharded and groups % ndev == 0 and x.uop.axis == 2))
           and T_pad >= 16 and T_pad % 16 == 0 and p[2] % 256 == 0 and (p[3] // groups) % 64 == 0):
         g_loc = groups // (ndev if (p[4] == 0 and sharded) else 1)
         out_loc = p[3] // (ndev if (p[4] == 0 and sharded) else 1)
@@ -161,7 +165,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         x_g = (x.permute(2, 1, 3, 0).reshape(ndev, g_loc, T_pad, p[2]).permute(0, 2, 1, 3).reshape(ndev * T_pad * g_loc, p[2])
                if ax_g == 0 else x.reshape(T_pad * groups, p[2]))
         xq, xds = _q8(x_g, T_pad * g_loc, p[2], ax=ax_g)
-        k_mg = DK.cdna_q6k_i8_mfma(out_loc, p[2], rb, T_pad, tm=tm_v, tn=2, groups=g_loc)
+        k_mg = (DK.cdna_q6k_i8_mfma if p[0] == Q6_K else DK.cdna_q5k_i8_mfma)(out_loc, p[2], rb, T_pad, tm=tm_v, tn=2, groups=g_loc)
         (o,) = ops.run_uop(k_mg, (_alloc((1, T_pad, out_loc), ax=2 if ax_g == 0 else None),), p[1], xq, xds)
         return o.reshape(1, T_pad, groups, p[3] // groups)
       # Prefill fast path (1-GPU & 2-GPU): split grouped packed weight per group to hit cdna_gemm_f16 MFMA.
@@ -228,7 +232,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                               xd.reshape(ndev, 1, T_pad, K, out_d), sel.cast(dtypes.int32), probs, T)
           return xs.sum(0).reshape(1, T_pad, 1, out_d), True
         return xd.reshape(1, T_pad, K, out_d), False
-      if mpg[0] == DK.IQ1_S and mpd[0] == DK.IQ1_S:
+      if mpg[0] in (IQ1_S, IQ2_XXS) and mpd[0] in (IQ1_S, IQ2_XXS):
         tm_i8 = 4 if m_tot >= 8192 else (2 if m_tot >= 4096 else 1)
         bm = tm_i8 * 16
         mt = min(m_tot, m_tot // bm + loc_e)
@@ -236,10 +240,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         t_i, t_e, t_o, t_c, t_t = ops.run_uop(
           k_rt, (_alloc((m_tot,), dtypes.int32, ax=ax), _alloc((mt,), dtypes.int32, ax=ax), _alloc((mt,), dtypes.int32, ax=ax),
                  _alloc((mt,), dtypes.int32, ax=ax), _alloc((2,), dtypes.int32, ax=ax)), sel.cast(dtypes.int32).flatten())
-        k_gu = DK.cdna_moe_iq1s_i8_mfma(out_g, in_g, m_tot, mt, loc_e, rbg, K, tm_i8, 1, sw_lim, 1)
-        mq, mds = ops.run_uop(k_gu, _q8_alloc(m_tot, out_g // 32, ax=ax), mpg[1], mpu[1], xq, xds, luts[DK.IQ1_S], t_i, t_e, t_o, t_c, t_t)
-        k_dn = DK.cdna_moe_iq1s_i8_mfma(out_d, in_d, m_tot, mt, loc_e, rbd, 1, tm_i8, 0, 0.0, 0)
-        (xd,) = ops.run_uop(k_dn, (_alloc((m_tot, out_d), dtypes.float32, ax=ax),), mpd[1], mq, mds, luts[DK.IQ1_S], t_i, t_e, t_o, t_c, t_t)
+        k_gu = DK.cdna_moe_iq1s_i8_mfma(out_g, in_g, m_tot, mt, loc_e, rbg, K, tm_i8, 1, sw_lim, 1, qt=mpg[0])
+        mq, mds = ops.run_uop(k_gu, _q8_alloc(m_tot, out_g // 32, ax=ax), mpg[1], mpu[1], xq, xds, luts[mpg[0]], t_i, t_e, t_o, t_c, t_t)
+        k_dn = DK.cdna_moe_iq1s_i8_mfma(out_d, in_d, m_tot, mt, loc_e, rbd, 1, tm_i8, 0, 0.0, 0, qt=mpd[0])
+        (xd,) = ops.run_uop(k_dn, (_alloc((m_tot, out_d), dtypes.float32, ax=ax),), mpd[1], mq, mds, luts[mpd[0]], t_i, t_e, t_o, t_c, t_t)
         if ep:
           k_ps = DK.cdna_moe_prob_sum(out_d, K, T_pad, ndev, loc_e, dtypes.float32, probs.dtype, dtypes.half)
           (xs,) = ops.run_uop(k_ps, (_alloc((1, T_pad, 1, out_d), dtypes.half, ax=0),),
@@ -415,9 +419,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     symbolic = isinstance(T, UOp)
     t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
     if (is_cdna and (pe := packed.get("token_embd.weight")) is not None
-        and pe[0] == Q6_K and pe[4] is None and D % 256 == 0):
+        and pe[0] == Q6_K and pe[4] in (None, 0) and D % 256 == 0 and (pe[4] is None or pe[3] % ndev == 0)):
       rb_e = int(prod(int(d) for d in pe[1].uop.max_shard_shape))
-      x0 = ops.run_uop(DK.cdna_embed_q6k(pe[3], D, T_pad, rb_e), (_alloc((1, T_pad, D)),), pe[1], t_in.cast(dtypes.int32).contiguous())[0]
+      emb_sh = pe[4] == 0 and sharded
+      x0 = ops.run_uop(DK.cdna_embed_q6k(pe[3], D, T_pad, rb_e, ndev=ndev if emb_sh else 1),
+                       (_alloc((1, T_pad, D), ax=0 if emb_sh else None),), pe[1], t_in.cast(dtypes.int32).contiguous())[0]
+      if emb_sh: x0 = x0.sum(0).reshape(1, T_pad, D)
     else:
       x0 = embed(weights["token_embd.weight"], t_in).float()
     pos = start_pos
