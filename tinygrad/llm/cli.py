@@ -71,6 +71,11 @@ class FallbackTemplate:
 
 from tinygrad.llm.serve import LLMServer
 
+def serve(port:int, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:Any):
+  # lower GIL switch interval so short C/syscall releases during GPU polling don't starve HTTP streaming threads
+  sys.setswitchinterval(min(sys.getswitchinterval(), 5e-5))
+  LLMServer(('', port), model, model_name, tok, template).serve_forever()
+
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument("--model", "-m", default=list(models.keys())[0],
@@ -156,7 +161,7 @@ def main():
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
+  if args.serve: return serve(args.serve, model, model_name, tok, template)
 
   # do benchmark
   if args.benchmark is not None:

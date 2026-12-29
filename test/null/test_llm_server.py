@@ -1,5 +1,6 @@
-import unittest, threading, time, json, socket, re
+import sys, unittest, threading, time, json, socket, re
 from unittest.mock import Mock, patch
+from tinygrad.llm import cli
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.llm.serve import Request, StreamRouter, disconnected, parse_tool_call, DSML
 
@@ -364,6 +365,18 @@ class TestLLMServer(unittest.TestCase):
     with patch.object(self.mock_model, "generate", side_effect=generate):
       self.client.chat.completions.create(model="test-model", messages=[{"role":"user","content":"Hello"}])
     self.assertEqual(threads, [self.server_thread])
+
+  def test_cli_serve_switchinterval(self):
+    prev = sys.getswitchinterval()
+    self.addCleanup(sys.setswitchinterval, prev)
+    self.assertGreater(prev, 5e-5)  # LLMServer itself must not alter process-global switchinterval
+    seen: list[float] = []
+    fake_server = Mock(serve_forever=Mock(side_effect=lambda: seen.append(sys.getswitchinterval())))
+    with patch.object(cli, "LLMServer", return_value=fake_server):
+      cli.serve(0, self.mock_model, "test-model", self.mock_tok, self.server.template)
+      sys.setswitchinterval(1e-5)
+      cli.serve(0, self.mock_model, "test-model", self.mock_tok, self.server.template)
+    self.assertEqual([round(x * 1e6) for x in seen], [50, 10])
 
 class TestLLMToolCalls(unittest.TestCase):
   """Tool calling through the OpenAI-compatible HTTP API."""
