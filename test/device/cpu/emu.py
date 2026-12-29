@@ -193,8 +193,8 @@ class _Instruction:
   def compile(self) -> UOp:
     m = self.insn.mnemonic
     if m in ("ret", "jmp"): return UOp.sink()
-    if m in ("jge", "jne"):
-      self.branch_cond = self._condition("ge" if m == "jge" else "ne")
+    if m in ("jge", "jae", "jne"):
+      self.branch_cond = self._condition(m[1:])
       return UOp.sink()
     if m in ("mov", "movabs"): self._mov()
     elif m == "lea": self._write_operand(self.insn.operands[0], self._address(self.insn.operands[1].mem))

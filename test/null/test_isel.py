@@ -39,11 +39,12 @@ class TestIselX86(unittest.TestCase):
 
   # complex address is [base + index*scale + displacement]
   def test_complex_address(self):
-    a = UOp.variable("a", 0, 0, dtypes.int32)
-    load = UOp.param(0, dtypes.int32, 16).index(a + UOp.cconst(1, dtypes.int32)).load()
-    n = self.isel_rewrite(load)
-    # displacement is the constant in "a" scaled to the buffer element size, dtype is int8 when the value fits otherwise int32
-    self.assertTrue(n.src[3].dtype is dtypes.int8 and n.src[3].src[0].op is Ops.CONST and n.src[3].src[0].val == 4)
+    a, b, c = [UOp.variable("a", 0, 0, dt) for dt in (dtypes.int32, dtypes.uint8, dtypes.uint64)]
+    for idx in (a, b & 3, c):
+      load = UOp.param(0, dtypes.int32, 16).index(idx + UOp.cconst(1, idx.dtype)).load()
+      n = self.isel_rewrite(load)
+      # displacement is the constant in idx scaled to the buffer element size, dtype is int8 when the value fits otherwise int32
+      self.assertTrue(n.src[3].dtype is dtypes.int8 and n.src[3].src[0].op is Ops.CONST and n.src[3].src[0].val == 4)
 
   @Context(SPEC=2, NOOPT=1)
   def test_register_store_is_effect(self):

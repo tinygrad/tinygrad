@@ -49,5 +49,11 @@ class TestX86(unittest.TestCase):
     # dst and cnt must both remain live until SHR reads them
     self.assertEqual(out.tolist(), [0x1234, 4, 0x1234 >> 3])
 
+  def test_uint8_loop(self):
+    def kernel(o):
+      i = UOp.range(2**7+1, 0, dtype=dtypes.uint8)
+      return o[0].store(i.cast(dtypes.int)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    self.assertEqual(Tensor.zeros(1, dtype=dtypes.int).contiguous().custom_kernel(fxn=kernel)[0].item(), 2**7)
+
 if __name__ == '__main__':
   unittest.main()
