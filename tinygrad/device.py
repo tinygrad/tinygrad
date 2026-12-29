@@ -15,9 +15,9 @@ from tinygrad.uop.ops import PatternMatcher
 # **************** Device ****************
 
 ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "CPU", "DSP", "WEBGPU"]
-HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL"))
+HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL", "DSP"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
-UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
+UVM_DEVS = frozenset(("QCOM", "METAL", "CL", "DSP")) # cl uses host memcpys
 
 class _Device:
   def __init__(self) -> None:
@@ -36,6 +36,9 @@ class _Device:
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
     x = ix.split(":")[0].lower()
+    if getenv("RTNEXT") and x == "amd": return importlib.import_module("extra.rtnext.ops_amd").AMDDevice
+    if getenv("RTNEXT") and x == "asm24": return importlib.import_module("extra.rtnext.support.usb").ASM24Device
+    if getenv("RTNEXT") and x == "nv": return importlib.import_module("extra.rtnext.ops_nv").NVDevice
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
@@ -70,6 +73,7 @@ def host_of(dev:str="") -> str:
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
   return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
+# TODO: this and its uses (hcq2 stage_copy, enqueue and merge_batch, ops_disk) go once a usb gpu's host is its controller
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
 
 # **************** Profile ****************
@@ -209,13 +213,13 @@ class Buffer:
 
   def _host_mv(self) -> memoryview|None:
     if self.is_allocated() and hasattr(host:=self.get_storage().host, 'mv'): return unwrap(host).view(fmt='B').mv
-    if self.is_allocated() and hasattr(self.allocator, '_as_buffer'): return self.allocator._as_buffer(self._buf)
     return None
 
   def as_memoryview(self, allow_zero_copy=False) -> memoryview:
     if (mv:=self._host_mv()) is not None:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
+      self.allocator._prefetch(self._buf)
       with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
@@ -285,9 +289,10 @@ class Allocator(Generic[DeviceType]):
   def _free(self, storage:BufferStorage, options:BufferSpec): pass  # if opaque is a Python object, you don't need a free
   def _copyin(self, dest, src:memoryview): raise NotImplementedError("need copyin")
   def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
+  def _prefetch(self, buf): pass  # called before all of buf is copied
   def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
-  def _offset(self, buf, size:int, offset:int): raise NotImplementedError("need offset")
+  def _offset(self, buf, size:int, offset:int): return buf + offset
 
 class HostAllocator(Allocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
@@ -314,7 +319,6 @@ class HostAllocator(Allocator):
     theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
     if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 # **************** for Compiled Devices ****************
 
@@ -345,7 +349,7 @@ class Compiled:
   # hcq2
   pm_prep:PatternMatcher = PatternMatcher([])
   pm_encode:PatternMatcher = PatternMatcher([])
-  pm_lower:PatternMatcher = PatternMatcher([])
+  pm_lower:defaultdict[str, PatternMatcher] = defaultdict(lambda: PatternMatcher([])) # by the host that runs the body
   pm_link:PatternMatcher = PatternMatcher([])
   link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 

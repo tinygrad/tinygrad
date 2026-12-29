@@ -1,6 +1,6 @@
 import base64, ctypes, pathlib, tempfile, hashlib
 from tinygrad.renderer import Compiler
-from tinygrad.helpers import cpu_objdump, system, data64
+from tinygrad.helpers import system, data64
 from tinygrad.runtime.autogen import mesa, llvm, libc
 from tinygrad.runtime.support.compiler_llvm import CPULLVMCompiler, expect, cerr
 
@@ -17,7 +17,7 @@ def deserialize(enc_src, opts):
   return mesa.nir_deserialize(None, ctypes.cast(opts, ctypes.POINTER(mesa.nir_shader_compiler_options)), blobreader)
 
 class LVPCompiler(CPULLVMCompiler):
-  def __init__(self, arch): CPULLVMCompiler.__init__(self, arch.split(","), cache_key="compile_lvp")
+  def __init__(self, arch): super().__init__(arch.split(","))
 
   def compile(self, src) -> bytes:
     shader, ctx = deserialize(src, mesa.lvp_nir_options), llvm.LLVMGetGlobalContext()
@@ -47,8 +47,6 @@ class LVPCompiler(CPULLVMCompiler):
     mesa.gallivm_destroy(gallivm)
     mesa.ralloc_free(shader)
     return obj
-
-  def disassemble(self, lib: bytes): cpu_objdump(lib)
 
 class NAKCompiler(Compiler):
   # simplified from https://elixir.bootlin.com/mesa/mesa-26.0.3/source/src/nouveau/winsys/nouveau_device.c#L118

@@ -99,7 +99,7 @@ class TestRawDiskBuffer(unittest.TestCase):
     t.bitcast(dtypes.float32).assign(Tensor.full((3, 4), 3.1415927, dtype=dtypes.float32)).realize()
     _test_bitcasted(t, dtypes.float32, 3.1415927)
     _test_bitcasted(t, dtypes.uint32, 0x40490FDB)
-    # doesn't suport normal cast
+    # doesn't support normal cast
     with self.assertRaisesRegex(RuntimeError, "DISK has no renderers"):
       Tensor.empty((4,), dtype=dtypes.int16, device=f"disk:{tmp}").cast(dtypes.float16).to(None).realize()
 
@@ -636,6 +636,15 @@ class TestDiskTensorMovement(TempDirTestCase):
     t.realize().tolist()
     for device in ["CPU", ("CPU:1", "CPU:2")]: Tensor.empty(8, dtype=dtypes.uint8, device=device).realize().assign(t[4:12]).realize()
     self.assertEqual(self.fn.read_bytes(), bytes(range(100)))
+
+  def test_view_to_disk_keeps_file(self):
+    t, dst = Tensor(self.fn), pathlib.Path(self.tmp("view_to_disk"))
+    t.realize().tolist()
+    for view, want in [(t[4:12], range(4, 12)), (t[::25], range(0, 100, 25))]:
+      view.to(f"disk:{dst}").realize()
+      self.assertEqual(dst.read_bytes(), bytes(want))
+      self.assertEqual(self.fn.read_bytes(), bytes(range(100)))
+      dst.unlink()
 
   def test_assign_to_permuted_view(self):
     t = Tensor.zeros(10, 10, dtype=dtypes.uint8, device="CPU").contiguous().realize()

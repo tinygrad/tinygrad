@@ -1,12 +1,14 @@
 from __future__ import annotations
-import mmap, functools
+import array, mmap, functools, os, struct
+from typing import Iterator
+from tinygrad.device import Buffer, BufferSpec, host_of
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.driver import VirtDriver, VirtFileDesc, TextFileDesc, DirFileDesc, VirtFile
-from test.mockgpu.am.amgpu import MockAMGPU, VRAM_SIZE
+from test.mockgpu.am.amgpu import MockAMGPU, VRAM_SIZE, memfd
 
 DOORBELL_SIZE = 0x2000
 MMIO_SIZE = 2 << 20
-PCIBUS = "mock:am:0"
+PCIBUS, PCI_VENDOR, PCI_DEVICE = "mock:am:0", 0x1002, 0x7590 # a gfx1200, like its ips
 
 _empty_bar = "0x0000000000000000 0x0000000000000000 0x0000000000000000"
 _resource_lines = [
@@ -128,3 +130,28 @@ class AMUSBDriver(AMDriver):
     self.gpu.host_dma = True
     self.state = _musb.MockASM24State(self.gpu, self, VRAM_SIZE, DOORBELL_SIZE, MMIO_SIZE)
     _musb._mock_usb_state = self.state
+    self.copies:list[Iterator[bool]] = [] # of rtnext
+
+  def progress(self):
+    if not self._executing: super().progress()
+    while len(self.copies) > 0 and next(self.copies[0], True): self.copies.pop(0)
+
+# *** the pci functions of rtnext, on the files of the mock
+
+def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: return [(PCIBUS, PCI_DEVICE)]
+
+def pci_open(pcibus:str, state, reset_method:str="") -> dict[int, Buffer]:
+  from test.mockgpu.mockgpu import MockFileIOInterface
+  bars = {}
+  for i, size in ((0, VRAM_SIZE), (2, DOORBELL_SIZE), (5, MMIO_SIZE)):
+    bar = MockFileIOInterface(f"/sys/bus/pci/devices/{pcibus}/resource{i}", os.O_RDWR)
+    addr = bar.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0)
+    bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
+  state.cfg = memfd("config")
+  os.pwrite(state.cfg, struct.pack("<HH", PCI_VENDOR, PCI_DEVICE).ljust(256, b"\0"), 0) # compiled code reads it
+  return bars
+
+def host_paddrs(vaddr:int, size:int) -> list[int]:
+  from test.mockgpu.mockgpu import MockFileIOInterface
+  entries = MockFileIOInterface("/proc/self/pagemap").read(size // 0x1000 * 8, binary=True, offset=vaddr // 0x1000 * 8)
+  return [(x & ((1 << 55) - 1)) * 0x1000 for x in array.array('Q', entries)]

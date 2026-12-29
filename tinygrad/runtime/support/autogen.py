@@ -187,7 +187,7 @@ def gen(name, files, dll="", args=[], prolog=[], rules=[], epilog=[], recsym=Fal
         return tnm
       case _: raise NotImplementedError(f"unsupported type {t.kind}")
 
-  # parses an objc @interface or @protocol, returning a list of declerations that objc.Spec can parse, for the specified kind
+  # parses an objc @interface or @protocol, returning a list of declarations that objc.Spec can parse, for the specified kind
   # NB: ivars are unsupported
   def parse_objc_spec(decl:clang.CXCursor, dnm:str, kind) -> list[str]:
     nonlocal lines, types

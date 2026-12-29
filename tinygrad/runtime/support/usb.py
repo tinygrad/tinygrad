@@ -168,10 +168,10 @@ class CustomASM24Controller:
     """Write to chip XDATA via vendor control OUT (bRequest=0xE5). wValue=addr, wIndex=val."""
     for off, val in enumerate(data): self.usb.control_write(0xE5, value=base_addr + off, index=val)
 
-  def scsi_write(self, buf:bytes, slot_start:int=0):
+  def scsi_write(self, buf:bytes):
     """Write to SRAM via 0xF2 vendor command + bulk OUT."""
     buf_padded = buf + b'\x00' * (round_up(len(buf), 512) - len(buf))
-    self.usb.control_write(0xF2, value=len(buf_padded) // 512, index=(slot_start & 0xFF) | (ceildiv(len(buf_padded), 0x4000) << 8))
+    self.usb.control_write(0xF2, value=len(buf_padded) // 512, index=ceildiv(len(buf_padded), 0x4000) << 8)
     self.usb.bulk_write(buf_padded)
 
 class USBMMIOInterface(MMIOInterface):
@@ -430,7 +430,7 @@ def usb_copy_rewriter(s:UOp) -> UOp|None:
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), usb_copy)]) + Compiled.pm_prep
 Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),
   usb_copy_rewriter)]) + Compiled.pm_encode # the copies of a submit go through the sram window
-Compiled.pm_lower += PatternMatcher([
+Compiled.pm_lower["CPU"] += PatternMatcher([
   # the gpu's memory is reached over usb
   (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), usb_memcpy),
   (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")),

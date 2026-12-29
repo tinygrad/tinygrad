@@ -92,14 +92,14 @@ def broadcast_and_devec_wmma(b:UOp):
     src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
   return UOp.stack(*src).reshape(b.shape)
 
+pat_wmma = UPat(Ops.WMMA, name="wmma")
 pm_wmma_add = PatternMatcher([
-  (UPat(Ops.WMMA, name="wmma") + UPat.var("add"),
+  (pat_wmma + UPat.var("add"),
    lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
-  # push permute/reshape to the other side of the add
-  (UPat(Ops.PERMUTE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="permute") + UPat.var("add"),
-    lambda wmma,permute,add: (wmma + add.permute(argsort(permute.marg))).permute(permute.marg)),
-  (UPat(Ops.PERMUTE, src=(UPat(Ops.RESHAPE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="reshape"), UPat()), name="permute") + UPat.var("add"),
-    lambda wmma,reshape,permute,add: (wmma + add.permute(argsort(permute.marg)).reshape(wmma.shape)).reshape(reshape.shape).permute(permute.marg)),
+  # push permute/reshape to the other side of the add. a larger add stays outside, it would repeat the WMMA
+  ((UPat(Ops.PERMUTE, src=(UPat.any(pat_wmma, UPat(Ops.RESHAPE, src=(pat_wmma, UPat()))), UPat()), name="permute") + UPat.var("add")).named("x"),
+   lambda x,wmma,permute,add: (wmma + add.expand(x.shape).permute(argsort(permute.marg)).reshape(wmma.shape))
+    .reshape(permute.src[0].shape).permute(permute.marg) if x.shape == permute.shape else None),
 ])
 
 pm_expand_broadcast = pm_wmma_add+PatternMatcher([
@@ -126,16 +126,11 @@ def do_devectorize(b:UOp):
   src = [b.replace(src=values) for values in zip(*map(index_lanes, b.src), strict=True)]
   return UOp.stack(*src).reshape(b.shape) if b.op is not Ops.STORE else UOp.group(*src)
 
-def do_stack_wmma(u:UOp):
-  if all(x.op in (Ops.STACK, Ops.WMMA) for x in u.src): return None
-  assert len(u.shape) == 1
-  src = []
-  for b in u.src:
-    if b.op != Ops.STACK:
-      src.append(UOp.stack(*[b.index(i) for i in range(b.max_numel())]))
-    else:
-      src.append(b)
-  return u.replace(src=tuple(src))
+def stack_operands(u:UOp):
+  # what isn't a vector value yet becomes a STACK of its lanes
+  done = GroupOp.Elementwise|{Ops.STACK, Ops.WMMA}
+  if all(x.op in done for x in u.src): return None
+  return u.replace(src=tuple(x if x.op in done else UOp.stack(*index_lanes(x)) for x in u.src))
 
 devectorizer2 = pm_mops+PatternMatcher([
   # unpack broadcasting
@@ -143,7 +138,7 @@ devectorizer2 = pm_mops+PatternMatcher([
   # INDEX without src is nothing (TODO: this should be in mop_cleanup)
   (UPat(Ops.INDEX, src=(UPat.var('x'),)), lambda x: x),
   # unpack WMMA
-  (UPat(Ops.WMMA, name="u"), do_stack_wmma),
+  (UPat(Ops.WMMA, name="u"), stack_operands),
   # reshape of a single element shaped value to scalar is an index
   (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
@@ -167,7 +162,7 @@ def fix_group_for_reduce(x:UOp):
   reduce_weak = [x.replace(arg=(AxisType.WEAK, x.axis_id[0]+100, *x.axis_id[1:])) for x in reduce_gfr]
   buf = ret.stage(*reduce_gfr, arg=StageOpts(None, AddrSpace.LOCAL)).index(*reduce_weak)
 
-  # do the final reduce (if/barrier are added in gpudims step)
+  # do the final reduce (the if is added in gpudims step, the barriers in add_local_buffer)
   # NOTE: we remove all horizontal reduces here, they remain in the first reduce
   return buf.reduce(*reduce_weak, arg=(x.arg[0], 0))
 
@@ -229,13 +224,19 @@ pm_expand_value_bitcast = PatternMatcher([
 ])
 
 def add_local_buffer(ctx, x:UOp):
-  upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
+  is_local = x.arg.addrspace is AddrSpace.LOCAL
+  ranges = x.ranges if is_local else ()
+  upstream_locals = [u for u in ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)]
   buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(ctx), addrspace=x.arg.addrspace)
-  return buf.after(buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])).index(*upstream_locals)
+  # all threads must finish reading the previous iteration before this one overwrites it
+  loops = [u for u in ranges if u.axis_type in (AxisType.WEAK, AxisType.LOOP)]
+  dest = buf.after(UOp.barrier(*loops)) if loops else buf
+  st = dest.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
+  return buf.after(st.barrier() if is_local else st).index(*upstream_locals)
 
 pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
-  # buffer and alloc are treated the same way, cannocalize to one op
+  # buffer and alloc are treated the same way, canonicalize to one op
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
@@ -252,37 +253,11 @@ pm_prepare_alu = PatternMatcher([
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
 ])
 
-def _is_local_store(x:UOp): return x.op is Ops.STORE and x.src[0].addrspace is AddrSpace.LOCAL
-
-def add_raw_barrier(after:UOp):
-  # loads from a LOCAL buffer that depend (via AFTER) on stores to LOCAL memory need a workgroup barrier
-  if after.addrspace is not AddrSpace.LOCAL: return None
-  # one toposort over all the deps
-  deps = UOp.sink(*after.src[1:]).toposort(gate=lambda x: x.op is not Ops.BARRIER)
-  if not any(_is_local_store(x) for x in deps): return None
-  return after.src[0].after(UOp(Ops.BARRIER, src=after.src[1:]))
-
-def add_war_barrier(end:UOp):
-  # a LOCAL buffer stored and loaded in the same loop needs a barrier at the end of the loop body
-  rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and r.vmax > 0]
-  if not rngs or end.src[0].op is Ops.BARRIER: return None
-  sl = end.src[0].backward_slice_with_self
-  # only stores that are inside this loop body (not in the backward slice through AFTER chains from other loops)
-  store_bufs = {x.buf_uop for x in sl if _is_local_store(x) and any(r in x.ranges for r in rngs)}
-  # a load whose buffer matches a local store's buffer is necessarily a local load
-  if not any(x.op is Ops.LOAD and x.src[0].buf_uop in store_bufs for x in sl): return None
-  return end.replace(src=(UOp(Ops.BARRIER, src=(end.src[0],)),)+end.src[1:])
-
-pm_implicit_barriers = PatternMatcher([
-  (UPat(Ops.AFTER, name="after"), add_raw_barrier),
-  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
-])
-
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
 
-  # resolve UNSHARDs (multi-device UNSHARDs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
+  # resolve MAPs (multi-device MAPs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
   sink = graph_rewrite(ast, multi_pm, name="multi_pm")
 
   # preprocess
@@ -379,9 +354,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
 
   # commit every const still bare so no renderer reads one
   sink = graph_rewrite(sink, pm_cast_const, name="cast consts", walk=True)
-
-  # add implicit barriers (stores/loads through LOCAL memory ordered by AFTER or across loop iterations need workgroup barriers)
-  sink = graph_rewrite(sink, pm_implicit_barriers, name="add implicit barriers")
 
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
@@ -701,9 +673,9 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
   if ctx is not None and c.op is not Ops.STORE and src.storage_base in ctx[1]: return None
   buf = src.base
   while buf.op is Ops.BITCAST: buf = buf.src[0].base
-  if buf.op is Ops.UNSHARD:
+  if buf.op is Ops.MAP:
     if isinstance(c.device, str): return None
-    if (unshard := graph_rewrite(src, multi_pm, name="multi_buffer_view")).op is not Ops.UNSHARD: return None
+    if (unshard := graph_rewrite(src, multi_pm, name="multi_buffer_view")).op is not Ops.MAP: return None
     if (view := contiguous_mops_to_view(ctx, unshard.src[0], unshard.src[0])) is None: return None
     view = view.unshard(unshard.arg, unshard.src[1:])
   elif buf.op in {Ops.BUFFER, Ops.EXTERN} and (cv := src.contiguous_view()) is not None and cv[0].op in {Ops.BUFFER, Ops.EXTERN}:

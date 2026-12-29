@@ -207,6 +207,7 @@ class CStyleLanguage(Renderer):
     else: return f"{self[u]}"
   def render_access(self, u:UOp): return f"*{self.render_ptr(u)}"
   def render_cast(self, u:UOp, val:str) -> str: return f"({self.render_type(u)})({val})"
+  def render_local(self, u:UOp, val:str) -> str: return f"{self.render_type(u)} {self[u]} = {val}"
 
   # LEGACY
   def render_dtype(self, dt:DType, mutable=True) -> str:
@@ -264,7 +265,7 @@ class CStyleLanguage(Renderer):
         r[u] = l
       else:
         if u.op not in {Ops.RANGE, Ops.BUFFER, Ops.BINARY} and u.dtype != dtypes.void:
-          l = f"{self.render_type(u)} {r[u]} = {l}" + (";" if u.op is not Ops.SPECIAL else "")
+          l = self.render_local(u, l) + (";" if u.op is not Ops.SPECIAL else "")
         elif u.op is Ops.CAST: l += ";"  # a discarded value renders as a bare statement
         kernel.append("\n".join("  "*depth + line for line in l.split("\n")))
         if prefix: c[prefix] += 1  # if it was used, increment
@@ -309,17 +310,13 @@ class ClangRenderer(CStyleLanguage):
 
   def render_vector_prefix(self, dt:DType, count:int) -> str:
     # round (down) to power of two (this is actually the default clang behavior)
-    alignment = dt.itemsize if self.target.device == "CPU" else (2**int(math.log2(dt.itemsize * count)) if not dtypes.is_bool(dt) else 1)
+    alignment = dt.itemsize if self.target.device in ("CPU", "DSP") else (2**int(math.log2(dt.itemsize * count)) if not dtypes.is_bool(dt) else 1)
     vec = self._render_dtype(dt, count, AddrSpace.REG)
     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({alignment}),ext_vector_type({count})));"
 
-  def _render_defines(self, uops) -> list[str]: return [self.render_vector_prefix(dt, count) for dt, count in uops_to_dtypes(uops) if count > 1]
-  def _render_body(self, function_name, kernel, bufs, uops, pref=None) -> str: return super().render_kernel(function_name, kernel, bufs, uops, pref)
-  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str: return ""
-
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    defines = '\n'.join(self._render_defines(uops))
-    return defines + "\n" + self._render_body(function_name, kernel, bufs, uops, prefix) + "\n" + self._render_entry(function_name, bufs)
+    defines = '\n'.join(self.render_vector_prefix(dt, count) for dt, count in uops_to_dtypes(uops) if count > 1)
+    return defines + "\n" + super().render_kernel(function_name, kernel, bufs, uops, prefix) + "\n"
 
   def supported_dtypes(self):
     return {d for d in super().supported_dtypes() if (d != dtypes.bfloat16 or self.target.arch.startswith(("x86", "arm"))) and d not in dtypes.fp8s}
@@ -433,7 +430,7 @@ class CUDARenderer(CStyleLanguage):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cuda import NVRTCCompiler, NVCCCompiler
     iface, dev, arch = target.interface, target.device, target.arch
-    self.compiler = (NVCCCompiler if use_nvcc else NVRTCCompiler)(arch, ptx=iface.startswith("MOCK") or dev == "CUDA", cache_key=dev.lower())
+    self.compiler = (NVCCCompiler if use_nvcc else NVRTCCompiler)(arch, ptx=iface.startswith("MOCK") or dev == "CUDA")
     self.tensor_cores = tc.get_cuda(arch)
 
   # language options

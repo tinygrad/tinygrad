@@ -3,13 +3,17 @@ import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinygrad.helpers import ceildiv, getenv, DEBUG, OSX
 from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
 
-def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, __payload=None, **kwargs):
+def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, **kwargs):
   import tinygrad.runtime.support.system as system, fcntl
   ioctl = __fd.ioctl if isinstance(__fd, system.FileIOInterface) else functools.partial(fcntl.ioctl, __fd)
-  if __struct is None: return ioctl((__base<<8)|__nr, __payload or (args[0] if args else 0))
-  if (rc:=ioctl((__idir<<30)|(ctypes.sizeof(out:=(__payload or __struct(*args, **kwargs)))<<16)|(__base<<8)|__nr, out)):
+  if __struct is None: return ioctl((__base<<8)|__nr, args[0] if args else 0)
+  if (rc:=ioctl((__idir<<30)|(ctypes.sizeof(out:=__struct(*args, **kwargs))<<16)|(__base<<8)|__nr, out)):
     raise RuntimeError(f"ioctl returned {rc}")
   return out
+
+def ioctl_cmd(ioctl:functools.partial) -> int: # its request number, for a program that calls it
+  idir, base, nr, struct_t = ioctl.args
+  return (idir << 30) | (ctypes.sizeof(struct_t) << 16) | (base << 8) | nr
 
 def _IO(base, nr): return functools.partial(_do_ioctl, 0, ord(base) if isinstance(base, str) else base, nr, None)
 def _IOW(base, nr, typ): return functools.partial(_do_ioctl, 1, ord(base) if isinstance(base, str) else base, nr, typ)
@@ -105,7 +109,7 @@ class DLL(ctypes.CDLL):
         if not pre.is_dir(): continue
         if OSX:
           for base in [f"lib{p}.dylib", f"{p}.dylib", str(p)]:
-            if (l:=pre / base).is_file() or (OSX and 'framework' in str(l) and l.is_symlink()): return str(l)
+            if (l:=pre / base).is_file() or ('framework' in str(l) and l.is_symlink()): return str(l)
         else:
           # NOTE: match the name before checking the file, library dirs can have thousands of files
           pattern = re.compile(f"lib{p}\\.so[.0-9]*")

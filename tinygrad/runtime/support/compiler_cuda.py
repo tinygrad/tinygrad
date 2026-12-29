@@ -44,14 +44,14 @@ def cuda_disassemble(lib:bytes, arch:str, ptx=False):
   except Exception as e: print("Failed to generate SASS", str(e), "Make sure your PATH contains ptxas/nvdisasm binary of compatible version.")
 
 class NVRTCCompiler(Compiler):
-  def __init__(self, arch:str, ptx=True, cache_key:str="cuda"):
+  def __init__(self, arch:str, ptx=True):
     self.ptx, self.arch, self.compile_options = ptx, arch, [f'--gpu-architecture={arch}']
     if OSX: self.compiler_process = self.server(osx_docker_cmd, arch, ptx)
     else:
       self.compile_options += [f"-I{CUDA_PATH}/include"] if CUDA_PATH else ["-I/usr/local/cuda/include", "-I/usr/include", "-I/opt/cuda/include"]
       nvrtc_check(nvrtc.nvrtcVersion((nvrtcMajor := ctypes.c_int()), (nvrtcMinor := ctypes.c_int())))
       if (nvrtcMajor.value, nvrtcMinor.value) >= (12, 4): self.compile_options.append("--minimal")
-    super().__init__(f"compile_{cache_key}_{self.arch}")
+    super().__init__(f"compile_nvrtc_{'ptx' if ptx else 'cubin'}_{self.arch}")
   def compile(self, src:str) -> bytes:
     if OSX: return self.compile_server(src, self.compiler_process)
     nvrtc_check(nvrtc.nvrtcCreateProgram(ctypes.byref(prog := nvrtc.nvrtcProgram()), src.encode(), "<null>".encode(), 0, None, None))
@@ -63,9 +63,9 @@ class NVRTCCompiler(Compiler):
   def disassemble(self, lib:bytes): cuda_disassemble(lib, self.arch, ptx=self.ptx)
 
 class NVCCCompiler(Compiler):
-  def __init__(self, arch:str, ptx:bool=True, cache_key:str="cuda", extra_options:list[str]=[]):
+  def __init__(self, arch:str, ptx:bool=True, extra_options:list[str]=[]):
     self.ptx, self.arch, self.extra_options = ptx, arch, extra_options
-    super().__init__(f"compile_nvcc_{cache_key+'ptx' if ptx else ''}_{self.arch}_{hashlib.sha256(' '.join(extra_options).encode()).hexdigest()[:8]}")
+    super().__init__(f"compile_nvcc_{'ptx' if ptx else 'cubin'}_{self.arch}_{hashlib.sha256(' '.join(extra_options).encode()).hexdigest()[:8]}")
   def compile(self, src:str) -> bytes:
     mode, suffix = ("-ptx", ".ptx") if self.ptx else ("-cubin", ".cubin")
     with tempfile.NamedTemporaryFile(suffix=".cu") as srcf, tempfile.NamedTemporaryFile(suffix=suffix) as libf:

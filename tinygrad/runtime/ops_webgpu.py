@@ -184,7 +184,11 @@ class WebGpuDevice(Compiled):
                      if (feat:=supported_features.features[i]) in [webgpu.WGPUFeatureName_TimestampQuery, webgpu.WGPUFeatureName_ShaderF16,
                                                                    webgpu.WGPUFeatureName_ShaderModuleCompilationOptions]]
     webgpu.wgpuSupportedFeaturesFreeMembers(supported_features)
-    dev_desc = webgpu.WGPUDeviceDescriptor(requiredFeatureCount=len(self.features),
+
+    # dawn masks the low 16 bits of timestamps, a 65.536us step, unless this toggle is disabled
+    toggles = webgpu.WGPUDawnTogglesDescriptor(chain=webgpu.WGPUChainedStruct(sType=webgpu.WGPUSType_DawnTogglesDescriptor),
+                                               disabledToggleCount=1, disabledToggles=c.pointer(to_wgpu_str("timestamp_quantization").data))
+    dev_desc = webgpu.WGPUDeviceDescriptor(nextInChain=c.pointer(toggles.chain), requiredFeatureCount=len(self.features),
                                            requiredFeatures=(webgpu.WGPUFeatureName * len(self.features))(*self.features))
 
     # Limits

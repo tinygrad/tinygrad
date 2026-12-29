@@ -357,6 +357,34 @@ class TestCustomKernel(unittest.TestCase):
       return A[i+1].store(A[i]).end(i).sink(arg=KernelInfo())
     self.assertEqual(Tensor.custom_kernel(Tensor([1, 2, 3, 4, 5]).contiguous(), fxn=kernel)[0].tolist(), [1, 1, 1, 1, 1])
 
+  def test_plain_sink_padded_row_max(self):
+    def kernel(out:UOp, a:UOp):
+      i = UOp.range(3, 0)
+      return out[i].store(a.pad(((0, 1), (1, 0))).index(i).max()).end(i).sink()
+    a = Tensor([[-1, -2], [3, -4]]).realize()
+    self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(a, fxn=kernel)[0].tolist(), [0, 3, 0])
+
+  def test_global_stage_in_range(self):
+    # a reduce with two uses is staged, a stage has one row for each i
+    def shared(s): return s.sum() + s.max()
+    def explicit(s): return s.stage(arg=StageOpts(Device.DEFAULT)).sum()
+    a = Tensor([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]).realize()
+    for fxn, want in ((shared, [16, 40]), (explicit, [10, 26])):
+      def kernel(out:UOp, a:UOp):
+        i = UOp.range(2, 0)
+        return out[i].store(fxn(a.index(i).reduce(arg=(Ops.ADD, 1)))).end(i).sink()
+      with self.subTest(fxn=fxn.__name__):
+        self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(a, fxn=kernel)[0].tolist(), want)
+
+  def test_broadcast_call_src_in_range(self):
+    # the src is the same for every i, so the call is not in the range
+    def inner(out:UOp, a:UOp): return out[0].store(a[0]+1).sink(arg=KernelInfo())
+    def kernel(out:UOp, a:UOp, tmp:UOp):
+      i = UOp.range(2, 0)
+      return out[i].store(tmp.custom_kernel(a.expand(2, 1).index(i), fxn=inner)[0][0] + i).end(i).sink()
+    out, a, tmp = Tensor.empty(2, dtype=dtypes.int), Tensor([[4]]).realize(), Tensor.empty(1, dtype=dtypes.int)
+    self.assertEqual(out.custom_kernel(a, tmp, fxn=kernel)[0].tolist(), [5, 6])
+
   def test_range_bound_after_outer_range(self):
     def kernel(C:UOp) -> UOp:
       i = UOp.range(3, 0)
@@ -537,6 +565,11 @@ class TestCustomKernel(unittest.TestCase):
     with Context(CHECK_OOB=0):
       self.assertEqual(Tensor.custom_kernel(a, b, c, fxn=kernel)[1].tolist(), [12])
 
+  def test_unsigned_index_wrap(self):
+    def kernel(o, x, j): return UOp.sink(o[0].store(x[j[0]-1]), o[1].store(x[j[1]+1]), arg=KernelInfo(opts_to_apply=()))
+    x, j = Tensor.arange(261).contiguous(), Tensor([5, 255], dtype=dtypes.uint8)
+    self.assertEqual(Tensor.empty(2, dtype=dtypes.int).custom_kernel(x, j, fxn=kernel)[0].tolist(), [4, 0])
+
   def test_index_vector_bitcast_widen(self):
     def kernel(A:UOp, B:UOp): return B[0].store(A.index().load().bitcast(dtypes.int32)[1]).sink(arg=KernelInfo(opts_to_apply=()))
     _, b = Tensor.custom_kernel(Tensor([1, 2, -3, 4], dtype=dtypes.int16).contiguous(), Tensor.zeros(1, dtype=dtypes.int32).contiguous(), fxn=kernel)
@@ -622,7 +655,7 @@ class TestCustomKernelArgs(unittest.TestCase):
         self.assertEqual(run_kernel_args(out, f"add_var_{n_slot}_1"), ["n" if i == n_slot else None for i in range(3)])
         self.assertEqual(out.tolist(), [6, 7, 8, 9])
 
-  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isnt the default")
+  @unittest.skipIf(Device.DEFAULT == "PYTHON", "needs a device that isn't the default")
   def test_scalar_arg_first_other_device(self):
     srcs = [Tensor(Variable("n", 0, 100, dtypes.int).bind(5), device="PYTHON"), Tensor.empty(4, dtype=dtypes.int, device="PYTHON"),
             Tensor([1, 2, 3, 4], dtype=dtypes.int, device="PYTHON").realize()]
@@ -719,10 +752,10 @@ class TestCustomKernelSharded(unittest.TestCase):
     with self.assertRaises(RuntimeError): Tensor.custom_kernel(out, Tensor([7.]).realize(), fxn=kernel)[0].realize()
 
 class TestUnshardIndex(unittest.TestCase):
-  """Regression tests for INDEX on UNSHARD (fragment) resolution in codegen/multi.py.
+  """Regression tests for INDEX on MAP (fragment) resolution in codegen/multi.py.
 
-  A fragment is a per-thread REG buffer wrapped in UNSHARD over LOCAL thread ranges.
-  index_multi must resolve an INDEX on the UNSHARD view into an INDEX on the per-thread
+  A fragment is a per-thread REG buffer wrapped in MAP over LOCAL thread ranges.
+  index_multi must resolve an INDEX on the MAP view into an INDEX on the per-thread
   shard. Ownership is contiguous: idx = rng*shard_sz + local (thread rng owns [rng*shard_sz, ...)).
   Other placements are movement ops on the fragment.
   """
@@ -793,10 +826,10 @@ def _run_fragment_kernel(testcase, kernel, out_shape, inputs=()):
     raise
 
 class TestUnshardAlu(unittest.TestCase):
-  """Tests for ALU on (fragment) UNSHARD values in codegen/multi.py's elementwise_multi.
+  """Tests for ALU on (fragment) MAP values in codegen/multi.py's elementwise_multi.
 
-  An ALU with UNSHARD srcs lowers to per-shard ops when every src is one of:
-    same sharding:  peel the UNSHARD, keep the layout
+  An ALU with MAP srcs lowers to per-shard ops when every src is one of:
+    same sharding:  peel the MAP, keep the layout
     scalar:         broadcast to every shard
     whole unsharded same-shape value: takes its per-shard sub-view (shard_subview)
   """
@@ -814,7 +847,7 @@ class TestUnshardAlu(unittest.TestCase):
 
   @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_local, "fragment tests need LOCAL ranges")
   def test_alu_whole_value_subview(self):
-    # UNSHARD + whole unsharded same-shape value: each shard adds its own sub-view of A.
+    # MAP + whole unsharded same-shape value: each shard adds its own sub-view of A.
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
       frag = UOp.placeholder((8,), dtypes.float32, 0, AddrSpace.LOCAL).unshard((0,), (ty,))
@@ -847,7 +880,8 @@ class TestUnshardStore(unittest.TestCase):
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
       frag = UOp.placeholder((8,), dtypes.float32, 0, addrspace).unshard((0,), (ty,))
-      return C.store(frag.after(frag.store(A))).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
+      st = frag.store(A).barrier() if addrspace is AddrSpace.LOCAL else frag.store(A)
+      return C.store(frag.after(st)).end(ty).sink(arg=KernelInfo(name="store_load_fragment", opts_to_apply=()))
     a = Tensor.arange(64, dtype=dtypes.float32)
     out = _run_fragment_kernel(self, kernel, (64,), inputs=(a,))
     np.testing.assert_equal(out, a.numpy())

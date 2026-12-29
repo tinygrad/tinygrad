@@ -31,7 +31,7 @@ def helper_host_buffer(dev:Compiled, **kwargs) -> Buffer:
   return Buffer(getattr(dev, "host", "PYTHON"), 8, **kwargs)
 
 def helper_profile_filter_device(profile, device:str):
-  assert any(getattr(x, "device", None) == device and isinstance(x, ProfileDeviceEvent) for x in profile), f"device {device} is not registred"
+  assert any(getattr(x, "device", None) == device and isinstance(x, ProfileDeviceEvent) for x in profile), f"device {device} is not registered"
   dev_events = [x for x in profile if getattr(x, "device", None) == device and isinstance(x, ProfileDeviceEvent)]
   assert len(dev_events) == 1, "only one device registration event is expected"
   return [x for x in profile if getattr(x, "device", None) == device], dev_events[0]
@@ -111,7 +111,7 @@ class TestProfiler(unittest.TestCase):
     assert any(ansistrip(e.name) == runner_name for e in prg_events), "kernel name is not correct"
 
     #for i in range(1, 3):
-    #  assert evs[i].st > evs[i-1].en, "timestamp not aranged"
+    #  assert evs[i].st > evs[i-1].en, "timestamp not arranged"
 
   @needs_devices(2)
   def test_profile_multidev(self):

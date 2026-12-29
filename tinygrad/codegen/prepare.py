@@ -37,7 +37,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
   return UOp.sink(*items).substitute(placed, walk=True)
 
 def walk_mop(u:UOp):
-  if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.UNSHARD, Ops.BITCAST}: return walk_mop(u.src[0])
+  if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.MAP, Ops.BITCAST}: return walk_mop(u.src[0])
   if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
   return u
 
@@ -130,7 +130,7 @@ def resolve_function(c:UOp) -> UOp|None:
   # Input and output PARAMs both bind to explicit arguments by slot; unused arguments are allowed.
   args = c.src[1:]
 
-  # params have a flat storage size in the arg, the logical shape is a view (RESHAPE/SHRINK/UNSHARD) on top of it.
+  # params have a flat storage size in the arg, the logical shape is a view (RESHAPE/SHRINK/MAP) on top of it.
   # substitute args by their flat max-shaped storage view so the movement views on the params stay valid
   def flat_storage(a:UOp) -> tuple[int, UOp]:  # returns (size, view of a as flat max-shaped storage)
     shp = a.max_shard_shape

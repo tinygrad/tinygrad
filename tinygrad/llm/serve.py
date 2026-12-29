@@ -5,6 +5,7 @@ from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter
 
 DSML = "\uff5cDSML\uff5c"  # the DeepSeek tool call tags, between fullwidth bars
 
@@ -126,14 +127,6 @@ class StreamRouter:
       if found: self.mode, self.buf = ("undecided", self.buf) if self.start_content else ("tool", self.end_content + self.buf)
     if self.mode == "undecided": yield from self.route("", final)
 
-class Request:
-  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0, log_prefix:str=""):
-    self.ids, self.disconnected, self.max_tokens, self.temperature, self.log_prefix = ids, disconnected, max_tokens, temperature, log_prefix
-    self.finish_reason = "stop"
-    self.cached_tokens = 0
-    self.error: Exception|None = None
-    self.out: queue.Queue[int|None] = queue.Queue()
-
 class Handler(VizHandler):
   server: LLMServer
   def log_request(self, code='-', size='-'): pass
@@ -148,14 +141,14 @@ class Handler(VizHandler):
     out: list[int] = []
     def usage():
       return {"prompt_tokens": prompt_tokens, "completion_tokens": len(out), "total_tokens": prompt_tokens + len(out),
-              "prompt_tokens_details": {"cached_tokens": req.cached_tokens}}
+              "prompt_tokens_details": {"cached_tokens": req.cached_tokens or 0}}
     def chunk(d:dict, finish_reason:str|None=None):
       ret = {"choices": [{"index":0, "delta":d, "finish_reason":finish_reason}], **tmpl}
       if continuous_usage: ret["usage"] = usage()
       return ret
     dec = tok.stream_decoder()
     router = StreamRouter(tok._special_tokens, reasoning)
-    self.server.waiting.put(req)
+    self.server.submit(req)
     yield chunk({"role":"assistant", "content":""})
     while (next_id := req.out.get()) is not None:
       out.append(next_id)
@@ -188,7 +181,12 @@ class Handler(VizHandler):
     if self.path == "/v1/chat/completions":
       # render and tokenize
       normalize_messages(body["messages"])
-      rendered = self.server.template.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, preserve_thinking=True)
+      try:
+        kw = {"preserve_thinking":True, **{k:v for k in ("enable_thinking", "reasoning_effort", "preserve_thinking") if (v:=body.get(k)) is not None}}
+        if (ct := body.get("chat_template_kwargs")) is not None: kw = {**kw, **ct}
+        rendered = self.server.template.render(**kw, messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True)
+      except Exception as e:
+        return self.send_data(json.dumps({"error":{"message":str(e), "type":"invalid_request_error"}}).encode(), status_code=400)
       ids: list[int] = self.server.tok.encode(rendered)
       log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
       if len(ids) >= self.server.model.max_context:
@@ -199,8 +197,8 @@ class Handler(VizHandler):
 
       # reply
       max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=float(body.get("temperature", 0.0)),
-                    log_prefix=log_prefix)
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens,
+                    temperature=self.server.temperature if (t := body.get("temperature")) is None else float(t), log_prefix=log_prefix)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -230,14 +228,38 @@ class Handler(VizHandler):
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
-    self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
+               temperature:float=0.0):
+    self.model, self.model_name, self.tok, self.template, self.temperature = model, model_name, tok, template, temperature
+    self.scheduler = None
+    if isinstance(model, Transformer) and model.config.max_slots > 0:
+      self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)
     self.waiting: queue.Queue[Request|None] = queue.Queue()
+    self._wake, self._stopping = threading.Event(), False
+    self._submit_lock = threading.Lock()
     super().__init__(server_address, Handler)
+
+  def submit(self, req:Request):
+    with self._submit_lock:
+      if self._stopping:
+        req.done = True
+        req.error = RuntimeError("server stopped")
+        req.out.put(None)
+      elif self.scheduler is not None:
+        self.scheduler.submit(req)
+        self._wake.set()
+      else: self.waiting.put(req)
 
   def serve_forever(self, poll_interval:float=0.5):
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
     threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True, name="HTTPServer").start()
+    if self.scheduler is not None:
+      while not self._stopping:
+        if not self.scheduler.step():
+          self._wake.wait(0.2)
+          self._wake.clear()
+      self.scheduler.cancel_all()
+      return
     while (req := self.waiting.get()) is not None:
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
@@ -249,7 +271,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
   def shutdown(self):
-    # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
+    with self._submit_lock: self._stopping = True
+    self._wake.set()
     super().shutdown()
     self.waiting.put(None)
 
@@ -260,6 +283,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     prompt_tokens = len(req.ids)
     st = pt = time.perf_counter()
     try:
+      if req.max_tokens == 0:
+        req.finish_reason = "length"
+        finished = True
+        return
       for next_id in self.model.generate(req.ids, temperature=req.temperature):
         if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
         if self.tok.is_end(next_id): break

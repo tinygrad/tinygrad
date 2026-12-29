@@ -65,7 +65,7 @@ def fold_add_divmod_recombine(x:UOp) -> UOp|None:
   return None
 
 # Invalid poisons the value: ops move inside the gate so the Invalid reaches the LOAD/STORE and folds there.
-# this needs to be before symbolic so that 0*something_that_might_be_invalid doesnt become 0
+# this needs to be before symbolic so that 0*something_that_might_be_invalid doesn't become 0
 invalid_pat = UPat(Ops.CONST, arg=Invalid, name="i")
 invalid_gate = UPat.var("cond").where(UPat.var("x"), invalid_pat)
 
@@ -327,7 +327,7 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   (UPat(Ops.RANGE, src=UPat.var("end"), name="r")%UPat.var("end"), lambda r,end: r),
   (UPat(Ops.RANGE, src=UPat.var("end"), name="r")//UPat.var("end"), lambda r,end: r.const_like(0)),
   # cast/long folding
-  # if the intermediate cast doesnt narrow we can do it in one cast
+  # if the intermediate cast doesn't narrow we can do it in one cast
   (UPat.var('x').cast(name="a").cast(name="b"), lambda x,a,b: x.cast(b.dtype) if can_lossless_cast(x.dtype, a.dtype) else None),
   (UPat.var('x', dtypes.wints).cast(dtypes.wints, name="a").cast(name="b"), lambda x,a,b: x.ccast(b.dtype) if not x.overflows(a.dtype) else None),
   # narrow long ops whose operands and result fit and whose operation is defined in int, weak consts stay weak

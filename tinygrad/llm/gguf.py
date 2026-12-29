@@ -4,7 +4,7 @@ from typing import Any, Callable
 from tinygrad.tensor import Tensor
 from tinygrad.device import Device
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import prod, round_up
+from tinygrad.helpers import dedup, prod, round_up
 from tinygrad.nn.state import TensorIO
 from tinygrad.uop.ops import Ops, UOp
 
@@ -232,6 +232,21 @@ def gguf_parse(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, tuple[Tenso
       state_dict[name] = (tensor[start:start+nbytes], tuple(reversed(dims)), typ)
   return kv_data, state_dict
 
+def gguf_copy(entries:dict[str, tuple[Tensor, tuple[int, ...], int]]) -> dict[str, Tensor]:
+  """
+  Copies the packed weights to the default device and points `entries` at the copies. The per-layer embeddings stay on disk.
+  A file is one copy, only the tensors that share a file with the per-layer embeddings are copied one by one.
+  """
+  files = {name:data.uop.storage_base for name, (data, _, _) in entries.items()}
+  ple_file = files.pop('per_layer_token_embd.weight', None)
+  sources = {name:entries[name][0].uop if f is ple_file else f for name, f in files.items()}
+  copies = {src:Tensor(src).to(None) for src in dedup(sources.values())}
+  Tensor.realize(*copies.values())
+  for name, src in sources.items():
+    data, shape, typ = entries[name]
+    entries[name] = (Tensor(data.uop.substitute({src:copies[src].uop})), shape, typ)
+  return {str(i):copy for i, copy in enumerate(copies.values())}
+
 def gguf_load(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, Tensor]]:
   """
   Loads a .gguf file, returning the `kv_data` and `state_dict`. Multi-part splits are auto-merged when loaded by path.
@@ -304,7 +319,7 @@ def find_packed(decoded:Tensor, in_features:int) -> tuple[int, Tensor]|None:
   """(ggml type, packed words) if `decoded` is the lazy dequantization of packed ggml weights, rows of in_features."""
   packed_sizes = {t: decoded.numel() * sz // 256 for t, sz in QUANT_SIZES.items() if in_features % _GGML_QUANT[t][0] == 0}
   if not packed_sizes: return None
-  ops = (Ops.UNSHARD,) if decoded.uop.axis is not None else (Ops.SHRINK, Ops.BUFFER)
+  ops = (Ops.MAP,) if decoded.uop.axis is not None else (Ops.SHRINK, Ops.BUFFER)
   raw = next((u for u in decoded.uop.toposort() if u.op in ops and u.dtype == dtypes.uint8 and prod(u.shape) in packed_sizes.values()), None)
   if raw is None: return None
   def unwrapped(u:UOp) -> UOp:

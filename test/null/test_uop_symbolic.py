@@ -12,7 +12,7 @@ def check_uop_against_string(self, v:UOp, s:str):
   sym_vars = {v.render():v for v in v.toposort() if v.op in (Ops.RANGE, Ops.SPECIAL, Ops.PARAM)}
   s_eval = eval(s, sym_vars)
   if isinstance(s_eval, (bool, int, float)): s_eval = UOp.const(s_eval)
-  s_eval = graph_rewrite(s_eval, commutative, name="cannonicalize eval")
+  s_eval = graph_rewrite(s_eval, commutative, name="canonicalize eval")
   self.assertIs(s_eval, v, f"eval did not match simplified: {s_eval} != {v.render()} for {s}")
 
 def Variable(name: str, min_val: ConstType, max_val: ConstType, dtype: DType=dtypes.weakint):
@@ -526,7 +526,7 @@ class TestSymbolic(unittest.TestCase):
     self.helper_test_variable((Variable("a", 0, 10)*4)//4, 0, 10, "a")
 
   def test_div_drop_small_terms(self):
-    # from openpilot, shouldnt simplify
+    # from openpilot, shouldn't simplify
     gidx0 = UOp.variable("gidx0", 0, 10)
     gidx1 = UOp.variable("gidx1", 0, 10)
     lidx0 = UOp.variable("lidx0", 0, 1)

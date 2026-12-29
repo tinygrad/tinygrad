@@ -1,6 +1,6 @@
 import unittest
 from tinygrad import Tensor, UOp, GlobalCounters, Device
-from tinygrad.uop.ops import KernelInfo, AxisType, Ops
+from tinygrad.uop.ops import KernelInfo, AxisType, Ops, StageOpts
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.dtype import AddrSpace, dtypes
@@ -78,40 +78,59 @@ class TestCustomKernel(unittest.TestCase):
     ast = Tensor.custom_kernel(Tensor.empty(tc.threads, dtype=tc.dtype_out), fxn=kernel)[0].schedule_linear().src[-1].src[0]
     self.assertEqual(len([u for u in to_program(ast, ren).src[1].src if u.op is Ops.WMMA]), 1)
 
-  def test_split_loop_local_barrier(self):
-    # t%2 splits the t loop. tmp is stored and loaded in the loop, so the end of the loop still needs a barrier
+  def test_stage_local_barrier_split_loop(self):
+    # t%2 splits the t loop. LOCAL STAGE inside t needs a barrier before its store (WAR) and one after (RAW)
     def kernel(C:UOp, A:UOp) -> UOp:
       l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
-      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
-      v = tmp.after(tmp[l].store(A[t%2, l]))[(l+1)%4]
+      v = A[t%2, l].load().stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index((l+1)%4)
       return C[l].store(C.after(t)[l] + v).end(t).end(l).sink(arg=KernelInfo(opts_to_apply=()))
     ast = Tensor.custom_kernel(Tensor.empty(4), Tensor.empty(2, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
-    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
-    self.assertEqual(len([u for u in uops if u.op is Ops.BARRIER]), 2)
+    prg = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100")))
+    self.assertEqual(prg.ranges, {})
+    self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 2)
 
-  def test_loop_local_barrier_inner_loop_load(self):
-    # tmp is loaded inside the k loop. the end of the t loop still needs a barrier, and it leaves no range open
+  def test_stage_local_barrier_inner_loop_load(self):
+    # the load is inside k, but the store and its WAR barrier belong in t
     def kernel(C:UOp, A:UOp) -> UOp:
       l, t, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1), UOp.range(4, 2)
-      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
-      v = tmp.after(tmp[l].store(A[t, l]))[k].reduce(k, arg=Ops.ADD)
+      v = A[t, l].load().stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index(k).reduce(k, arg=Ops.ADD)
       return C[l].store(C.after(t)[l] + v).end(t).end(l).sink(arg=KernelInfo(opts_to_apply=()))
     ast = Tensor.custom_kernel(Tensor.empty(4), Tensor.empty(8, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
     prg = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100")))
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 2)
 
-  def test_local_barrier_after_ended_loop(self):
-    # tmp is read after the k loop that stored it. the barrier before the read leaves no range open
+  def test_stage_local_barrier_after_ended_loop(self):
+    # LOCAL STAGE ends k and inserts a barrier before the read, leaving no range open
     def kernel(C:UOp, A:UOp) -> UOp:
       k = UOp.range(4, 0)
-      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
-      tmp = tmp.after(k)[k].set(A[k], end=k)
-      return C[0].store(tmp[0]).sink(arg=KernelInfo(opts_to_apply=()))
+      tmp = A[k].load().stage(k, arg=StageOpts(None, AddrSpace.LOCAL))
+      return C[0].store(tmp.index(0)).sink(arg=KernelInfo(opts_to_apply=()))
     ast = Tensor.custom_kernel(Tensor.empty(1), Tensor.empty(4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
     prg = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100")))
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 1)
+
+  def test_stage_local_barrier_loop_bound(self):
+    # k may run zero times, so the explicit barrier in k can't be the WAR barrier: t needs its own
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
+      k = UOp.range(A[t, l].stage(l, arg=StageOpts(None, AddrSpace.LOCAL)).index(0) & 3, 2)
+      return C[t, k, l].store(1).barrier().end(t, k, l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(8, 4, 4), Tensor.empty(8, 4, dtype=dtypes.int), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([len(u.ranges) for u in uops if u.op is Ops.BARRIER], [1, 1, 2])
+
+  def test_explicit_local_barriers(self):
+    # Raw LOCAL buffers do not get implicit barriers; only explicit .barrier() calls are emitted
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, t = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1)
+      tmp = UOp.placeholder((4,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      done = C[t, l].store(tmp.after(tmp[l].store(A[t, l]))[l]).end(t).barrier()
+      return C[8, l].store(tmp.after(done)[(l+1)%4]).end(l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(9, 4), Tensor.empty(8, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    uops = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100"))).src[1].src
+    self.assertEqual([u.op for u in uops if u.op in (Ops.BARRIER, Ops.END)], [Ops.END, Ops.BARRIER])
 
   def test_gemm_qkv(self):
     B, N, K_DIM, H_KV, REP, D = 2, 7, 6, 2, 2, 6

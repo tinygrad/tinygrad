@@ -239,7 +239,7 @@ jobs:
       run: python3 test/external/external_benchmark_schedule.py
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
-    - name: Repo line count <= 26000 lines
+    - name: Repo line count
       run: MAX_LINE_COUNT=26500 python sz.py
 
   spec:
@@ -460,7 +460,9 @@ jobs:
         llvm: "true"
         qemu: "true"
     - name: Run tests
-      run: MOCKDSP=1 DEV=DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/device/dsp
+      run: DEV=MOCK+DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/runtime/test_hcq2.py test/runtime/test_profiler.py test/device/dsp --durations=20
+    - name: Run process replay tests
+      uses: ./.github/actions/process-replay
 
   testlinux:
     strategy:

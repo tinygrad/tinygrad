@@ -95,7 +95,7 @@ class MockASM24State:
         if val == 0xFFFFFFFF:  # size probe
           struct.pack_into('<I', cfg, reg_off, (~(bar_size - 1)) & 0xFFFFFFF0 | type_bits)
         else:
-          struct.pack_into('<I', cfg, reg_off, val)
+          struct.pack_into('<I', cfg, reg_off, val | type_bits)
           hi = struct.unpack_from('<I', cfg, reg_off + 4)[0] if is_64 else 0
           self._bar_addrs[reg_off] = ((hi << 32) | (val & ~0xF), bar_size)
         return
@@ -234,7 +234,8 @@ def _alloc(n):
   _transfers.append(t:=libusb.struct_libusb_transfer())
   return ctypes.addressof(t)
 _mocked:list[tuple[Any, Callable]] = [(libusb.libusb_control_transfer, _control), (libusb.libusb_bulk_transfer, _bulk),
-  (libusb.libusb_submit_transfer, _submit), (libusb.libusb_handle_events_timeout, lambda ctx, tv: 0), (libusb.libusb_alloc_transfer, _alloc)]
+  (libusb.libusb_submit_transfer, _submit), (libusb.libusb_handle_events_timeout, lambda ctx, tv: 0), (libusb.libusb_alloc_transfer, _alloc),
+  (libusb.libusb_set_interface_alt_setting, lambda h, interface, setting: 0)]
 for _fn, _impl in _mocked:
   setattr(libusb.dll, _fn.__name__, ctypes.CFUNCTYPE(ctypes.c_void_p if _fn is libusb.libusb_alloc_transfer else _fn.restype, *_fn.argtypes)(_impl))
 libusb.dll._loaded_[libusb.dll.nm] = libusb.dll

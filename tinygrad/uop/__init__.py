@@ -85,7 +85,7 @@ class Ops(FastEnum):
 
   # the core 5 movement ops! these only exist in the tensor graph
   RESHAPE = auto(); PERMUTE = auto(); EXPAND = auto(); PAD = auto()
-  UNSHARD = auto()  # UNSHARD is really a movement op
+  MAP = auto()  # MAP is really a movement op
 
   # reduce
   REDUCE = auto(); ALLREDUCE = auto()
@@ -111,10 +111,10 @@ class GroupOp:
   Irreducible = {Ops.CONST, Ops.SPECIAL, Ops.RANGE, Ops.PARAM, Ops.GETADDR}
   Movement = {Ops.RESHAPE, Ops.EXPAND, Ops.PERMUTE, Ops.PAD, Ops.SHRINK}
   # ops with a shape from the shape of src[0] and the arg
-  ShapeChanging = Movement | {Ops.UNSHARD, Ops.REDUCE}
+  ShapeChanging = Movement | {Ops.MAP, Ops.REDUCE}
 
   # ops with the dtype of their first src, and ops with the promoted dtype of their srcs. the other ops are in dtype_from_uop
-  PassthroughDType = {Ops.LOAD, Ops.UNSHARD, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.CONTIGUOUS_BACKWARD, Ops.COPY, Ops.STAGE, Ops.DETACH,
+  PassthroughDType = {Ops.LOAD, Ops.MAP, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.CONTIGUOUS_BACKWARD, Ops.COPY, Ops.STAGE, Ops.DETACH,
                       Ops.MSTACK, Ops.MSELECT, Ops.ALLREDUCE, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
 
   # ops that may have a side effect each time they run

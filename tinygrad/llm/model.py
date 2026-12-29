@@ -1,7 +1,7 @@
 from __future__ import annotations
 import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Any, Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
@@ -32,6 +32,9 @@ def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> in
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
   return 256 if not (c.sliding_window > 65536 or c.attn_sinks or c.indexer or c.kv_lora_rank or c.compress_ratios or c.max_context % 32) else 32
+
+def _ring_size(c:TransformerConfig, chunk_size:int) -> int:
+  return min(round_up(max(2 * c.sliding_window, c.sliding_window + chunk_size), 64), c.max_context)
 
 class Linear(nn.Linear):
   ggml_type:int|None = None
@@ -143,8 +146,9 @@ def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=Fal
   x = (x1 * cos - x2 * sin).cat(x2 * cos + x1 * sin, dim=-1)
   return x.rearrange("b h t (two d) -> b h t (d two)", two=2) if interleaved else x
 
-def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:int=0) -> Tensor:
+def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:int=0, cache_slots:StartPos=()) -> Tensor:
   assert not ring or value.max_shape[dim] <= ring, "chunk too big for the ring cache"
+  assert not cache_slots or not ring, "cache slots do not support ring caches"
   def store(c:Tensor, v:Tensor, pos:int|UOp) -> UOp:
     p = pos % ring if ring else pos
     if not ring or v.max_shape[dim] == 1:
@@ -153,8 +157,12 @@ def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:
     vp = v.cast(c.dtype).pad_to(tuple(ring if i == dim else s for i, s in enumerate(v.shape)))
     rolled = vp.cat(vp, dim=dim).shrink(tuple((ring-p, 2*ring-p) if i == dim else None for i in range(c.ndim)))
     return c.uop.store(in_range.where(rolled, c).uop)
-  stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
-  return Tensor(cache.uop.after(*stores))
+  if cache_slots:
+    stores = [store(cache[slot:slot+1], value[b:b+1], start_pos[0 if len(start_pos) == 1 else b]) for b, slot in enumerate(cache_slots)]
+  else:
+    stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
+  assigned = Tensor(cache.uop.after(*stores))
+  return Tensor.cat(*(assigned[slot:slot+1] for slot in cache_slots), dim=0) if cache_slots else assigned
 
 def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -> Tensor:
   end = ssimplify(smax(start_pos) + n_tokens)
@@ -208,13 +216,16 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
   # mask instead of slicing so argmax keeps a splittable width
   if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
-  return logits / temperature.maximum(1e-12)
+  return logits / (temperature > 0).where(temperature.maximum(1e-12), 1.0)
 
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
 def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
 
 def _argmax(x:Tensor, keepdim:bool=False) -> Tensor:
   return ret if (ret := ops.argmax(x, keepdim=keepdim)) is not None else x.argmax(-1, keepdim=keepdim)
+
+def _sample(logits:Tensor, temperature:Tensor, keepdim:bool=False) -> Tensor:
+  return _argmax((temperature > 0).where(_gumbel(logits), logits), keepdim=keepdim)
 
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
   target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
@@ -283,6 +294,24 @@ class PLEConfig:
     j, n, v = self.layers.index(i), len(self.layers), self.vocab_sizes
     mults, heads = len(self.multipliers) // n, len(v) // n
     return replace(self, multipliers=self.multipliers[j*mults:][:mults], vocab_sizes=v[j*heads:][:heads], offset=sum(v[:j*heads]))
+
+  @staticmethod
+  def from_kv(kv:dict, head_dim:int) -> PLEConfig:
+    arch = kv['general.architecture']
+    return PLEConfig(tuple(kv[f'{arch}.ple.layers']), head_dim, tuple(kv[f'{arch}.ple.layer_multipliers']),
+                     tuple(kv[f'{arch}.ple.head_vocab_sizes']), kv.get(f'{arch}.ple.eos_token_id', kv.get(f'{arch}.engram.pad_token_id', 0)),
+                     kv.get(f'{arch}.ple.conv_kernel', 0), tuple(kv.get(f'{arch}.engram.token_map', ())),
+                     cut_at_pad=f'{arch}.ple.eos_token_id' in kv)
+
+  def write_rows(self, table:GGUFPackedTable, max_context:int, tokens:list[int], start_pos:int, n_toks:int, chunk_size:int):
+    # hash the n-grams ending at each token (t0*m0 ^ t1*m1 ^ ..., pad before the start or a pad)
+    n, ids, offsets = len(self.multipliers), [], list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
+    for p in range(start_pos, start_pos+n_toks):
+      ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
+      if self.token_map: ctx = [self.token_map[c] for c in ctx]
+      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
+      ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
+    table.write(start_pos, ids, max_context+chunk_size)
 
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
@@ -403,6 +432,7 @@ class TransformerConfig:
   fused: frozenset[str] = frozenset()
   causal: bool = True
   dflash: DFlashConfig|None = None
+  max_slots: int = 0  # physical cache rows; zero preserves the legacy batch-row cache
 
 class AttentionResidual:
   def __init__(self, config:TransformerConfig, new_block:bool=False, queries:int|None=None):
@@ -568,25 +598,23 @@ class FFNBlock:
       return out
     return self.ffn_down(gated_activation(self.ffn_gate(x), self.ffn_up(x), self.config))
 
-  # given the token-prefix match, return how much cached state this block can still reuse
-  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int: return prefix_len
   def _init_state(self, x:Tensor): raise NotImplementedError
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor: raise NotImplementedError
-  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> Tensor|None:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=()) -> Tensor: raise NotImplementedError
+  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, cache_slots:StartPos=()) -> Tensor|None:
     # a full indexer layer selects the top-k tokens for itself and the shared layers after it (MLATransformerBlock)
     return idx_mask
-  def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
-    mask = self._indexer_mask(x, start_pos, idx_mask)
-    return self._attention(x, start_pos, mask), mask
+  def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, cache_slots:StartPos=()) -> tuple[Tensor, Tensor|None]:
+    mask = self._indexer_mask(x, start_pos, idx_mask, cache_slots)
+    return self._attention(x, start_pos, mask, cache_slots=cache_slots), mask
 
   def __call__(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, tokens:Tensor|None=None, pre:Tensor|None=None,
-               prev_pass:Tensor|None=None, hiddens:list[Tensor]|None=None):
+               prev_pass:Tensor|None=None, hiddens:list[Tensor]|None=None, cache_slots:StartPos=()):
     if hiddens is not None: hiddens.append(x)
     self._init_state(x)
     if hasattr(self, 'ple'): self.ple._init_state(x)
     # we pass in the weights implicitly so we unpack the GGUF on the fly
     @function(precompile=True, allow_implicit=True)
-    def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None):
+    def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None, cache_slots:StartPos):
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
       msgs = None if prev_pass is None else self.loop_ctrl.msg_query.mix(prev_pass)
       def attn_in(h): return h if msgs is None else Tensor.stack(*(self.loop_ctrl(msgs, h, n) for n in "qkv"), dim=2)
@@ -597,10 +625,10 @@ class FFNBlock:
       elif self.config.post_norm_eps:
         def res_attn(xs, sublayer, pre): return (xs + self.post_attention_norm((ret:=sublayer(xs))[0]), ret[1], pre)
         def res_ffn(xs, sublayer, pre): return (xs + self.post_ffw_norm((ret:=sublayer(xs))[0]), ret[1], pre)
-      x, idx_mask, pre = res_attn(x, lambda h: self._attend(self.attn_norm(attn_in(h)), start_pos, idx_mask), pre)
+      x, idx_mask, pre = res_attn(x, lambda h: self._attend(self.attn_norm(attn_in(h)), start_pos, idx_mask, cache_slots), pre)
       out, _, pre = res_ffn(x, lambda h: (self._feed_forward(self.ffn_norm(ffn_in(h)), tokens), None), pre)
       return (out.contiguous(), *(t for t in (idx_mask, pre) if t is not None))
-    out, *rest = _run(x, start_pos, idx_mask, tokens, pre, prev_pass)
+    out, *rest = _run(x, start_pos, idx_mask, tokens, pre, prev_pass, cache_slots)
     if (hc:=self.config.hc) is not None and hc.pre_delayed: pre = rest.pop()
     return out, rest[0] if rest else None, pre
 
@@ -622,7 +650,7 @@ class TransformerBlock(FFNBlock):
     self.indexer = Indexer(config) if config.indexer else None
     self.ring = 0
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=()) -> Tensor:
     q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
     if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
 
@@ -644,10 +672,10 @@ class TransformerBlock(FFNBlock):
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring
     assert not ring or (len(start_pos) == 1 and x.max_shape[1] + sw <= ring), "chunk too big for the SWA ring cache"
-    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
-    # optional custom flash attention speedup on the KV cache
-    if idx_mask is None and not hasattr(self, 'attn_sinks') and (attn := ops.flash_attn(q, assigned_kv, start_pos,
-                                                                                        sw=sw, causal=causal, ring=ring)) is not None:
+    assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring, cache_slots)
+    # optional custom flash attention speedup on the KV cache; slotted caches use the generic logical-row path
+    if not cache_slots and idx_mask is None and not hasattr(self, 'attn_sinks') and \
+        (attn := ops.flash_attn(q, assigned_kv, start_pos, sw=sw, causal=causal, ring=ring)) is not None:
       attn = attn.transpose(1, 2).reshape(B, T, -1)
       return self.attn_output(attn if gate is None else (attn * gate.sigmoid()))
     assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
@@ -658,21 +686,17 @@ class TransformerBlock(FFNBlock):
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if gate is None else (attn * gate.sigmoid()))
 
-  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> Tensor|None:
+  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, cache_slots:StartPos=()) -> Tensor|None:
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
-    return self.indexer(x, x, start_pos, self.freqs_cis)
-
-  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int:
-    return prefix_len if not self.ring or cached_len <= self.ring or cached_len - prefix_len <= self.ring - self.config.sliding_window + 1 else 0
+    return self.indexer(x, x, start_pos, self.freqs_cis, cache_slots=cache_slots)
 
   def _init_state(self, x:Tensor, use_ring:bool=False):
     if not hasattr(self, "cache_kv"):
       n = self.config.max_context
-      if (use_ring or isinstance(x.shape[1], UOp)) and (w:=self.config.sliding_window):
-        n = min(round_up(max(2 * w, w + x.max_shape[1]), 64), n)
+      if (use_ring or isinstance(x.shape[1], UOp)) and self.config.sliding_window: n = _ring_size(self.config, x.max_shape[1])
       self.ring = n if n < self.config.max_context else 0
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
-      self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, n, self.config.head_dim,
+      self.cache_kv = Tensor.zeros(2, self.config.max_slots or x.shape[0], self.config.n_kv_heads, n, self.config.head_dim,
                                    dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
       if isinstance(x.device, tuple): self.cache_kv = self.cache_kv.shard(x.device, 2).realize()
       # start_pos and T have independent symbolic bounds, the slice can overrun the context by all but one of T
@@ -732,7 +756,7 @@ class DFlash:
       state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
       bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
       probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_argmax(_gumbel(col)))
+      drafts.append(_sample(col, temperature))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
@@ -749,8 +773,6 @@ class RelAttentionBlock(TransformerBlock):
       self.attn_k_conv_proj, self.attn_v_conv_proj = (Linear(D, Hkv*ra.conv_kernel, bias=False) for _ in range(2))
       if config.attn_res_block_size: self.attn_res_score = AttentionResidual(config, config.attn_res_new_block, 3)
 
-  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int: return prefix_len if prefix_len == cached_len else 0
-
   def _conv(self, conv:dict[str, Tensor], x:Tensor, taps:Tensor|None=None) -> Tensor:
     (B, T, C), T_pad, H, w = x.shape, x.max_shape[1], self.config.n_kv_heads, conv["weight"]
     if taps is not None: w = w + taps.pad_to((B, T_pad, taps.shape[-1])).reshape(B, T_pad, H, -1).flip(-1).repeat_interleave(int(C)//H, dim=2)
@@ -764,7 +786,8 @@ class RelAttentionBlock(TransformerBlock):
     out = functools.reduce(lambda a,b: a+b, (((s:=t+i) >= 0).reshape(1, T_pad, 1).where(ring[:, s % R], 0) * w[..., i] for i in range(w.shape[-1])))
     return (x + out[:, :T]) / math.sqrt((1 if taps is None else 2) * w.shape[-1] + 1)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=()) -> Tensor:
+    assert not cache_slots, "cache slots are not supported for relative attention"
     assert len(start_pos) == 1, "independent positions are not supported for relative attention"
     (B, T), cfg, ra, H, window = x.shape[:2], self.config, unwrap(self.config.rel_attn), self.config.n_heads, self.config.sliding_window
     self.start_pos, pos = start_pos[0], Tensor(start_pos[0]) + Tensor.arange(T)
@@ -815,14 +838,7 @@ class PLELayer:
       self.conv_state = Tensor.zeros(x.shape[0], self.hist, self.count*self.dim, device=x.device)
 
   def write_rows(self, tokens:list[int], start_pos:int, n_toks:int, chunk_size:int):
-    # hash the n-grams ending at each token (t0*m0 ^ t1*m1 ^ ..., pad before the start or a pad)
-    ple, n, ids, offsets = self.ple, len(self.ple.multipliers), [], list(itertools.accumulate(self.ple.vocab_sizes, initial=self.ple.offset))
-    for p in range(start_pos, start_pos+n_toks):
-      ctx = [ple.pad if p < i or ple.cut_at_pad and ple.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
-      if ple.token_map: ctx = [ple.token_map[c] for c in ctx]
-      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, ple.multipliers)), lambda a,b: a^b))[1:]
-      ids.append([hashes[j*(n-1)//len(ple.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(ple.vocab_sizes, offsets))])
-    self.table.write(start_pos, ids, self.max_context+chunk_size)
+    self.ple.write_rows(self.table, self.max_context, tokens, start_pos, n_toks, chunk_size)
 
   def __call__(self, x:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for per-layer embeddings"
@@ -840,7 +856,7 @@ class PLELayer:
 
 class Indexer:
   def __init__(self, config:TransformerConfig, compressor:Compressor|None=None):
-    self.idx, self.max_context = (idx:=unwrap(config.indexer)), config.max_context
+    self.idx, self.max_context, self.max_slots = (idx:=unwrap(config.indexer)), config.max_context, config.max_slots
     self.attn_q_b = Linear(config.q_lora_rank or config.dim, idx.n_heads * idx.head_dim, bias=False)
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
@@ -854,11 +870,12 @@ class Indexer:
   def _init_state(self, x:Tensor):
     if hasattr(self, "compressor"): self.compressor._init_state(x)
     elif hasattr(self, "attn_k") and not hasattr(self, "cache_kg"):
-      self.cache_kg = Tensor.zeros(x.shape[0], round_up(self.max_context, self.idx.kpool),
+      self.cache_kg = Tensor.zeros(self.max_slots or x.shape[0], round_up(self.max_context, self.idx.kpool),
                                   *((2, self.idx.head_dim) if hasattr(self, "compressor_gate") else (self.idx.head_dim,)),
                                   dtype=dtypes.half, device=x.device)
 
-  def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None) -> Tensor:
+  def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None,
+               cache_slots:StartPos=()) -> Tensor:
     (B, T, _), idx, S = x.shape, self.idx, ssimplify(smax(start_pos) + x.shape[1])
     if index_k is None and hasattr(self, "compressor"): index_k = self.compressor(x, start_pos, unwrap(freqs))  # pooled, roped and cached
     k = index_k.float() if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
@@ -872,10 +889,10 @@ class Indexer:
     if hasattr(self, "compressor_gate"):
       # cache an indexer key and a pooling gate per token, a pool's key is the gate softmax weighted sum of its keys
       kg = k.stack(self.compressor_gate(x), dim=2)  # (B, T, kpool, 2, D)
-      kg = _update_cache(self.cache_kg, kg, start_pos, 1).float().reshape(B, -1, idx.kpool, 2, idx.head_dim)
+      kg = _update_cache(self.cache_kg, kg, start_pos, 1, cache_slots=cache_slots).float().reshape(B, -1, idx.kpool, 2, idx.head_dim)
       k = ((kg[..., 1, :] + self.compressor_ape["weight"]).softmax(2) * kg[..., 0, :]).sum(2)  # (B, S, D)
     elif index_k is None:
-      k = _update_cache(self.cache_kg, k, start_pos, 1).float()  # (B, S, D)
+      k = _update_cache(self.cache_kg, k, start_pos, 1, cache_slots=cache_slots).float()  # (B, S, D)
     if idx.qsa:
       k, rot = self.k_norm(k.reshape(B, -1, idx.kpool, idx.head_dim).mean(2)), unwrap(freqs)[:self.max_context:idx.kpool]
       k = apply_rope(k[..., :idx.rope_dim].unsqueeze(1), rot, idx.rope_interleave).squeeze(1).cat(k[..., idx.rope_dim:], dim=-1)
@@ -957,7 +974,7 @@ class MLATransformerBlock(FFNBlock):
     if config.attn_output_gate: self.attn_gate = Linear(config.dim, config.n_heads * config.v_head_dim, bias=False)
     if config.attn_head_gate: self.attn_gate = Linear(config.dim, config.n_heads, bias=False)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=()) -> Tensor:
     B, T, _ = x.shape
     q_nope_head_dim = self.config.head_dim - self.config.rope_dim
     q_proj = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))) if self.config.q_lora_rank > 0 else self.attn_q(x)
@@ -976,7 +993,7 @@ class MLATransformerBlock(FFNBlock):
     if freqs is not None: k_rope = apply_rope(k_rope, freqs, self.config.rope_interleave)
 
     k_store = c_kv.reshape(B, 1, T, self.config.kv_lora_rank).cat(k_rope.reshape(B, 1, T, self.config.rope_dim), dim=-1)
-    k = _cache_prefix(_update_cache(self.cache_k, k_store, start_pos, 2), start_pos, T, 2)
+    k = _cache_prefix(_update_cache(self.cache_k, k_store, start_pos, 2, cache_slots=cache_slots), start_pos, T, 2)
     v = k[..., :self.config.kv_lora_rank]
 
     attn = q @ k.transpose(-1, -2) * ((self.config.yarn and self.config.yarn.mscale or 1.0) ** 2 / self.config.head_dim ** 0.5)
@@ -991,15 +1008,16 @@ class MLATransformerBlock(FFNBlock):
     if self.config.attn_head_gate: return self.attn_output(attn * self.attn_gate(x).sigmoid().repeat_interleave(self.config.v_head_dim, -1))
     return self.attn_output(attn * self.attn_gate(x).sigmoid() if self.config.attn_output_gate else attn)
 
-  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> Tensor|None:
+  def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, cache_slots:StartPos=()) -> Tensor|None:
     # a full indexer layer selects the top-k tokens for itself and the shared layers after it
     if self.indexer is not None and self.config.max_context > self.indexer.idx.top_k:
-      return self.indexer(x, self.attn_q_a_norm(self.attn_q_a(x)), start_pos, self.freqs_cis)
+      return self.indexer(x, self.attn_q_a_norm(self.attn_q_a(x)), start_pos, self.freqs_cis, cache_slots=cache_slots)
     return idx_mask
 
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_k"):
-      self.cache_k = Tensor.empty(x.shape[0], 1, self.config.max_context, self.config.kv_lora_rank + self.config.rope_dim, device=x.device)
+      self.cache_k = Tensor.empty(self.config.max_slots or x.shape[0], 1, self.config.max_context,
+                                  self.config.kv_lora_rank + self.config.rope_dim, device=x.device)
       self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context, self.config.rope_theta,
                                             device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
@@ -1022,8 +1040,6 @@ class CompressedAttentionBlock(FFNBlock):
       compressor = Compressor(cfg, r, idx.head_dim, ratio) if kv_source is None else None
       self.indexer = Indexer(replace(config, indexer=replace(idx, kpool=ratio, top_k=idx.top_k * ratio)), compressor)
 
-  def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int: return prefix_len if prefix_len == cached_len else 0
-
   def _pools(self, x:Tensor, start_pos:StartPos) -> tuple[Tensor|None, Tensor|None]:  # the pools of the attention and of the indexer
     if not self.ratio: return None, None
     if self.kv_source is not None:  # v4.1 non-source: read the caches of the source
@@ -1034,15 +1050,18 @@ class CompressedAttentionBlock(FFNBlock):
     index_k = self.indexer.compressor(new_pools, (start_pos[0] // self.ratio,), self.freqs_cis[::self.ratio])
     return self.attn_compressor(x, start_pos, self.freqs_cis, new_pools), index_k
 
-  def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
+  def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, cache_slots:StartPos=()) -> tuple[Tensor, Tensor|None]:
+    assert not cache_slots, "cache slots are not supported for compressed attention"
     assert len(start_pos) == 1, "independent positions are not supported for compressed attention"
     (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), (
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools=pools, q_a=q_a), (
       mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=(), pools:Tensor|None=None,
+                 q_a:Tensor|None=None) -> Tensor:
+    assert not cache_slots, "cache slots are not supported for compressed attention"
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
     assert not self.ring or x.max_shape[1] + S <= self.ring, "chunk too big for the SWA ring cache"
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
@@ -1068,7 +1087,7 @@ class CompressedAttentionBlock(FFNBlock):
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_kv"):
       R, (theta, yarn) = max((cfg:=self.config).compress_ratios), (cfg.compress_rope_theta, cfg.yarn) if self.ratio else (cfg.rope_theta, None)
-      n = min(round_up(max(2 * cfg.sliding_window, cfg.sliding_window + x.max_shape[1]), 64), cfg.max_context)
+      n = _ring_size(cfg, x.max_shape[1])
       self.ring = n if n < cfg.max_context else 0
       self.cache_kv = Tensor.zeros(x.shape[0], n, cfg.head_dim, dtype=dtypes.half, device=x.device)
       self.freqs_cis = precompute_freqs_cis(cfg.rope_dim, round_up(cfg.max_context + x.max_shape[1], R) + 2*R, theta, device=x.device, yarn=yarn)
@@ -1101,7 +1120,8 @@ class GatedDeltaNetBlock(FFNBlock):
     self.ssm_a = Tensor.zeros(self.num_v_heads, 1) if ssm.kda else Tensor.zeros(self.num_v_heads)
     self.ssm_norm, self.ssm_out = nn.RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, cache_slots:StartPos=()) -> Tensor:
+    assert not cache_slots, "cache slots are not supported for recurrent attention"
     B, T, _ = x.shape
     assert len(start_pos) == 1, "independent positions are not supported for recurrent blocks"
     # bind ints to a variable so the reset flag stays a runtime value (it toggles when generation restarts at position 0)
@@ -1178,8 +1198,12 @@ class GatedDeltaNetBlock(FFNBlock):
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None)
 
-class Transformer:
-  def __init__(self, config:TransformerConfig):
+class Transformer(LLMRunner):
+  def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None):
+    assert config.max_slots >= 0, "max_slots must be nonnegative"
+    assert not config.max_slots or not (config.ssm or config.ple or config.dflash or config.rel_attn or
+                                        config.compress_ratios or config.sliding_window), \
+      "cache slots require attention-only models without recurrent, PLE, DFlash, relative/compressed attention, or ring state"
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
     if config.ssm: config = replace(config, qk_norm=config.head_dim)
     self.config = config
@@ -1207,32 +1231,45 @@ class Transformer:
     if config.hc and config.hc.low_rank: self.output_hc, self.output_norm = GatedResidual(config, inject=False), lambda x: x
     if config.attn_res_block_size: self.output_res_score = AttentionResidual(config)
     self.output = Linear(config.dim, config.padded_vocab_size or config.vocab_size, bias=False)
-    self.max_context = config.max_context
-    self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
-    self._cached_tokens: list[int] = []
     self._position_count: int|None = None
+    has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     # we specialize the JIT for prefill and rollout
-    self.prefill_jit = TinyJit(self.forward)
-    self.rollout_jit = TinyJit(self.forward)
+    self.prefill_jit, self.rollout_jit = TinyJit(self.forward), TinyJit(self.forward)
+    if config.max_slots:
+      self.prefill_jits, self.rollout_jits = {1:self.prefill_jit}, {1:self.rollout_jit}
     if config.dflash is not None:
-      assert not self.has_recurrent_block
-      self.dflash, self.spec_jit = DFlash(config), TinyJit(self._spec_step)
+      assert not has_recurrent_block
+      self.dflash = DFlash(config)
+    dev = device or self.token_embd.weight.device
+    chunk_size = 1 if has_recurrent_block and not amd_custom_kernels_supported(dev) else _default_chunk_size(config, dev)
+    super().__init__({chunk_size:self.prefill_jit, 1:self.rollout_jit}, {}, config.max_context, config.sliding_window,
+                     _ring_size(config, chunk_size) if config.sliding_window else 0,
+                     recurrent=has_recurrent_block or bool(config.dflash or config.rel_attn or config.compress_ratios),
+                     ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')], vocab_size=config.vocab_size,
+                     spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0)
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
+    cache_slots:StartPos = ()
+    if self.config.max_slots:
+      assert draft_probs is None, "cache slots do not support speculative decoding"
+      B = tokens.shape[0]
+      assert len(start_pos) == 2*B, "expected one position and one cache slot per batch row"
+      start_pos, cache_slots = start_pos[:B], start_pos[B:]
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
     elif self.config.attn_res_block_size: x = x.unsqueeze(2)
     idx_mask, pre = None, None
     hiddens: list[Tensor]|None = [] if self.config.dflash else None
-    for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre, hiddens=hiddens)
+    for block in (self.looped_blk if self.config.loop else self.blk):
+      x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre, hiddens=hiddens, cache_slots=cache_slots)
     if pre is not None: x = weighted_sum(x, pre)
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
     elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    out = _sample(logits, temperature, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 
@@ -1241,38 +1278,57 @@ class Transformer:
   def looped_blk(self) -> list[Callable]:
     loop = unwrap(self.config.loop)
     passes = [[copy.copy(b) for b in self.blk[loop.start:loop.end]] for _ in range(loop.count)]
-    def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, hiddens:list[Tensor]|None=None):
+    def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None,
+                 hiddens:list[Tensor]|None=None, cache_slots:StartPos=()):
       h, prev_pass = prelude, None
       for i, blocks in enumerate(passes):
         if i > 0: prev_pass, h = h[:, :, prelude.shape[2]:], prelude
-        for block in blocks: h, idx_mask, pre = block(h, start_pos, idx_mask, tokens, pre, prev_pass, hiddens)
+        for block in blocks: h, idx_mask, pre = block(h, start_pos, idx_mask, tokens, pre, prev_pass, hiddens, cache_slots)
       return h, idx_mask, pre
     return [*self.blk[:loop.start], run_loop, *self.blk[loop.end:]]
 
-  def __call__(self, tokens:Tensor, start_pos:StartPos, temperature:Tensor) -> Tensor:
+  def __call__(self, tokens:Tensor, start_pos:StartPos, temperature:Tensor, cache_slots:tuple[int, ...]|None=None) -> Tensor:
     assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
-    if self._position_count is None: self._position_count = len(start_pos)
-    assert len(start_pos) == self._position_count, "position count is fixed for this model"
+    slots:StartPos = ()
+    if self.config.max_slots:
+      assert len(start_pos) == tokens.shape[0], "expected one position per batch row in slot mode"
+      ids = cache_slots if cache_slots is not None else tuple(range(tokens.shape[0]))
+      assert len(ids) == tokens.shape[0] and len(set(ids)) == len(ids), "expected one distinct cache slot per batch row"
+      assert all(0 <= slot < self.config.max_slots for slot in ids), "cache slot is out of range"
+      def bound(v:int|UOp) -> int:
+        return v.sym_infer({var.expr: val for var, val in v.unbind_all()[1].items()}) if isinstance(v, UOp) else v
+      n_tokens = bound(tokens.shape[1])
+      assert all(0 <= (pos:=bound(p)) and pos+n_tokens <= self.max_context for p in start_pos), "input exceeds cache slot capacity"
+      slots = tuple(UOp.variable(f"cache_slot_{b}", 0, self.config.max_slots-1).bind(slot) for b, slot in enumerate(ids))
+    else:
+      assert cache_slots is None, "configure max_slots to use cache slots"
+      if self._position_count is None: self._position_count = len(start_pos)
+      assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
-    return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
-  @property
-  def jits(self): return {_default_chunk_size(self.config, self.token_embd.weight.device):self.prefill_jit, 1:self.rollout_jit}
-  @property
-  def caches(self): return [t.uop for name, t in nn.state.get_state_dict(self).items() if "cache_" in name or "_state" in name]
+    if self.config.max_slots:
+      prefill = resolve(tokens.shape[1] != 1)
+      jits, B = (self.prefill_jits if prefill else self.rollout_jits), int(tokens.shape[0])
+      key:Any = (B, int(tokens.max_shape[1])) if prefill else B  # prefill's padded token extent is part of the graph signature
+      if key not in jits: jits[key] = TinyJit(self.forward)
+      return jits[key](tokens.contiguous(), temperature, *positions, *slots)
+    jit = self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit
+    return jit(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
-  def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
+  def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
+                shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
+                max_slots:int=0) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
+      assert not max_slots, "cache slots are not supported with SLOP=2"
       assert draft is None, "SLOP=2 is not supported with draft"
       try: from slopkernels.models import check_supported, load_model
       except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
     # TODO: remove the need for copy to default device
-    kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
+    kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:
       assert shard == 1, "tensor parallel is not supported for draft"
-      dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
+      dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
@@ -1321,7 +1377,7 @@ class Transformer:
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 
@@ -1412,7 +1468,7 @@ class Transformer:
       head_dim=head_dim,
       rope_theta=kv.get(f'{arch}.rope.freq_base', 10000.0), rope_dim=rope_dim, yarn=yarn,
       v_head_dim=kv.get(f'{arch}.attention.value_length_mla', kv.get(f'{arch}.attention.value_length', head_dim)),
-      max_context=max_context,
+      max_context=max_context, max_slots=max_slots,
       qk_norm=int(state_dict['blk.0.attn_q_norm.weight'].shape[0]) if 'blk.0.attn_q_norm.weight' in state_dict else 0,
       num_experts=kv.get(f'{arch}.expert_count', 0), num_experts_per_tok=kv.get(f'{arch}.expert_used_count', 0),
       norm_topk_prob=kv.get(f'{arch}.expert_weights_norm', arch in ('qwen3moe', 'qwen35moe', 'kimi-linear', 'qwen4exp', 'inkling2_loop')),
@@ -1440,10 +1496,7 @@ class Transformer:
       indexer_shared=tuple(not full for full in kv[f'{arch}.attention.indexer.types']) if f'{arch}.attention.indexer.types' in kv else
         tuple(i > 2 and i % 4 != 2 for i in range(num_blocks)) if arch == 'glm-dsa' and kv[f'{arch}.context_length'] >= 1048576 else
         tuple(f'blk.{i}.indexer.attn_q_b.weight' not in state_dict for i in range(num_blocks)) if arch.startswith('deepseek4') else (),
-      ple=PLEConfig(tuple(kv[f'{arch}.ple.layers']), ple_entry[1][1], tuple(kv[f'{arch}.ple.layer_multipliers']),
-                    tuple(kv[f'{arch}.ple.head_vocab_sizes']), kv.get(f'{arch}.ple.eos_token_id', kv.get(f'{arch}.engram.pad_token_id', 0)),
-                    kv.get(f'{arch}.ple.conv_kernel', 0), tuple(kv.get(f'{arch}.engram.token_map', ())),
-                    cut_at_pad=f'{arch}.ple.eos_token_id' in kv) if ple_entry else None,
+      ple=PLEConfig.from_kv(kv, ple_entry[1][1]) if ple_entry else None,
       expert_latent_dim=kv.get(f'{arch}.expert_latent_length', 0), attn_res_block_size=kv.get(f'{arch}.attn_res.block_size', 0),
       situ=(kv[f'{arch}.activation.situ_beta'], kv[f'{arch}.activation.situ_linear_beta']) if f'{arch}.activation.situ_beta' in kv else None,
       compress_ratios=tuple(kv[f'{arch}.attention.compress_ratios'][:num_blocks]) if arch.startswith('deepseek4') else (),
@@ -1469,7 +1522,7 @@ class Transformer:
         sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
       config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
                                                    int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
-    model = Transformer(config)
+    model = Transformer(config, devices if shard > 1 else None)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
@@ -1483,7 +1536,7 @@ class Transformer:
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
@@ -1524,6 +1577,7 @@ class Transformer:
       head_dim=cfg['qk_nope_head_dim'] + cfg['qk_rope_head_dim'], v_head_dim=cfg['v_head_dim'],
       rope_theta=cfg['rope_parameters']['rope_theta'], rope_dim=cfg['qk_rope_head_dim'],
       max_context=min(max_context, cfg['max_position_embeddings']) if max_context is not None else cfg['max_position_embeddings'],
+      max_slots=max_slots,
       num_experts=cfg['n_routed_experts'], num_experts_per_tok=cfg['num_experts_per_tok'], norm_topk_prob=cfg['norm_topk_prob'],
       expert_gating_func=ExpertGating.SIGMOID if cfg['scoring_func'] == 'sigmoid' else ExpertGating.SOFTMAX,
       kv_lora_rank=cfg['kv_lora_rank'], q_lora_rank=cfg['q_lora_rank'], leading_dense_blocks=cfg['first_k_dense_replace'],
@@ -1532,7 +1586,7 @@ class Transformer:
       indexer=IndexerConfig(cfg['index_n_heads'], cfg['index_head_dim'], cfg['index_topk'], rope_dim=cfg['qk_rope_head_dim'],
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
-    model = Transformer(config)
+    model = Transformer(config, devices if shard > 1 else None)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
@@ -1562,48 +1616,13 @@ class Transformer:
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
+    if self.spec_jit is not None:  # the last tokens of the context are decoded without a draft
+      for _ in range(2): self(Tensor([[0]], dtype="int32"), (UOp.variable("start_pos", 0, self.max_context-1).bind(1),), Tensor([0.0])).realize()
+      self._cached_tokens = []
 
-  def get_start_pos(self, tokens:list[int]) -> int:
-    # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix
-    if self.has_recurrent_block:
-      return len(self._cached_tokens) if self._cached_tokens and len(self._cached_tokens) < len(tokens) \
-        and tokens[:len(self._cached_tokens)] == self._cached_tokens else 0
-    prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
-    if self.config.dflash is not None and prefix_len != len(self._cached_tokens): return 0
-    return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
+  @property
+  def caches(self) -> list[UOp]: return super().caches + [b.ple.table.rows.uop for b in self.blk if hasattr(b, 'ple')]
 
   def _spec_step(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
     draft_tokens, draft_probs = self.dflash(anchor_id, anchor_pos, temperature, self.token_embd, self.output)
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
-
-  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
-    if chunk_size is None: chunk_size = _default_chunk_size(self.config, self.token_embd.weight.device)
-    if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
-    v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
-    v_toks = UOp.variable("toks", 1, chunk_size)
-    # TODO: use UOp.variable for temperature once float variables are supported
-    temp = Tensor([temperature])
-    # recompute start_pos from what's currently valid in the caches
-    start_pos = self.get_start_pos(tokens)
-    out, prompt_len = None, len(tokens)
-    while len(tokens) < self.max_context:
-      if (dflash:=self.config.dflash) is not None and 0 < start_pos == len(tokens)-1 < self.max_context - dflash.n_draft - 1:
-        res = self.spec_jit(UOp.variable("draft_anchor", 0, self.config.vocab_size - 1).bind(tokens[-1]),
-                             UOp.variable("draft_pos", 1, self.max_context - dflash.n_draft - 1).bind(start_pos), temp)
-        *outs, n = map(int, res.flatten().data())
-        start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
-      else:
-        n_toks = min(chunk_size, len(tokens) - start_pos)
-        for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
-        sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
-        if start_pos < prompt_len: inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (chunk_size - n_toks)], dtype="int32")[:, :nt]
-        else: inp = Tensor([[tokens[-1]]], dtype="int32") if out is None else out
-        out = self(inp, (sp,), temp).realize()
-        start_pos += n_toks
-        # chunked prefill: keep processing until all prompt tokens are consumed
-        if start_pos < len(tokens): continue
-        step = [int(out.item())]
-      for tok in step:
-        tokens.append(tok)
-        self._cached_tokens = tokens[:-1]
-        yield tok

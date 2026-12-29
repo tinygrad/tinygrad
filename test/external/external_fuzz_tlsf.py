@@ -8,7 +8,7 @@ class AllocatorFuzzer:
     self.total_size = total_size
     self.alloc_payload = 0
     self.mv = memoryview(bytearray(total_size))
-    self.alloctor = TLSFAllocator(total_size, block_size=16)
+    self.allocator = TLSFAllocator(total_size, block_size=16)
 
     self.allocations: Dict[int, tuple[int, int]] = {} # ptr -> (size, pattern)
 
@@ -35,9 +35,9 @@ class AllocatorFuzzer:
     size = random.randint(self.min_alloc_size, min(self.max_alloc_size, self.total_size - self.alloc_payload))
 
     try:
-      ptr = self.alloctor.alloc(size)
+      ptr = self.allocator.alloc(size)
     except MemoryError:
-      print(f"Failed to allocate {size} bytes. Payload size is {self.alloc_payload}, so fragmenation is {(size / self.total_size)*100.0:.2f}%")
+      print(f"Failed to allocate {size} bytes. Payload size is {self.alloc_payload}, so fragmentation is {(size / self.total_size)*100.0:.2f}%")
       return None
 
     pattern = self.generate_pattern(ptr, size)
@@ -59,7 +59,7 @@ class AllocatorFuzzer:
 
     print(f"Freeing {size} bytes at {ptr:x}, pattern verified: {pattern:02x}")
     self.alloc_payload -= size
-    self.alloctor.free(ptr)
+    self.allocator.free(ptr)
     del self.allocations[ptr]
     return True
 

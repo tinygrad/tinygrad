@@ -41,7 +41,6 @@ class ISARenderer(Renderer):
   post_regalloc_matcher: PatternMatcher
   linear_ctx_type: type[LinearContext] = LinearContext
 
-  def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
 
@@ -70,7 +69,7 @@ class X86Ops(FastEnum):
   CMOVNE = auto()
   VBLENDVPS = auto(); VBLENDVPD = auto()
   # jumps
-  JNE = auto(); JGE = auto(); JMP = auto()
+  JNE = auto(); JGE = auto(); JAE = auto(); JMP = auto()
   # vectorize / gep
   VINSERTPS = auto(); VPSRLDQ = auto()
   VPEXTRW = auto(); VPEXTRD = auto()
@@ -107,12 +106,12 @@ class X86GroupOp:
               X86Ops.VCVTPS2PH, X86Ops.VPEXTRW, X86Ops.VPEXTRD}
 
   # X86Ops that read flags
-  ReadFlags = {X86Ops.CMOVNE, X86Ops.SETB, X86Ops.SETL, X86Ops.SETE, X86Ops.SETNE, X86Ops.JNE, X86Ops.JGE}
+  ReadFlags = {X86Ops.CMOVNE, X86Ops.SETB, X86Ops.SETL, X86Ops.SETE, X86Ops.SETNE, X86Ops.JNE, X86Ops.JGE, X86Ops.JAE}
 
   # X86Ops that jump, their first src is what the LABEL they jump to marks
-  Jump = {X86Ops.JNE, X86Ops.JGE, X86Ops.JMP}
+  Jump = {X86Ops.JNE, X86Ops.JGE, X86Ops.JAE, X86Ops.JMP}
 
-  # X86Ops whose first src is the rm field. a TwoAddress op drops its first src post regalloc, so its Rm2nd src ends up first
+  # X86Ops whose first src is the rm field. a TwoAddress op drops its first src in encode, so its Rm2nd src ends up first
   Rm1st = {X86Ops.MOV, X86Ops.VMOVSS, X86Ops.VMOVSD, X86Ops.VMOVUPS, X86Ops.MOVZX, X86Ops.MOVSX, X86Ops.MOVSXD, X86Ops.VMOVD, X86Ops.VMOVQ,
            X86Ops.VCVTTSS2SI, X86Ops.VCVTTSD2SI, X86Ops.VCVTPH2PS, X86Ops.CMPi, X86Ops.IMULi, X86Ops.LEA, X86Ops.VPSRLDQ} | (Rm2nd & TwoAddress)
 
@@ -266,7 +265,9 @@ def fold_address(x:UOp) -> tuple[UOp, UOp, UOp]:
   scale = 1 if base in (RSP, RDI) else base.dtype.itemsize
   sz = UOp.cconst(base.dtype.itemsize, dtypes.u32)
   if idx.op is Ops.ADD and is_imm(c:=idx.src[1]) and dtypes.i32.min <= (disp:=c.src[0].val * scale) <= dtypes.i32.max:
-    return (_cast(idx.src[0]), _disp(disp), sz)
+    # the address adds in 64 bits, so a narrower sum only folds if it can't wrap in its own dtype
+    if idx.dtype is dtypes.uint64 or idx.vmax == idx.src[0].vmax + c.src[0].val:
+      return (_cast(idx.src[0]), _disp(disp), sz)
   if is_imm(idx):
     v = idx.src[0].val
     if dtypes.i32.min <= (disp:=v*scale) <= dtypes.i32.max: return (UOp.cconst(0, dtypes.u64), _disp(disp), sz)
@@ -303,8 +304,11 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
     if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
     # no explicit REG dst was specified, allocate a virtual one
     elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
-  ret = x.src[1].ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
-  return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
+  before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
+  src = x.src[1]
+  if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
+  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
+  return ret, before + [ret]
 
 def copy_op(dt:DType) -> X86Ops:
   return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD}.get(dt, X86Ops.MOV)
@@ -321,6 +325,9 @@ def load_const(x:UOp) -> UOp:
   immediate |= {1,2,3} if op in X86GroupOp.WriteMem and n>4 else {2,3,4} if op in X86GroupOp.Rm2nd and n>4 else \
       ({1,2,3} if op in X86GroupOp.Rm1st and n>3 else set())
   return x.replace(src=(x.body,)+tuple(s if i in immediate and is_imm(s) else mov_op(s) for i,s in enumerate(x.src_without_body)))
+
+def binary_ops(dtype:DType|tuple[DType, ...], instructions:dict[Ops, X86Ops]):
+  return [(UPat(op, dtype, (UPat.var("a"), UPat.var("b"))), lambda a,b,ins=ins: a.ins(ins, b)) for op,ins in instructions.items()]
 
 isel_matcher = PatternMatcher([
   (UPat.var("x").backedge(UPat.var("y"), UPat.var("m", dtypes.bool)), lambda x,y,m: y.ins(X86Ops.JNE, x, test_gate(m), dtype=dtypes.void)),
@@ -379,21 +386,11 @@ isel_matcher = PatternMatcher([
   (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda a,b: shift(X86Ops.SHL, a, b)),
   (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SHR, a, b)),
   (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SAR, a, b)),
-  (UPat.var("a", dtypes.ints) + UPat.var("b"), lambda a,b: a.ins(X86Ops.ADD, b)),
-  (UPat.var("a", dtypes.ints) * UPat.var("b"), lambda a,b: a.ins(X86Ops.IMUL, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) & UPat.var("b"), lambda a,b: a.ins(X86Ops.AND, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) | UPat.var("b"), lambda a,b: a.ins(X86Ops.OR, b)),
-  (UPat.var("a", dtypes.ints+(dtypes.bool,)) ^ UPat.var("b"), lambda a,b: a.ins(X86Ops.XOR, b)),
-  (UPat(Ops.SUB, dtypes.ints, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.SUB, b)),
+  *binary_ops(dtypes.ints, {Ops.ADD:X86Ops.ADD, Ops.MUL:X86Ops.IMUL, Ops.SUB:X86Ops.SUB}),
+  *binary_ops(dtypes.ints+(dtypes.bool,), {Ops.AND:X86Ops.AND, Ops.OR:X86Ops.OR, Ops.XOR:X86Ops.XOR}),
   # float binary
-  (UPat.var("a", dtypes.float32) + UPat.var("b"), lambda a,b: a.ins(X86Ops.VADDSS, b)),
-  (UPat.var("a", dtypes.float64) + UPat.var("b"), lambda a,b: a.ins(X86Ops.VADDSD, b)),
-  (UPat.var("a", dtypes.float32) * UPat.var("b"), lambda a,b: a.ins(X86Ops.VMULSS, b)),
-  (UPat.var("a", dtypes.float64) * UPat.var("b"), lambda a,b: a.ins(X86Ops.VMULSD, b)),
-  (UPat(Ops.SUB, dtypes.float32, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VSUBSS, b)),
-  (UPat(Ops.SUB, dtypes.float64, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VSUBSD, b)),
-  (UPat(Ops.FDIV, dtypes.float32, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VDIVSS, b)),
-  (UPat(Ops.FDIV, dtypes.float64, (UPat.var("a"), UPat.var("b"))), lambda a,b: a.ins(X86Ops.VDIVSD, b)),
+  *binary_ops(dtypes.float32, {Ops.ADD:X86Ops.VADDSS, Ops.MUL:X86Ops.VMULSS, Ops.SUB:X86Ops.VSUBSS, Ops.FDIV:X86Ops.VDIVSS}),
+  *binary_ops(dtypes.float64, {Ops.ADD:X86Ops.VADDSD, Ops.MUL:X86Ops.VMULSD, Ops.SUB:X86Ops.VSUBSD, Ops.FDIV:X86Ops.VDIVSD}),
   # casts
   (UPat.var("y", dtypes.float32).cast(dtypes.float16, name="x"), lambda y,x: y.ins(X86Ops.VCVTPS2PH, UOp.cconst(4, dtypes.u8), dtype=x.dtype)),
   (UPat.var("y", dtypes.float16).cast(dtypes.float32, name="x"), lambda y,x: y.ins(X86Ops.VCVTPH2PS, dtype=x.dtype)),
@@ -483,11 +480,11 @@ def label(x:UOp) -> UOp: return x.ins(X86Ops.LABEL, dtype=dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = UOp.cconst(0, dtypes.i32).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
-  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JGE, c)]
+  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
+  return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JAE if x.dtype in dtypes.uints else X86Ops.JGE, c)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
-  inc = c.ins(X86Ops.ADDi, UOp.cconst(1, dtypes.i32), regs=regs(c.src[0]))
+  inc = c.ins(X86Ops.ADDi, unwrap(to_imm(UOp.cconst(1, c.dtype))), regs=regs(c.src[0]))
   return (end:=x.replace(src=(x.src[0], c.src[1]))), [inc, end]
 
 pre_regalloc_matcher = PatternMatcher([
@@ -501,12 +498,9 @@ pre_regalloc_matcher = PatternMatcher([
 # ***** post register allocation *****
 # final rewrite to match the isa spec
 post_regalloc_matcher = PatternMatcher([
-  (UPat(Ops.SINK, name="x"), lambda x: (x, [x.ins(X86Ops.RET, *x.src, dtype=x.dtype)])),
+  (UPat(Ops.SINK, name="x"), lambda x: (x, [x.ins(X86Ops.RET)])),
   # an END jumps back to its loop's LABEL and labels the loop's exit
   (UPat(Ops.END, name="x"), lambda x: (x, [x.src[1].ins(X86Ops.JMP, dtype=dtypes.void), label(label(x.src[1]))])),
-  # rewrite two address instructions to two address form, if reused src wasn't coalesced insert a move
-  (UPat(Ops.CALL, name="x"), lambda ctx,x: (nx:=x.replace(src=(x.body,)+x.src[2:]),
-   [ctx.ren.copy(x.src[1], rdef(x)), nx] if rdef(x) is not rdef(x.src[1]) else [nx]) if x.body.arg.code in X86GroupOp.TwoAddress else None),
   (UPat(tuple(set(Ops)-{Ops.CALL}), name="x"), lambda x: (x, [])),
 ])
 
@@ -583,6 +577,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
   # when a uop writes to memory it takes the form of a store, dtype is void, no definition
   address:tuple[UOp|None, ...]
   src = x.src_without_body
+  if x.body.arg.code in X86GroupOp.TwoAddress: src = src[1:]
   if x.body.arg.code in X86GroupOp.WriteMem:
     if len(src) > 4: address, rest = src[:4], src[4:]
     else: address, rest = (x, None, None, None), src
@@ -663,6 +658,7 @@ encodings = {
   # jumps are encoded with a placeholder which gets patched later once the real offset is known
   X86Ops.JNE: lambda x: bytes([0x0F, 0x85]) + int(0).to_bytes(4),
   X86Ops.JGE: lambda x: bytes([0x0F, 0x8D]) + int(0).to_bytes(4),
+  X86Ops.JAE: lambda x: bytes([0x0F, 0x83]) + int(0).to_bytes(4),
   X86Ops.JMP: lambda x: bytes([0xE9]) + int(0).to_bytes(4),
   X86Ops.RET: lambda x: bytes([0xC3]),
 }
@@ -684,8 +680,6 @@ class X86Renderer(ISARenderer):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import X86Compiler
     self.compiler = X86Compiler()
-  def is_two_address(self, x:UOp) -> bool: return x.op is Ops.CALL and x.body.arg.code in X86GroupOp.TwoAddress
-  def copy(self, x:UOp, reg:UOp) -> UOp: return x.ins(X86Ops.MOV, regs=(reg,))
 
   def spill(self, spill_slot:int, x:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)

@@ -1879,6 +1879,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
       if body:
         loop = UOp.loop(next(axes), end)
         end = emit_dispatch(body, scopes+(loop,), loop)
+        if "usb_copy" in name: end = UOp.native("mockgpu_progress").call(UOp.const(0, dtypes.uint64).after(end, *scopes, loop)) # its host moves on
         # waves that exited keep their route while the remaining waves repeat the loop.
         check = emu_loop_active(routes.after(end, *scopes, loop), active, _c(pc, dtypes.int), _c(n_waves, dtypes.int))
         end = end.backedge(loop, active.after(check, *scopes, loop)[0].load())

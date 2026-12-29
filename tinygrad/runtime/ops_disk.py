@@ -1,7 +1,7 @@
-import os, sys, mmap, io, ctypes, contextlib, pathlib, functools, collections, struct
+import os, sys, mmap, ctypes, contextlib, pathlib, functools, collections, struct
 from dataclasses import replace
 from typing import cast
-from tinygrad.helpers import OSX, mv_address, flatten, to_tuple, unwrap, ceildiv
+from tinygrad.helpers import OSX, cpu_profile, mv_address, flatten, to_tuple, unwrap, ceildiv
 from tinygrad.device import BufferStorage, MMIOInterface, Compiled, Allocator, Buffer, BufferSpec, Device, host_of
 from tinygrad.device import is_iface_usb
 from tinygrad.dtype import dtypes
@@ -59,6 +59,7 @@ class DiskBuffer:
     return memoryview(self.device.mem)[self.offset:self.offset+self.size]
 
 MAP_LOCKED, MAP_POPULATE = 0 if OSX else 0x2000, getattr(mmap, "MAP_POPULATE", 0 if OSX else 0x008000)
+F_RDADVISE = 44 # OSX only, not in fcntl
 class DiskAllocator(Allocator):
   lru = False
   def _alloc(self, size:int, options) -> BufferStorage:
@@ -66,17 +67,12 @@ class DiskAllocator(Allocator):
     return BufferStorage(opaque:=DiskBuffer(self.dev, size), None, MMIOInterface(mv_address(opaque._buf()), size))
 
   def _free(self, storage:BufferStorage, options): self.dev._might_close()
-  def _as_buffer(self, src:DiskBuffer): return src._buf()
-  def _copyin(self, dest:DiskBuffer, src:memoryview): dest._buf()[:] = src
-  def _copyout(self, dest:memoryview, src:DiskBuffer):
-    if OSX and self.dev.fd is not None:
-      # OSX doesn't seem great at mmap, this is faster
-      with io.FileIO(self.dev.fd, "a+b", closefd=False) as fo:
-        fo.seek(src.offset)
-        bytes_read = 0
-        while (n := fo.readinto(dest[bytes_read:])) is not None and n > 0: bytes_read += n
-    else:
-      dest[:] = src._buf()
+  def _prefetch(self, buf:DiskBuffer):
+    # OSX faults in an mmap slowly, F_RDADVISE reads the file ahead of the copy. its count is an int
+    if not OSX or self.dev.fd is None: return
+    with cpu_profile(f"{self.dev.device} prefetch", f"{self.dev.device}:COPY"), contextlib.suppress(OSError):
+      for off in range(0, buf.size, 1 << 30):
+        fcntl.fcntl(self.dev.fd, F_RDADVISE, struct.pack("qi4x", buf.offset + off, min(buf.size - off, 1 << 30)))
 
   def _offset(self, buf:DiskBuffer, size:int, offset:int): return DiskBuffer(buf.device, size, offset)
 

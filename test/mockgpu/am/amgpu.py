@@ -56,15 +56,21 @@ class MockMMU:
     self.tlb = new_tlb
 
   def _walk(self, pt_paddr:int, level:int, va_acc:int, out:dict, va_base:int):
-    shift = [39, 30, 21, 12][level]
-    for i in range(512):
-      pte = struct.unpack_from('<Q', self.gpu.vram, pt_paddr + i * 8)[0]
+    shift, table = [39, 30, 21, 12][level], ctypes.string_at(self.gpu.vram_addr + pt_paddr, 0x1000)
+    if table == bytes(0x1000): return # most tables of the host window of rtnext
+    for i, pte in enumerate(struct.unpack('<512Q', table)):
       if not (pte & am.AMDGPU_PTE_VALID): continue
       va, pa = va_acc | (i << shift), pte & 0x0000FFFFFFFFF000
       if level == 3 or (pte & am.AMDGPU_PDE_PTE_GFX12):
         out[va_base + va] = (pa, 1 << shift, bool(pte & am.AMDGPU_PTE_SYSTEM))
       else:
         self._walk(pa, level + 1, va, out, va_base)
+
+  def _lookup(self, addr:int) -> int|None:
+    for size in (1 << 12, 1 << 21, 1 << 30):
+      if (page:=self.tlb.get(addr & -size)) is not None and page[1] == size:
+        return self.paddr_to_host(page[0] + addr % size) if page[2] else self.gpu.vram_addr + page[0] + addr % size
+    return None
 
   def paddr_to_host(self, paddr:int) -> int:
     page, off = paddr & ~0xFFF, paddr & 0xFFF
@@ -77,12 +83,10 @@ class MockMMU:
     sys_lo = self.gpu.mmio.regs.get(gmc.reg('regMMMC_VM_SYSTEM_APERTURE_LOW_ADDR') or 0, 0) << 18
     sys_hi = self.gpu.mmio.regs.get(gmc.reg('regMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR') or 0, 0) << 18
     if sys_lo <= addr < sys_hi: return self.paddr_to_host(addr - self.gpu.mc_base)
-    for tva, (pa, sz, is_sys) in self.tlb.items():
-      if tva <= addr < tva + sz:
-        paddr = pa + (addr - tva)
-        if not is_sys: return self.gpu.vram_addr + paddr
-        return self.paddr_to_host(paddr)
+    if (host:=self._lookup(addr)) is not None: return host
     if self.gpu.host_dma: return addr
+    self.invalidate(self.gpu.mmio.gfx.get_pt_base(), self.gpu.mmio.gfx.get_va_base()) # a map needs no flush
+    if (host:=self._lookup(addr)) is not None: return host
     raise ValueError(f"addr {addr:#x} not mapped (sys_aperture=[{sys_lo:#x}, {sys_hi:#x}])")
 
 class MockIPBlock:
@@ -245,9 +249,9 @@ class MockMMIOInterface:
   def __init__(self, gpu:MockAMGPU):
     self.gpu = gpu
     self.regs: dict[int, int] = {}
-    gfx = MockGFX(gpu, self)
-    self.gmc = MockGMC(gpu, self, gfx)
-    self.blocks = [MockPSP(gpu, self), MockSMU(gpu, self), MockSDMA(gpu, self), gfx, self.gmc, MockNBIO(gpu, self)]
+    self.gfx = MockGFX(gpu, self)
+    self.gmc = MockGMC(gpu, self, self.gfx)
+    self.blocks = [MockPSP(gpu, self), MockSMU(gpu, self), MockSDMA(gpu, self), self.gfx, self.gmc, MockNBIO(gpu, self)]
     self._addr_block: dict[int, MockIPBlock] = {}
     for block in self.blocks:
       for addr in block.addrs: self._addr_block.setdefault(addr, block)
@@ -255,6 +259,7 @@ class MockMMIOInterface:
   def __getitem__(self, index:int|slice) -> int|list[int]:
     if isinstance(index, slice): return [self[i] for i in range(index.start or 0, index.stop or 0, index.step or 1)]
     if index == 0xde3: return VRAM_SIZE >> 20
+    if index == 0x15: return self[self.regs[0x14] // 4] # BIF_BX_PF0_RSMU_INDEX and DATA
     if block := self._addr_block.get(index): return block.read(index)
     return self.regs.get(index, 0)
 
@@ -264,6 +269,7 @@ class MockMMIOInterface:
       for i, v in zip(range(index.start or 0, index.stop or 0, index.step or 1), vals): self[i] = v
       return
     assert isinstance(val, int)
+    if index == 0x15: index = self.regs[0x14] // 4
     self.regs[index] = val
     if block := self._addr_block.get(index): block.write(index, val)
 
