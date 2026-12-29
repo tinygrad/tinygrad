@@ -2,7 +2,7 @@
 import ctypes, pathlib, argparse, pickle, dataclasses, threading, itertools
 from typing import Generator
 from tinygrad.helpers import temp, unwrap, DEBUG
-from tinygrad.runtime.support.amd import ProfileSQTTEvent
+from tinygrad.runtime.ops_amd import ProfileSQTTEvent
 from tinygrad.runtime.autogen import rocprof
 from tinygrad.renderer.amd.dsl import Inst
 from tinygrad.device import ProfileDeviceEvent, ProfileProgramEvent
