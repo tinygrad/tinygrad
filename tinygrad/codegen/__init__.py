@@ -126,16 +126,11 @@ def do_devectorize(b:UOp):
   src = [b.replace(src=values) for values in zip(*map(index_lanes, b.src), strict=True)]
   return UOp.stack(*src).reshape(b.shape) if b.op is not Ops.STORE else UOp.group(*src)
 
-def do_stack_wmma(u:UOp):
-  if all(x.op in (Ops.STACK, Ops.WMMA) for x in u.src): return None
-  assert len(u.shape) == 1
-  src = []
-  for b in u.src:
-    if b.op != Ops.STACK:
-      src.append(UOp.stack(*[b.index(i) for i in range(b.max_numel())]))
-    else:
-      src.append(b)
-  return u.replace(src=tuple(src))
+def stack_operands(u:UOp):
+  # what isn't a vector value yet becomes a STACK of its lanes
+  done = GroupOp.Elementwise|{Ops.STACK, Ops.WMMA}
+  if all(x.op in done for x in u.src): return None
+  return u.replace(src=tuple(x if x.op in done else UOp.stack(*index_lanes(x)) for x in u.src))
 
 devectorizer2 = pm_mops+PatternMatcher([
   # unpack broadcasting
@@ -143,7 +138,7 @@ devectorizer2 = pm_mops+PatternMatcher([
   # INDEX without src is nothing (TODO: this should be in mop_cleanup)
   (UPat(Ops.INDEX, src=(UPat.var('x'),)), lambda x: x),
   # unpack WMMA
-  (UPat(Ops.WMMA, name="u"), do_stack_wmma),
+  (UPat(Ops.WMMA, name="u"), stack_operands),
   # reshape of a single element shaped value to scalar is an index
   (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
