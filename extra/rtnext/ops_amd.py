@@ -7,7 +7,7 @@ from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, 
 from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
-from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, lo32, prod, colored, ContextVar, VIZ
+from tinygrad.helpers import DEV, getenv, round_up, data64_le, ceildiv, PROFILE, lo32, prod, colored, ContextVar, VIZ, pluralize
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc, libusb
@@ -751,6 +751,7 @@ class PCIIface:
     self.dev, self.report = dev, list[str]()
     pci_ids = tuple(pci_id for pci_id, arch in PCI_IDS.items() if DEV.target("AMD").arch in ("", arch))
     gpus = filter_visible_devices(pci_list(0x1002, pci_ids), "AMD")
+    if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.arch, self.host_dev = PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
