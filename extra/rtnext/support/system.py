@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, array, ctypes, fcntl, contextlib
+import os, mmap, array, ctypes, fcntl, contextlib, functools
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
@@ -44,6 +44,7 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
   def fail(s:UOp) -> UOp:
     return s.after(s.cfield(ErrorState.err).store(1), *[s.bitcast(dtypes.uint32).index(at + i).store(word) for i, word in enumerate(words)])
   return UOp.cond(failed, fail, s)
+
 # *** vfio: with the iommu on, a bus address is an iova of the container that the gpus of this process are in
 
 vfio_fds = dict[str, int]() # the open files of /dev/vfio: the container is vfio, the others are iommu groups
@@ -67,6 +68,9 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
   return iova
 
 # *** pci
+
+class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. reset is the reset file of sysfs: 0 when vfio resets
+  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "reset")]
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
   rows = [line.split() for line in open("/proc/bus/pci/devices").read().splitlines()]
@@ -92,7 +96,7 @@ def flock_acquire(name:str) -> int: # the process holds it until it exits
 
   return lock_fd
 
-def pci_open(pcibus:str, reset_method:str="") -> tuple[int, int, dict[int, Buffer]]: # fd and offset of its config, bars: meta is the bus address
+def pci_open(pcibus:str, state:PCIDevState, reset_method:str="") -> dict[int, Buffer]: # its bars: meta is the address on the bus
   sysfs = f"/sys/bus/pci/devices/{pcibus}"
   if (iommu:=os.path.exists(f"{sysfs}/iommu_group")) and not os.path.exists("/sys/module/vfio_pci"):
     raise RuntimeError("IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
@@ -105,21 +109,26 @@ def pci_open(pcibus:str, reset_method:str="") -> tuple[int, int, dict[int, Buffe
   else: steps += [("driver_override", "vfio-pci"), ("subsystem/drivers_probe", pcibus), *[("reset_method", reset_method)] * bool(reset_method)]
   for path, value in steps:
     with open(f"{sysfs}/{path}", "w") as file: file.write(value)
-  if iommu: dev = vfio_open(pcibus)
-  # the locked pages it is given stay where they are
-  elif open(knob:="/proc/sys/vm/compact_unevictable_allowed").read().strip() != "0":
-    os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
+  if iommu: state.cfg, state.cfg_off = vfio_open(pcibus), vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40 # VFIO_PCI_OFFSET_SHIFT is 40
+  else:
+    state.cfg = os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC)
+    if os.path.exists(f"{sysfs}/reset"): state.reset = os.open(f"{sysfs}/reset", os.O_WRONLY)
+    # the locked pages it is given stay where they are
+    if open(knob:="/proc/sys/vm/compact_unevictable_allowed").read().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
     if open(knob).read().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
 
   # start, end and flags of each bar are a row of resource
   bars, rows = {}, [[int(x, 16) for x in line.split()] for line in open(f"{sysfs}/resource").read().splitlines()[:6]]
   for i, (start, end, flags) in enumerate(rows):
     if not flags & 0x200: continue # io ports
-    fd, off = (dev, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0) # VFIO_PCI_OFFSET_SHIFT is 40
+    fd, off = (state.cfg, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
     addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
     bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
-  if iommu: return dev, vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40, bars
-  return os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC), 0, bars
+  return bars
+
+@functools.cache
+def bus_addr(bar:Buffer) -> int: # for another gpu. an iova is mapped on first use: slow for a large bar
+  return vfio_map(bar._buf, bar.nbytes, bar.nbytes) if vfio_fds else bar.meta
 
 @uopfunc
 def do_fd_read(word:UOp, fd:UOp|int, off:UOp|int, size:int) -> UOp:
@@ -134,8 +143,22 @@ def fd_write(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int) -> UOp:
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG).after(s).index(0).set(UOp.const(val, dtypes.uint32))
   return UOp.ccall(libc.pwrite, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
 
+def cfg_read(s:UOp, off:UOp|int, size:int) -> tuple[UOp, UOp]:
+  return fd_read(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size)
+
 @uopfunc
-def pci_reset(s:UOp, fd:UOp|int) -> UOp: return s.after(fd_write(s, fd, 0, 1, ord("1"))).sink()
+def cfg_write(s:UOp, off:UOp|int, size:int, val:UOp|int) -> UOp:
+  return s.after(fd_write(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size, val)).sink()
+
+@uopfunc
+def pci_reset(s:UOp) -> UOp:
+  cfg, reset = s.cfield(PCIDevState.cfg).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
+  _, base, nr, _ = vfio.VFIO_DEVICE_RESET.args
+  def vfio_reset(s:UOp) -> tuple[UOp, UOp]:
+    ret = UOp.ccall(libc.dll.ioctl, cfg.after(s), UOp.const(base << 8 | nr, dtypes.uint32), UOp.const(0, dtypes.uint64))
+    return s.after(ret), ret.cast(dtypes.uint32)
+  s = UOp.cond(reset.eq(0), lambda s: wait_cond(s, vfio_reset, value=0, timeout_ms=0, err="vfio did not reset the device"), s)
+  return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
   _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]

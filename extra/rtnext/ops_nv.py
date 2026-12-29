@@ -537,13 +537,12 @@ class PCIIface:
     self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
     System.flock_acquire(f"nv_{self.name}.lock")
 
-    cfg, _, self.bars = pci_open(self.name)
     state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
+    self.bars = pci_open(self.name, self.state)
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot
-    self.state.cfg, self.state.reset = cfg, os.open(f"/sys/bus/pci/devices/{self.name}/reset", os.O_WRONLY)
     nv_init(self)
 
   def run(self, fn, *args):

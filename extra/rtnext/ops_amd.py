@@ -16,8 +16,7 @@ from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
-from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, vfio_fds, vfio_map
-from extra.rtnext.support.system import filter_visible_devices
+from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, VERSIONS
@@ -764,9 +763,9 @@ class PCIIface:
 
     # the memory of the gpu, and its state: python and the programs share it
     flock_acquire(f"am_{self.name}.lock")
-    cfg, cfg_off, self.bars = pci_open(self.name, "bus") # no flr on amd
     state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
     self.state = State.from_address(state.host.addr)
+    self.bars = pci_open(self.name, self.state, "bus") # no flr on amd
 
     # what the programs link to
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
@@ -774,9 +773,9 @@ class PCIIface:
     Compiled.link_bufs[to_name(self.host_dev, "am_mmio")] = self.bars[5]
 
     # boot
-    self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
+    self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.run(am_init_state)
-    self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial), cfg_off))
+    self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
     linear = host_link(fn(state_for(self.host_dev), self.arch, *args))
@@ -791,12 +790,8 @@ class PCIIface:
     doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA if eop is None else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
     return self.bars[2].view(8, doorbell * 8).ensure_allocated()
 
-  @functools.cached_property
-  def vram_bus_addr(self) -> int: # an iova is mapped when another gpu first needs it: slow for a large bar
-    return vfio_map(self.bars[0]._buf, size:=self.bars[0].nbytes, size) if vfio_fds else self.bars[0].meta
-
   def p2p_paddrs(self, paddr:int, size:int) -> tuple[list[int], bool]: # its vram, for another gpu: over xgmi in a hive, else system memory
-    start = paddr + (self.state.paddr_base if self.state.hive else self.vram_bus_addr)
+    start = paddr + (self.state.paddr_base if self.state.hive else bus_addr(self.bars[0]))
     return list(range(start, start + size, 0x1000)), not self.state.hive
 
   def sleep(self, timeout:int):

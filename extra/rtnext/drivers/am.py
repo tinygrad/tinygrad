@@ -9,7 +9,7 @@ from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from extra.rtnext.support.system import ErrorState, mem_load, mem_store, mem_copy, sleep, fd_read, fd_write, wait_cond
+from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -41,8 +41,8 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 # **** state: what the programs know only when they run. python reads it too
 
-class State(ErrorState):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "cfg", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
+class State(PCIDevState):
+  _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
     "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
 
 # what the programs link to: the state of a gpu, and its memory
@@ -84,8 +84,8 @@ def am_init_state(s:UOp, arch:str) -> UOp:
 
 # The blocks of a boot in order, a program and its args each: a host with no room for all of them runs one at a time
 # A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps the first ones
-def am_init_blocks(arch:str, partial:bool, cfg:int=0) -> list[tuple]: # cfg: where the config space starts in its file
-  full = [(am_reset, cfg), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
+def am_init_blocks(arch:str, partial:bool) -> list[tuple]:
+  full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
   return ([] if partial else full) + [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
 
 @uopfunc
@@ -126,23 +126,23 @@ def am_recover(s:UOp, arch:str) -> UOp:
   return s.after(s.cfield(State.fault).store(s.cfield(State.err).load())).sink() # recovered, unless a block failed
 
 @uopfunc
-def am_reset(s:UOp, arch:str, cfg:int) -> UOp:
+def am_reset(s:UOp, arch:str) -> UOp:
   # No dma during the reset. A gpu with a live sos and smu was set up: a mode1 reset makes it new
-  s, cmd = RCFG(s, cfg + pci.PCI_COMMAND, 2)
-  s = WCFG(s, cfg + pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
+  s, cmd = RCFG(s, pci.PCI_COMMAND, 2)
+  s = WCFG(s, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
   s, sos = psp_sos_alive(s, arch)
   s = UOp.cond(sos, lambda s: smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_GetSmuVersion, timeout_ms=100, err=""), s)
   s, smu = RREG32(s, MP1.regMP1_SMN_C2PMSG_90)
   live, hive = sos & smu.ne(0), s.cfield(State.hive).load().ne(0)
   s = wait_cond(s, lambda s: (s, live & hive), value=False, timeout_ms=0, err="the hive is in a bad state, use extra/amdpci/hive_reset.py")
-  s = UOp.cond(live & hive.logical_not(), lambda s: am_mode1_reset(s, arch, cfg), s)
+  s = UOp.cond(live & hive.logical_not(), lambda s: am_mode1_reset(s, arch), s)
 
   # The dma is back
-  s, cmd = RCFG(s, cfg + pci.PCI_COMMAND, 2)
-  return WCFG(s, cfg + pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
+  s, cmd = RCFG(s, pci.PCI_COMMAND, 2)
+  return WCFG(s, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
 
 @uopfunc
-def am_mode1_reset(s:UOp, arch:str, cfg:int) -> UOp:
+def am_mode1_reset(s:UOp, arch:str) -> UOp:
   # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled. Clocks of an am session go low, a timeout is fine
   s, ver = RREG32(s, ip_for(arch, "gc").regSCRATCH_REG7)
   s = s.after(gfx_dequeue_hqds(s, arch))
@@ -153,15 +153,15 @@ def am_mode1_reset(s:UOp, arch:str, cfg:int) -> UOp:
   s = sleep(s.after(smu_mode1_reset(s, arch)), 0.5)
 
   # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port completion timeout
-  s = wait_cond(s, lambda s: RCFG(s, cfg + pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, err="no return from mode1 reset, reboot required")
+  s = wait_cond(s, lambda s: RCFG(s, pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, err="no return from mode1 reset, reboot required")
   return s.sink()
 
 # **** access
 
-def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return fd_read(s, s.cfield(State.cfg).load(), off, size)
+def RCFG(s:UOp, off:int, size:int) -> tuple[UOp, UOp]: return cfg_read(s, off, size)
 
 def WCFG(s:UOp, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
-  return RCFG(s.after(fd_write(s, s.cfield(State.cfg).load(), off, size, val)), off, size)[0]
+  return RCFG(s.after(cfg_write(s, off, size, val)), off, size)[0]
 
 # registers after the mmio bar are behind a window: BIF_BX_PF0_RSMU_INDEX and DATA
 def RREG32(s:UOp, reg:AMDReg) -> tuple[UOp, UOp]:

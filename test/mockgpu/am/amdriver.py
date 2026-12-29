@@ -140,15 +140,16 @@ class AMUSBDriver(AMDriver):
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: return [(PCIBUS, PCI_DEVICE)]
 
-def pci_open(pcibus:str, reset_method:str="") -> tuple[int, int, dict[int, Buffer]]:
+def pci_open(pcibus:str, state, reset_method:str="") -> dict[int, Buffer]:
   from test.mockgpu.mockgpu import MockFileIOInterface
   bars = {}
   for i, size in ((0, VRAM_SIZE), (2, DOORBELL_SIZE), (5, MMIO_SIZE)):
     bar = MockFileIOInterface(f"/sys/bus/pci/devices/{pcibus}/resource{i}", os.O_RDWR)
     addr = bar.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0)
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
-  os.pwrite(cfg:=memfd("config"), struct.pack("<HH", PCI_VENDOR, PCI_DEVICE).ljust(256, b"\0"), 0) # compiled code reads it
-  return cfg, 0, bars
+  state.cfg = memfd("config")
+  os.pwrite(state.cfg, struct.pack("<HH", PCI_VENDOR, PCI_DEVICE).ljust(256, b"\0"), 0) # compiled code reads it
+  return bars
 
 def host_paddrs(vaddr:int, size:int) -> list[int]:
   from test.mockgpu.mockgpu import MockFileIOInterface

@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_do
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from extra.rtnext.support.system import ErrorState, mem_load, mem_store, sleep, wait_cond, fd_read, fd_write, pci_reset, host_paddrs
+from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, sleep, wait_cond, cfg_read, cfg_write, pci_reset, host_paddrs
 
 # **** gpus
 
@@ -45,8 +45,8 @@ REGS = {chip: {name: NVReg(*row) if isinstance(row, tuple) else row for header i
 
 # **** state
 
-class State(ErrorState):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "reset", "vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)]
+class State(PCIDevState):
+  _fields_ = [(name, ctypes.c_uint64) for name in ("vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)]
 
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "nv_state")
 def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.device, "nv_mmio")).replace(arg=replace(m.arg, volatile=True))
@@ -55,12 +55,12 @@ def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.d
 
 @uopfunc
 def nv_init_state(s:UOp, chip:str) -> UOp:
-  regs, cfg = REGS[chip], s.cfield(State.cfg).load()
+  regs = REGS[chip]
   s, wpr2 = RREG32(s, regs["NV_PFB_PRI_MMU_WPR2_ADDR_HI"])
-  s = UOp.cond(wpr2.ne(0), lambda s: sleep(s.after(pci_reset(s, s.cfield(State.reset).load())), 0.1), s) # not finalized
+  s = UOp.cond(wpr2.ne(0), lambda s: sleep(s.after(pci_reset(s)), 0.1), s) # not finalized
 
-  s, cmd = fd_read(s, cfg, pci.PCI_COMMAND, 2)
-  s = s.after(fd_write(s, cfg, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER))
+  s, cmd = cfg_read(s, pci.PCI_COMMAND, 2)
+  s = s.after(cfg_write(s, pci.PCI_COMMAND, 2, cmd | pci.PCI_COMMAND_MASTER))
   if chip == "gb202": s = wait_cond(s, lambda s: RREG32(s, regs["NV_THERM_I2CS_SCRATCH"]), value=0xff, err="gpu is not ready after the reset")
   else:
     s = wait_reg(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK"], "gpu is not up after the reset", read_protection_level0=1)
@@ -69,7 +69,7 @@ def nv_init_state(s:UOp, chip:str) -> UOp:
   s, vram_mb = RREG32(s, regs["NV_PGC6_AON_SECURE_SCRATCH_GROUP_42"])
   s = s.after(s.cfield(State.vram_size).store(vram_mb.cast(dtypes.uint64) << 20))
   for i in range(16):
-    s, word = fd_read(s, cfg, i * 4, 4)
+    s, word = cfg_read(s, i * 4, 4)
     s = mem_store(s, s.bitcast(dtypes.uint32), State.pci_hdr.offset // 4 + i, word)
   return s.after(mmu_invalidate(s, chip)).sink() # pages of the last process
 
