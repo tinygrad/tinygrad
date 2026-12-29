@@ -41,7 +41,6 @@ class ISARenderer(Renderer):
   post_regalloc_matcher: PatternMatcher
   linear_ctx_type: type[LinearContext] = LinearContext
 
-  def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
 
@@ -112,7 +111,7 @@ class X86GroupOp:
   # X86Ops that jump, their first src is what the LABEL they jump to marks
   Jump = {X86Ops.JNE, X86Ops.JGE, X86Ops.JMP}
 
-  # X86Ops whose first src is the rm field. a TwoAddress op drops its first src post regalloc, so its Rm2nd src ends up first
+  # X86Ops whose first src is the rm field. a TwoAddress op drops its first src in encode, so its Rm2nd src ends up first
   Rm1st = {X86Ops.MOV, X86Ops.VMOVSS, X86Ops.VMOVSD, X86Ops.VMOVUPS, X86Ops.MOVZX, X86Ops.MOVSX, X86Ops.MOVSXD, X86Ops.VMOVD, X86Ops.VMOVQ,
            X86Ops.VCVTTSS2SI, X86Ops.VCVTTSD2SI, X86Ops.VCVTPH2PS, X86Ops.CMPi, X86Ops.IMULi, X86Ops.LEA, X86Ops.VPSRLDQ} | (Rm2nd & TwoAddress)
 
@@ -303,8 +302,11 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
     if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
     # no explicit REG dst was specified, allocate a virtual one
     elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
-  ret = x.src[1].ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
-  return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
+  before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
+  src = x.src[1]
+  if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
+  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
+  return ret, before + [ret]
 
 def copy_op(dt:DType) -> X86Ops:
   return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD}.get(dt, X86Ops.MOV)
@@ -504,9 +506,6 @@ post_regalloc_matcher = PatternMatcher([
   (UPat(Ops.SINK, name="x"), lambda x: (x, [x.ins(X86Ops.RET, *x.src, dtype=x.dtype)])),
   # an END jumps back to its loop's LABEL and labels the loop's exit
   (UPat(Ops.END, name="x"), lambda x: (x, [x.src[1].ins(X86Ops.JMP, dtype=dtypes.void), label(label(x.src[1]))])),
-  # rewrite two address instructions to two address form, if reused src wasn't coalesced insert a move
-  (UPat(Ops.CALL, name="x"), lambda ctx,x: (nx:=x.replace(src=(x.body,)+x.src[2:]),
-   [ctx.ren.copy(x.src[1], rdef(x)), nx] if rdef(x) is not rdef(x.src[1]) else [nx]) if x.body.arg.code in X86GroupOp.TwoAddress else None),
   (UPat(tuple(set(Ops)-{Ops.CALL}), name="x"), lambda x: (x, [])),
 ])
 
@@ -583,6 +582,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
   # when a uop writes to memory it takes the form of a store, dtype is void, no definition
   address:tuple[UOp|None, ...]
   src = x.src_without_body
+  if x.body.arg.code in X86GroupOp.TwoAddress: src = src[1:]
   if x.body.arg.code in X86GroupOp.WriteMem:
     if len(src) > 4: address, rest = src[:4], src[4:]
     else: address, rest = (x, None, None, None), src
@@ -684,8 +684,6 @@ class X86Renderer(ISARenderer):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import X86Compiler
     self.compiler = X86Compiler()
-  def is_two_address(self, x:UOp) -> bool: return x.op is Ops.CALL and x.body.arg.code in X86GroupOp.TwoAddress
-  def copy(self, x:UOp, reg:UOp) -> UOp: return x.ins(X86Ops.MOV, regs=(reg,))
 
   def spill(self, spill_slot:int, x:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)
