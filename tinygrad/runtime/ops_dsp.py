@@ -16,8 +16,18 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
+def render_narrow_stack(ctx, x:UOp) -> str|None:
+  # clang 20 is wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
+  # so build the vector from words. the asm keeps clang from splitting them into lanes again. TODO: clang 23 has the fix
+  if len(set(x.src)) == len(x.src) and all(y.op is Ops.INDEX for y in x.src): return None # a shuffle, like a flip
+  lane = f"{ctx.render_type(x.src[0])} __attribute__((vector_size(4)))"
+  words = [f"({{unsigned w = (unsigned)({lane}){{{','.join(ctx[y] for y in w)}}}; __asm__(\"\" : \"+r\"(w)); w;}})"
+           for w in zip(*[iter(x.src)]*(4//x.dtype.itemsize), strict=True)]
+  return f"({ctx.render_type(x)})(unsigned __attribute__((vector_size({x.nbytes()})))){{{','.join(words)}}}"
+
 class DSPRenderer(ClangRenderer):
   packed_args = False
+  string_rewrite = PatternMatcher([(UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack)]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 
