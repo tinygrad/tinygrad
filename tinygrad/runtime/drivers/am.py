@@ -5,7 +5,7 @@ from typing import Any, cast
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
-from tinygrad.runtime.autogen import pci
+from tinygrad.runtime.autogen import pci, libc
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
@@ -53,11 +53,11 @@ def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtype
 def mmio_for(s:UOp) -> UOp: return pci_bar(s, 5, dtypes.uint32, 1 << 19, "am_mmio")
 def vram_for(s:UOp) -> UOp: return pci_bar(s, 0, dtypes.uint32, 1 << 38, "am_vram")
 
-# boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
-VERSION = 0xA0000010
+# boot memory is the first 68MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
+VERSION = 0xA0000011
 ROOT_PT, SYSTEM_PAGE, FAULT_PAGE, IH_RINGS, IH_RING_SIZE = 0x0, 0x1000, 0x2000, ((0x3000, 0x43000, ""), (0x44000, 0x84000, "_RING1")), 256 << 10
-PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1, TMR = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000, 0x300000
-SMU_TABLE, MQDS, VRAM_USED = 0x97000, 0x9b000, 0xab000
+PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1 = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000
+SMU_TABLE, MQDS, VRAM_USED, PAGE_TABLES, HOST_PTES, TMR = 0x97000, 0x9b000, 0xab000, 0x300000, 0x400000, 0x4400000
 
 # **** boot, finalization and recovery
 
@@ -417,10 +417,36 @@ def gmc_map_msg1(iface:Any, paddr:int) -> int: # msg1 in memory of the host: whe
 # the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
-def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
-  state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
+@uopfunc
+def gmc_init_tables(s:UOp, arch:str) -> UOp: # the tables of gmc_init_pages, where every boot has them: the window has nothing in it
+  mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
+  gbs, mbs, pdb0 = ceildiv(HOST_SIZE, 1 << 30), HOST_SIZE >> 21, PAGE_TABLES + 3 * 0x1000
+  for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
+    s = s.after(UOp.ccall(libc.memset, mem.after(s).index(start // 8), 0, UOp.const(size, dtypes.uint64)))
+
+  vram_gbs = ((s.cfield(State.vram_size).load() + (1 << 30) - 1) >> 30).cast(dtypes.int)
+  for part, uncached in enumerate((False, True)):
+    gb = UOp.range(vram_gbs, next(UOp.unique_num), dtype=dtypes.int)
+    entry = pte(am.AMDGPU_VM_PDB1, gb.cast(dtypes.uint64) << 30, align=1 << 30, uncached=uncached)
+    s = s.after(mem.after(s).index(PAGE_TABLES // 8 + part * 512 + gb).store(entry).end(gb))
+
+  # a table of the window is 512 entries: of 2MB for each of its GBs, of 4KB for each of its 2MBs
+  for lv, at, count, below in ((am.AMDGPU_VM_PDB1, PAGE_TABLES + 2 * 0x1000, gbs, pdb0), (am.AMDGPU_VM_PDB0, pdb0, mbs, HOST_PTES)):
+    i = UOp.range(count, next(UOp.unique_num), dtype=dtypes.int)
+    s = s.after(mem.after(s).index(at // 8 + i).store(pte(lv, i.cast(dtypes.uint64) * 0x1000 + below, table=True)).end(i))
+  for part, va in enumerate((*VRAM, HOST)):
+    root = pte(am.AMDGPU_VM_PDB2, UOp.const(PAGE_TABLES + part * 0x1000, dtypes.uint64), table=True)
+    s = s.after(mem.after(s).index(ROOT_PT // 8 + (va >> 39)).store(root))
+  return s.sink()
+
+def gmc_vram(state:State, arch:str) -> TLSFAllocator: # the vram after boot memory and the tmr, less what the gpu keeps at its end
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
+  return phys
+
+def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
+  state, mem, pte = iface.state, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
+  phys = gmc_vram(state, iface.arch)
 
   # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
   gbs, mbs, vram_gbs = ceildiv(iface.host_size, 1 << 30), iface.host_size >> 21, ceildiv(state.vram_size, 1 << 30)
