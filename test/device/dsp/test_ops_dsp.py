@@ -12,6 +12,19 @@ class TestDSPVector(unittest.TestCase):
   def test_store_compare(self):
     self.assertEqual((Tensor([0, 1, 2, 3]) < 3).tolist(), [True, True, True, False])
 
+  def test_shift(self):
+    for dt in (dtypes.int8, dtypes.int16, dtypes.int32):
+      x = Tensor([-100, 100]*512, dtype=dt).realize()
+      self.assertEqual((x >> 3).tolist(), [-13, 12]*512, dt)
+
+  def test_reduce(self):
+    vals, weights = [(i*37)%101 for i in range(4096)], [2, -3, 1, 4]
+    expected = [max(0, sum(w*vals[k*1024+i] for k,w in enumerate(weights)) >> 2) for i in range(1024)]
+    w = Tensor(weights, dtype=dtypes.int).realize().reshape(4, 1)
+    for dt in dtypes.int8s + dtypes.int16s + dtypes.int32s:
+      total = (Tensor(vals, dtype=dt).realize().reshape(4, 1024).int() * w).sum(0)
+      self.assertEqual((total < 0).where(0, total >> 2).tolist(), expected, dt)
+
   def test_load_unaligned(self):
     # the kernel loads vectors of 128 that start at element 1
     x = [i % 101 for i in range(1152)]

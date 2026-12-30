@@ -119,10 +119,18 @@ def index_lanes(x:UOp) -> list[UOp]:
   if not x.shape: return [x]
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
-def do_devectorize(b:UOp):
+def is_vector_alu(ren:Renderer, u:UOp) -> bool:
+  # HVX has vectors of ints of up to 32 bits. 128 lanes is what hand_coded_optimizations upcasts by on DSP
+  if ren.target.device != "DSP" or u.shape != (128,) or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return False
+  if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in (u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])): return False
+  # an operand that has to be built from computed lanes costs more than the vector op saves
+  return all(x.op is not Ops.STACK or all_same(x.src) or all(y.op is Ops.LOAD for y in x.src) for x in u.src)
+
+def do_devectorize(b:UOp, ctx:Renderer):
   if b.shape == (): return None
   # broadcasting needs to be already unpacked
   if not all(x.shape == b.shape for x in b.src): return None
+  if is_vector_alu(ctx, b): return stack_operands(b)
   src = [b.replace(src=values) for values in zip(*map(index_lanes, b.src), strict=True)]
   return UOp.stack(*src).reshape(b.shape) if b.op is not Ops.STORE else UOp.group(*src)
 
@@ -303,7 +311,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, symbolic_simple+pm_expand_broadcast+pm_add_loads, name="*** expand broadcast / add loads")
 
   # devectorize
-  sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
+  sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, ctx=ren, name="devectorize2")
 
   # some coalescing misses without this
   sink = graph_rewrite(sink, sym+pm_bool_storage, name="early symbolic")
