@@ -884,11 +884,12 @@ class AMDAllocator(Allocator['AMDDevice']):
     iface, peer, size, system = self.dev.iface, Device[buf.device], round_up(buf.nbytes, 0x1000), True
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
     if isinstance(peer, AMDDevice): paddrs, system = peer.iface.p2p_paddrs(buf.meta, size)
+    elif isinstance(buf.meta, int): paddrs = list(range(bar:=bus_addr(buf), bar + size, 0x1000)) # a bar of pci_open
     else: paddrs = iface.host_paddrs(buf._buf, size)
     flags = gmc_pte(iface.arch, 0, am.AMDGPU_VM_PTB, 0, system=system, uncached=True, snooped=True)
     ptes = array.array('Q', [paddr | flags for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
-    return BufferStorage(va, (len(ptes), None if isinstance(peer, AMDDevice) else paddrs[0]))
+    return BufferStorage(va, (len(ptes), None if isinstance(buf.meta, int) else paddrs[0]))
 
   def _unmap(self, mapping:BufferStorage):
     pages, paddr = mapping.meta
