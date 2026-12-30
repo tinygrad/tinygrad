@@ -205,12 +205,23 @@ class TestTorchBackend(unittest.TestCase):
     res2 = x ^ y
     print(res2.cpu())
 
+  def test_copy_broadcast_to_cpu(self):
+    out = torch.zeros(2, 2, device="cpu")
+    out.copy_(torch.tensor([1., 2.], device=device))
+    torch.testing.assert_close(out, torch.tensor([[1., 2.], [1., 2.]], device="cpu"))
+
   def test_topk(self):
     # test topk return_types
     a = torch.tensor([1, 3, 2, 4], device=device)
     out = torch.topk(a, k=2)
     np.testing.assert_equal(out.values.cpu().numpy(), [4, 3])
     np.testing.assert_equal(out.indices.cpu().numpy(), [3, 1])
+
+  def test_index_dtypes(self):
+    x = torch.tensor([1., 0.], device=device)
+    for idx in (x.topk(1).indices, x.nonzero(), torch.multinomial(x, 1)):
+      self.assertEqual(idx.dtype, torch.int64)
+      self.assertEqual(idx.item(), 0)
 
   def test_masked_select(self):
     a = torch.tensor([4, 3, 2, 1], device=device)
@@ -247,6 +258,10 @@ class TestTorchBackend(unittest.TestCase):
     tensor_c = torch.tensor([[1, 2], [1, 2]], device=device)
     assert torch.equal(tensor_a, tensor_b)
     assert not torch.equal(tensor_a, tensor_c)
+
+  def test_equal_shape(self):
+    x = torch.ones(2, device=device)
+    self.assertFalse(torch.equal(x, x[:1]))
 
   @unittest.skip("# TODO: this test is slow")
   def test_linalg_svd(self):
@@ -643,6 +658,11 @@ class TestTorchBackend(unittest.TestCase):
     expected = torch.tensor([1., 5., 9.], dtype=torch.float32)
     self.assertEqual(b.shape, (3,))
     np.testing.assert_allclose(b.detach().cpu().numpy(), expected.numpy(), rtol=1e-5)
+
+  def test_slice_select_backward(self):
+    x = torch.ones(4, dtype=torch.float16, device=device, requires_grad=True)
+    x[1:3][1].backward()
+    torch.testing.assert_close(x.grad.cpu(), torch.tensor([0, 0, 1, 0], dtype=x.dtype))
 
   def test_diagonal_backward(self):
     a = torch.randn(5, 5, dtype=torch.float32, device=device, requires_grad=True)
