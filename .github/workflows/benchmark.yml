@@ -505,7 +505,7 @@ jobs:
         ln -s /data/testsig-*.so .
         ASSERT_MAX_ERROR=0.1 taskset -c 4-7 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx" openpilot.safetensors --quantize int16 --benchmark-runs 1
     - name: run saved jit
-      run: BENCHMARK_LOG=dsp_openpilot_dmonitoring_model_run_pickle ASSERT_MIN_STEP_TIME=120 taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
+      run: BENCHMARK_LOG=dsp_openpilot_dmonitoring_model_run_pickle ASSERT_MIN_STEP_TIME=50 taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 

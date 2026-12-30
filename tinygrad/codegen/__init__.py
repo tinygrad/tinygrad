@@ -41,11 +41,11 @@ pm_number_params = PatternMatcher([
 ])
 
 def build_range_map(sink:UOp) -> dict[tuple, int]:
-  ctx: dict[tuple, int] = {}
-  for x in sink.toposort():
-    if x.op is Ops.RANGE and x.axis_type is AxisType.UPCAST:
-      ctx[x.arg] = len(ctx)
-  return ctx
+  topo = sink.toposort()
+  upcasts = [x.arg for x in topo if x.op is Ops.RANGE and x.axis_type is AxisType.UPCAST]
+  # the output of a WMMA with one thread is a vector, its axes are the last ones, in its order
+  lanes = [a for x in topo if x.op is Ops.WMMA and x.arg[2] == 1 and x.arg[3] for a,s in x.arg[3][2] if s > 1]
+  return {a:i for i,a in enumerate([a for a in upcasts if a not in lanes]+lanes)}
 
 def expand_reduce(r:UOp):
   range_srcs, expanded = partition(r.src[1:], lambda u: u.op is Ops.RANGE)
@@ -84,13 +84,12 @@ def expand_broadcast(x:UOp):
   shape = _broadcast_shape(*shapes)
   return x.replace(src=tuple([u.expand(shape) for u in x.src]))
 
-def broadcast_and_devec_wmma(b:UOp):
-  if not (shape:=b.shape[:-1]): return None
-  src_expanded = tuple([u.expand(shape+(u.shape[-1],)) for u in b.src])
-  src = []
-  for idx in itertools.product(*[range(i) for i in shape]):
-    src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
-  return UOp.stack(*src).reshape(b.shape)
+def split_leading_axes(b:UOp, axis:int=-1):
+  if not (shape:=b.shape[:axis]): return None
+  # the axes from axis on are one vector in each op
+  src = [x.flatten(axis).expand(shape+(-1,)) for x in b.src]
+  ops = [b.replace(src=tuple(x.index(*idx) for x in src)) for idx in itertools.product(*map(range, shape))]
+  return UOp.stack(*ops).reshape(b.shape)
 
 pat_wmma = UPat(Ops.WMMA, name="wmma")
 pm_wmma_add = PatternMatcher([
@@ -104,7 +103,7 @@ pm_wmma_add = PatternMatcher([
 
 pm_expand_broadcast = pm_wmma_add+PatternMatcher([
   (UPat(GroupOp.Binary|GroupOp.Ternary|{Ops.STORE}, name="x"), expand_broadcast),
-  (UPat(Ops.WMMA, name="b"), broadcast_and_devec_wmma),
+  (UPat(Ops.WMMA, name="b"), split_leading_axes),
 ])
 
 def index_lanes(x:UOp) -> list[UOp]:
@@ -119,17 +118,21 @@ def index_lanes(x:UOp) -> list[UOp]:
   if not x.shape: return [x]
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
-def is_vector_alu(ren:Renderer, u:UOp) -> bool:
-  if ren.target.device != "DSP" or u.ndim != 1 or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return False
-  if u.shape[0] not in dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST]): return False
+def vectorize_alu(ren:Renderer, u:UOp):
+  if ren.target.device != "DSP" or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return None
+  lanes = dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
   # an operand that has to be built from computed lanes costs more than the vector op saves
-  return all(x.op is not Ops.STACK or all_same(x.src) or all(y.op is Ops.LOAD for y in x.src) for x in u.src)
+  if any(x.op is Ops.STACK and not all_same(x.src) and not all(y.op is Ops.LOAD for y in x.src) for x in u.src): return None
+  # the trailing axes that fill a vector become one, the leading axes are split
+  for i in reversed(range(u.ndim)):
+    if prod(u.max_shape[i:]) in lanes:
+      return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
 
 def do_devectorize(b:UOp, ctx:Renderer):
   if b.shape == (): return None
   # broadcasting needs to be already unpacked
   if not all(x.shape == b.shape for x in b.src): return None
-  if is_vector_alu(ctx, b): return stack_operands(b)
+  if (vec:=vectorize_alu(ctx, b)) is not None: return vec
   src = [b.replace(src=values) for values in zip(*map(index_lanes, b.src), strict=True)]
   return UOp.stack(*src).reshape(b.shape) if b.op is not Ops.STORE else UOp.group(*src)
 
