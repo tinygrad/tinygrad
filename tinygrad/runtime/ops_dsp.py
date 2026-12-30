@@ -16,6 +16,30 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
+L2_SIZE = 1 << 20 # inferred from times on the chip
+
+def prefetch(x:UOp, r:UOp) -> UOp|None:
+  # the DSP fetches nothing ahead by itself, so each step of an outermost loop asks for the memory of the next step
+  if x.ranges or any(s.op is Ops.CALL for s in x.src[0].src): return None # not outermost, or already done
+  # the last load of each buffer, if its index doesn't depend on memory
+  loads = {i.src[0]: i.src[1] for u in x.toposort() if u.op is Ops.LOAD and
+           not (i:=u.src[0]).op_in_backward_slice_with_self(Ops.LOAD, Ops.STORE)}
+  fetches, size = [], 0
+  for b, idx in loads.items():
+    first = idx.substitute({q: q.const_like(0) for q in idx.ranges if q is not r})
+    # how far the inner loops go below (a flip) and above the first load, without the range of variables
+    base, step = [i.substitute({r: r.const_like(0)}).simplify() for i in (first, idx)]
+    below, above = step.vmin - base.vmin, step.vmax - base.vmax
+    size += (span:=(above - below)*b.dtype.itemsize)
+    lines = (span + 8192) // 128 # 8 KB is memory latency (.6 us) * bandwidth (13 GB/s)
+    # the start has to be mapped, and a padded load can be outside of the buffer
+    start = first.substitute({r: (r + 1).minimum(r.src[0] - 1)}, walk=True) + below
+    start = start.maximum(0).minimum(min(b.max_numel() - 1, idx.dtype.max))
+    fetches.append(UOp.native(f"__builtin_HEXAGON_Y5_l2fetch({{0}}, {128<<32 | 128<<16 | lines}ll);", fmt=True).call(b.index(start)))
+  # if this step and the next don't fit in the cache, a fetch pushes out what is in use
+  if 2*size > L2_SIZE: return None
+  return UOp.group(x.src[0], *fetches).end(r)
+
 def render_narrow_stack(ctx, x:UOp) -> str|None:
   # clang 20 can be wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
   # so build the vector from words. TODO: clang 23 has the fix
@@ -27,6 +51,7 @@ def render_narrow_stack(ctx, x:UOp) -> str|None:
 
 class DSPRenderer(ClangRenderer):
   packed_args = False
+  extra_matcher = PatternMatcher([(UPat().end(UPat(Ops.RANGE, name="r"), name="x"), prefetch)]) + ClangRenderer.extra_matcher
   string_rewrite = PatternMatcher([(UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack)]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
