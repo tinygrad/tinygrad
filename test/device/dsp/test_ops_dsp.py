@@ -25,6 +25,20 @@ class TestDSPVector(unittest.TestCase):
       total = (Tensor(vals, dtype=dt).realize().reshape(4, 1024).int() * w).sum(0)
       self.assertEqual((total < 0).where(0, total >> 2).tolist(), expected, dt)
 
+  def test_repeat(self):
+    for dt in (dtypes.uint8, dtypes.int16):
+      x = Tensor([1, 4, 7], dtype=dt).realize().repeat(342)[:1024]
+      self.assertEqual((x + 1).tolist(), ([2, 5, 8]*342)[:1024], dt)
+
+  def test_repeat_computed(self):
+    x = Tensor([[1], [2], [3]], dtype=dtypes.uint16).realize()
+    self.assertEqual((x + (Tensor.arange(384) % 4).cast(dtypes.uint16)).tolist(), [[i + j%4 for j in range(384)] for i in (1, 2, 3)])
+
+  def test_repeat_row_start(self):
+    x = Tensor(list(range(1024)), dtype=dtypes.int16).realize().reshape(8, 128)
+    y = x + x[:, :1] + x[:, :6].repeat(1, 22)[:, :128]
+    self.assertEqual(y.tolist(), [[3*i*128 + j + j%6 for j in range(128)] for i in range(8)])
+
   def test_load_unaligned(self):
     # the kernel loads vectors of 128 that start at element 1
     x = [i % 101 for i in range(1152)]
