@@ -13,6 +13,7 @@ from unittest.mock import Mock
 from tinygrad import Context, Tensor
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.llm.serve import LLMServer, Request
+from tinygrad.llm.scheduler import StepResult
 from tinygrad.nn.state import get_state_dict, load_state_dict
 
 CONFIG = TransformerConfig(num_blocks=1, dim=8, hidden_dim=16, n_heads=2, n_kv_heads=1, norm_eps=1e-5,
@@ -217,13 +218,18 @@ class TestLLMServerSlots(unittest.TestCase):
 
     all_submitted, two_active, release_decode = threading.Event(), threading.Event(), threading.Event()
     self.addCleanup(release_decode.set)
-    original_decode = scheduler.adapter.decode
     def decode(reqs):
       if not all_submitted.wait(10): raise RuntimeError("requests were not submitted")
       if len(reqs) == 2 and not two_active.is_set():
         two_active.set()
         if not release_decode.wait(10): raise RuntimeError("timed out waiting for scheduled shutdown")
-      return original_decode(reqs)
+      results = []
+      for req in reqs:
+        # Match ModelAdapter.decode's state update without doing unrelated model/JIT work during the shutdown assertion.
+        req.state.tokens.append(req.history[-1])
+        scheduler.adapter._touch(req.state)
+        results.append(StepResult([0], req.n + 1))
+      return results
     scheduler.adapter.decode = decode
 
     requests = [Request(ids, max_tokens=100) for ids in ([1,2,3], [10,11,12], [20,21,22])]
