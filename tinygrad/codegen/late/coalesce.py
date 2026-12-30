@@ -110,16 +110,17 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
 
   # collect
   memory: defaultdict[tuple[Ops, UOp, UOp|None, UOp, object, int|tuple[int, int]], dict[int, list[UOp]]] = defaultdict(dict)
-  # depth[u] is the lexicographically largest (GLOBAL stores, LOCAL stores) count on any chain u waits on, u included
+  # depth[u] is the lexicographically largest (GLOBAL stores, other stores) count on any chain u waits on, u included
   depth: dict[UOp, tuple[int, int]] = {}
   for u in sink.toposort():
     depth[u] = waits = max([depth[s] for s in u.src_without_body], default=(0, 0))
-    if u.op is Ops.STORE: depth[u] = (waits[0]+(u.src[0].addrspace is AddrSpace.GLOBAL), waits[1]+(u.src[0].addrspace is AddrSpace.LOCAL))
+    if u.op is Ops.STORE: depth[u] = (waits[0]+(u.src[0].addrspace is AddrSpace.GLOBAL), waits[1]+(u.src[0].addrspace is not AddrSpace.GLOBAL))
     if u.op in {Ops.LOAD, Ops.STORE}:
       assert len(u.src) == (2 if u.op is Ops.STORE else 1), "memory coalescing does not support gated loads/stores"
       assert u.src[0].op is Ops.INDEX, f"memory coalescing should be on INDEX, not {u.src[0].op}"
       buf, idx_u = u.src[0].src
-      if buf.addrspace == AddrSpace.REG: continue
+      # REG lanes are scalars, except on DSP where a vector ALU uses them together
+      if buf.addrspace == AddrSpace.REG and ctx.target.device != "DSP": continue
       if buf.buf_uop.op is Ops.PARAM and buf.buf_uop.arg.volatile: continue # volatile accesses never merge
       idx, valid = idx_u.get_idx(), idx_u.get_valid()
       if idx.is_invalid: continue
