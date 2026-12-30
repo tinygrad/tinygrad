@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import socket, struct, sys, signal, ctypes, time, json
-from tinygrad.runtime.support.system import PCIDevice, RemoteCmd, System, REMOTE_REQ, REMOTE_RESP
+from tinygrad.runtime.support.system import PCIDevice, System
+from extra.remote.system import RemoteCmd, REMOTE_REQ, REMOTE_RESP
 from tinygrad.runtime.support.am.amdev import AMMemoryManager
 from tinygrad.runtime.support.system import FileIOInterface
 from tinygrad.device import Device

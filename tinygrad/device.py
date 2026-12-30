@@ -5,7 +5,7 @@ from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
 import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics
 from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
-from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
+from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
 from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
@@ -298,17 +298,10 @@ class Allocator(Generic[DeviceType]):
 class HostAllocator(Allocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.external_ptr is not None: view, meta = self._view(options.external_ptr, size), None
-    elif (remote:=getattr(self.dev, "remote", None)) is not None: view, meta = remote.alloc_sysmem(round_up(size, mmap.PAGESIZE))
     else: view = self._view(mv_address(meta:=mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)), size)
     return BufferStorage(view.addr, meta, view)
 
-  def _free(self, storage:BufferStorage, options:BufferSpec):
-    if (remote:=getattr(self.dev, "remote", None)) is not None:
-      self.dev.synchronize()
-      remote.free_sysmem(storage.host)
-
-  def _view(self, addr:int, size:int) -> MMIOInterface:
-    return remote.cpu_view(addr, size) if (remote:=getattr(self.dev, "remote", None)) is not None else MMIOInterface(addr, size, fmt='B')
+  def _view(self, addr:int, size:int) -> MMIOInterface: return MMIOInterface(addr, size, fmt='B')
 
   def _copyin(self, dest:int, src:memoryview):
     self.dev.synchronize()
@@ -316,10 +309,7 @@ class HostAllocator(Allocator):
   def _copyout(self, dest:memoryview, src:int):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
-  def _map(self, buf:Buffer) -> BufferStorage:
-    theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
-    if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
-    return BufferStorage(buf.host.addr)
+  def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
 
 # **************** for Compiled Devices ****************
 

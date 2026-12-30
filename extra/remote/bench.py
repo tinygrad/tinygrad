@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import os, sys, time
-from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
+from extra.remote.system import RemotePCIDevice, RemoteCmd
 
 LAT_N_RUNS = 500
 THROUGHPUT_N_RUNS = 8

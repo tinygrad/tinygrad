@@ -3,7 +3,7 @@ from tinygrad.device import Device, Compiled, Buffer, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.runtime.autogen import libc
-from tinygrad.runtime.support.system import RemoteCmd, REMOTE_REQ
+from extra.remote.system import RemoteCmd, REMOTE_REQ
 from tinygrad.codegen.hcq2 import patch, layout_args, get_call_kernel_args
 from tinygrad.engine.realize import get_runtime
 
