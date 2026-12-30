@@ -105,6 +105,11 @@ pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
+def dsp_lanes(*dts:DType) -> list[int]:
+  # a register has 128 bytes and holds ints of up to 32 bits. clang can't build some vectors of less than half a register
+  if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in dts): return []
+  return [n for n in (128, 64, 32) if all(n*dt.itemsize >= 64 for dt in dts)]
+
 def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   if getenv("DMC"): return sink
 
@@ -140,8 +145,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     lengths = []
     must_divide = True
     if ctx.target.device == "DSP":
-      # one vector register. clang can't build some shorter vectors, like 4 uchars from comparisons
-      lengths = [128//buf.dtype.itemsize]
+      # one vector register, or half of one
+      lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
       must_divide = False
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx

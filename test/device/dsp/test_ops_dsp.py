@@ -32,6 +32,11 @@ class TestDSPVector(unittest.TestCase):
       total = (Tensor(vals, dtype=dt).realize().reshape(4, 1024).int() * w).sum(0)
       self.assertEqual((total < 0).where(0, total >> 2).tolist(), expected, dt)
 
+  def test_sum_products(self):
+    a, b = [[[(i*m + j*11) % 2000 - 1000 for i in range(1024)] for j in range(16)] for m in (37, 53)]
+    out = sum(Tensor(x, dtype=dtypes.int16).realize().int() * Tensor(y, dtype=dtypes.int32).realize() for x,y in zip(a, b))
+    self.assertEqual(out.tolist(), [sum(x[i]*y[i] for x,y in zip(a, b)) for i in range(1024)])
+
   def test_repeat(self):
     for dt in (dtypes.uint8, dtypes.int16):
       x = Tensor([1, 4, 7], dtype=dt).realize().repeat(342)[:1024]

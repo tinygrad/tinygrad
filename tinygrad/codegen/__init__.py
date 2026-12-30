@@ -29,7 +29,7 @@ from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
-from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
+from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
@@ -120,9 +120,8 @@ def index_lanes(x:UOp) -> list[UOp]:
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
 def is_vector_alu(ren:Renderer, u:UOp) -> bool:
-  # HVX has vectors of ints of up to 32 bits. 128 lanes is what hand_coded_optimizations upcasts by on DSP
-  if ren.target.device != "DSP" or u.shape != (128,) or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return False
-  if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in (u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])): return False
+  if ren.target.device != "DSP" or u.ndim != 1 or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return False
+  if u.shape[0] not in dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST]): return False
   # an operand that has to be built from computed lanes costs more than the vector op saves
   return all(x.op is not Ops.STACK or all_same(x.src) or all(y.op is Ops.LOAD for y in x.src) for x in u.src)
 
