@@ -1,15 +1,15 @@
 import itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
-from tinygrad.renderer.x86 import ISARenderer, vdef, register_choices, LinearContext
+from tinygrad.renderer.x86 import vdef, register_choices, LinearContext
 
 # ops that participate in register allocation
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
 
 class LinearScanRegallocContext:
-  def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
+  def __init__(self, ctx:LinearContext, uops:list[UOp]):
     self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
-    self.ren = ren
+    self.ren = ctx.ren
     self.idx = itertools.count()
 
     # compute live ranges
