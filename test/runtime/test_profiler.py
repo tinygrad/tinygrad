@@ -73,6 +73,11 @@ class TestProfiler(unittest.TestCase):
   def test_profile_kernel_run_wait(self):
     self.test_profile_kernel_run(wait=True)
 
+  def test_profile_renderer_err(self):
+    with Context(DEV=f"{self.d0.device}:FAKE_RENDERER"), helper_collect_profile(self.d0) as profile:
+      run_schedule(UOp(Ops.LINEAR, src=(self.prg.call(self.b.uop, self.a.uop),)))
+    self.assertIn(self.prg.key, [e.profile_key for e in filter_ranges(profile)])
+
   def test_profile_kernel_run_time_sync(self):
     with helper_collect_profile(TestProfiler.d0) as profile:
       st = perf_counter_us()
