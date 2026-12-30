@@ -8,16 +8,9 @@ from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, get_
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
-from tinygrad.renderer.tc import TensorCore
 
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
                  AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK)}
-
-def tc_factors(tc:TensorCore, mul:UOp) -> tuple[UOp, ...]:
-  # an integer core multiplies exactly in dtype_out, so it takes what the factors are cast from
-  if dtypes.is_int(tc.dtype_in) and all(x.op is Ops.CAST and x.dtype == tc.dtype_out for x in mul.src):
-    return tuple(x.src[0] for x in mul.src)
-  return mul.src
 
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):
@@ -175,7 +168,7 @@ class Scheduler:
       if mul.op is not Ops.MUL: return None
       for tc in self.ren.tensor_cores if tc_select == -1 else [self.ren.tensor_cores[tc_select]]:
         if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
-        in0, in1 = tc_factors(tc, mul)
+        in0, in1 = tc.factors(mul)
         if tc.dtype_in == in0.dtype and tc.dtype_in == in1.dtype and tc.dtype_out == reduceop.dtype:
           # tensor cores have three ranges. X, Y, and REDUCE
           in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
@@ -213,7 +206,7 @@ class Scheduler:
             reduceop = get_single_element([x for x in self.reduceops if axes[2] in x.src[1:]])
             gate, mul = (r0.src[0], r0.src[1]) if (r0:=reduceop.src[0]).op is Ops.WHERE else (None, r0)
             if mul.op is Ops.CAST: mul = mul.src[0]
-            ins = tuple(x if gate is None else gate.where(x, UOp.const(0, x.dtype)) for x in tc_factors(tc, mul))
+            ins = tuple(x if gate is None else gate.where(x, UOp.const(0, x.dtype)) for x in tc.factors(mul))
             srcs = [x.substitute({ne[a]: ne[b] for a,b in rl.items()}, walk=True) for x,rl in zip(ins, tc.relabel())]
 
             # get upcast axes for the tensor cores

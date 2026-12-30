@@ -84,13 +84,12 @@ def expand_broadcast(x:UOp):
   shape = _broadcast_shape(*shapes)
   return x.replace(src=tuple([u.expand(shape) for u in x.src]))
 
-def split_leading_axes(b:UOp):
-  if not (shape:=b.shape[:-1]): return None
-  src_expanded = tuple([u.expand(shape+(u.shape[-1],)) for u in b.src])
-  src = []
-  for idx in itertools.product(*[range(i) for i in shape]):
-    src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
-  return UOp.stack(*src).reshape(b.shape)
+def split_leading_axes(b:UOp, axis:int=-1):
+  if not (shape:=b.shape[:axis]): return None
+  # the axes from axis on are one vector in each op
+  src = [x.flatten(axis).expand(shape+(-1,)) for x in b.src]
+  ops = [b.replace(src=tuple(x.index(*idx) for x in src)) for idx in itertools.product(*map(range, shape))]
+  return UOp.stack(*ops).reshape(b.shape)
 
 pat_wmma = UPat(Ops.WMMA, name="wmma")
 pm_wmma_add = PatternMatcher([
@@ -124,11 +123,10 @@ def vectorize_alu(ren:Renderer, u:UOp):
   lanes = dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST])
   # an operand that has to be built from computed lanes costs more than the vector op saves
   if any(x.op is Ops.STACK and not all_same(x.src) and not all(y.op is Ops.LOAD for y in x.src) for x in u.src): return None
-  if u.ndim == 1: return stack_operands(u) if u.shape[0] in lanes else None
-  # trailing axes that fill a vector stay one, the leading axes are split
-  for i in reversed(range(1, u.ndim)):
+  # the trailing axes that fill a vector become one, the leading axes are split
+  for i in reversed(range(u.ndim)):
     if prod(u.max_shape[i:]) in lanes:
-      return split_leading_axes(u.replace(src=tuple(x.flatten(i) for x in u.src))).reshape(u.shape)
+      return split_leading_axes(u, i) if i else stack_operands(u.replace(src=tuple(x.flatten() for x in u.src))).reshape(u.shape)
 
 def do_devectorize(b:UOp, ctx:Renderer):
   if b.shape == (): return None

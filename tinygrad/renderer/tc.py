@@ -16,6 +16,11 @@ class TensorCore: # D = A * B + C, A is (M x K), B is (K x N), C and D are (M x 
     # tile bit of each tc axis in creation order, n then m then the k unrolls. split j of a dim is bit j
     used = self.frag_a[0] + self.frag_a[1] + self.frag_c[0] + self.frag_c[1]
     return [f"{d}{i}" for d in "nmk" for i in range(1+max([int(c[1:]) for c in used if c[0] == d], default=-1))]
+  def factors(self, mul:UOp) -> tuple[UOp, ...]:
+    # an integer core multiplies exactly in dtype_out, so it takes what the factors are cast from
+    if dtypes.is_int(self.dtype_in) and all(x.op is Ops.CAST and x.dtype == self.dtype_out for x in mul.src):
+      return tuple(x.src[0] for x in mul.src)
+    return mul.src
   def relabel(self) -> list[dict[str, str]]:
     # tc axis -> fragment slot axis, per operand
     return [{c: y for y,c in zip(self.frag_c[0] + self.base_upcast_axes()[:len(f[1])][::-1], f[0]+f[1])} for f in (self.frag_a, self.frag_b)]

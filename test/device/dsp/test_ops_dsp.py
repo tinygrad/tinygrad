@@ -40,7 +40,7 @@ class TestDSPVector(unittest.TestCase):
 
   @Context(TC_OPT=1)
   def test_widening_matmul(self):
-    # In column zero the last two products sum to 2**31, but every running sum fits in int32.
+    # in column zero the last two products sum to 2**31, only adding them to the running sum one by one fits in int32
     a = np.array([[1000+i, 2000, -32768, -32768] for i in range(8)], dtype=np.int16)
     b = np.array([[-1000, -1000-j, -32768+j, -32768] for j in range(256)], dtype=np.int16).T.copy()
     ta, tb = Tensor(a).realize(), Tensor(b).realize()

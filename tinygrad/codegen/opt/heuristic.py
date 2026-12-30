@@ -31,18 +31,17 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       # check TC first and apply hand-coded opts if successful
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
-      def split(idx, size, atype):
-        if idx == 0 and not tk.ren.has_local: return # N is a full vector already
+      def split(idx, sizes, atype, min_globals=0):
+        size = next((sz for sz in sizes if rngs[idx].src[0].divides(sz) is not None), None)
+        if size is None or not resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*min_globals, False): return
         rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-      if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
-        if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
-        if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
-        if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
-            resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
-      else: # attempt to upcast M, N, local N
-        for i in [1,0]:
-          if (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(i, size, AxisType.UPCAST)
-        if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
+      split(1, [5,4,3,2], AxisType.UPCAST)
+      # without locals one thread has the whole core, more of N would only take its registers
+      if not tk.ren.has_local: return tk
+      # with TC_MIN_GLOBALS the local comes first, and N isn't upcast if we'd end up with too few globals
+      if TC_MIN_GLOBALS: split(0, [4,2], AxisType.LOCAL)
+      split(0, [5,4,3,2], AxisType.UPCAST, TC_MIN_GLOBALS.value)
+      if not TC_MIN_GLOBALS: split(0, [4,2], AxisType.LOCAL)
       return tk
 
   # make a copy so it does not mutate the input
