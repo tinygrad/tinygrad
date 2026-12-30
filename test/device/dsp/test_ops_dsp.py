@@ -12,6 +12,13 @@ class TestDSPVector(unittest.TestCase):
   def test_store_compare(self):
     self.assertEqual((Tensor([0, 1, 2, 3]) < 3).tolist(), [True, True, True, False])
 
+  def test_store_compare_vector(self):
+    a, b = [i*37 % 101 for i in range(1024)], [i*53 % 97 for i in range(1024)]
+    for dt in (dtypes.uint8, dtypes.int16, dtypes.int32):
+      x, y = Tensor(a, dtype=dt).realize(), Tensor(b, dtype=dt).realize()
+      self.assertEqual((x < y).tolist(), [i < j for i,j in zip(a, b)], dt)
+      self.assertEqual((x < y).cast(dt).tolist(), [int(i < j) for i,j in zip(a, b)], dt)
+
   def test_shift(self):
     for dt in (dtypes.int8, dtypes.int16, dtypes.int32):
       x = Tensor([-100, 100]*512, dtype=dt).realize()

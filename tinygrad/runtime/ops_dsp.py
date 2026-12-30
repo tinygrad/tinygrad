@@ -17,12 +17,12 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
 def render_narrow_stack(ctx, x:UOp) -> str|None:
-  # clang 20 is wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
-  # so build the vector from words. the asm keeps clang from splitting them into lanes again. TODO: clang 23 has the fix
+  # clang 20 can be wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
+  # so build the vector from words. TODO: clang 23 has the fix
   if len(set(x.src)) == len(x.src) and all(y.op is Ops.INDEX for y in x.src): return None # a shuffle, like a flip
-  lane = f"{ctx.render_type(x.src[0])} __attribute__((vector_size(4)))"
-  words = [f"({{unsigned w = (unsigned)({lane}){{{','.join(ctx[y] for y in w)}}}; __asm__(\"\" : \"+r\"(w)); w;}})"
-           for w in zip(*[iter(x.src)]*(4//x.dtype.itemsize), strict=True)]
+  bits = x.dtype.bitsize
+  # a word is made with shifts, clang 20 is wrong for vectors of 4 bytes from comparisons
+  words = ["|".join(f"((unsigned)({ctx[y]})&{2**bits-1})<<{i*bits}" for i,y in enumerate(w)) for w in zip(*[iter(x.src)]*(32//bits), strict=True)]
   return f"({ctx.render_type(x)})(unsigned __attribute__((vector_size({x.nbytes()})))){{{','.join(words)}}}"
 
 class DSPRenderer(ClangRenderer):
