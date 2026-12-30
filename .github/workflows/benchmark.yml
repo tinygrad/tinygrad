@@ -480,6 +480,35 @@ jobs:
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
+  testcommadsp:
+    name: openpilot dmonitoring_model (DEV=DSP)
+    runs-on: comma
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash -e -o pipefail {0}
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
+    env:
+      DEV: DSP
+      # sha for https://huggingface.co/commaai/openpilot-lfs
+      LFS_SHA: "51b12d20a25b76fa8a5717c2e5af01f148e469e2"
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v6
+    - name: setup staging db
+      if: github.ref == 'refs/heads/update_benchmark_staging'
+      run: |
+        echo "CACHEDB=/tmp/staging.db" >> $GITHUB_ENV
+        rm -f /tmp/staging.db /tmp/staging.db-shm /tmp/staging.db-wal
+    - name: compile
+      run: |
+        ln -s /data/testsig-*.so .
+        ASSERT_MAX_ERROR=0.1 taskset -c 4-7 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx" openpilot.safetensors --quantize int16 --benchmark-runs 1
+    - name: run saved jit
+      run: BENCHMARK_LOG=dsp_openpilot_dmonitoring_model_run_pickle ASSERT_MIN_STEP_TIME=250 taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
+    - name: Run process replay tests
+      uses: ./.github/actions/process-replay
+
   testusbgpu:
     name: UsbGPU Benchmark
     env:
