@@ -20,7 +20,7 @@ from extra.rtnext.support.system import flock_acquire, pci_list, pci_open, host_
 from extra.rtnext.support.usb import usb_open
 from extra.rtnext.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from extra.rtnext.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, VERSIONS
-from extra.rtnext.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE
+from extra.rtnext.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, PSP_MSG1
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
@@ -772,6 +772,7 @@ class PCIIface:
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
     Compiled.link_bufs[to_name(self.host_dev, "am_vram")] = self.bars[0]
     Compiled.link_bufs[to_name(self.host_dev, "am_mmio")] = self.bars[5]
+    Compiled.link_bufs[to_name(self.host_dev, "am_msg1")] = self.bars[0].view(am.PSP_1_MEG, PSP_MSG1).ensure_allocated()
 
     # boot
     self.state.force_reset = getenv("AM_RESET", 0) == 1
@@ -834,11 +835,12 @@ class USBIface(PCIIface):
     self.arch = DEV.target("AMD").arch or PCI_IDS[pci_id]
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
-    linked = {"am_vram": self.bars[0], "am_mmio": self.bars[5]}
+    sram = cast(Buffer, Compiled.link_bufs[to_name(self.host, "sram")]).ensure_allocated()
+    linked = {"am_vram": self.bars[0], "am_mmio": self.bars[5], "am_msg1": sram}
     Compiled.link_bufs |= {to_name(self.host, name): buf for name, buf in linked.items()}
     self.node_state = cast(Buffer, Compiled.link_bufs.setdefault(to_name(self.host, "am_state"), Buffer(self.host, sz))) # programs stay linked to it
 
-    # the 8051 has no room for the firmware of the gpu: it is in vram, past what a boot uses
+    # the 8051 has no room for the large data of its programs: it is in vram, past what a boot uses
     self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
     self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
     self.run(am_init_state)
@@ -850,6 +852,7 @@ class USBIface(PCIIface):
       if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
         libusb.libusb_set_interface_alt_setting(node.handle, 0, 0)
         usb_open(self.host, cfg)
+        self.state.msg1 = gmc_map_msg1(self, sram._buf)
 
   def on_device_hang(self): pass # synchronize raises what failed
 

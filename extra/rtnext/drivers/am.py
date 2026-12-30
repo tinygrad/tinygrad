@@ -44,12 +44,13 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras")]
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1")] # msg1: where the gpu sees it
 
 # what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
 def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 19,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
 def vram_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram")).replace(arg=replace(m.arg, volatile=True))
+def msg1_for(s:UOp) -> UOp: return UOp.extern((am.PSP_1_MEG // 4,), dtypes.uint32, s.device, "am_msg1") # the psp takes firmware from it
 
 # boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
 VERSION = 0xA0000010
@@ -310,7 +311,7 @@ def gmc_init_state(s:UOp, arch:str) -> UOp:
     paddr_base = lfb["pf_lfb_region"].cast(dtypes.uint64) * (lfb["pf_lfb_size"].cast(dtypes.uint64) << 24)
 
   fields = [(State.vram_size, vram_size), (State.fb_base, fb_base), (State.fb_end, fb_end), (State.hive, hive), (State.paddr_base, paddr_base),
-            (State.mc_base, fb_base + paddr_base)]
+            (State.mc_base, fb_base + paddr_base), (State.msg1, fb_base + paddr_base + PSP_MSG1)]
   return s.after(*[s.cfield(field).store(val) for field, val in fields]).sink()
 
 def gmc_pf_status_reg(arch:str) -> AMDReg:
@@ -398,6 +399,12 @@ def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x10
     elif gfx12: flags |= am.AMDGPU_PTE_IS_PTE
   elif gfx9: flags |= {am.AMDGPU_VM_PDB1: am.AMDGPU_PDE_BFS(0x9), am.AMDGPU_VM_PDB0: am.AMDGPU_PTE_TF}.get(lv, 0)
   return flags | (paddr + (0 if system else paddr_base))
+
+def gmc_map_msg1(iface:Any, paddr:int) -> int: # msg1 in memory of the host: where a gpu that boots sees it. The GB of the bus it is in is one entry
+  mem, pte = iface.bars[0].host.view(fmt='Q'), functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
+  mem[(HOST >> 39) + ROOT_PT // 8] = pte(am.AMDGPU_VM_PDB2, PSP_MSG1, table=True)
+  mem[PSP_MSG1 // 8] = pte(am.AMDGPU_VM_PDB1, paddr - paddr % (1 << 30), align=1 << 30, system=True, uncached=True)
+  return HOST + paddr % (1 << 30)
 
 # the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
@@ -859,23 +866,33 @@ def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) ->
   return wait_cond(s, lambda s: mem_load(s, vram_for(s), status // 4), value=0, timeout_ms=0, err=f"psp command {cmd.cmd_id:#x} failed")
 
 def psp_init_blocks(arch:str) -> list[tuple]:
+  # The bootloader takes the components of the sos from msg1, then the ring is created
+  spl_key = am.PSP_FW_TYPE_PSP_SPL if arch.startswith("gfx12") else am.PSP_FW_TYPE_PSP_KDB
+  components = [(am.PSP_FW_TYPE_PSP_KDB, am.PSP_BL__LOAD_KEY_DATABASE), (spl_key, am.PSP_BL__LOAD_TOS_SPL_TABLE),
+    (am.PSP_FW_TYPE_PSP_SYS_DRV, am.PSP_BL__LOAD_SYSDRV), (am.PSP_FW_TYPE_PSP_SOC_DRV, am.PSP_BL__LOAD_SOCDRV),
+    (am.PSP_FW_TYPE_PSP_INTF_DRV, am.PSP_BL__LOAD_INTFDRV), (am.PSP_FW_TYPE_PSP_DBG_DRV, am.PSP_BL__LOAD_DBGDRV),
+    (am.PSP_FW_TYPE_PSP_RAS_DRV, am.PSP_BL__LOAD_RASDRV), (am.PSP_FW_TYPE_PSP_SOS, am.PSP_BL__LOAD_SOSDRV)]
+  sos = fw_sos(arch)
+  blocks:list[tuple] = [x for fw_type, compid in components if fw_type in sos for x in ((psp_prep_msg1, sos[fw_type]), (psp_load_sos, compid))]
+  blocks += [(psp_init_ring,)]
+
   # The toc gives the tmr size, SMU fw should be loaded before TMR
-  blocks:list[tuple] = [(psp_init_ring,)]
-  if am.PSP_FW_TYPE_PSP_TOC in fw_sos(arch): blocks += [(psp_load_toc,)]
-  if not arch.startswith("gfx9"): blocks += [(psp_load_ip_fw, am.GFX_FW_TYPE_SMU, fw_smu(arch))]
+  if (toc:=sos.get(am.PSP_FW_TYPE_PSP_TOC)) is not None: blocks += [(psp_prep_msg1, toc), (psp_load_toc, len(toc))]
+  if not arch.startswith("gfx9"): blocks += [(psp_prep_msg1, smu:=fw_smu(arch)), (psp_load_ip_fw, am.GFX_FW_TYPE_SMU, len(smu))]
   if not arch.startswith("gfx12"): blocks += [(psp_setup_tmr,)]
 
   # Firmware of the other blocks, then the rlc starts with it
-  blocks += [(psp_load_ip_fw, fw_type, blob) for fw_types, blob in fw_ips(arch) for fw_type in fw_types]
-  if arch.startswith("gfx9"): return blocks + [(psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, fw_sos(arch)[am.PSP_FW_TYPE_PSP_RL])]
-  return blocks + [(psp_autoload_rlc,)]
+  blocks += [x for fw_types, blob in fw_ips(arch) for fw_type in fw_types for x in ((psp_prep_msg1, blob), (psp_load_ip_fw, fw_type, len(blob)))]
+  if arch.startswith("gfx9"): blocks += [(psp_prep_msg1, rl:=sos[am.PSP_FW_TYPE_PSP_RL]), (psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, len(rl))]
+  else: blocks += [(psp_autoload_rlc,)]
+
+  # A number is an arg of its command: one function, whatever it loads
+  return [(fn, *[UOp.const(arg, dtypes.uint32) if isinstance(arg, int) else arg for arg in args]) for fn, *args in blocks]
 
 @uopfunc
 def psp_init_ring(s:UOp, arch:str) -> UOp:
-  # Start the sos, unless it runs
   s = mem_copy(s, vram_for(s), PSP_FENCE, bytes(am.PSP_FENCE_BUFFER_SIZE))
-  s, alive = psp_sos_alive(s, arch)
-  s = UOp.cond(alive.logical_not(), lambda s: psp_load_sos(s, arch), s)
+  s = wait_cond(s, lambda s: psp_sos_alive(s, arch), err="sos failed to start")
   return psp_ring_create(s, arch).sink()
 
 @uopfunc
@@ -887,26 +904,20 @@ def psp_wait_for_bootloader(s:UOp, arch:str) -> UOp:
   return wait_reg(s, psp_reg(arch, 35), 0x80000000, 0x80000000, err="psp bootloader not ready").sink()
 
 @uopfunc
-def psp_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp:
+def psp_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp: # only the copy, from the host: one that cannot reach msg1 moves it its own way
   assert len(data) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(data):#x} > {am.PSP_1_MEG:#x}"
   # HACK: apple's memcpy requires 16-bytes alignment
-  return gmc_flush_hdp(mem_copy(s, vram_for(s), PSP_MSG1, pad_bytes(bytes(data) + b'\x00' * 4, 16)), arch).sink()
+  return mem_copy(s, msg1_for(s), 0, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
 
 @uopfunc
-def psp_load_sos(s:UOp, arch:str) -> UOp:
-  spl_key = am.PSP_FW_TYPE_PSP_SPL if arch.startswith("gfx12") else am.PSP_FW_TYPE_PSP_KDB
-  components = [(am.PSP_FW_TYPE_PSP_KDB, am.PSP_BL__LOAD_KEY_DATABASE), (spl_key, am.PSP_BL__LOAD_TOS_SPL_TABLE),
-    (am.PSP_FW_TYPE_PSP_SYS_DRV, am.PSP_BL__LOAD_SYSDRV), (am.PSP_FW_TYPE_PSP_SOC_DRV, am.PSP_BL__LOAD_SOCDRV),
-    (am.PSP_FW_TYPE_PSP_INTF_DRV, am.PSP_BL__LOAD_INTFDRV), (am.PSP_FW_TYPE_PSP_DBG_DRV, am.PSP_BL__LOAD_DBGDRV),
-    (am.PSP_FW_TYPE_PSP_RAS_DRV, am.PSP_BL__LOAD_RASDRV), (am.PSP_FW_TYPE_PSP_SOS, am.PSP_BL__LOAD_SOSDRV)]
-  for fw_type, compid in components:
-    if fw_type not in fw_sos(arch): continue
-    s = s.after(psp_wait_for_bootloader(s, arch))
-    s = s.after(psp_prep_msg1(s, arch, fw_sos(arch)[fw_type]))
-    s = WREG32(s, psp_reg(arch, 36), (s.cfield(State.mc_base).load() + PSP_MSG1) >> 20)
+def psp_load_sos(s:UOp, arch:str, compid:UOp) -> UOp: # the bootloader takes a component from msg1, unless the sos runs
+  def load(s:UOp) -> UOp:
+    s = s.after(gmc_flush_hdp(s, arch), psp_wait_for_bootloader(s, arch))
+    s = WREG32(s, psp_reg(arch, 36), s.cfield(State.msg1).load() >> 20)
     s = WREG32(s, psp_reg(arch, 35), compid)
-    if compid != am.PSP_BL__LOAD_SOSDRV: s = s.after(psp_wait_for_bootloader(s, arch))
-  return wait_cond(s, lambda s: psp_sos_alive(s, arch), err="sos failed to start").sink()
+    return UOp.cond(compid.ne(am.PSP_BL__LOAD_SOSDRV), lambda s: s.after(psp_wait_for_bootloader(s, arch)), s)
+  s, alive = psp_sos_alive(s, arch)
+  return UOp.cond(alive.logical_not(), load, s).sink()
 
 @uopfunc
 def psp_ring_create(s:UOp, arch:str) -> UOp:
@@ -922,18 +933,16 @@ def psp_ring_create(s:UOp, arch:str) -> UOp:
   return wait_reg(s, psp_reg(arch, 64), 0x8000FFFF, 0x80000000, err="sos ring not created").sink()
 
 @uopfunc
-def psp_load_ip_fw(s:UOp, arch:str, fw_type:int, blob:memoryview) -> UOp:
-  s = s.after(psp_prep_msg1(s, arch, blob))
-  cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW)
-  cmd.cmd.cmd_load_ip_fw.fw_size, cmd.cmd.cmd_load_ip_fw.fw_type = len(blob), fw_type
-  return psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, s.cfield(State.mc_base).load() + PSP_MSG1)]).sink()
+def psp_load_ip_fw(s:UOp, arch:str, fw_type:UOp, size:UOp) -> UOp: # of what is in msg1
+  cmd, ip_fw_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW), am.struct_psp_gfx_cmd_load_ip_fw
+  rows = [(0, s.cfield(State.msg1).load()), (ip_fw_t.fw_size.offset, size), (ip_fw_t.fw_type.offset, fw_type)]
+  return psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, [(PSP_CMD_BODY + off, val) for off, val in rows]).sink()
 
 @uopfunc
-def psp_load_toc(s:UOp, arch:str) -> UOp: # TMR is the size the toc asks for
-  s = s.after(psp_prep_msg1(s, arch, toc:=fw_sos(arch)[am.PSP_FW_TYPE_PSP_TOC]))
-  cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC)
-  cmd.cmd.cmd_load_toc.toc_size = len(toc)
-  s = psp_ring_submit(s, arch, cmd, [(PSP_CMD_BODY, s.cfield(State.mc_base).load() + PSP_MSG1)])
+def psp_load_toc(s:UOp, arch:str, size:UOp) -> UOp: # TMR is the size the toc asks for
+  cmd, toc_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC), am.struct_psp_gfx_cmd_load_toc
+  rows = [(PSP_CMD_BODY, s.cfield(State.msg1).load()), (PSP_CMD_BODY + toc_t.toc_size.offset, size)]
+  s = psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, rows)
   s, tmr_size = mem_load(s, vram_for(s), (PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.tmr_size.offset) // 4)
   return s.after(s.cfield(State.tmr_size).store(tmr_size.cast(dtypes.uint64))).sink()
 

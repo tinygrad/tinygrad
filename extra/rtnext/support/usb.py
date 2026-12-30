@@ -340,6 +340,12 @@ def usb_copy_windows(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   if out: done = UOp.ccall(libc.memcpy, ptr + start, stage.after(done), end - start)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
+def usb_fill(dst:UOp, src:UOp, n:UOp) -> UOp|None: # the host fills the sram from its start: a window that no kernel waits for, then a bulk
+  if not (dev:=to_tuple(dst.device)[0]).startswith("ASM24") or src.device == dst.device: return None
+  link, args = usb_host(dev, "usb_link"), [UOp.const(0, dtypes.uint32), ceildiv(n, 512).cast(dtypes.uint32), UOp.const(0, dtypes.uint32)]
+  armed = usb_wait(link.after(usb_call(link, dev, usb_start_window(dev, *args), usb_host(dev, "usb_args"))), dev)
+  return usb_wait(link.after(usb_start_transfer(link.after(armed), dev, "usb_bulk", 0x02, src.src[0].getaddr(host_of()), n)), dev)
+
 def usb_submit(call:UOp, q:UOp) -> UOp:
   dev, link = q.device, usb_host(q.device, "usb_link")
   args = get_call_kernel_args(call, call.body, (dev,))
@@ -358,6 +364,7 @@ Compiled.pm_encode += PatternMatcher([
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
    .after(allow_any_len=True, name="s"), usb_copy_submit),
+  (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat(Ops.INDEX, name="src"), UPat.var("n")), usb_fill),
 ])
 
 # *** memory

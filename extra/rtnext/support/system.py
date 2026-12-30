@@ -18,8 +18,8 @@ from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
 def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
 
-def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
-  src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=s.device, name="data"), rows, data.ljust(n, b'\0'))
+def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words of data the program fills in. host: it is here
+  src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), rows, data.ljust(n, b'\0'))
   return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
@@ -227,9 +227,9 @@ def host_unmap(paddr:int, size:int): # what host_paddrs gave to the gpu
   vfio.VFIO_IOMMU_UNMAP_DMA(vfio_fds["vfio"], vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=paddr, size=size))
   vfio_iova.free(paddr)
 
-def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses
+def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
   call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
-  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
+  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of() and host_of() not in {u.device for u in call.toposort(enter_calls=True)}:
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
