@@ -175,7 +175,7 @@ class FastRPCIface:
     qcom_dsp.FASTRPC_IOCTL_CONTROL(self.rpc_fd, req=0x3)
     qcom_dsp.FASTRPC_IOCTL_INIT(self.rpc_fd, flags=0x1, file=shell_addr, filelen=sz, filefd=shell_fd)
     qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=3, sc=rpc_sc(method=3, ins=0, outs=0))
-    RPCListener(self).start()
+    threading.Thread(target=self.listen, daemon=True).start()
 
   def ion_alloc(self, size:int) -> tuple[int, int]:
     b = qcom_dsp.ION_IOC_ALLOC(self.ion_fd, len=size, align=0x200, heap_id_mask=1<<qcom_dsp.ION_SYSTEM_HEAP_ID, flags=qcom_dsp.ION_FLAG_CACHED)
@@ -206,9 +206,9 @@ class FastRPCIface:
     finally: signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
   def open_lib(self, objs:tuple[bytes, ...]) -> int:
-    self.binded_lib, self.binded_lib_off = (lib:=DSPCompiler().link(list(objs))), 0
+    self.lib = DSPCompiler().link(list(objs)) # the listener serves it
     # the DSP knows a library by its name, opening the name of one that is still open gives that one
-    fp = f"file:///tinylib{hash(lib)}?entry&_modver=1.0&_dom=cdsp\0"
+    fp = f"file:///tinylib{hash(self.lib)}?entry&_modver=1.0&_dom=cdsp\0"
     self.rpc(0, 0, [memoryview(array.array('I', [len(fp), 0xff])), memoryview(bytearray(fp.encode()))],
              [ret:=memoryview(bytearray(8)), err:=memoryview(bytearray(0xff))])
     if ret.cast('i')[1] < 0: raise RuntimeError(f"Cannot open lib: {err.tobytes().split(bytes(1))[0].decode()}")
@@ -222,14 +222,9 @@ class FastRPCIface:
     if addr[0] in (0, 0xffffffff): raise RuntimeError(f"can't map {size} bytes on the DSP")
     return addr[0]
 
-class RPCListener(threading.Thread):
-  def __init__(self, iface:FastRPCIface):
-    super().__init__()
-    self.iface, self.daemon = iface, True
-
-  def run(self):
+  def listen(self):
     # Setup initial request arguments.
-    context, status, TINYFD = 0, 0xffffffff, 0xffff
+    context, status = 0, 0xffffffff
     req_args = rpc_prep_args([msg_send:=memoryview(bytearray(0x10)).cast('I'), out_buf:=memoryview(bytearray(0x10000)).cast('I'),
                               msg_recv:=memoryview(bytearray(0x10)).cast('I'), in_buf:=memoryview(bytearray(0x10000)).cast('I')])
     req_args[1].buf.len = 0
@@ -238,7 +233,7 @@ class RPCListener(threading.Thread):
       # Update message request and send it.
       msg_send[:] = array.array('I', [context, status, req_args[1].buf.len, in_buf.nbytes])
 
-      try: qcom_dsp.FASTRPC_IOCTL_INVOKE(self.iface.rpc_fd, handle=0x3, sc=0x04020200, pra=req_args)
+      try: qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0x3, sc=0x04020200, pra=req_args)
       except OSError:
         time.sleep(.01) # if the connection is gone this never ends
         continue
@@ -261,20 +256,16 @@ class RPCListener(threading.Thread):
       status = 0
       if sc == 0x20200: pass # greeting
       elif sc == 0x13050100: # open
-        try: out_args[0].cast('I')[0] = TINYFD if (name:=in_args[3].tobytes()[:-1].decode()).startswith("tinylib") else os.open(name, os.O_RDONLY)
-        except OSError: out_args[0].cast('i')[0] = -1 # not an error status: this DSP waits forever after any, even with no outputs
-      elif sc == 0x3010000:
-        if (fd:=in_args[0].cast('I')[0]) != TINYFD: os.close(fd)
-      elif sc == 0x9010000: # seek
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          assert in_args[0].cast('I')[2] == qcom_dsp.APPS_STD_SEEK_SET, "Supported only SEEK_SET"
-          self.iface.binded_lib_off = in_args[0].cast('I')[1]
-        else: os.lseek(fd, in_args[0].cast('I')[1], in_args[0].cast('I')[2])
+        name = in_args[3].tobytes()[:-1].decode()
+        try:
+          if name.startswith("tinylib"): os.pwrite(fd:=os.memfd_create(name), self.lib, 0)
+          else: fd = os.open(name, os.O_RDONLY)
+        except OSError: fd = -1 # not an error status: this DSP waits forever after any, even with no outputs
+        out_args[0].cast('i')[0] = fd
+      elif sc == 0x3010000: os.close(in_args[0].cast('I')[0])
+      elif sc == 0x9010000: os.lseek(*in_args[0].cast('i')[:3])
       elif sc == 0x4010200: # read
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          buf = self.iface.binded_lib[self.iface.binded_lib_off:self.iface.binded_lib_off+in_args[0].cast('I')[1]]
-          self.iface.binded_lib_off += len(buf)
-        else: buf = os.read(fd, in_args[0].cast('I')[1])
+        buf = os.read(*in_args[0].cast('I')[:2])
         out_args[1][:len(buf)] = buf
         out_args[0].cast('I')[0:2] = array.array('I', [len(buf), int(len(buf) == 0)])
       elif sc == 0x1f020100: # stat
@@ -282,7 +273,7 @@ class RPCListener(threading.Thread):
         out_stat = qcom_dsp.struct_apps_std_STAT.from_address(mv_address(out_args[0]))
         for f in out_stat._real_fields_: out_stat.__setattr__(f[0], int(getattr(stat, f"st_{f[0]}", 0)))
       elif sc == 0x2010100: # mmap
-        st = qcom_dsp.FASTRPC_IOCTL_MMAP(self.iface.rpc_fd, fd=-1, flags=in_args[0].cast('I')[2], vaddrin=0, size=in_args[0].cast('Q')[3])
+        st = qcom_dsp.FASTRPC_IOCTL_MMAP(self.rpc_fd, fd=-1, flags=in_args[0].cast('I')[2], vaddrin=0, size=in_args[0].cast('Q')[3])
         out_args[0].cast('Q')[0:2] = array.array('Q', [0, st.vaddrout])
       else: raise RuntimeError(f"Unknown op: {sc=:X}")
 
