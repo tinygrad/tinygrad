@@ -162,6 +162,10 @@ class TestDSPPrefetch(unittest.TestCase):
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPMemory(unittest.TestCase):
+  def test_from_blob(self):
+    x = np.arange(4)
+    with self.assertRaisesRegex(AssertionError, "external pointer"): Tensor.from_blob(x.ctypes.data, x.shape)
+
   def test_freed_memory_is_reused(self): # 4 GB in all, which is more than the DSP can address
     for i in range(64): Buffer("DSP", (64 << 20) + i, preallocate=True)
     self.assertEqual((Tensor([1, 2, 3]) + 1).tolist(), [2, 3, 4])

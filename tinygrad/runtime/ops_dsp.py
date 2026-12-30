@@ -157,6 +157,7 @@ class DSPAllocator(Allocator['DSPDevice']):
     self.freed:list[BufferStorage] = []
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    assert options.external_ptr is None, "the DSP can't use an external pointer"
     while self.freed: (storage:=self.freed.pop()).meta.free(storage.buf)
     for chunk in self.chunks:
       with contextlib.suppress(MemoryError): return self._suballoc(*chunk, size)
