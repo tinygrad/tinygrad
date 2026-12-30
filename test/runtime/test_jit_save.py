@@ -1,7 +1,7 @@
 import pathlib, tempfile, unittest
 import numpy as np
 from test.helpers import needs_devices
-from tinygrad import Tensor, TinyJit, Variable, Device
+from tinygrad import Tensor, TinyJit, Variable, Device, dtypes
 from tinygrad.engine.jit import JitError, jit_save, jit_load
 from tinygrad.nn.state import safe_save, safe_load, safe_load_metadata
 
@@ -51,6 +51,22 @@ class TestJitSave(unittest.TestCase):
     self.assertEqual(loaded["read"](self.x).tolist(), list(range(3, 2051, 2)))
     with self.assertRaises(KeyError): jit_load(self.fn)
 
+  def test_refs_views(self):
+    a = Tensor.zeros(16, dtype=dtypes.float32).contiguous().realize()
+    jit_save(self._capture(lambda: a.clone()), self.fn, refs={"a": a})
+    raw = Tensor(np.arange(16, dtype=np.float32).view(np.uint8)).realize()
+    wb = raw.bitcast(dtypes.float32)
+    loaded = jit_load(self.fn, refs={"a": wb})
+    self.assertIn(raw.uop.buffer, [u.buffer for u in loaded.captured.src[2].src])
+    np.testing.assert_equal(loaded().numpy(), np.arange(16, dtype=np.float32))
+    # non-contiguous view ref must not silently double-transpose
+    wt = Tensor(np.arange(16, dtype=np.float32).reshape(4, 4)).realize().T
+    jit_save(self._capture(lambda: wt.clone()), self.fn, refs={"w": wt})
+    with self.assertRaises(RuntimeError): jit_load(self.fn, refs={"w": wt})
+    fp8 = Tensor(np.arange(16, 32, dtype=np.uint8)).bitcast(dtypes.fp8e4m3fnuz).realize()
+    jit_save(self._capture(lambda: fp8.bitcast(dtypes.uint8).clone()), self.fn)
+    np.testing.assert_equal(jit_load(self.fn)().numpy(), np.arange(16, 32, dtype=np.uint8))
+
   @needs_devices(3)
   def test_multi(self):
     devices = (f"{Device.DEFAULT}:1", f"{Device.DEFAULT}:2")
@@ -61,6 +77,13 @@ class TestJitSave(unittest.TestCase):
       for refs in (None, [w]):
         jit_save(jit, self.fn, refs=refs)
         np.testing.assert_equal(jit_load(self.fn, refs=refs)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
+    ws = Tensor(np.arange(64, dtype=np.uint8)).reshape(4, 16).shard(devices, 0).contiguous().realize().bitcast(dtypes.float32)
+    ws2 = Tensor(np.arange(64, 128, dtype=np.uint8)).reshape(4, 16).shard(devices, 0).contiguous().realize().bitcast(dtypes.float32)
+    jit_save(self._capture(lambda: ws.clone()), self.fn, refs={"w": ws})
+    with self.assertRaises(KeyError): jit_load(self.fn)
+    loaded = jit_load(self.fn, refs={"w": ws2})
+    self.assertIn(ws2.uop.storage_base.buffer, [u.buffer for u in loaded.captured.src[2].src])
+    np.testing.assert_equal(loaded().numpy(), ws2.numpy())
 
 if __name__ == '__main__':
   unittest.main()

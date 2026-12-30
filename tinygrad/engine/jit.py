@@ -169,7 +169,8 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   if any(b.on_disk() for b in bufs): raise JitError("cannot save a JIT that reads from DISK")
   names = {t.uop.storage_base:name for name,t in get_state_dict(refs).items()}
   externs = {b:(e:=b.as_extern(-1-i)).replace(arg=replace(e.arg, name=names.get(b))) for i,b in enumerate(bufs)}
-  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items() if b not in names}
+  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b).bitcast("uint8")
+             for b,e in externs.items() if b not in names}
   uir = render_uir(captured.substitute(externs, walk=True), color=False)
   safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
 
@@ -184,7 +185,11 @@ def jit_load(fn:str, refs:Any=None) -> Any:
   extern_of = {e.device:e for e in spans}
   staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
   weights = {e:staged.get(e.device, data).shrink((span,)).shard(to_tuple(e.device), 0) for e,span in spans.items()}
-  weights |= {e:state[e.arg.name].to(e.device) for e in externs if e.arg.name is not None}
+  for e in externs:
+    if e.arg.name is not None:
+      u = (t := state[e.arg.name]).uop
+      while u.op in (Ops.BITCAST, Ops.RESHAPE, Ops.MAP): u = u.src[0]
+      weights[e] = (Tensor(u) if u.op is Ops.BUFFER else t).to(e.device)
   if weights: Tensor.realize(*weights.values())
 
   captured = captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()}, walk=True)
