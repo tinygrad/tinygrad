@@ -2,13 +2,15 @@ import os, pytest, faulthandler
 
 stderr_fd_key = pytest.StashKey[int]()
 def pytest_configure(config):
+  config.addinivalue_line("markers", "timeout(seconds): per-test timeout in seconds")
   # dup stderr so that we can still write to it in faulthandler even if stderr would be captured
   config.stash[stderr_fd_key] = fd = os.dup(2)
   config.add_cleanup(lambda: os.close(fd))
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
-  faulthandler.dump_traceback_later(int(os.getenv("TEST_TIMEOUT", 180)), file=item.config.stash[stderr_fd_key], exit=True)
+  timeout = int(os.getenv("TEST_TIMEOUT", m.args[0] if (m := item.get_closest_marker("timeout")) else 180))
+  faulthandler.dump_traceback_later(timeout, file=item.config.stash[stderr_fd_key], exit=True)
   try: yield
   finally: faulthandler.cancel_dump_traceback_later()
 
