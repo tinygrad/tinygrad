@@ -136,7 +136,6 @@ def do_devectorize(b:UOp, ctx:Renderer):
 def stack_operands(u:UOp):
   # what isn't a vector value yet becomes a STACK of its lanes
   done = GroupOp.Elementwise|{Ops.STACK, Ops.WMMA}
-  if all(x.op in done for x in u.src): return None
   return u.replace(src=tuple(x if x.op in done else UOp.stack(*index_lanes(x)) for x in u.src))
 
 devectorizer2 = pm_mops+PatternMatcher([
