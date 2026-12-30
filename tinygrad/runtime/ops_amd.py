@@ -1,13 +1,13 @@
 from __future__ import annotations
 from typing import Any, Callable, cast
-import os, array, ctypes, struct, functools, mmap, errno, contextlib, itertools, atexit, select, fcntl
+import os, array, ctypes, functools, mmap, errno, contextlib, itertools, atexit, select, fcntl
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import to_name
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import DEV, getenv, round_up, colored, pluralize, pad_bytes
+from tinygrad.helpers import DEV, getenv, round_up, pluralize, pad_bytes
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_drm, libusb
@@ -15,8 +15,8 @@ from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, mem_copy
 from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
-from tinygrad.runtime.support.queue_amd import SQTT, PMC, SQTT_ITRACE_SE_MASK, RING_SIZE, CUS, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401
-from tinygrad.runtime.support.queue_amd import gc_for, xccs_for, se_for, pmc_on, sqtt_on, prof_slots, pmc_schedule
+from tinygrad.runtime.support.queue_amd import SQTT, PMC, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401 # saved profiles name them here
+from tinygrad.runtime.support.queue_amd import RING_SIZE, CUS, AMDProfiler, xccs_for, pmc_on, sqtt_on
 from tinygrad.runtime.ops_asm24 import ASM24Device, usb_open, usb_mem
 from tinygrad.runtime.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, psp_prep_msg1, VERSIONS
@@ -422,9 +422,7 @@ class AMDDevice(Compiled):
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
 
-    self.pmc_enabled, self.sqtt_enabled, self.prof_slots, self.prof_read = pmc_on(), sqtt_on(), prof_slots(), 0
-    self.sqtt_win = (getenv("SQTT_BUFFER_SIZE", 256) << 20) // self.prof_slots # mb, per shader engine
-    Compiled.link_bufs |= {to_name(self.device, n): lambda b, n=n: getattr(self, n) for n in ("prof_log", "pmc_buf", "sqtt_buf", "sqtt_wptrs")}
+    self.prof = AMDProfiler(self.device)
 
   def on_device_hang(self): self.iface.on_device_hang()
 
@@ -460,47 +458,6 @@ class AMDDevice(Compiled):
       self.scratch, self.scratch_psize = Buffer(self.device, size, options=BufferSpec(nolru=True), preallocate=True), psize
     return self.scratch
 
-  def _prof_buffer(self, size:int, dtype, uncached:bool=True) -> Buffer:
-    spec = BufferSpec(nolru=True, uncached=uncached, cpu_access=True)
-    return Buffer(self.device, nbytes:=size * dtype.itemsize, options=spec, initial_value=bytes(nbytes))
-
-  @functools.cached_property
-  def prof_log(self) -> Buffer: return self._prof_buffer(1 + self.prof_slots, dtypes.uint64)
-  @functools.cached_property
-  def pmc_sched(self) -> list[PMCSample]: return [smp for smp, _, _ in pmc_schedule(self.device)]
-  @property
-  def pmc_size(self) -> int: return self.pmc_sched[-1].off + self.pmc_sched[-1].size
-  @functools.cached_property
-  def pmc_buf(self) -> Buffer: return self._prof_buffer(self.pmc_size * self.prof_slots, dtypes.uint8)
-  @functools.cached_property
-  def sqtt_ses(self) -> int: return se_for(self.device) * xccs_for(self.device)
-  @functools.cached_property
-  def sqtt_buf(self) -> Buffer: return self._prof_buffer(self.sqtt_win * self.prof_slots * self.sqtt_ses, dtypes.uint8, uncached=False)
-  @functools.cached_property
-  def sqtt_wptrs(self) -> Buffer: return self._prof_buffer(self.prof_slots * self.sqtt_ses, dtypes.uint32)
-
-  def sqtt_trace(self, slot:int, se:int) -> bytes:
-    off, gc = (se * self.prof_slots + slot) * self.sqtt_win, gc_for(self.device)
-    wptr = (self.sqtt_wptrs.host.view(fmt='I')[slot * self.sqtt_ses + se] & 0x1FFFFFFF) * 32
-    if gc.version[:2] == (11, 0): wptr -= (((self.sqtt_buf._buf + off) // 32) & 0x1FFFFFFF) * 32
-    assert 0 <= wptr <= self.sqtt_win, f"{wptr} > {self.sqtt_win}, should never happen"
-    if wptr >= self.sqtt_win - 32: # the wptr stops at the last dword when the window overflows
-      print(colored(f"{self.device}: Warning: SQTT buffer is full (SE {se})! Increase SQTT buffer with SQTT_BUFFER_SIZE=X (in MB)", "yellow"))
-    blob = bytes(self.sqtt_buf.host.view(fmt='B')[off:off + wptr])
-    return (struct.pack('<Q', 0x11 | (4 << 13) | (0xf << 16) | (se << 24)) + blob) if gc.version[0] == 9 else blob
-
   def collect_prof(self):
-    if self.pmc_enabled or self.sqtt_enabled:
-      log = self.prof_log.host.view(fmt='Q')
-      if (lost:=log[0] - self.prof_read - self.prof_slots) > 0:
-        print(colored(f"{self.device}: Warning: {lost} kernel profiles were overwritten: synchronize more often or raise PROF_SLOTS", "yellow"))
-      for k in range(max(self.prof_read, log[0] - self.prof_slots), log[0]):
-        slot, tag = k % self.prof_slots, log[1 + k % self.prof_slots]
-        if self.pmc_enabled:
-          blob = bytes(self.pmc_buf.host.view(fmt='B')[slot * self.pmc_size:(slot + 1) * self.pmc_size])
-          Compiled.profile_events.append(ProfilePMCEvent(self.device, tag, self.pmc_sched, blob, k))
-        for se in range(self.sqtt_ses if self.sqtt_enabled else 0):
-          itrace = bool((SQTT_ITRACE_SE_MASK.value >> se) & 1)
-          Compiled.profile_events.append(ProfileSQTTEvent(self.device, tag, se, self.sqtt_trace(slot, se), itrace, k))
-      self.prof_read = log[0]
+    self.prof.collect()
     super().collect_prof()
