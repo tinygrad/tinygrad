@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tinygrad.runtime.autogen import bnxt
-from tinygrad.runtime.support.rdma.bnxtdev import BNXT_BACKING_STORE, BNXTDev, BNXTQP, alloc_queue, cqe_ready, msn_entry
-from tinygrad.runtime.support.rdma.bnxtdev import RING_ENTRIES, CQ_ENTRIES, WQE_SIZE
+from extra.bnxt_driver.bnxtdev import BNXT_BACKING_STORE, BNXTDev, BNXTQP, alloc_queue, cqe_ready, msn_entry
+from extra.bnxt_driver.bnxtdev import RING_ENTRIES, CQ_ENTRIES, WQE_SIZE
 from tinygrad.runtime.support.system import ipv4_to_gid
 
 class FakePCI:
@@ -48,7 +48,7 @@ class TestMemory(unittest.TestCase):
     self.assertEqual(len(BNXT_BACKING_STORE), 9)
     dev = FakeDev()
     small = ((0, 6), (15, 0))
-    with patch("tinygrad.runtime.support.rdma.bnxtdev.BNXT_BACKING_STORE", small): BNXTDev.setup_backing_store(dev)
+    with patch("extra.bnxt_driver.bnxtdev.BNXT_BACKING_STORE", small): BNXTDev.setup_backing_store(dev)
     cfg = [fields for name, fields in dev.calls if name == "func_backing_store_cfg_v2"]
     self.assertEqual([(x["type"], x["instance"]) for x in cfg], [(0, 0), (0, 2), (15, 0)])
     self.assertTrue(all(not x["flags"] for x in cfg[:-1]))
@@ -57,7 +57,7 @@ class TestMemory(unittest.TestCase):
 
 class TestRCFW(unittest.TestCase):
   def setUp(self):
-    patch("tinygrad.runtime.support.rdma.bnxtdev.System.memory_barrier").start()
+    patch("extra.bnxt_driver.bnxtdev.System.memory_barrier").start()
     self.addCleanup(patch.stopall)
 
   def test_doorbell_encodes_xid_type_and_index(self):

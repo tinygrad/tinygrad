@@ -2,7 +2,7 @@
 """CPU-driven SEND/RECV between hosts. Sync the tree first and run with PYTHONPATH=."""
 import atexit, json, shlex, subprocess, sys, time
 from tinygrad.helpers import getenv
-from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP
+from extra.bnxt_driver.bnxtdev import BNXTDev, BNXTQP
 from tinygrad.runtime.support.system import PCIDevice
 
 SIZE, ITERS = getenv("SIZE", 0x2000), getenv("ITERS", 257)

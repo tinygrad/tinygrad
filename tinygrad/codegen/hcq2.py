@@ -166,7 +166,7 @@ def split_rdma(dst:UOp, src:UOp) -> UOp|None:
   if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
 
   if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
-  from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
+  from extra.bnxt_driver.ops_rdma import rdma_nic_for, rdma_copy
   if None in (nics:=[rdma_nic_for(Device[d], Device[min(devs)]) for d in devs]): return None
   pair = (min(devs), max(devs))
   return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
