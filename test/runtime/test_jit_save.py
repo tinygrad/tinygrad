@@ -52,9 +52,10 @@ class TestJitSave(unittest.TestCase):
     with self.assertRaises(KeyError): jit_load(self.fn)
 
   def test_fp8(self):
-    fp8 = Tensor(np.arange(16, 32, dtype=np.uint8)).bitcast(dtypes.fp8e4m3fnuz).realize()
-    jit_save(self._capture(lambda: fp8.bitcast(dtypes.uint8).clone()), self.fn)
-    np.testing.assert_equal(jit_load(self.fn)().numpy(), np.arange(16, 32, dtype=np.uint8))
+    for dt in dtypes.fp8_fnuz:
+      fp8 = Tensor(np.arange(16, 32, dtype=np.uint8)).bitcast(dt).realize()
+      jit_save(self._capture(lambda: fp8.bitcast(dtypes.uint8).clone()), self.fn)
+      np.testing.assert_equal(jit_load(self.fn)().numpy(), np.arange(16, 32, dtype=np.uint8))
 
   @needs_devices(3)
   def test_multi(self):

@@ -171,7 +171,7 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   names = {t.uop.storage_base:name for name,t in get_state_dict(refs).items()}
   externs = {b:(e:=b.as_extern(-1-i)).replace(arg=replace(e.arg, name=names.get(b))) for i,b in enumerate(bufs)}
   weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items() if b not in names}
-  weights = {k:v.bitcast(dtypes.uint8) if v.dtype == dtypes.fp8e4m3fnuz else v for k,v in weights.items()}
+  weights = {k:v.bitcast(dtypes.uint8) if v.dtype in dtypes.fp8_fnuz else v for k,v in weights.items()}
   uir = render_uir(captured.substitute(externs, walk=True), color=False)
   safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
 
