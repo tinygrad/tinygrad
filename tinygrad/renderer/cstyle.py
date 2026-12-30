@@ -312,10 +312,9 @@ class ClangRenderer(CStyleLanguage):
     return f"__builtin_convertvector({val}, {self.render_type(u)})" if u.shape else super().render_cast(u, val)
 
   def render_vector_prefix(self, dt:DType, count:int) -> str:
-    # round (down) to power of two (this is actually the default clang behavior)
-    alignment = dt.itemsize if self.target.device in ("CPU", "DSP") else (2**int(math.log2(dt.itemsize * count)) if not dtypes.is_bool(dt) else 1)
+    # vector accesses can start at any element
     vec = self._render_dtype(dt, count, AddrSpace.REG)
-    return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({alignment}),ext_vector_type({count})));"
+    return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}),ext_vector_type({count})));"
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     defines = '\n'.join(self.render_vector_prefix(dt, count) for dt, count in uops_to_dtypes(uops) if count > 1)
