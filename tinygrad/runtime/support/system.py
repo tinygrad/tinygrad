@@ -112,11 +112,12 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 # *** pci
 
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
-  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] + [("bars", ctypes.c_uint64 * 6)] + # here
+  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] +
+                        [("bars", ctypes.c_uint64 * 3 * 6)] + # of a bar: its address here, its address on the bus, its size
                         [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint64)]) # where it is on the bus, its vendor and device
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
-  addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar).load()
+  addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar * 3).load()
   return UOp.param(0, dtype, numel, name=name, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(numel), addr))
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
@@ -173,13 +174,16 @@ def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -
     if knob.read_text().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
 
   # start, end and flags of each bar are a row of resource
-  bars, rows = {}, [[int(x, 16) for x in line.split()] for line in pathlib.Path(f"{sysfs}/resource").read_text().splitlines()[:6]]
+  rows = [[int(x, 16) for x in line.split()] for line in pathlib.Path(f"{sysfs}/resource").read_text().splitlines()[:6]]
   for i, (start, end, flags) in enumerate(rows):
     if not flags & 0x200: continue # io ports
     fd, off = (state.vfio, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
-    state.bars[i] = addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
-    bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
-  return bars
+    state.bars[i][:] = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off), start, size
+  return pci_bars(state)
+
+def pci_bars(state:PCIDevState) -> dict[int, Buffer]: # the bars an open mapped
+  return {i: Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
+          for i, (addr, start, size) in enumerate(state.bars) if addr}
 
 @functools.cache
 def bus_addr(bar:Buffer) -> int: # an iova is mapped on first use: slow for a large bar
@@ -212,6 +216,65 @@ def pci_reset(s:UOp) -> UOp:
   request = UOp.const(base << 8 | nr, dtypes.uint32)
   s = UOp.cond(vfio_dev.ne(0), lambda s: s.after(UOp.ccall(libc.dll.ioctl, vfio_dev.after(s), request, UOp.const(0, dtypes.uint64))), s)
   return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
+
+def sysfs_write(s:UOp, dev:UOp, path:str, data:UOp, size:int) -> UOp: # a file that is not there is not written
+  fd = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=path.encode() + b"\0").index(0), os.O_WRONLY)
+  return s.after(UOp.ccall(libc.close, fd.after(UOp.ccall(libc.write, fd, data, UOp.const(size, dtypes.uint64)))))
+
+@uopfunc
+def pci_open_sysfs(s:UOp, vram_bar:int) -> UOp: # sysfs gives a device to its user: no driver on it, no functions next to it, enabled
+  name, one = s.bitcast(dtypes.uint8).index(PCIDevState.name.offset), UOp(Ops.BINARY, arg=b"1").index(0)
+  bus = UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=b"/sys/bus/pci/devices\0").index(0), os.O_RDONLY)
+  dev = UOp.ccall(libc.dll.openat, bus, name, os.O_RDONLY)
+  s = sysfs_write(s, dev, "driver/unbind", name, 12)
+  fn = UOp.range(7, next(UOp.unique_num), dtype=dtypes.int)
+  sibling = UOp.placeholder((16,), dtypes.uint8, addrspace=AddrSpace.REG)
+  copied = UOp.ccall(libc.memcpy, sibling.after(s, fn).index(0), name, UOp.const(16, dtypes.uint64))
+  named = sibling.after(copied).index(11).store((fn + ord("1")).cast(dtypes.uint8)) # its function is the last character
+  removed = sysfs_write(s.after(named), UOp.ccall(libc.dll.openat, bus, sibling.after(named).index(0), os.O_RDONLY), "remove", one, 1)
+  s = sysfs_write(s.after(UOp(Ops.NOOP).after(removed).end(fn)), dev, "enable", one, 1)
+
+  # a resizable bar gets its largest size: the file has the sizes it can be, 1 MB << bit
+  text = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
+  resize = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=f"resource{vram_bar}_resize\0".encode()).index(0), os.O_RDWR)
+  read = UOp.ccall(libc.read, resize, text.after(UOp.ccall(libc.memset, text.index(0), 0, UOp.const(32, dtypes.uint64))).index(0),
+                   UOp.const(31, dtypes.uint64))
+  sizes = UOp.ccall(libc.dll.strtol, text.after(read).index(0), UOp.const(0, dtypes.uint64), 16)
+  largest = ((sizes >> (bit:=UOp.range(31, next(UOp.unique_num), dtype=dtypes.int))) & 1).ne(0).where(bit, 0).reduce(bit, arg=Ops.MAX)
+  s = s.after(UOp.ccall(libc.close, resize.after(UOp.ccall(libc.dll.dprintf, resize, UOp(Ops.BINARY, arg=b"%d\0").index(0), largest))))
+
+  cfg = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=b"config\0").index(0), os.O_RDWR | os.O_SYNC)
+  reset = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=b"reset\0").index(0), os.O_WRONLY)
+  s = s.after(s.cfield(PCIDevState.cfg).store(cfg.cast(dtypes.uint64)))
+  s = s.after(s.cfield(PCIDevState.reset).store((reset < 0).where(0, reset).cast(dtypes.uint64)))
+  s = wait_cond(s, lambda s: (s, s.cfield(PCIDevState.cfg).load().cast(dtypes.int64) >= 0), timeout_ms=0, err="its config in sysfs does not open")
+
+  # the locked pages it is given stay where they are
+  knob, char = "/proc/sys/vm/compact_unevictable_allowed", UOp.placeholder((1,), dtypes.uint8, addrspace=AddrSpace.REG)
+  def moves(s:UOp) -> tuple[UOp, UOp]:
+    fd = UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=knob.encode() + b"\0").index(0).after(s), os.O_RDONLY)
+    closed = UOp.ccall(libc.close, fd.after(UOp.ccall(libc.read, fd, char.after(s).index(0), UOp.const(1, dtypes.uint64))))
+    return s.after(val:=char.after(closed).index(0).load()), val.ne(ord("0"))
+  s, moving = moves(s)
+  fix = UOp(Ops.BINARY, arg=f"sudo sh -c 'echo 0 > {knob}'\0".encode()).index(0)
+  s = UOp.cond(moving, lambda s: s.after(UOp.ccall(libc.dll.system, fix.after(s))), s)
+  s = wait_cond(s, moves, value=False, timeout_ms=0, err="run `sudo sysctl vm.compact_unevictable_allowed=0`")
+
+  # a bar that is memory is mapped here. Its address on the bus is in the config
+  for i in range(6):
+    fd = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=f"resource{i}\0".encode()).index(0), os.O_RDWR | os.O_SYNC)
+    size = UOp.ccall(libc.lseek, fd, UOp.const(0, dtypes.int64), os.SEEK_END).cast(dtypes.uint64) # of a file of sysfs: of its bar
+    prot, off = mmap.PROT_READ | mmap.PROT_WRITE, UOp.const(0, dtypes.int64)
+    addr = UOp.ccall(libc.mmap, UOp.const(0, dtypes.uint64), size, prot, mmap.MAP_SHARED, fd, off)
+    def mapped(s:UOp, i=i, addr=addr, size=size) -> UOp:
+      s, low = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4, 4)
+      s, high = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4 + 4, 4) if i < 5 else (s, UOp.const(0, dtypes.uint32))
+      wide = (low & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
+      on_bus = (low & ~0xf).cast(dtypes.uint64) | wide.where(high.cast(dtypes.uint64) << 32, 0)
+      row = s.bitcast(dtypes.uint64).shrink(((first:=PCIDevState.bars.offset // 8 + i * 3, first + 3),))
+      return s.after(*[row.index(j).store(val) for j, val in enumerate((addr, on_bus, size))])
+    s = UOp.cond(addr.ne(0xffffffffffffffff), mapped, s)
+  return s.sink()
 
 class PCIState(c.Struct): # bars: address, and what it reads after all ones
   _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]

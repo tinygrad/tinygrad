@@ -322,7 +322,7 @@ class USBIface(PCIIface):
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
     sram = cast(Buffer, Compiled.link_bufs[to_name(self.host, "sram")]).ensure_allocated()
-    for i, bar in self.bars.items(): self.state.bars[i] = bar._buf
+    for i, bar in self.bars.items(): self.state.bars[i][0] = bar._buf
     self.node_state = cast(Buffer, Compiled.link_bufs.setdefault(to_name(self.host, "am_state"), Buffer(self.host, sz))) # programs stay linked to it
 
     # the 8051 has no room for the large data of its programs: it is in vram, past what a boot uses

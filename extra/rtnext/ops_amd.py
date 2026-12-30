@@ -13,6 +13,7 @@ from tinygrad.runtime.autogen import hsa
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
+from tinygrad.runtime.support.system import ErrorState, PCIDevState, pci_open_sysfs, pci_bars
 from tinygrad.runtime.support.queue_amd import RING_SIZE, CUS, AMDProfiler, xccs_for
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_boot, am_fini, am_recover, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_pte, VRAM, HOST, HOST_SIZE, VRAM_USED
@@ -70,7 +71,12 @@ def pci_dev_cnt(states:Buffer) -> int: # a row of the states gets what a program
     row.name, row.ids = name.encode(), pci_id << 16 | 0x1002
   return len(gpus)
 
-PCIIface = DevIface(am_boot, am_fini, am_recover)
+@uopfunc
+def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a gpu
+  s = UOp.cond(s.cfield(PCIDevState.cfg).load().eq(0), lambda s: s.after(pci_open_sysfs(s, 0)), s) # vfio has it open
+  return UOp.cond(s.cfield(ErrorState.err).load().eq(0), lambda s: s.after(am_boot(s, arch)), s).sink()
+
+PCIIface = DevIface(pci_init_gpu, am_fini, am_recover)
 
 # *** device
 
@@ -134,9 +140,10 @@ class AMDDevice(Compiled):
 
     # until core boots the gpus of a linear at once, a device boots its own
     fcntl.lockf(lock_fd:=flock_acquire(f"am_{self.name}.lock"), fcntl.LOCK_EX) # am_smi does not read a gpu that boots
-    self.bars = pci_open(self.name, self.state, 0, "bus") # no flr on amd
+    if os.path.exists(f"/sys/bus/pci/devices/{self.name}/iommu_group"): pci_open(self.name, self.state, 0, "bus") # vfio is not a program yet
     self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.iface.init(AMDDevice.states, AMDDevice.gpu, [self.id])
+    self.bars = pci_bars(self.state)
     self.allocator.vram, self.allocator.host_ptes = gmc_init_pages(self)
     self.vram_used = self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
     self.vram_used[0] = 0

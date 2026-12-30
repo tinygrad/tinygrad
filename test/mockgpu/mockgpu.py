@@ -3,11 +3,11 @@ from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up
 from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import sint, UOp, UPat, Ops, PatternMatcher, KernelInfo
-from tinygrad.runtime.support.system import FileIOInterface
+from tinygrad.runtime.support.system import FileIOInterface, PCIDevState
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
-from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver
+from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver, PCIBUS, pci_open as mock_pci_open
 start = time.perf_counter()
 
 drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver, "MOCKUSB+AMD": AMUSBDriver,
@@ -53,6 +53,12 @@ def hook_reg(regs:UOp, i:UOp, val:UOp|None=None) -> UOp|None:
   return UOp.native("mockgpu_write_reg").call(addr, val)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.var("regs").index(UPat.var("i")).load(), hook_reg),
                                             (UPat.var("regs").index(UPat.var("i")).store(UPat.var("val")), hook_reg)])
+
+@mock_callback
+def mockgpu_pci_open(state:int): mock_pci_open(PCIBUS, PCIDevState.from_address(state), 0) # the files of the mock are python's
+setattr(libc.dll, "mockgpu_pci_open", mockgpu_pci_open)
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK, name="fn"), UPat.var("s"))), lambda fn, s:
+  UOp.native("mockgpu_pci_open").call(s.index(0)) if fn.arg.name == "pci_open_sysfs" else None)])
 
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
