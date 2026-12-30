@@ -185,11 +185,7 @@ def jit_load(fn:str, refs:Any=None) -> Any:
   extern_of = {e.device:e for e in spans}
   staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
   weights = {e:staged.get(e.device, data).shrink((span,)).shard(to_tuple(e.device), 0) for e,span in spans.items()}
-  for e in externs:
-    if e.arg.name is not None:
-      u = (t := state[e.arg.name]).uop
-      while u.op in (Ops.BITCAST, Ops.RESHAPE, Ops.MAP): u = u.src[0]
-      weights[e] = (Tensor(u) if u.op is Ops.BUFFER else t).to(e.device)
+  weights |= {e:state[e.arg.name].to(e.device) for e in externs if e.arg.name is not None}
   if weights: Tensor.realize(*weights.values())
 
   captured = captured.substitute({e:UOp.from_buffer(t.uop.buffer, e.dtype) for e,t in weights.items()}, walk=True)
