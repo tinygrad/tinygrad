@@ -788,6 +788,66 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     return X.permute(*argsort(perm)) if perm else X
   def Upsample(X:Tensor, scales:Sequence[float], mode:str): return Resize(X=X, scales=scales, mode=mode)  # deprecated
 
+  def GridSample(X:Tensor, grid:Tensor, mode:str="linear", padding_mode:str="zeros", align_corners:int=0):
+    mode = {"bilinear": "linear", "bicubic": "cubic"}.get(mode, mode)
+    if mode not in ("linear", "nearest", "cubic"): raise ValueError(f"invalid GridSample {mode=}")
+    if padding_mode not in ("zeros", "border", "reflection"): raise ValueError(f"invalid GridSample {padding_mode=}")
+    N, C, *dims = cast(tuple[int, ...], X.shape)
+    r = len(dims)
+    assert r >= 1 and grid.ndim == r + 2 and grid.shape[0] == N and grid.shape[-1] == r
+    g_shape = cast(tuple[int, ...], grid.shape[1:-1])
+    out_n = prod(g_shape)
+    if N == 0 or C == 0 or out_n == 0: return Tensor.empty(N, C, *g_shape, dtype=X.dtype, device=X.device)
+
+    def _reflect(v:Tensor, lo:float, hi:float) -> Tensor:
+      if hi == lo: return v.const_like(lo)
+      rng = hi - lo
+      t = (v - lo) % (2 * rng)
+      return lo + (t > rng).where(2 * rng - t, t)
+    def _w01(x:Tensor) -> Tensor: return polyN(x, [1.25, -2.25, 0.0, 1.0])
+    def _w12(x:Tensor) -> Tensor: return polyN(x, [-0.75, 3.75, -6.0, 3.0])
+
+    axis_taps: list[list[tuple[Tensor, Tensor|None, Tensor|None]]] = []
+    for d, sz in enumerate(dims):
+      g = grid[..., r - 1 - d]
+      c = (g + 1) * (sz - 1) / 2 if align_corners else ((g + 1) * sz - 1) / 2
+      lo, hi = (0.0, sz - 1.0) if align_corners else (-0.5, sz - 0.5)
+      if mode == "nearest":
+        raw_taps: list[tuple[Tensor, Tensor|None]] = [(c.round(), None)]
+      else:
+        if padding_mode == "reflection": c = _reflect(c, lo, hi)
+        i0 = c.floor()
+        t = c - i0
+        if mode == "linear": raw_taps = [(i0, 1 - t), (i0 + 1, t)]
+        else: raw_taps = [(i0 - 1, _w12(t + 1)), (i0, _w01(t)), (i0 + 1, _w01(1 - t)), (i0 + 2, _w12(2 - t))]
+
+      taps: list[tuple[Tensor, Tensor|None, Tensor|None]] = []
+      for idx_f, w in raw_taps:
+        if padding_mode == "reflection": idx_i, valid = _reflect(idx_f, lo, hi).round().int().clamp(0, sz - 1), None
+        elif padding_mode == "border": idx_i, valid = idx_f.int().clamp(0, sz - 1), None
+        else:
+          idx_i = idx_f.int()
+          valid, idx_i = (idx_i >= 0) & (idx_i < sz), idx_i.clamp(0, sz - 1)
+        taps.append((idx_i, valid, w))
+      axis_taps.append(taps)
+
+    flat = X.reshape(N, C, prod(dims))
+    def _interp(d:int, flat_idx:Tensor|None, valid:Tensor|None) -> Tensor:
+      if d == r:
+        assert flat_idx is not None
+        vals = flat.gather(2, flat_idx.reshape(N, 1, out_n).expand(N, C, out_n))
+        return valid.reshape(N, 1, out_n).where(vals, 0) if valid is not None else vals
+      res: Tensor|None = None
+      for idx_i, v, w in axis_taps[d]:
+        nv = v if valid is None else (valid & v if v is not None else valid)
+        term = _interp(d + 1, idx_i if flat_idx is None else flat_idx * dims[d] + idx_i, nv)
+        if w is not None: term = term * w.reshape(N, 1, out_n)
+        res = term if res is None else res + term
+      assert res is not None
+      return res
+
+    return _interp(0, None, None).reshape(N, C, *g_shape).cast(X.dtype)
+
   def TopK(X:Tensor, K:int|list[int], axis:int=-1, largest:int=1, sorted:int=1):  # noqa: A002 # pylint: disable=redefined-builtin
     val, idx = X.topk(_resolve_const(K), axis, bool(largest), bool(sorted))
     return val, idx.cast(dtypes.int64)

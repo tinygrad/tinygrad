@@ -77,6 +77,38 @@ class TestMainOnnxOps(TestOnnxOps):
     outputs = ["y"]
     self.helper_test_single_op("Conv", inputs, attributes, outputs, atol=1e-4)
 
+  def test_grid_sample(self):
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((2, 3, 5, 7)).astype(np.float32)
+    grid = rng.uniform(-1.5, 1.5, size=(2, 4, 6, 2)).astype(np.float32)
+    for mode in ["linear", "nearest", "cubic"]:
+      for padding_mode in ["zeros", "border", "reflection"]:
+        for align_corners in [0, 1]:
+          with self.subTest(mode=mode, padding_mode=padding_mode, align_corners=align_corners):
+            self.helper_test_single_op("GridSample", {"X": X, "grid": grid},
+                                       {"mode": mode, "padding_mode": padding_mode, "align_corners": align_corners}, ["Y"], atol=1e-5, rtol=1e-5)
+    # degenerate spatial dim=1 with align_corners=1 and reflection must not divide by zero
+    X1 = rng.standard_normal((1, 2, 4, 1)).astype(np.float32)
+    G1 = rng.uniform(-2.0, 2.0, size=(1, 3, 3, 2)).astype(np.float32)
+    for mode in ["linear", "nearest", "cubic"]:
+      with self.subTest(degenerate=True, mode=mode):
+        self.helper_test_single_op("GridSample", {"X": X1, "grid": G1},
+                                   {"mode": mode, "padding_mode": "reflection", "align_corners": 1}, ["Y"], atol=1e-5, rtol=1e-5)
+    # 5D volumetric
+    X5 = rng.standard_normal((2, 2, 3, 4, 5)).astype(np.float32)
+    G5 = rng.uniform(-1.5, 1.5, size=(2, 3, 3, 4, 3)).astype(np.float32)
+    for mode in ["linear", "nearest"]:
+      with self.subTest(volumetric=True, mode=mode):
+        self.helper_test_single_op("GridSample", {"X": X5, "grid": G5},
+                                   {"mode": mode, "padding_mode": "reflection", "align_corners": 0}, ["Y"], atol=1e-5, rtol=1e-5)
+    # preserves X dtype when grid has a different float dtype and avoids NaN poisoning on zeros padding
+    from tinygrad.nn.onnx import onnx_ops
+    out_fp16 = onnx_ops["GridSample"](Tensor(X.astype(np.float16)), Tensor(grid))
+    self.assertEqual(out_fp16.dtype, dtypes.float16)
+    X_nan = Tensor(np.full((1, 1, 3, 3), np.nan, dtype=np.float32))
+    G_oob = Tensor(np.array([[[[5.0, 5.0], [-5.0, -5.0]]]], dtype=np.float32))
+    self.assertEqual(onnx_ops["GridSample"](X_nan, G_oob, padding_mode="zeros").tolist(), [[[[0.0, 0.0]]]])
+
   def test_pad_constant_value_zero(self):
     from tinygrad.nn.onnx import onnx_ops
     Pad = onnx_ops["Pad"]
