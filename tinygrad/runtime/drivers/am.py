@@ -1,7 +1,7 @@
 from __future__ import annotations
 import array, ctypes, functools
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
@@ -9,7 +9,7 @@ from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
+from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -24,10 +24,12 @@ VERSIONS:dict[str, dict[str, tuple[int, int, int]]] = {
   "gfx1201": dict(gc=(12,0,1), sdma=(7,0,1), mp=(14,0,3), nbio=(6,3,1), hdp=(7,0,0), mmhub=(4,1,0), osssys=(7,0,0))}
 
 # the register segments of every instance of an ip block. mi3xx has 4 aids, with 2 xccs and 4 sdmas each
-MI3XX = dict(gc=[(0x2000 + 0x10000 * xcc, 0xa000 + 0x10000 * xcc) for xcc in range(8)], mmhub=[(0x18000 + 0x20000 * aid,) for aid in range(4)],
+MI3XX:dict[str, list[tuple[int, ...]]] = dict(
+  gc=[(0x2000 + 0x10000 * xcc, 0xa000 + 0x10000 * xcc) for xcc in range(8)], mmhub=[(0x18000 + 0x20000 * aid,) for aid in range(4)],
   sdma=[(base + 0x20000 * aid,) for aid in range(4) for base in (0x1260, 0x1860, 0x19400, 0x19800)], hdp=[(0xf20,)], osssys=[(0x10a0,)],
   mp=[(0x16000,)], nbio=[(0x0, 0x14, 0xd20, 0xea0, 0x10400, 0x500000, 0x241b000, 0x2420000, 0x4040000)])
-NAVI = dict(gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x2408800)], sdma=[(0x1260, 0xa000, 0x1c000, 0x2402c00)] * 2,
+NAVI:dict[str, list[tuple[int, ...]]] = dict(
+  gc=[(0x1260, 0xa000, 0x1c000, 0x2402c00)], mmhub=[(0x1a000, 0x2408800)], sdma=[(0x1260, 0xa000, 0x1c000, 0x2402c00)] * 2,
   hdp=[(0xf20, 0x240a400)], osssys=[(0x10a0, 0x240a000)], mp=[(0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00)],
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
@@ -854,7 +856,7 @@ def psp_sos_alive(s:UOp, arch:str) -> tuple[UOp, UOp]:
 def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> UOp: # rows: words of cmd the program fills in
   # The command, and its frame in the ring at the wptr
   s, prev_wptr = RREG32(s, psp_reg(arch, 67))
-  frame_t, mc_base = am.struct_psp_gfx_rb_frame, s.cfield(State.mc_base).load()
+  frame_t, mc_base = cast(Any, am.struct_psp_gfx_rb_frame), s.cfield(State.mc_base).load()
   s = mem_copy(s, vram_for(s), PSP_CMD, bytes(cmd), rows)
   s = mem_copy(s, vram_for(s), PSP_RING + prev_wptr.cast(dtypes.int64) * 4, bytes(frame_t()), [(frame_t.cmd_buf_addr_lo.offset, mc_base + PSP_CMD),
     (frame_t.fence_addr_lo.offset, mc_base + PSP_FENCE), (frame_t.fence_value.offset, prev_wptr + 1)])
@@ -862,7 +864,7 @@ def psp_ring_submit(s:UOp, arch:str, cmd:am.struct_psp_gfx_cmd_resp, rows=()) ->
   # Move the wptr, wait for the fence
   s = WREG32(s, psp_reg(arch, 67), prev_wptr + ctypes.sizeof(frame_t) // 4)
   s = wait_cond(s, lambda s: mem_load(s, vram_for(s), PSP_FENCE // 4), value=prev_wptr + 1, err="sos ring not responding")
-  status = PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.status.offset
+  status = PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + cast(Any, am.struct_psp_gfx_resp).status.offset
   return wait_cond(s, lambda s: mem_load(s, vram_for(s), status // 4), value=0, timeout_ms=0, err=f"psp command {cmd.cmd_id:#x} failed")
 
 def psp_init_blocks(arch:str) -> list[tuple]:
@@ -934,21 +936,21 @@ def psp_ring_create(s:UOp, arch:str) -> UOp:
 
 @uopfunc
 def psp_load_ip_fw(s:UOp, arch:str, fw_type:UOp, size:UOp) -> UOp: # of what is in msg1
-  cmd, ip_fw_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW), am.struct_psp_gfx_cmd_load_ip_fw
+  cmd, ip_fw_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW), cast(Any, am.struct_psp_gfx_cmd_load_ip_fw)
   rows = [(0, s.cfield(State.msg1).load()), (ip_fw_t.fw_size.offset, size), (ip_fw_t.fw_type.offset, fw_type)]
   return psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, [(PSP_CMD_BODY + off, val) for off, val in rows]).sink()
 
 @uopfunc
 def psp_load_toc(s:UOp, arch:str, size:UOp) -> UOp: # TMR is the size the toc asks for
-  cmd, toc_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC), am.struct_psp_gfx_cmd_load_toc
+  cmd, toc_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC), cast(Any, am.struct_psp_gfx_cmd_load_toc)
   rows = [(PSP_CMD_BODY, s.cfield(State.msg1).load()), (PSP_CMD_BODY + toc_t.toc_size.offset, size)]
   s = psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, rows)
-  s, tmr_size = mem_load(s, vram_for(s), (PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + am.struct_psp_gfx_resp.tmr_size.offset) // 4)
+  s, tmr_size = mem_load(s, vram_for(s), (PSP_CMD + am.struct_psp_gfx_cmd_resp.resp.offset + cast(Any, am.struct_psp_gfx_resp).tmr_size.offset) // 4)
   return s.after(s.cfield(State.tmr_size).store(tmr_size.cast(dtypes.uint64))).sink()
 
 @uopfunc
 def psp_setup_tmr(s:UOp, arch:str) -> UOp:
-  cmd, tmr_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SETUP_TMR), am.struct_psp_gfx_cmd_setup_tmr
+  cmd, tmr_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SETUP_TMR), cast(Any, am.struct_psp_gfx_cmd_setup_tmr)
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
   if arch.startswith("gfx9"): return psp_ring_submit(s, arch, cmd).sink() # no toc, no tmr of ours
   mc_base, paddr_base, tmr_size = [s.cfield(field).load() for field in (State.mc_base, State.paddr_base, State.tmr_size)]

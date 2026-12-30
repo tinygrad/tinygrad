@@ -1,122 +1,96 @@
 from __future__ import annotations
-import functools, os, glob, pathlib, struct
-from typing import cast
-from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device
-from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes
-from tinygrad.helpers import ceildiv, round_up, to_tuple, flatten, wait_cond
-from tinygrad.runtime.autogen import nvme, pci
+import array, ctypes, functools, glob, os, pathlib
+from typing import Any, cast
+from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device, host_of
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import ceildiv, round_up, to_tuple, flatten, pluralize
+from tinygrad.runtime.autogen import nvme
 from tinygrad.codegen.hcq2 import to_name
-from tinygrad.runtime.support.memory import AddrSpace, MemoryManager, MMIOInterface
-from tinygrad.runtime.support.system import PCIDevice, PCIIfaceBase, System, filter_visible_devices
+from tinygrad.engine.realize import run_linear
 from tinygrad.uop.ops import KernelInfo, Ops, PatternMatcher, UOp, UPat
+from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
+from tinygrad.runtime.drivers.nvme import PCI_IDS, ENTRIES, ID_CTRL, ID_NS, State, state_for, nvme_init, nvme_create_queue
 
-NVME_IDS = (0x15b7, ((0xffff, (0x5030, 0x5050)),), 0x01) # vendor, (mask, device ids), base class
-SQE, CQE, ENTRIES = 1 << nvme.NVME_NVM_IOSQES, 1 << nvme.NVME_NVM_IOCQES, 0x1000 >> nvme.NVME_NVM_IOSQES # a queue is one page, no iommu needed
+class PCIIface:
+  def __init__(self, dev:NVMEDevice, dev_id:int):
+    drives = filter_visible_devices(pci_list(0x15b7, PCI_IDS), "NVME")
+    if dev_id >= len(drives): raise RuntimeError(f"NVME:{dev_id} does not exist ({pluralize('device', len(drives))} available)")
+    self.count, (self.name, _), self.host_dev = len(drives), drives[dev_id], Device.canonicalize(f"{host_of()}:{dev_id}")
 
-class NVMEQueue:
-  def __init__(self, dev:NVMEDev, qid:int):
-    self.dev, self.qid, self.tail, self.phase = dev, qid, 0, 1
-    (self.sq, (self.sq_addr,)), (self.cq, (self.cq_addr,)) = dev.pci_dev.alloc_sysmem(0x1000), dev.pci_dev.alloc_sysmem(0x1000)
-    self.sq_db, self.cq_db = nvme.NVME_REG_DBS + 2 * qid * dev.db_stride, nvme.NVME_REG_DBS + (2 * qid + 1) * dev.db_stride
-
-  def submit(self, opcode:int, nsid:int=0, prp1:int=0, cdw10:int=0, cdw11:int=0):
-    slot, self.tail = self.tail, (self.tail + 1) % ENTRIES
-    self.sq[slot * SQE:(slot + 1) * SQE] = struct.pack("<IIQQQQII16x", opcode | slot << 16, nsid, 0, 0, prp1, 0, cdw10, cdw11)
-    System.memory_barrier()
-    self.dev.regs[self.sq_db // 4] = self.tail
-    wait_cond(lambda: self.cq.view(slot * CQE + 12, 4, fmt='I')[0] >> 16 & 1, value=self.phase, msg=f"nvme queue {self.qid}")
-    if (dw3:=self.cq.view(slot * CQE + 12, 4, fmt='I')[0]) >> 17:
-      raise RuntimeError(f"nvme {self.dev.pci_dev.pcibus}: queue {self.qid} command {opcode:#x} failed, status {dw3 >> 17:#x}")
-    self.phase ^= int(self.tail == 0)
-    self.dev.regs[self.cq_db // 4] = self.tail
-
-class NVMEDev:
-  def __init__(self, pci_dev:PCIDevice):
-    self.pci_dev = pci_dev
-    pci_dev.write_config(pci.PCI_COMMAND, pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 2)
-    self.regs = pci_dev.map_bar(0, fmt='I')
-    cap = self.regs[nvme.NVME_REG_CAP // 4] | self.regs[nvme.NVME_REG_CAP // 4 + 1] << 32
-    self.db_stride, timeout_ms = 4 << (cap >> 32 & 0xf), (cap >> 24 & 0xff) * 500
-
-    self.regs[nvme.NVME_REG_CC // 4] = 0
-    wait_cond(lambda: self.regs[nvme.NVME_REG_CSTS // 4] & nvme.NVME_CSTS_RDY, value=0, timeout_ms=timeout_ms, msg="nvme disable")
-    self.admin_q = NVMEQueue(self, 0)
-    self.regs[nvme.NVME_REG_AQA // 4] = (ENTRIES - 1) << 16 | (ENTRIES - 1)
-    for reg, addr in ((nvme.NVME_REG_ASQ, self.admin_q.sq_addr), (nvme.NVME_REG_ACQ, self.admin_q.cq_addr)):
-      self.regs[reg // 4], self.regs[reg // 4 + 1] = addr & 0xffffffff, addr >> 32
-    self.regs[nvme.NVME_REG_CC // 4] = nvme.NVME_CC_IOCQES | nvme.NVME_CC_IOSQES | nvme.NVME_CC_CSS_NVM | nvme.NVME_CC_ENABLE
-    wait_cond(lambda: self.regs[nvme.NVME_REG_CSTS // 4] & nvme.NVME_CSTS_RDY, value=1, timeout_ms=timeout_ms, msg="nvme enable")
-
-    ident, (ident_addr,) = pci_dev.alloc_sysmem(0x1000)
-    self.admin_q.submit(nvme.nvme_admin_identify, 0, ident_addr, 1)
-    self.max_xfer = 0x1000 << min(ident[77] or 8, 8) # at most prp1 and a 256 entry list
-    self.admin_q.submit(nvme.nvme_admin_identify, 1, ident_addr, 0)
-    self.lba_shift = ident[128 + 4 * (ident[26] & 0xf) + 2]
-    self.size = struct.unpack_from("<Q", bytes(ident[0:8]))[0] << self.lba_shift
-    self.admin_q.submit(nvme.nvme_admin_set_features, 0, 0, nvme.NVME_FEAT_NUM_QUEUES, 0xfffe << 16 | 0xfffe)
-    self.queues:list[NVMEQueue] = []
-
-  def new_queue(self) -> NVMEQueue:
-    self.queues.append(q:=NVMEQueue(self, len(self.queues) + 1))
-    self.admin_q.submit(nvme.nvme_admin_create_cq, 0, q.cq_addr, (ENTRIES - 1) << 16 | q.qid, 1)
-    self.admin_q.submit(nvme.nvme_admin_create_sq, 0, q.sq_addr, (ENTRIES - 1) << 16 | q.qid, q.qid << 16 | 1)
-    return q
-
-def prp_table(dev:NVMEDev, pages:list[int]) -> tuple[MMIOInterface, list[int]]:
-  lists, list_addrs = dev.pci_dev.alloc_sysmem(ceildiv(len(pages) + 1, 256) * 0x1000)
-  for j in range(len(list_addrs)):
-    chunk = pages[256 * j:256 * j + 512] # list pages overlap, so a prp list never crosses a page and needs no chaining
-    lists[j * 0x1000:j * 0x1000 + 8 * len(chunk)] = struct.pack(f"<{len(chunk)}Q", *chunk)
-  table, table_addrs = dev.pci_dev.alloc_sysmem(round_up(16 * len(pages), 0x1000))
-  # each page and a pointer to the prp list of the pages after it
-  entries = flatten((page, list_addrs[(p + 1) // 256] + (p + 1) % 256 * 8) for p, page in enumerate(pages))
-  table[:8 * len(entries)] = struct.pack(f"<{len(entries)}Q", *entries)
-  return table, table_addrs
-
-class PCIIface(PCIIfaceBase):
-  def __init__(self, dev:NVMEDevice, index:int):
     # make sure the drive isn't mounted or used by md/lvm
-    pcibus = filter_visible_devices(System.list_devices(*NVME_IDS), "NVME")[index][1]
     mounted = {line.split()[0] for line in pathlib.Path("/proc/mounts").read_text().splitlines()}
-    for b in [b for b in glob.glob("/sys/class/block/*") if f"/{pcibus}/" in os.path.realpath(b)]:
-      assert f"/dev/{os.path.basename(b)}" not in mounted and not os.listdir(f"{b}/holders"), f"{dev.device} ({pcibus}) is in use by the system: {b}"
-    super().__init__(dev, index, *NVME_IDS[:2], vram_bar=0, va_start=MemoryManager.va_allocator.base, va_size=MemoryManager.va_allocator.size,
-                     dev_impl_t=NVMEDev, base_class=NVME_IDS[2])
+    for b in [b for b in glob.glob("/sys/class/block/*") if f"/{self.name}/" in os.path.realpath(b)]:
+      assert f"/dev/{os.path.basename(b)}" not in mounted and not os.listdir(f"{b}/holders"), f"{self.name} is in use by the system: {b}"
+
+    # the state of the drive and its memory: python and the programs share them
+    flock_acquire(f"nvme_{self.name}.lock")
+    state, mem = [Buffer(host_of(), size, initial_value=bytes(size)) for size in (ctypes.sizeof(State), 0x4000)]
+    self.state = State.from_address(state.host.addr)
+    self.bars = pci_open(self.name, self.state, 0)
+    self.state.sq, self.state.cq, self.state.id_ctrl, self.state.id_ns = host_paddrs(mem._buf, 0x4000)
+    Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nvme_state", state), ("nvme_mmio", self.bars[0]), ("nvme_mem", mem))}
+
+    # boot
+    self.run(nvme_init)
+    ctrl = nvme.struct_nvme_id_ctrl.from_address(mem.host.addr + ID_CTRL)
+    ns = nvme.struct_nvme_id_ns.from_address(mem.host.addr + ID_NS)
+    self.max_xfer = 0x1000 << min(ctrl.mdts or 8, 8) # a read is at most prp1 and a 256 entry list
+    self.lba_shift = ns.lbaf[ns.flbas & 0xf].ds
+    self.size = ns.nsze << self.lba_shift
+
+  def run(self, fn, *args):
+    run_linear(host_link(fn(state_for(self.host_dev), *args)), update_stats=False)
+    err, self.state.err = self.state.err, 0
+    if err: raise RuntimeError(f"nvme {self.name}: {self.state.err_msg.decode()}")
+
+  @functools.cache
+  def gpu_queue(self, gpu:int) -> dict[str, Buffer]: # a page each: sq, cq, and the commands the gpu has sent
+    mem = Buffer(host_of(), 0x3000, initial_value=bytes(0x3000))
+    self.state.sq, self.state.cq = host_paddrs(mem._buf, 0x2000)
+    self.run(nvme_create_queue, qid:=gpu + 1)
+    sq_db, cq_db = [self.bars[0].view(4, nvme.NVME_REG_DBS + (2 * qid + i) * self.state.db_stride) for i in range(2)]
+    return {"sq": mem.view(0x1000, 0), "cq": mem.view(0x1000, 0x1000), "seq": mem.view(8, 0x2000), "sq_db": sq_db, "cq_db": cq_db}
 
 class NVMEAllocator(Allocator['NVMEDevice']):
   lru = False
   def __init__(self, dev:NVMEDevice):
     super().__init__(dev)
     self.prp_tables:dict[int, Buffer] = {}
+
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: return BufferStorage(0)
-  def _map(self, buf:Buffer) -> BufferStorage:
-    iface = getattr(Device[buf.device], "iface", None)
-    if not isinstance(iface, PCIIfaceBase) or iface.host != self.dev.iface.host: raise RuntimeError(f"NVME can't reach {buf.device}")
-    mapping = buf.meta.mapping
-    paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(iface, mapping.paddrs)[0]
-    table = self.dev.iface.buffer(*prp_table(self.dev.nvme, [p + off for p, size in paddrs for off in range(0, size, 0x1000)]))
+
+  def _map(self, buf:Buffer) -> BufferStorage: # the prp table of a gpu's buffer, where the gpu has it: its vram is on the bus
+    first = bus_addr(cast(Any, Device[buf.device]).iface.bars[0]) + buf.meta
+    pages = list(range(first, first + round_up(buf.nbytes, 0x1000), 0x1000))
+
+    # a row for each page: the page, and where the prp list of the pages after it is. then the lists
+    rows = round_up(16 * len(pages), 0x1000)
+    table = Buffer(host_of(), rows + ceildiv(len(pages) + 1, 256) * 0x1000, preallocate=True)
+    lists = (table_pages:=host_paddrs(table._buf, table.nbytes))[rows // 0x1000:]
+    for j in range(len(lists)):
+      chunk = pages[256 * j:256 * j + 512] # list pages overlap, so a prp list never crosses a page and needs no chaining
+      table.host.view(rows + j * 0x1000, 8 * len(chunk), fmt='Q')[:] = array.array('Q', chunk)
+    entries = flatten((page, lists[(p + 1) // 256] + (p + 1) % 256 * 8) for p, page in enumerate(pages))
+    table.host.view(0, 8 * len(entries), fmt='Q')[:] = array.array('Q', entries)
+
     # Root the table until _unmap; cyclic GC can finalize a Buffer held only by cached storage's metadata.
-    self.prp_tables[addr:=table.get_buf(buf.device)] = table
-    return BufferStorage(addr)
-  def _unmap(self, storage:BufferStorage): self.prp_tables.pop(storage.buf).deallocate()
+    self.prp_tables[table_pages[0]] = table
+    return BufferStorage(table.get_buf(buf.device), table_pages[0])
+
+  def _unmap(self, storage:BufferStorage):
+    table = self.prp_tables.pop(storage.meta)
+    host_unmap(storage.meta, table.nbytes)
+    table.deallocate()
 
 class NVMEDevice(Compiled):
   ifaces = [PCIIface]
 
   def __init__(self, device:str):
-    self.iface = self._select_iface(device)
-    self.nvme = cast(NVMEDev, self.iface.dev_impl)
+    self.iface = self.nvme = self._select_iface(device)
     super().__init__(device, NVMEAllocator(self), None, props={"max_xfer": self.nvme.max_xfer, "lba_shift": self.nvme.lba_shift})
-    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.gpu_queue(i)[n] for i in range(16)
+    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.iface.gpu_queue(i)[n] for i in range(16)
                            for n in ("sq", "cq", "seq", "sq_db", "cq_db")}
   def synchronize(self, timeout:int|None=None): pass
-
-  @functools.cache
-  def gpu_queue(self, gpu:int) -> dict[str, Buffer]:
-    q, (seq, seq_addrs), bar0 = self.nvme.new_queue(), self.nvme.pci_dev.alloc_sysmem(0x1000), self.iface.pci_dev.bar_info(0)[0]
-    regs = self.iface.buffer(self.nvme.regs, [bar0 + o for o in range(0, self.nvme.regs.nbytes, 0x1000)], snooped=False)
-    return {"sq": self.iface.buffer(q.sq, [q.sq_addr]), "cq": self.iface.buffer(q.cq, [q.cq_addr]),
-            "seq": self.iface.buffer(seq.view(0, 8), seq_addrs), "sq_db": regs.view(4, q.sq_db), "cq_db": regs.view(4, q.cq_db)}
 
 # *****************
 # UOps implementation
@@ -126,7 +100,7 @@ def nvme_read(max_xfer:int, lba_shift:int, gpu:str) -> UOp:
   sq, cq = UOp.param(1, dtypes.u64, 0x1000 // 8, gpu, volatile=True), UOp.param(2, dtypes.u32, 0x1000 // 4, gpu, volatile=True)
   seq, prps = UOp.param(3, dtypes.u64, 1, gpu), UOp.param(6, dtypes.u64, 1 << 30, gpu)
   sq_db, cq_db = (UOp.param(i, dtypes.u32, 1, gpu, volatile=True) for i in (4, 5))
-  lba0, nbytes = (UOp.param(i, dtypes.u64, addrspace=DTypeAddrSpace.ALU) for i in (7, 8))
+  lba0, nbytes = (UOp.param(i, dtypes.u64, addrspace=AddrSpace.ALU) for i in (7, 8))
 
   w = UOp.range(ceildiv(nbytes, (ENTRIES - 1) * max_xfer), 0, dtype=dtypes.u64)
   start, wave_off = seq.after(w).index(0).load(), w * ((ENTRIES - 1) * max_xfer)

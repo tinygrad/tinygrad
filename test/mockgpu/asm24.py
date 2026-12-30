@@ -9,7 +9,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.renderer import Estimates
 from tinygrad.renderer.llvmir import CPULLVMRenderer
 from tinygrad.runtime.autogen import libc
-from extra.rtnext.support.usb import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface, usb_fill
+from tinygrad.runtime.ops_asm24 import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface, usb_fill
 from test.mockgpu.am.amdriver import PCI_VENDOR, PCI_DEVICE
 from test.mockgpu.mockgpu import mock_callback, hook_reg, kick_gpus
 from test.mockgpu.usb import _mock_usb_state as state

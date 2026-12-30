@@ -6,7 +6,7 @@ from tinygrad.renderer import TinyELF
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, host_of, cstruct, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
-from tinygrad.runtime.support.system import FileIOInterface, System
+from tinygrad.runtime.support.system import FileIOInterface, write_sysfs
 from tinygrad.runtime.autogen import kgsl, msm_drm, mesa, libc
 from tinygrad.renderer.cstyle import QCOMCLRenderer
 from tinygrad.renderer.nir import IR3Renderer
@@ -400,7 +400,7 @@ class QCOMDevice(Compiled):
     if self.gpu_id[:2] >= (7, 3): raise RuntimeError(f"Unsupported GPU: chip_id={chip_id:#x}")
 
     if PROFILE and isinstance(self.iface, KGSLIface):
-      System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
+      write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", value="4000000000", msg="Failed to disable suspend mode", expected="4294967276")
 
     super().__init__(device, QCOMAllocator(self), None,
                      arch=("a%d%d%d" + (",IMAGE_PITCH_ALIGNMENT=64" if IMAGE else "")) % self.gpu_id, props={"copy": 0})
@@ -425,4 +425,4 @@ class QCOMDevice(Compiled):
   def _at_profile_finalize(self):
     super()._at_profile_finalize()
     if isinstance(self.iface, KGSLIface):
-      with contextlib.suppress(RuntimeError): System.write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", "10", "Failed to reenable suspend mode")
+      with contextlib.suppress(RuntimeError): write_sysfs("/sys/class/kgsl/kgsl-3d0/idle_timer", "10", "Failed to reenable suspend mode")

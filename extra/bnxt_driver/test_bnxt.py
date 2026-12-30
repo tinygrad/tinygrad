@@ -5,7 +5,7 @@ from unittest.mock import patch
 from tinygrad.runtime.autogen import bnxt
 from extra.bnxt_driver.bnxtdev import BNXT_BACKING_STORE, BNXTDev, BNXTQP, alloc_queue, cqe_ready, msn_entry
 from extra.bnxt_driver.bnxtdev import RING_ENTRIES, CQ_ENTRIES, WQE_SIZE
-from tinygrad.runtime.support.system import ipv4_to_gid
+from extra.mlx_driver.pci import ipv4_to_gid
 
 class FakePCI:
   def __init__(self): self.next_addr, self.allocations = 0x100000, []

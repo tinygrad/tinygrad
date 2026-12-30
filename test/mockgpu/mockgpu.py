@@ -3,7 +3,7 @@ from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up
 from tinygrad.device import Compiled, Device, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import sint, UOp, UPat, Ops, PatternMatcher, KernelInfo
-from tinygrad.runtime.support.system import FileIOInterface, System
+from tinygrad.runtime.support.system import FileIOInterface
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
@@ -53,10 +53,6 @@ def hook_reg(regs:UOp, i:UOp, val:UOp|None=None) -> UOp|None:
   return UOp.native("mockgpu_write_reg").call(addr, val)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.var("regs").index(UPat.var("i")).load(), hook_reg),
                                             (UPat.var("regs").index(UPat.var("i")).store(UPat.var("val")), hook_reg)])
-
-if any(t.interface == "MOCKUSB" for t in DEV.value):
-  from tinygrad.runtime.support.usb import usb_copy
-  Compiled.pm_prep = PatternMatcher([(p, f) for p, f in Compiled.pm_prep.patterns if f is not usb_copy])
 
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
@@ -185,5 +181,3 @@ class MockFileIOInterface(FileIOInterface):
   def readlink(path): raise NotImplementedError()
   @staticmethod
   def eventfd(initval, flags=None): NotImplementedError()
-
-System.lock_memory = lambda addr, size: None # type: ignore[has-type] # nothing dmas from host memory, like MAP_LOCKED in anon_mmap
