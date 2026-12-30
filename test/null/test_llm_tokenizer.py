@@ -165,6 +165,11 @@ class TestLLMTokenizer(unittest.TestCase):
       self.assertEqual(split["kimi-k2"](s), go, f"kimi-k2 {s!r}")
     self.assertEqual(split["kimi-k2"]("a.\n/b"), ["a", ".\n", "/b"])
 
+  def test_llama4_preset(self):
+    tok = SimpleTokenizer({}, {}, "llama4")
+    self.assertEqual(tok.preset, "gpt-4o")
+    self.assertEqual(tok._split_to_word.findall("HelloWorld 12345 it's"), ["Hello", "World", " ", "123", "45", " it's"])
+
   def test_qwen35_split_marks(self):
     split = SimpleTokenizer({}, {}, "qwen35")._split_to_word.findall
     self.assertEqual(split("नमस्ते दुनिया"), ["नमस्ते", " दुनिया"])
