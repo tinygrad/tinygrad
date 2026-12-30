@@ -5,27 +5,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, cast
 from tinygrad import Device, Tensor, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec
+from tinygrad.helpers import to_tuple
 
 if TYPE_CHECKING:
   from tinygrad.llm.model import Transformer
 
-def _new_decode_tokens(batch_size:int, device:str) -> tuple[Callable[[memoryview], None], Tensor]:
-  # OpenCL host allocations are anonymous CPU mappings, not device cl_mem objects.
-  host_ok = device.split(':')[0] in {'AMD', 'CPU', 'PYTHON', 'CUDA', 'NV', 'METAL'}
-  options = BufferSpec(host=True, cpu_access=True) if host_ok else BufferSpec()
-  buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=options).ensure_allocated()
-  if host_ok and buf._host_mv() is not None:
-    host = buf.as_memoryview(allow_zero_copy=True).cast('i')
-    def write(data:memoryview) -> None: host[:] = data
-  else:
-    if host_ok:
-      buf.deallocate()
-      buf = Buffer(device, batch_size * dtypes.int32.itemsize).ensure_allocated()
-    def write(data:memoryview) -> None:
-      staging = Buffer("PYTHON", data.nbytes, initial_value=data.cast('B').tobytes())
-      buf.copy_from(staging)
-      Device[buf.device].synchronize()
-  return write, Tensor(UOp.from_buffer(buf, dtypes.int32).reshape((batch_size, 1)))
+def _new_decode_tokens(batch_size:int, device:str) -> tuple[memoryview, Tensor]:
+  buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=BufferSpec(host=True, cpu_access=True)).ensure_allocated()
+  return buf.as_memoryview(allow_zero_copy=True).cast('i'), Tensor(UOp.from_buffer(buf, dtypes.int32).reshape((batch_size, 1)))
 
 @dataclass
 class StepResult:
@@ -229,7 +216,7 @@ class SlotState:
   last_used: int = 0
 
 class ModelAdapter:
-  def __init__(self, model:Transformer, prefill_chunk:int|None=None):
+  def __init__(self, model:Transformer, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
     assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
     assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
@@ -239,7 +226,8 @@ class ModelAdapter:
     self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(model.config.max_slots)]
     self._clock = 0
-    self._decode_tokens: dict[int, tuple[Callable[[memoryview], None], Tensor]] = {}
+    # Host-mapped decode inputs are an explicit optimized-path assumption; False uses ordinary Tensor inputs.
+    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens else None
     self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
@@ -306,21 +294,26 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
-    if (batch_size := len(reqs)) not in self._decode_tokens:
-      self._decode_tokens[batch_size] = _new_decode_tokens(batch_size, Device.DEFAULT)
-    write, tokens = self._decode_tokens[batch_size]
-    # The blocking output readback below completes all readers before the next full-row write.
-    write(memoryview(array.array('i', [req.history[-1] for req in reqs])))
+    if self._decode_tokens is not None:
+      if (batch_size := len(reqs)) not in self._decode_tokens:
+        self._decode_tokens[batch_size] = _new_decode_tokens(batch_size, Device.DEFAULT)
+      host, tokens = self._decode_tokens[batch_size]
+      # The blocking output readback below completes all readers before the next full-row write.
+      host[:] = array.array('i', [req.history[-1] for req in reqs])
+    else:
+      tokens = Tensor([[req.history[-1]] for req in reqs], dtype=dtypes.int32)
     positions = tuple(req.n for req in reqs)
     temperatures = tuple(req.temperature for req in reqs)
-    if self._generation_params is None or self._generation_params[0] != temperatures:
-      self._generation_params = (temperatures, Tensor([temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures]))
+    if self._generation_params is None or self._generation_params[0] != temperatures or self._generation_params[1].device != tokens.device:
+      self._generation_params = (temperatures, Tensor(
+        [temperatures[0]] if len(temperatures) == 1 else [[t] for t in temperatures], device=tokens.device))
     try:
       out = self.model(tokens, positions, self._generation_params[1], cache_slots=tuple(state.id for state in states)).realize()
       decoded = [int(t) for t in cast(list[int], out.flatten().tolist())]
     except Exception:
       # A later request must not overwrite host tokens while a failed asynchronous submission is still in flight.
-      Device[cast(str, tokens.device)].synchronize()
+      if self._decode_tokens is not None:
+        for dev in to_tuple(self.model.token_embd.weight.device): Device[cast(str, dev)].synchronize()
       raise
     assert len(decoded) == len(reqs)
     results = []
