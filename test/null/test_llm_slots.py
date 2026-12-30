@@ -1,10 +1,11 @@
 from __future__ import annotations
 import itertools
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from types import SimpleNamespace
 
-from tinygrad import Context, Tensor, dtypes
+from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.llm.scheduler import Request, Scheduler, ModelAdapter
 from tinygrad.nn.state import get_state_dict, load_state_dict
@@ -72,6 +73,55 @@ class FixedSlotTest(unittest.TestCase):
     self.assertIn(2, {len(rows) for rows in adapter.decode_calls})
     self.assertIn(1, {len(rows) for rows in adapter.decode_calls})
     self.assertTrue(all(len(rows) == len(set(rows)) for rows in adapter.decode_calls))
+
+  def test_decode_without_host_buffer(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model, prefill_chunk=3, host_decode_tokens=False)
+    self.assertIsNone(adapter._decode_tokens)
+    sched = Scheduler(adapter, prefill_chunk=3)
+    req = Request([1,2,3], max_tokens=4)
+    expected = self.reference(model, req.ids, 4)
+    sched.submit(req)
+    self.run_until_done(sched, [req])
+    self.assertIsNone(req.error)
+    self.assertEqual(req.generated, expected)
+    self.assertEqual(model.rollout_jits[1].cnt, 3)
+    self.assertIsNotNone(model.rollout_jits[1].captured)
+
+  def test_decode_error_synchronizes_token_device(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model, prefill_chunk=3)
+    req = Request([1,2,3], max_tokens=4)
+    self.assertTrue(adapter.attach(req))
+    result = adapter.prefill(req, len(req.ids))
+    req.n, req.generated, req.history = result.n, req.generated + result.tokens, req.history + result.tokens
+    def fail(*args): raise RuntimeError("decode failed")
+    model.rollout_jits[1] = fail
+    device = Device[Device.DEFAULT]
+    with patch.object(device, "synchronize", wraps=device.synchronize) as synchronize:
+      with self.assertRaisesRegex(RuntimeError, "decode failed"): adapter.decode([req])
+      synchronize.assert_called()
+
+  def test_decode_reuses_batch_token_buffer_and_generation_params(self):
+    model = self.model(1)
+    adapter = ModelAdapter(model, prefill_chunk=3)
+    sched = Scheduler(adapter, prefill_chunk=3)
+    original_rollout, calls = model.rollout_jits[1], []
+    def rollout(*args):
+      out = original_rollout(*args)
+      calls.append((args[0], args[1], out))
+      return out
+    model.rollout_jits[1] = rollout
+    req = Request([1,2,3], max_tokens=4)
+    expected = self.reference(model, req.ids, 4)
+    sched.submit(req)
+    self.run_until_done(sched, [req])
+    self.assertIsNone(req.error)
+    self.assertEqual(req.generated, expected)
+    self.assertEqual(len(calls), 3)
+    for current in calls:
+      self.assertIs(current[0], calls[0][0])
+      self.assertIs(current[1], calls[0][1])
 
   def test_legacy_warmup_then_slotted_decode(self):
     model = self.model(1)
