@@ -36,12 +36,13 @@ class _Device:
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
     x = ix.split(":")[0].lower()
+    if getenv("RTNEXT") and x == "amd": return importlib.import_module("extra.rtnext.ops_amd").AMDDevice
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
     try: d = self._opened_devices.get(device:=self.canonicalize(device)) or self[device]
     except Exception as e: raise RuntimeError(f"no target for {device}: set its arch in DEV, or open it") from e
-    iface = type(d.iface).__name__[:-5] if hasattr(d, "iface") else ""
+    iface = getattr(d, "interface", type(d.iface).__name__[:-5] if hasattr(d, "iface") else "")
     return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
   def renderer_for(self, device:str, hcq=False) -> Renderer:
     return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
@@ -323,6 +324,9 @@ def select_renderer(t:Target) -> Renderer:
   candidates = select_by_name(renderers, lambda r: renderer_name(r, t.device), t.renderer, f"{t.device} has no renderer {t.renderer!r}")
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
+@dataclass
+class DevIface: init:Callable; fini:Callable; reset:Callable # noqa: E702
+
 class Compiled:
   ifaces:list[Callable] = []
   renderers:list[type[Renderer]] = []
@@ -340,9 +344,11 @@ class Compiled:
   pm_link:PatternMatcher = PatternMatcher([])
   link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
 
-  def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
+  def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None,
+               iface:DevIface|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
+    if iface is not None: self.iface:Any = iface
     if (host:=getattr(getattr(self, "iface", None), "host", None)) is not None: self.props["host"] = host
 
     # profiling
@@ -456,7 +462,7 @@ def enumerate_devices_str() -> Generator[str, None, None]:
       for iface in [i for i in d.ifaces if not i.__name__.startswith("MOCK")]:
         try:
           name = iface.__name__[:-5]
-          default_text, count = ("(default)", d.count()) if type(d.iface) is iface else (f"(DEV={name}+{device} to make default)", iface(d, 0).count) # type: ignore
+          default_text, count = ("(default)", d.count()) if type(d.iface) is iface else (f"(DEV={name}+{device} to make default)", iface(d, 0).count)
           iface_results.append(f"{colored('+', 'green')} {name}: {pluralize('device', count)} {default_text}")
         except Exception as e: iface_results.append(f"{colored('-', 'red')} {iface.__name__[:-5]}: {e}")
       for r in d.renderers:

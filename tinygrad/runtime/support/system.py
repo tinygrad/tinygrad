@@ -112,7 +112,8 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 # *** pci
 
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
-  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] + [("bars", ctypes.c_uint64 * 6)]) # here
+  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] + [("bars", ctypes.c_uint64 * 6)] + # here
+                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint64)]) # where it is on the bus, its vendor and device
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
   addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar).load()

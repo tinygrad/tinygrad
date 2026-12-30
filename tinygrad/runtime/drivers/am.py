@@ -97,6 +97,13 @@ def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one pro
   return s.sink()
 
 @uopfunc
+def am_boot(s:UOp, arch:str) -> UOp: # of a gpu in any state, in one program: one that am booted and finalized keeps the first blocks
+  s = s.after(am_init_state(s, arch))
+  blocks, kept = am_init_blocks(arch, False), len(am_init_blocks(arch, True))
+  s = UOp.cond(s.cfield(State.partial).load().eq(0), lambda s: am_init(s, arch, blocks[:-kept]), s)
+  return s.after(am_init(s, arch, blocks[-kept:])).sink()
+
+@uopfunc
 def am_late_init(s:UOp, arch:str) -> UOp:
   gc, partial = ip_for(arch, "gc"), s.cfield(State.partial).load().ne(0)
 
