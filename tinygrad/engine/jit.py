@@ -2,6 +2,7 @@ from typing import TypeVar, Generic, Callable, Any, overload
 from dataclasses import replace
 import functools
 from tinygrad.tensor import Tensor, all_tensors
+from tinygrad.dtype import dtypes
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
@@ -169,8 +170,8 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   if any(b.on_disk() for b in bufs): raise JitError("cannot save a JIT that reads from DISK")
   names = {t.uop.storage_base:name for name,t in get_state_dict(refs).items()}
   externs = {b:(e:=b.as_extern(-1-i)).replace(arg=replace(e.arg, name=names.get(b))) for i,b in enumerate(bufs)}
-  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b).bitcast("uint8")
-             for b,e in externs.items() if b not in names}
+  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items() if b not in names}
+  weights = {k:v.bitcast(dtypes.uint8) if v.dtype == dtypes.fp8e4m3fnuz else v for k,v in weights.items()}
   uir = render_uir(captured.substitute(externs, walk=True), color=False)
   safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
 
