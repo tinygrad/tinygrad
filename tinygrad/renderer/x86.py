@@ -5,7 +5,7 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop import FastEnum, auto, Ops, GroupOp
 from tinygrad.uop.ops import UOp, UPat, PatternMatcher, promo_dtype
 from tinygrad.renderer import Renderer
-from tinygrad.helpers import unwrap, Target
+from tinygrad.helpers import unwrap, Target, capstone_flatdump
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
 def regs(u:UOp) -> tuple[UOp, ...]:
@@ -678,8 +678,8 @@ class X86Renderer(ISARenderer):
   def __init__(self, target:Target):
     if target.arch.split(",")[0] != "x86_64": raise RuntimeError(f"X86Renderer only supports x86_64, got {target.arch}")
     super().__init__(target)
-    from tinygrad.runtime.support.compiler_cpu import X86Compiler
-    self.compiler = X86Compiler()
+
+  def disassemble(self, lib:bytes): capstone_flatdump(lib, "x86_64")
 
   def spill(self, spill_slot:int, x:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)

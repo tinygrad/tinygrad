@@ -11,7 +11,7 @@ from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
 from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
-from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage
+from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage, CompileError
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.dtype import dtypes, AddrSpace
 
@@ -460,6 +460,7 @@ def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
 
 def do_compile(ctx:Renderer, prg:UOp, source:UOp) -> UOp|None:
   if DEBUG >= 4: print(source.arg)
+  if isinstance(ctx, ISARenderer): raise CompileError(f"{type(ctx).__name__} can't compile source code")
   lib = ctx.compiler.compile_cached(source.arg)
   if DEBUG >= 7: ctx.compiler.disassemble(lib)
   return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=lib),))
