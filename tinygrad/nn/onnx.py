@@ -210,10 +210,17 @@ class OnnxPBParser:
       obj["parsed_tensor"] = Tensor(data, dtype=dtype).reshape(shape)
       return obj
     assert isinstance(data, Tensor) and data.dtype == dtypes.uint8, data
-    data = data.bitcast(dtype).reshape(shape).to(Device.DEFAULT)
+    data = data.bitcast(dtype).reshape(shape)
     # const folding
     if shape == ():
-      data = Tensor(data.item(), dtype=dtype)
+      if os.getenv("QCOM_OFFLINE"):
+        with Context(DEV="CPU"):
+          val = data.to("CPU").item()
+        data = Tensor(val, dtype=dtype)
+      else:
+        data = Tensor(data.to(Device.DEFAULT).item(), dtype=dtype)
+    else:
+      data = data.to(Device.DEFAULT)
     obj["parsed_tensor"] = data
     return obj
 

@@ -31,6 +31,8 @@ if __name__ == '__main__':
   parser.add_argument('output')
   parser.add_argument('--benchmark-runs', type=int, default=20)
   parser.add_argument('--retargetable', action='store_true', help='output retargetable jit (requires recompilation when loading)')
+  parser.add_argument('--skip-verify', action='store_true', help='skip runtime execution/verification (for offline cross-compilation)')
+  parser.add_argument('--cross-cpu-arch', help='retarget CPU host programs to target arch before saving (e.g. arm64,cortex-a75)')
   args = parser.parse_args()
   path = fetch(args.onnx) if '://' in args.onnx else Path(args.onnx)
 
@@ -56,20 +58,31 @@ if __name__ == '__main__':
     outputs = runner({k:v.to(Device.DEFAULT) for k,v in inputs.items()})
     Tensor.realize(*(output_buffers[k].assign(v) for k,v in outputs.items()))
 
-  with Context(DEBUG=max(DEBUG.value, 1)): expected = benchmark(run, **(inputs:=make_inputs(42)))
-  # capture jit
-  for _ in range(2): np.testing.assert_equal(benchmark(run, **inputs), expected)
-  # test jit output actually changes with different inputs
-  with np.testing.assert_raises(AssertionError): np.testing.assert_equal(benchmark(run, **make_inputs(43)), expected)
-  # benchmarks
-  for i in range(args.benchmark_runs):
-    np.testing.assert_equal(benchmark(run, cb=lambda t: print(f"  [{i}/{args.benchmark_runs}] {t*1e3:.2f} ms"), **inputs), expected)
+  if args.skip_verify:
+    run.cnt = 1
+    with Context(DEBUG=max(DEBUG.value, 1), OPENPILOT_HACKS=1):
+      run(**make_inputs(42))
+    if args.cross_cpu_arch:
+      make_retargetable(run)
+      with Context(DEV=f"{Device.DEFAULT};CPU:CLANG:{args.cross_cpu_arch}"):
+        retarget(run)
+    elif args.retargetable: make_retargetable(run)
+    save_artifact(args.output, run, metadata=metadata, input_specs=specs, output_specs=output_specs)
+  else:
+    with Context(DEBUG=max(DEBUG.value, 1)): expected = benchmark(run, **(inputs:=make_inputs(42)))
+    # capture jit
+    for _ in range(2): np.testing.assert_equal(benchmark(run, **inputs), expected)
+    # test jit output actually changes with different inputs
+    with np.testing.assert_raises(AssertionError): np.testing.assert_equal(benchmark(run, **make_inputs(43)), expected)
+    # benchmarks
+    for i in range(args.benchmark_runs):
+      np.testing.assert_equal(benchmark(run, cb=lambda t: print(f"  [{i}/{args.benchmark_runs}] {t*1e3:.2f} ms"), **inputs), expected)
 
-  if args.retargetable: make_retargetable(run)
+    if args.retargetable: make_retargetable(run)
 
-  save_artifact(args.output, run, metadata=metadata, input_specs=specs, output_specs=output_specs)
+    save_artifact(args.output, run, metadata=metadata, input_specs=specs, output_specs=output_specs)
 
-  # test saved jit
-  loaded = load_artifact(args.output)
-  if args.retargetable: retarget(loaded['run'])
-  np.testing.assert_equal(benchmark(loaded['run'], **make_inputs(42)), expected)
+    # test saved jit
+    loaded = load_artifact(args.output)
+    if args.retargetable: retarget(loaded['run'])
+    np.testing.assert_equal(benchmark(loaded['run'], **make_inputs(42)), expected)

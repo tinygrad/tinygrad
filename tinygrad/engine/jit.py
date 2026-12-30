@@ -1,6 +1,6 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 from dataclasses import replace
-import functools
+import functools, os
 from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple, unwrap
 from tinygrad.uop.ops import UOp, Ops
@@ -23,7 +23,29 @@ def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var
       needed |= si_bufs
     else: onetime.append(si)
   if DEBUG >= 1: print(f"pruned from {len(linear.src)} -> {len(kept)} kernels")
-  run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
+  if onetime and os.getenv("QCOM_OFFLINE"):
+    # Materialize one-time weight setup kernels on host CPU so cross-compiled QCOM artifacts carry bit-exact weights.
+    ot_lin = linear.replace(src=tuple(onetime))
+    nodes = ot_lin.toposort(enter_calls=True)
+    qbufs = dedup(u for u in nodes if u.op is Ops.BUFFER and u.device == "QCOM")
+    shadows = {b: UOp.new_buffer("CPU", b.max_numel(), b.dtype) for b in qbufs}
+    for b, s in shadows.items():
+      if b.buffer.is_allocated(): s.buffer.ensure_allocated().host[:] = b.buffer.host[:]
+    dev_map = {}
+    for u in nodes:
+      if u.op in {Ops.PARAM, Ops.ALLOC, Ops.EXTERN} and u.arg.device == "QCOM":
+        dev_map[u] = u.replace(arg=replace(u.arg, device="CPU"))
+      elif u.op is Ops.COPY and u.arg == "QCOM":
+        dev_map[u] = u.replace(arg="CPU")
+      elif u.op is Ops.STAGE and u.arg is not None and u.arg.device == "QCOM":
+        dev_map[u] = u.replace(arg=replace(u.arg, device="CPU"))
+    ot_cpu = ot_lin.substitute(shadows | dev_map, walk=True, enter_calls=True)
+    with Context(DEV="CPU", IMAGE=0):
+      run_linear(link_linear(compile_linear(ot_cpu)), var_vals)
+    for b, s in shadows.items():
+      if s.buffer.is_allocated(): b.buffer.ensure_allocated().host[:] = s.buffer.as_memoryview()
+  else:
+    run_linear(link_linear(compile_linear(linear.replace(src=tuple(onetime)))), var_vals)
   externs = {u.as_extern(i): u for i,u in enumerate(linear.replace(src=tuple(kept)).toposort()) if u.op is Ops.BUFFER or u.is_variable}
   return [(linear.replace(src=tuple(kept)).substitute({u: e for e,u in externs.items()}, walk=True), externs)]
 
@@ -145,7 +167,7 @@ class _TinyJit(Generic[ReturnType]):
       linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))
       linear = compile_linear(memory_plan_rewrite(linear), beam=getenv("JITBEAM", BEAM.value), cache=SCACHE >= 2)
       self.captured = UOp.sink(linear, expected, UOp.sink(*held), ret_uop, arg=tuple(capture_var_vals.items()))
-      ret = self.run(input_buf_uops, var_vals)
+      ret = _uop_to_ret(ret_uop) if os.getenv("QCOM_OFFLINE") else self.run(input_buf_uops, var_vals)
     elif self.cnt >= 2:
       # jit exec
       assert self.captured is not None
