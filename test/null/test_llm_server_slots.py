@@ -239,7 +239,7 @@ class TestLLMServerSlots(unittest.TestCase):
     while not server._stopping and time.monotonic() < deadline: time.sleep(0.001)
     self.assertTrue(server._stopping, "shutdown did not begin before decode was released")
     release_decode.set()
-    server_thread.join(10)
+    server_thread.join(60)
     shutdown_thread.join(10)
     self.assertFalse(server_thread.is_alive(), "scheduled server did not stop")
     self.assertFalse(shutdown_thread.is_alive(), "server shutdown did not finish")

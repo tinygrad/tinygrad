@@ -4,9 +4,10 @@ from pathlib import Path
 import numpy as np
 from tinygrad import Tensor, Device, TinyJit, Context, dtypes
 from tinygrad.dtype import _to_np_dtype
-from tinygrad.helpers import fetch, DEBUG
+from tinygrad.helpers import fetch, getenv, DEBUG
 from tinygrad.nn.onnx import OnnxPBParser, OnnxRunner
 from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, retarget, make_retargetable, benchmark
+from extra.onnx_quantize import QuantizedRunner
 
 def onnx_metadata(path):
   parser = OnnxPBParser(path, load_external_data=False)
@@ -31,10 +32,11 @@ if __name__ == '__main__':
   parser.add_argument('output')
   parser.add_argument('--benchmark-runs', type=int, default=20)
   parser.add_argument('--retargetable', action='store_true', help='output retargetable jit (requires recompilation when loading)')
+  parser.add_argument('--quantize', choices=['int16'], help='quantize a model with uint8 inputs, for devices without fast floats')
   args = parser.parse_args()
   path = fetch(args.onnx) if '://' in args.onnx else Path(args.onnx)
 
-  runner = OnnxRunner(path)
+  runner = (QuantizedRunner if args.quantize else OnnxRunner)(path)
   properties, output_shapes = onnx_metadata(path)
   metadata = {'metadata': properties, 'input_shapes': {k:v.shape for k,v in runner.graph_inputs.items()}, 'output_shapes': output_shapes}
 
@@ -61,6 +63,10 @@ if __name__ == '__main__':
   for _ in range(2): np.testing.assert_equal(benchmark(run, **inputs), expected)
   # test jit output actually changes with different inputs
   with np.testing.assert_raises(AssertionError): np.testing.assert_equal(benchmark(run, **make_inputs(43)), expected)
+  # outputs are close to the float model's on the CPU
+  if (max_error := getenv("ASSERT_MAX_ERROR", 0.0)):
+    with Context(DEV="CPU"): correct = [y.numpy() for y in OnnxRunner(path)({k:inputs[k].to("CPU") for k in specs}).values()]
+    for x,y in zip(expected, correct, strict=True): np.testing.assert_allclose(x, y, rtol=0, atol=max_error)
   # benchmarks
   for i in range(args.benchmark_runs):
     np.testing.assert_equal(benchmark(run, cb=lambda t: print(f"  [{i}/{args.benchmark_runs}] {t*1e3:.2f} ms"), **inputs), expected)
