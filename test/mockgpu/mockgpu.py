@@ -1,6 +1,6 @@
 import ctypes, time, os, builtins, fcntl, typing, traceback, sys
 from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up
-from tinygrad.device import Compiled, Device, host_of
+from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import sint, UOp, UPat, Ops, PatternMatcher, KernelInfo
 from tinygrad.runtime.support.system import FileIOInterface
@@ -67,18 +67,18 @@ Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="
 
 # this links AMD emulator's kernel back to the original kernel
 def emit_kernel_info(ctx, call:UOp, prg:UOp) -> list[sint]:
-  ops_amd = sys.modules[Device.get_class("AMD").__module__]
+  from tinygrad.runtime.support import queue_amd
   from tinygrad.viz.serve import get_elf_section
   name = prg.src[0].arg.name.encode() + b"\x00"
   text = get_elf_section(prg.src[3].arg, ".text").header
-  text_size = text.sh_addr + text.sh_size - ops_amd._amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
-  nop = ops_amd.pkt3(ops_amd.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
-  return nop + ops_amd.mec_exec(ctx, call, prg)
+  text_size = text.sh_addr + text.sh_size - queue_amd._amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
+  nop = queue_amd.pkt3(queue_amd.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
+  return nop + queue_amd.mec_exec(ctx, call, prg)
 def mock_amd_compute_submit(s:UOp, q:UOp) -> UOp:
-  ops_amd = sys.modules[Device.get_class("AMD").__module__]
+  from tinygrad.runtime.support import queue_amd
   pm_mock_pm4 = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), emit_kernel_info)])
-  mock_renderer = type("MockMECRenderer", (ops_amd.MECRenderer,), {"isel_matcher": pm_mock_pm4 + ops_amd.MECRenderer.isel_matcher})
-  return ops_amd.amd_compute_submit(s, q, mock_renderer)
+  mock_renderer = type("MockMECRenderer", (queue_amd.MECRenderer,), {"isel_matcher": pm_mock_pm4 + queue_amd.MECRenderer.isel_matcher})
+  return queue_amd.amd_compute_submit(s, q, mock_renderer)
 if "AMD" in mocked:
   Compiled.pm_encode = PatternMatcher([(UPat.sink(arg=KernelInfo("amd_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"),
                                         mock_amd_compute_submit)]) + Compiled.pm_encode
