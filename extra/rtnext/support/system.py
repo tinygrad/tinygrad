@@ -227,9 +227,9 @@ def host_unmap(paddr:int, size:int): # what host_paddrs gave to the gpu
   vfio.VFIO_IOMMU_UNMAP_DMA(vfio_fds["vfio"], vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=paddr, size=size))
   vfio_iova.free(paddr)
 
-def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses
+def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
   call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
-  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of():
+  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of() and all(arg.device != host_of() for arg in fn.src[1:]):
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
