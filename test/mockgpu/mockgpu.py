@@ -47,8 +47,8 @@ setattr(libc.dll, "mockgpu_read_reg", mock_callback(mockgpu_reg, ctypes.c_uint32
 setattr(libc.dll, "mockgpu_write_reg", mock_callback(mockgpu_reg, argtypes=(ctypes.c_uint64, ctypes.c_uint32)))
 
 def hook_reg(regs:UOp, i:UOp, val:UOp|None=None) -> UOp|None:
-  if regs.without_after.op is not Ops.EXTERN or regs.without_after.arg.name != "am_mmio": return None
-  addr = regs.getaddr("CPU") + i.cast(dtypes.uint64) * 4
+  if (bar:=regs.without_after).op is not Ops.REFPARAM or bar.arg.name != "am_mmio": return None
+  addr = (bar.src[1] + i.cast(dtypes.uint64) * 4).after(*(regs.src[1:] if regs.op is Ops.AFTER else ()))
   if val is None: return UOp.native("mockgpu_read_reg", dtype=dtypes.uint32).call(addr)
   return UOp.native("mockgpu_write_reg").call(addr, val)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.var("regs").index(UPat.var("i")).load(), hook_reg),

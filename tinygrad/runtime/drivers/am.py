@@ -9,7 +9,7 @@ from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
 from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
+from tinygrad.runtime.support.system import PCIDevState, pci_bar, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -48,11 +48,10 @@ class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
     "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1")] # msg1: where the gpu sees it
 
-# what the programs link to: the state of a gpu, and its memory
+# what the programs link to: the state of a gpu. Its memory is where the state says
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
-def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 19,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
-def vram_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram")).replace(arg=replace(m.arg, volatile=True))
-def msg1_for(s:UOp) -> UOp: return UOp.extern((am.PSP_1_MEG // 4,), dtypes.uint32, s.device, "am_msg1") # the psp takes firmware from it
+def mmio_for(s:UOp) -> UOp: return pci_bar(s, 5, dtypes.uint32, 1 << 19, "am_mmio")
+def vram_for(s:UOp) -> UOp: return pci_bar(s, 0, dtypes.uint32, 1 << 38, "am_vram")
 
 # boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
 VERSION = 0xA0000010
@@ -909,7 +908,7 @@ def psp_wait_for_bootloader(s:UOp, arch:str) -> UOp:
 def psp_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp: # only the copy, from the host: one that cannot reach msg1 moves it its own way
   assert len(data) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(data):#x} > {am.PSP_1_MEG:#x}"
   # HACK: apple's memcpy requires 16-bytes alignment
-  return mem_copy(s, msg1_for(s), 0, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
+  return mem_copy(s, vram_for(s), PSP_MSG1, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
 
 @uopfunc
 def psp_load_sos(s:UOp, arch:str, compid:UOp) -> UOp: # the bootloader takes a component from msg1, unless the sos runs

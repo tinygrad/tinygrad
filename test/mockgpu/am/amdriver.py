@@ -145,7 +145,7 @@ def pci_open(pcibus:str, state, vram_bar:int, reset_method:str="") -> dict[int, 
   bars = {}
   for i, size in ((0, VRAM_SIZE), (2, DOORBELL_SIZE), (5, MMIO_SIZE)):
     bar = MockFileIOInterface(f"/sys/bus/pci/devices/{pcibus}/resource{i}", os.O_RDWR)
-    addr = bar.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0)
+    state.bars[i] = addr = bar.mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0)
     bars[i] = Buffer(host_of(), size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   state.cfg = memfd("config")
   os.pwrite(state.cfg, struct.pack("<HH", PCI_VENDOR, PCI_DEVICE).ljust(256, b"\0"), 0) # compiled code reads it

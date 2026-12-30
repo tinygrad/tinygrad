@@ -24,8 +24,8 @@ if __name__ == "__main__":
     fcntl.lockf(flock_acquire(f"am_{name}.lock"), fcntl.LOCK_EX)
     state = Buffer(host_of(), size:=ctypes.sizeof(State), initial_value=bytes(size))
     states[host:=Device.canonicalize(f"{host_of()}:{i}")] = State.from_address(state.host.addr)
-    bars = pci_open(name, states[host], 0, "bus")
-    Compiled.link_bufs |= {to_name(host, "am_state"): state, to_name(host, "am_vram"): bars[0], to_name(host, "am_mmio"): bars[5]}
+    pci_open(name, states[host], 0, "bus")
+    Compiled.link_bufs[to_name(host, "am_state")] = state
 
   # every member has the reset before any is waited for
   for step in (dma_off, smu_mode1_reset):

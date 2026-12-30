@@ -3,24 +3,24 @@ from typing import Any, Callable, cast
 import os, array, ctypes, struct, functools, mmap, errno, contextlib, itertools, atexit, select, fcntl
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import to_name
-from tinygrad.uop.ops import UOp
+from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import DEV, getenv, round_up, colored, pluralize
+from tinygrad.helpers import DEV, getenv, round_up, colored, pluralize, pad_bytes
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_drm, libusb
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, mem_copy
 from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
 from tinygrad.runtime.support.queue_amd import SQTT, PMC, SQTT_ITRACE_SE_MASK, RING_SIZE, CUS, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401
 from tinygrad.runtime.support.queue_amd import gc_for, xccs_for, se_for, pmc_on, sqtt_on, prof_slots, pmc_schedule
-from tinygrad.runtime.ops_asm24 import ASM24Device, usb_open
+from tinygrad.runtime.ops_asm24 import ASM24Device, usb_open, usb_mem
 from tinygrad.runtime.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
-from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, VERSIONS
-from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, PSP_MSG1, VRAM_USED
+from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, psp_prep_msg1, VERSIONS
+from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, VRAM_USED
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 # *****************
@@ -252,9 +252,6 @@ class PCIIface:
 
     # what the programs link to
     Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
-    Compiled.link_bufs[to_name(self.host_dev, "am_vram")] = self.bars[0]
-    Compiled.link_bufs[to_name(self.host_dev, "am_mmio")] = self.bars[5]
-    Compiled.link_bufs[to_name(self.host_dev, "am_msg1")] = self.bars[0].view(am.PSP_1_MEG, PSP_MSG1).ensure_allocated()
 
     # boot
     self.state.force_reset = getenv("AM_RESET", 0) == 1
@@ -306,6 +303,10 @@ class PCIIface:
 
 # the gpu behind a usb controller: am runs on the 8051, a block at a time
 
+@uopfunc
+def usb_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp: # msg1 is the sram of the 8051: vram is far from it, the host fills its sram fast
+  return mem_copy(s, usb_mem(s.device, "sram", dtypes.uint32), 0, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
+
 class USBIface(PCIIface):
   host_size, copy, can_recover = 2 << 20, 0, False # kernels copy, its sdma is not used
 
@@ -321,8 +322,7 @@ class USBIface(PCIIface):
 
     self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
     sram = cast(Buffer, Compiled.link_bufs[to_name(self.host, "sram")]).ensure_allocated()
-    linked = {"am_vram": self.bars[0], "am_mmio": self.bars[5], "am_msg1": sram}
-    Compiled.link_bufs |= {to_name(self.host, name): buf for name, buf in linked.items()}
+    for i, bar in self.bars.items(): self.state.bars[i] = bar._buf
     self.node_state = cast(Buffer, Compiled.link_bufs.setdefault(to_name(self.host, "am_state"), Buffer(self.host, sz))) # programs stay linked to it
 
     # the 8051 has no room for the large data of its programs: it is in vram, past what a boot uses
@@ -332,6 +332,7 @@ class USBIface(PCIIface):
     self.run(am_init_state)
     blocks = am_init_blocks(self.arch, bool(self.state.partial))
     # all are built before one compiles: that moves the numbers of the loops, and their cache keys
+    blocks = [(usb_prep_msg1, *args) if init_hw is psp_prep_msg1 else (init_hw, *args) for init_hw, *args in blocks]
     steps = [(init_hw, init_hw(state_for(self.host), self.arch, *args)) for init_hw, *args in blocks]
     for init_hw, program in steps:
       self.run_program(program)

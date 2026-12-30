@@ -1,8 +1,8 @@
 from __future__ import annotations
 import os, mmap, array, ctypes, fcntl, contextlib, functools, struct, pathlib, dataclasses
-from typing import Callable
+from typing import Callable, cast
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
-from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.dtype import dtypes, AddrSpace, DType
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, host_of
 from tinygrad.helpers import DEV, round_up, to_tuple, temp, getenv, pluralize
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
@@ -112,7 +112,11 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 # *** pci
 
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
-  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")]
+  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] + [("bars", ctypes.c_uint64 * 6)]) # here
+
+def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
+  addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar).load()
+  return UOp.param(0, dtype, numel, name=name, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(numel), addr))
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
   rows = [line.split() for line in pathlib.Path("/proc/bus/pci/devices").read_text().splitlines()]
@@ -172,7 +176,7 @@ def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -
   for i, (start, end, flags) in enumerate(rows):
     if not flags & 0x200: continue # io ports
     fd, off = (state.vfio, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
-    addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
+    state.bars[i] = addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
     bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
   return bars
 

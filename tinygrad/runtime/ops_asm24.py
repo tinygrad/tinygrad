@@ -137,6 +137,7 @@ def to_symbol(b:UOp) -> UOp: # its symbol is near memory, or a cell with the add
 
 def symbol_address(g:UOp) -> UOp|None:
   b, offset = g.src[0].buffer_view
+  if b.op is Ops.REFPARAM: return b.src[1] + offset # a bar, at the address the state has
   if b.op is not Ops.EXTERN: return None
   return to_symbol(b).bitcast(dtypes.uint64).index(0).load() + offset
 
