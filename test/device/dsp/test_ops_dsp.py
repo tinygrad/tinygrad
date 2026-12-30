@@ -1,7 +1,7 @@
 import os, signal, subprocess, sys, unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Tensor, Device, TinyJit, dtypes
+from tinygrad import Context, Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
 from tinygrad.uop.ops import Ops, UOp, KernelInfo
@@ -37,6 +37,19 @@ class TestDSPVector(unittest.TestCase):
     a, b = [[[(i*m + j*11) % 2000 - 1000 for i in range(1024)] for j in range(16)] for m in (37, 53)]
     out = sum(Tensor(x, dtype=dtypes.int16).realize().int() * Tensor(y, dtype=dtypes.int32).realize() for x,y in zip(a, b))
     self.assertEqual(out.tolist(), [sum(x[i]*y[i] for x,y in zip(a, b)) for i in range(1024)])
+
+  @Context(TC_OPT=1)
+  def test_widening_matmul(self):
+    # In column zero the last two products sum to 2**31, but every running sum fits in int32.
+    a = np.array([[1000+i, 2000, -32768, -32768] for i in range(8)], dtype=np.int16)
+    b = np.array([[-1000, -1000-j, -32768+j, -32768] for j in range(256)], dtype=np.int16).T.copy()
+    ta, tb = Tensor(a).realize(), Tensor(b).realize()
+    def matmul(): return (ta.int() @ tb.int()) >> 2
+    uops = to_program(matmul().schedule_linear().src[-1].body, Device.default.renderer).src[1].src
+    # the output of the core stays a vector: 32 lanes in both ops, and no lane is read alone
+    for op in (Ops.WMMA, Ops.SHR): self.assertEqual({u.max_numel() for u in uops if u.op is op}, {32})
+    self.assertFalse(any(u.op is Ops.INDEX and u.src[0].op in (Ops.WMMA, Ops.SHR) for u in uops))
+    np.testing.assert_equal(matmul().numpy(), (a.astype(np.int64) @ b) >> 2)
 
   def test_repeat(self):
     for dt in (dtypes.uint8, dtypes.int16):

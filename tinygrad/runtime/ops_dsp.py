@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, functools, os, mmap, tempfile, pathlib, array, threading, contextlib, signal, time, weakref
 from dataclasses import replace
 from tinygrad.device import Buffer, BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, host_of
-from tinygrad.renderer import TinyELF
+from tinygrad.renderer import TinyELF, tc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.codegen.hcq2 import cstruct, patch, get_call_kernel_args
@@ -51,8 +51,15 @@ def render_narrow_stack(ctx, x:UOp) -> str|None:
 
 class DSPRenderer(ClangRenderer):
   packed_args = False
+  tensor_cores = tc.hexagon
   extra_matcher = PatternMatcher([(UPat().end(UPat(Ops.RANGE, name="r"), name="x"), prefetch)]) + ClangRenderer.extra_matcher
-  string_rewrite = PatternMatcher([(UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack)]) + ClangRenderer.string_rewrite
+  string_rewrite = PatternMatcher([
+    # vdmpy adds the products too, but saturates
+    (UPat(Ops.WMMA, name="x"), lambda ctx,x:
+      f"({{ __auto_type p = __builtin_HEXAGON_V6_vmpyh_128B({ctx[x.src[1]]}, __builtin_bit_cast(int, {ctx[x.src[0]]})); "
+      f"{ctx[x.src[2]]} + __builtin_HEXAGON_V6_lo_128B(p) + __builtin_HEXAGON_V6_hi_128B(p); }})"),
+    (UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack),
+  ]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 

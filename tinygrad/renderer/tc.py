@@ -147,3 +147,10 @@ metal = [TensorCore(dtype_in=di, dtype_out=do, frag_a=(("k1", "m0", "m1", "k2", 
   frag_b=(("n1", "k0", "k1", "n2", "k2"), ("n0",)), frag_c=(("n1", "m0", "m1", "n2", "m2"), ("n0",)))
   for di,do in [(dtypes.float,dtypes.float),(dtypes.half,dtypes.float),
                 (dtypes.half,dtypes.half),(dtypes.bfloat16,dtypes.float),(dtypes.bfloat16,dtypes.bfloat16)]]
+
+# ***** Qualcomm DSP *****
+
+# vmpyh multiplies pairs of int16 and returns the even and the odd products, so k is the low bit
+# (32,1,2)
+hexagon = [TensorCore(dtype_in=dtypes.int16, dtype_out=dtypes.int32, frag_a=((), ("k0",)), frag_b=((), ("k0", "n0", "n1", "n2", "n3", "n4")),
+  frag_c=((), ("n0", "n1", "n2", "n3", "n4")))]

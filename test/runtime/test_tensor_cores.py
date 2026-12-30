@@ -96,6 +96,16 @@ class _TestPerTensorCore:
     tc = self.tc
     helper_tc_allclose(tc.dims[0], tc.dims[1], tc.dims[2], tc.dtype_in, tc.dtype_out, axis=0, tc_opt=0)
 
+  def test_tensor_cores_widened_int(self):
+    if not dtypes.is_int(self.tc.dtype_in): raise unittest.SkipTest("not int")
+    N, M, K = self.tc.dims
+    a, b = _tc_rand(M, K, dtype=self.tc.dtype_in), _tc_rand(K, N, dtype=self.tc.dtype_in)
+    def matmul(): return a.cast(self.tc.dtype_out) @ b.cast(self.tc.dtype_out)
+    with Context(TC_SELECT=self.tc_idx):
+      prg = to_program(matmul().schedule_linear().src[-1].src[0], Device[Device.DEFAULT].renderer)
+      self.assertTrue(any(u.op is Ops.WMMA for u in prg.src[1].src))
+      np.testing.assert_equal(matmul().numpy(), a.numpy().astype(np.int32) @ b.numpy().astype(np.int32))
+
   def test_tensor_cores_nan(self):
     if not dtypes.is_float(self.tc.dtype_in): raise unittest.SkipTest("not float")
     tc = self.tc

@@ -20,7 +20,7 @@ def load_artifact(path):
   metadata = safe_load_metadata(path)[2]['__metadata__']
   return {'run': jit_load(path)} | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
 
-@Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}}.get(Device.DEFAULT, {}))
+@Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}, 'DSP': {'TC_OPT': 1}}.get(Device.DEFAULT, {}))
 def benchmark(fxn:Callable, cb=None, **kwargs):
   Device.default.synchronize()
   start = time.perf_counter()

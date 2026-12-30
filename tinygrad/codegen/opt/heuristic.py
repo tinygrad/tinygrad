@@ -19,8 +19,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     -1: iterates through all available tensor cores in order and uses the first one that matches the requirements (dims and dtypes)
     [0-N]: uses only the n'th tensor core available; useful for search
   TC_OPT -- controls which kinds of kernels may be eligible for tensor cores application (default 2 during BEAM, 0 otherwise)
-    0: applies to only kernels with a single reduce axis and direct Ops.LOAD into Ops.MUL
-    1: allows kernels with multiple reduce axes and also multiplication of Ops.CAST'd buffers
+    0: applies to only kernels with a single reduce axis
+    1: allows kernels with multiple reduce axes
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
@@ -31,7 +31,9 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       # check TC first and apply hand-coded opts if successful
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
-      def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+      def split(idx, size, atype):
+        if idx == 0 and not tk.ren.has_local: return # N is a full vector already
+        rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
       if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
         if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
         if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
