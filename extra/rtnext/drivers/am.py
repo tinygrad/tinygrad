@@ -876,6 +876,8 @@ def psp_init_blocks(arch:str) -> list[tuple]:
     assert len(blob) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(blob):#x} > {am.PSP_1_MEG:#x}"
     src = patch(UOp.alloc((len(blob),), dtypes.uint8, device=host_of(), name="fw"), (), blob)
     return (psp_prep_msg1, src.getaddr(host_of()), UOp.const(len(blob), dtypes.uint64))
+  def load_ip_fw(fw_type:int, blob:memoryview) -> list[tuple]:
+    return [fill(blob), (psp_load_ip_fw, UOp.const(fw_type, dtypes.uint32), UOp.const(len(blob), dtypes.uint32))]
 
   # The bootloader loads the components of the sos, then the ring is created
   spl_key = am.PSP_FW_TYPE_PSP_SPL if arch.startswith("gfx12") else am.PSP_FW_TYPE_PSP_KDB
@@ -884,17 +886,18 @@ def psp_init_blocks(arch:str) -> list[tuple]:
     (am.PSP_FW_TYPE_PSP_INTF_DRV, am.PSP_BL__LOAD_INTFDRV), (am.PSP_FW_TYPE_PSP_DBG_DRV, am.PSP_BL__LOAD_DBGDRV),
     (am.PSP_FW_TYPE_PSP_RAS_DRV, am.PSP_BL__LOAD_RASDRV), (am.PSP_FW_TYPE_PSP_SOS, am.PSP_BL__LOAD_SOSDRV)]
   sos = fw_sos(arch)
-  blocks:list[tuple] = [x for fw_type, compid in components if fw_type in sos for x in (fill(sos[fw_type]), (psp_load_sos, compid))]
+  loads = [(fill(sos[fw_type]), (psp_load_sos, UOp.const(compid, dtypes.uint32))) for fw_type, compid in components if fw_type in sos]
+  blocks:list[tuple] = [block for load in loads for block in load]
   blocks += [(psp_init_ring,)]
 
   # The toc gives the tmr size, SMU fw should be loaded before TMR
   if (toc:=sos.get(am.PSP_FW_TYPE_PSP_TOC)) is not None: blocks += [fill(toc), (psp_load_toc, len(toc))]
-  if not arch.startswith("gfx9"): blocks += [fill(smu:=fw_smu(arch)), (psp_load_ip_fw, am.GFX_FW_TYPE_SMU, len(smu))]
+  if not arch.startswith("gfx9"): blocks += load_ip_fw(am.GFX_FW_TYPE_SMU, fw_smu(arch))
   if not arch.startswith("gfx12"): blocks += [(psp_setup_tmr,)]
 
   # Firmware of the other blocks, then the rlc starts with it
-  blocks += [x for fw_types, blob in fw_ips(arch) for fw_type in fw_types for x in (fill(blob), (psp_load_ip_fw, fw_type, len(blob)))]
-  if arch.startswith("gfx9"): return blocks + [fill(rl:=sos[am.PSP_FW_TYPE_PSP_RL]), (psp_load_ip_fw, am.GFX_FW_TYPE_REG_LIST, len(rl))]
+  blocks += [block for fw_types, blob in fw_ips(arch) for fw_type in fw_types for block in load_ip_fw(fw_type, blob)]
+  if arch.startswith("gfx9"): return blocks + load_ip_fw(am.GFX_FW_TYPE_REG_LIST, sos[am.PSP_FW_TYPE_PSP_RL])
   return blocks + [(psp_autoload_rlc,)]
 
 @uopfunc
@@ -916,12 +919,12 @@ def psp_prep_msg1(s:UOp, arch:str, blob:UOp, n:UOp) -> UOp: # only the copy: a h
   return UOp.ccall(libc.memcpy, msg1_for(s).index(0), blob, n).sink()
 
 @uopfunc
-def psp_load_sos(s:UOp, arch:str, compid:int) -> UOp: # the bootloader takes a component from msg1, unless the sos runs
+def psp_load_sos(s:UOp, arch:str, compid:UOp) -> UOp: # the bootloader takes a component from msg1, unless the sos runs
   def load(s:UOp) -> UOp:
     s = s.after(gmc_flush_hdp(s, arch), psp_wait_for_bootloader(s, arch))
     s = WREG32(s, psp_reg(arch, 36), s.cfield(State.msg1).load() >> 20)
     s = WREG32(s, psp_reg(arch, 35), compid)
-    return s if compid == am.PSP_BL__LOAD_SOSDRV else s.after(psp_wait_for_bootloader(s, arch))
+    return UOp.cond(compid.ne(am.PSP_BL__LOAD_SOSDRV), lambda s: s.after(psp_wait_for_bootloader(s, arch)), s)
   s, alive = psp_sos_alive(s, arch)
   return UOp.cond(alive.logical_not(), load, s).sink()
 
@@ -939,10 +942,10 @@ def psp_ring_create(s:UOp, arch:str) -> UOp:
   return wait_reg(s, psp_reg(arch, 64), 0x8000FFFF, 0x80000000, err="sos ring not created").sink()
 
 @uopfunc
-def psp_load_ip_fw(s:UOp, arch:str, fw_type:int, size:int) -> UOp: # of what is in msg1
-  cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW)
-  cmd.cmd.cmd_load_ip_fw.fw_size, cmd.cmd.cmd_load_ip_fw.fw_type = size, fw_type
-  return psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, [(PSP_CMD_BODY, s.cfield(State.msg1).load())]).sink()
+def psp_load_ip_fw(s:UOp, arch:str, fw_type:UOp, size:UOp) -> UOp: # of what is in msg1
+  cmd, ip_fw_t = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW), am.struct_psp_gfx_cmd_load_ip_fw
+  rows = [(0, s.cfield(State.msg1).load()), (ip_fw_t.fw_size.offset, size), (ip_fw_t.fw_type.offset, fw_type)]
+  return psp_ring_submit(s.after(gmc_flush_hdp(s, arch)), arch, cmd, [(PSP_CMD_BODY + off, val) for off, val in rows]).sink()
 
 @uopfunc
 def psp_load_toc(s:UOp, arch:str, size:int) -> UOp: # TMR is the size the toc asks for
