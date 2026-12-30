@@ -437,7 +437,7 @@ def gmc_init_tables(s:UOp, arch:str) -> UOp: # the tables of gmc_init_pages, whe
   for part, va in enumerate((*VRAM, HOST)):
     root = pte(am.AMDGPU_VM_PDB2, UOp.const(PAGE_TABLES + part * 0x1000, dtypes.uint64), table=True)
     s = s.after(mem.after(s).index(ROOT_PT // 8 + (va >> 39)).store(root))
-  return s.sink()
+  return mem_store(s, vram_for(s), VRAM_USED // 4, 0).sink() # none of the vram is used
 
 def gmc_vram(state:State, arch:str) -> TLSFAllocator: # the vram after boot memory and the tmr, less what the gpu keeps at its end
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)

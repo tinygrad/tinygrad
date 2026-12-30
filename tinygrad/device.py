@@ -6,7 +6,7 @@ import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit
 from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
-from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
+from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, dedup
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
@@ -23,15 +23,26 @@ class _Device:
   def __init__(self) -> None:
     self._devices = [x.stem[len("ops_"):].upper() for x in (pathlib.Path(__file__).parent/"runtime").iterdir() if x.stem.startswith("ops_")]
     self._opened_devices:dict[str, Compiled] = {}
+    self._made_devices:dict[str, Compiled] = {}
   # NOTE: you can't cache canonicalize in case Device.DEFAULT changes
   def canonicalize(self, device:str|None) -> str: return canonicalize_device_name(device if device is not None else Device.DEFAULT)
   def __getitem__(self, ix:str) -> Compiled:
     ix = self.canonicalize(ix)
     assert ALLOW_DEVICE_USAGE or ix.split(":")[0] in ["DISK", "NPY", "PYTHON"], f"usage of device {ix} disallowed"
-    if ix not in self._opened_devices:
-      self._opened_devices[ix] = self.get_class(ix)(ix)
-      if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
+    if ix not in self._opened_devices: self.open([ix])
     return self._opened_devices[ix]
+  def make(self, ix:str) -> Compiled: # a device that boots by programs has its target before it boots. The others are open once made
+    if ix not in self._made_devices:
+      self._made_devices[ix] = d = self.get_class(ix)(ix)
+      if not isinstance(getattr(d, "iface", None), DevIface): self._opened_devices[ix] = d
+      if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
+    return self._made_devices[ix]
+  def open(self, ixs:list[str]): # the devices of a type that boots by programs boot at once
+    devs = {ix: d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)) is not self._opened_devices.get(ix)}
+    for t in dedup(map(type, devs.values())):
+      same = [ix for ix, d in devs.items() if type(d) is t]
+      devs[same[0]].iface.init([int(ix.partition(":")[2] or 0) for ix in same])
+    self._opened_devices |= devs
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
@@ -40,7 +51,7 @@ class _Device:
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
-    try: d = self._opened_devices.get(device:=self.canonicalize(device)) or self[device]
+    try: d = self.make(self.canonicalize(device))
     except Exception as e: raise RuntimeError(f"no target for {device}: set its arch in DEV, or open it") from e
     iface = getattr(d, "interface", type(d.iface).__name__[:-5] if hasattr(d, "iface") else "")
     return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
