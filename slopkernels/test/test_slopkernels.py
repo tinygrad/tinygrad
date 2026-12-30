@@ -848,18 +848,26 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for p, cs, exp in (([5, 6, 7], 1, 8), (list(range(10)), 99, 9)):
       m._cached_tokens.clear()
       self.assertEqual(next(m.generate(p, chunk_size=cs)), exp)
-    # decode-only runner & mid-prefill abort truncation
+    # decode-only runner, spec_jit warmup, and mid-prefill abort truncation
     m_only = LLMRunner({1: (j_only := mk())}, w, max_context=32)
     m_only.warmup()
     self.assertEqual((j_only.cnt, next(m_only.generate([10, 11, 12]))), (2, 13))
+    jspec = TinyJit(lambda a, p, temp: Tensor([[1, 2, 1]], dtype="int32", device="CPU").realize())
+    m_spec = LLMRunner({1: (j_s1 := mk())}, w, max_context=32, spec_jit=jspec, n_draft=1, vocab_size=32)
+    m_spec.warmup()
+    self.assertEqual((j_s1.cnt, jspec.cnt), (2, 2))
+    m_short = LLMRunner({1: mk()}, w, max_context=5, spec_jit=jspec, n_draft=3, vocab_size=32)
+    self.assertTrue(m_short.spec_jit is None and m_short.n_draft == 0)
     def boom(*_): raise RuntimeError("abort")
     m_err = LLMRunner({1: boom, 4: boom}, w, max_context=32)
     m_err._cached_tokens = [1, 2, 3, 4, 5]
     with self.assertRaises(RuntimeError): next(m_err.generate([1, 2, 9, 8]))
     self.assertEqual(m_err._cached_tokens, [1, 2])
-    # fail-fast on draft, unsupported arch, and non-RDNA device
+    # fail-fast on unsupported draft arch, unsupported arch, and non-RDNA device
     with Context(SLOP=2):
-      with self.assertRaises(AssertionError): Transformer.from_gguf("fake.gguf", draft="draft.gguf")
+      with patch("tinygrad.llm.model.gguf_parse",
+                 side_effect=[({"general.architecture": "muse-glimmer"}, {}), ({"general.architecture": "dflash"}, {})]):
+        with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf", draft="draft.gguf")
       with patch("tinygrad.llm.model.gguf_parse", return_value=({"general.architecture": "llama"}, {})):
         with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf")
       with patch("tinygrad.llm.model.gguf_parse", return_value=({"general.architecture": "muse-glimmer"}, {})), Context(DEV="CPU"):

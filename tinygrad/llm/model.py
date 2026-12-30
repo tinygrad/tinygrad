@@ -7,7 +7,7 @@ from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.ops import amd_custom_kernels_supported
-from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.runner import LLMRunner, _sample, _verify_draft
 from tinygrad.uop.ops import resolve, smax, ssimplify
 from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child
 
@@ -218,21 +218,7 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
   # mask instead of slicing so argmax keeps a splittable width
   if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
-  return logits / temperature.maximum(1e-12)
-
-# Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
-def _gumbel(x:Tensor) -> Tensor: return x - Tensor.rand_like(x).maximum(1e-12).log().neg().log()
-
-def _argmax(x:Tensor, keepdim:bool=False) -> Tensor:
-  return ret if (ret := ops.argmax(x, keepdim=keepdim)) is not None else x.argmax(-1, keepdim=keepdim)
-
-def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
-  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
-  target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
-  residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
-  sampled = _argmax(greedy.where(logits, _gumbel(residual)))
-  accepted = greedy.where(sampled[:, :-1] == draft_tokens, Tensor.rand_like(target_p) * draft_p < target_p)
-  return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
+  return logits / (temperature > 0).where(temperature.maximum(1e-12), 1.0)
 
 def pairwise_topk(x: Tensor, k: int) -> tuple[Tensor, Tensor]:
   n = x.shape[-1]
@@ -757,7 +743,7 @@ class DFlash:
       state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
       bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
       probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_argmax(_gumbel(col)))
+      drafts.append(_sample(col, temperature))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
 class RelAttentionBlock(TransformerBlock):
@@ -1270,7 +1256,7 @@ class Transformer(LLMRunner):
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    out = _sample(logits, temperature, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 
@@ -1322,7 +1308,6 @@ class Transformer(LLMRunner):
     load_model: Callable|None = None
     if SLOP == 2:
       assert not max_slots, "cache slots are not supported with SLOP=2"
-      assert draft is None, "SLOP=2 is not supported with draft"
       try: from slopkernels.models import check_supported, load_model
       except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
     # TODO: remove the need for copy to default device
@@ -1334,7 +1319,7 @@ class Transformer(LLMRunner):
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
-    if load_model is not None: check_supported(arch, Device.DEFAULT)
+    if load_model is not None: check_supported(arch, Device.DEFAULT, draft=draft is not None)
     # kimi-k31 is kimi-k3 plus dsa indexers
     if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
     kda, mla_nope = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3'), arch in ('kimi-linear', 'glm5-next', 'kimi-k3')
@@ -1378,7 +1363,7 @@ class Transformer(LLMRunner):
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, n_draft=n_draft)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 

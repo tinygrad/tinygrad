@@ -54,7 +54,7 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
     for msg in messages:
@@ -87,6 +87,7 @@ def main():
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--temperature", "-t", type=float, help="Sampling temperature (default: GGUF general.sampling.temp or 0.0)")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
@@ -120,6 +121,7 @@ def main():
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
                                         max_slots=args.slots)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
+  temperature = float(args.temperature if args.temperature is not None else kv.get("general.sampling.temp", 0.0))
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
         f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
@@ -156,13 +158,16 @@ def main():
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
+  if args.serve:
+    # lower GIL switch interval to prevent HTTP streaming thread starvation
+    sys.setswitchinterval(5e-4)
+    LLMServer(('', args.serve), model, model_name, tok, template, temperature=temperature).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
     keep, (n_pp, n_tg) = 20, args.benchmark
     if (log:=getenv("BENCHMARK_LOG", "")): from extra.bench_log import bench_log
-    gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0])
+    gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0], temperature=temperature)
     for i in range(n_tg+1):
       profile_marker(f"decode @ {i-1}" if i else "prefill")
       if i == keep+1 and n_tg > 2*keep: print("...")
@@ -182,7 +187,7 @@ def main():
     except EOFError: break
     ids = tok.encode(template.render(messages=messages, add_generation_prompt=True))
     reply, dec = "", tok.stream_decoder()
-    for next_id in model.generate(ids):
+    for next_id in model.generate(ids, temperature=temperature):
       if tok.is_end(next_id):
         sys.stdout.write(dec() + "\n\n")
         break

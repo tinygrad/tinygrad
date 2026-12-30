@@ -1,22 +1,21 @@
 import itertools
 from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
-from tinygrad.renderer.x86 import ISARenderer, vdef, register_choices, LinearContext
+from tinygrad.renderer.x86 import vdef, register_choices, LinearContext
 
 # ops that participate in register allocation
 REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
 
 class LinearScanRegallocContext:
-  def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
+  def __init__(self, ctx:LinearContext, uops:list[UOp]):
     self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
-    self.ren = ren
+    self.ren = ctx.ren
     self.idx = itertools.count()
 
     # compute live ranges
-    self.live_range: dict[UOp, list[int]] = {}
+    lr: dict[UOp, list[int]] = {}
     self.defs = [register_choices(u) for u in uops]
     choices = {p:rs for defs in self.defs for p,rs in defs.items()}
-    lr = self.live_range
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
@@ -97,7 +96,7 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     r, src = tuple(ctx.reals[i][v] for v in defs), nx.src_without_body
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
-  before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
+  before = [ctx.ren.fill(ctx.spills[v], v, r) for v,r in ctx.insert_before.get(i, [])]
   after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
 
   return nx, before + [nx] + after

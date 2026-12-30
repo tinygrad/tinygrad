@@ -27,10 +27,10 @@ def random_int_expr(depth=10):
   if depth <= 0: return random.choice(v)
   expr1 = random_int_expr(depth-1)
 
-  # we give more weight to arithmatic ops than to minimum and maximum
+  # we give more weight to arithmetic ops than to minimum and maximum
   ops = [
     lambda: random.choices(unary_ops, weights=[4, 4, 4, 4, 1, 1])[0](expr1),
-    # for the second operand its either another random exprssion or some subexpression of the first operand
+    # for the second operand its either another random expression or some subexpression of the first operand
     lambda: random.choices(binary_ops, [8, 1, 1, 1])[0](expr1, random_or_sub_expression_int(depth-1, expr1)),
     lambda: random_bool_expr(3, random_or_sub_expression_int(depth-1, expr1)).where(expr1, random_or_sub_expression_int(depth-1, expr1)),
   ]

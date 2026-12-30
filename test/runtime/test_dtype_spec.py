@@ -155,7 +155,7 @@ class TestAutoCastType(unittest.TestCase):
     # default float16 sum returns in float16, overflowed in this case
     assert t.sum().dtype == dtypes.float16
     assert math.isinf(t.sum().numpy().item())
-    # specifiying dtype and it's not downcasted
+    # specifying dtype and it's not downcasted
     assert t.sum(dtype=dtypes.float32).dtype == dtypes.float32
     np.testing.assert_allclose(t.sum(dtype=dtypes.float32).numpy(), 80000)
 

@@ -197,9 +197,10 @@ class TestUOpGraph(unittest.TestCase):
 
   def test_devectorize_derives_lane_dtype(self):
     from tinygrad.codegen import do_devectorize
+    from tinygrad.renderer import Renderer, Target
     # an Invalid lane derives bool while the value lane derives float: the lane rebuild must derive, not inherit
     lhs = UOp.stack(UOp.invalid(), UOp.const(1.0).cast(dtypes.float))
-    out = do_devectorize(lhs * lhs)
+    out = do_devectorize(lhs * lhs, Renderer(Target()))
     invalid_lane_mul = next(u for u in out.src[0].toposort() if u.op is Ops.MUL)
     self.assertIs(invalid_lane_mul.dtype, dtypes.bool)
 
@@ -308,7 +309,7 @@ class TestUOpGraph(unittest.TestCase):
 
   def test_load_idx_becomes_int(self):
     # mnist indexing with split reduceop
-    # Make sure we are not doign math on the loaded index, which would promote it to long
+    # Make sure we are not doing math on the loaded index, which would promote it to long
     c0 = UOp.param(0, dtypes.uchar, 128000)
     c1 = UOp.range(UOp.const(512), 1, AxisType.WEAK)
     c2 = UOp.range(UOp.const(250), 2, AxisType.WEAK)

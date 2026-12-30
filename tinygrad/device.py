@@ -39,6 +39,7 @@ class _Device:
     if getenv("RTNEXT") and x == "amd": return importlib.import_module("extra.rtnext.ops_amd").AMDDevice
     if getenv("RTNEXT") and x == "asm24": return importlib.import_module("extra.rtnext.support.usb").ASM24Device
     if getenv("RTNEXT") and x == "nv": return importlib.import_module("extra.rtnext.ops_nv").NVDevice
+    if getenv("RTNEXT") and x == "nvme": return importlib.import_module("extra.rtnext.ops_nvme").NVMEDevice
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
@@ -213,13 +214,13 @@ class Buffer:
 
   def _host_mv(self) -> memoryview|None:
     if self.is_allocated() and hasattr(host:=self.get_storage().host, 'mv'): return unwrap(host).view(fmt='B').mv
-    if self.is_allocated() and hasattr(self.allocator, '_as_buffer'): return self.allocator._as_buffer(self._buf)
     return None
 
   def as_memoryview(self, allow_zero_copy=False) -> memoryview:
     if (mv:=self._host_mv()) is not None:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
+      self.allocator._prefetch(self._buf)
       with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
@@ -289,6 +290,7 @@ class Allocator(Generic[DeviceType]):
   def _free(self, storage:BufferStorage, options:BufferSpec): pass  # if opaque is a Python object, you don't need a free
   def _copyin(self, dest, src:memoryview): raise NotImplementedError("need copyin")
   def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
+  def _prefetch(self, buf): pass  # called before all of buf is copied
   def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
   def _offset(self, buf, size:int, offset:int): return buf + offset
@@ -436,7 +438,7 @@ class Compiled:
     from tinygrad.tensor import Tensor
     tdiffs, n = [], len(Compiled.profile_events)
     for _ in range(5):
-      with Context(DEBUG=0, BEAM=0, TRACK_MATCH_STATS=0): Tensor.ones(1, device=self.device).contiguous().realize()
+      with Context(DEBUG=0, BEAM=0, TRACK_MATCH_STATS=0), contextlib.suppress(Exception): Tensor.ones(1, device=self.device).contiguous().realize()
       if not (ents:=list(self.prof_ents.items())): return
       st = perf_counter_us()
       self.synchronize()

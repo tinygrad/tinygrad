@@ -181,7 +181,12 @@ class Handler(VizHandler):
     if self.path == "/v1/chat/completions":
       # render and tokenize
       normalize_messages(body["messages"])
-      rendered = self.server.template.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, preserve_thinking=True)
+      try:
+        kw = {"preserve_thinking":True, **{k:v for k in ("enable_thinking", "reasoning_effort", "preserve_thinking") if (v:=body.get(k)) is not None}}
+        if (ct := body.get("chat_template_kwargs")) is not None: kw = {**kw, **ct}
+        rendered = self.server.template.render(**kw, messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True)
+      except Exception as e:
+        return self.send_data(json.dumps({"error":{"message":str(e), "type":"invalid_request_error"}}).encode(), status_code=400)
       ids: list[int] = self.server.tok.encode(rendered)
       log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
       if len(ids) >= self.server.model.max_context:
@@ -192,8 +197,8 @@ class Handler(VizHandler):
 
       # reply
       max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=float(body.get("temperature", 0.0)),
-                    log_prefix=log_prefix)
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens,
+                    temperature=self.server.temperature if (t := body.get("temperature")) is None else float(t), log_prefix=log_prefix)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -223,8 +228,9 @@ class Handler(VizHandler):
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
-    self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
+               temperature:float=0.0):
+    self.model, self.model_name, self.tok, self.template, self.temperature = model, model_name, tok, template, temperature
     self.scheduler = None
     if isinstance(model, Transformer) and model.config.max_slots > 0:
       self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)

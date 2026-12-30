@@ -105,21 +105,27 @@ pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
+def dsp_lanes(*dts:DType) -> list[int]:
+  # a register has 128 bytes and holds ints of up to 32 bits. clang can't build some vectors of less than half a register
+  if any(dt not in dtypes.ints or dt.itemsize > 4 for dt in dts): return []
+  return [n for n in (128, 64, 32) if all(n*dt.itemsize >= 64 for dt in dts)]
+
 def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   if getenv("DMC"): return sink
 
   # collect
   memory: defaultdict[tuple[Ops, UOp, UOp|None, UOp, object, int|tuple[int, int]], dict[int, list[UOp]]] = defaultdict(dict)
-  # depth[u] is the lexicographically largest (GLOBAL stores, LOCAL stores) count on any chain u waits on, u included
+  # depth[u] is the lexicographically largest (GLOBAL stores, other stores) count on any chain u waits on, u included
   depth: dict[UOp, tuple[int, int]] = {}
   for u in sink.toposort():
     depth[u] = waits = max([depth[s] for s in u.src_without_body], default=(0, 0))
-    if u.op is Ops.STORE: depth[u] = (waits[0]+(u.src[0].addrspace is AddrSpace.GLOBAL), waits[1]+(u.src[0].addrspace is AddrSpace.LOCAL))
+    if u.op is Ops.STORE: depth[u] = (waits[0]+(u.src[0].addrspace is AddrSpace.GLOBAL), waits[1]+(u.src[0].addrspace is not AddrSpace.GLOBAL))
     if u.op in {Ops.LOAD, Ops.STORE}:
       assert len(u.src) == (2 if u.op is Ops.STORE else 1), "memory coalescing does not support gated loads/stores"
       assert u.src[0].op is Ops.INDEX, f"memory coalescing should be on INDEX, not {u.src[0].op}"
       buf, idx_u = u.src[0].src
-      if buf.addrspace == AddrSpace.REG: continue
+      # REG lanes are scalars, except on DSP where a vector ALU uses them together
+      if buf.addrspace == AddrSpace.REG and ctx.target.device != "DSP": continue
       if buf.buf_uop.op is Ops.PARAM and buf.buf_uop.arg.volatile: continue # volatile accesses never merge
       idx, valid = idx_u.get_idx(), idx_u.get_valid()
       if idx.is_invalid: continue
@@ -139,8 +145,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     lengths = []
     must_divide = True
     if ctx.target.device == "DSP":
-      # clang can't build some shorter vectors, like 4 uchars from comparisons
-      lengths = [128]
+      # one vector register, or half of one
+      lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
       must_divide = False
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx

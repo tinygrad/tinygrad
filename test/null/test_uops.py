@@ -73,6 +73,14 @@ class TestInvalidTensor(unittest.TestCase):
     self.assertTrue(out.src[2].is_invalid)
 
 class TestMemoryCoalescing(unittest.TestCase):
+  def test_dependent_reg_stores(self):
+    # lane 1 is stored after a load of lane 0, one store of all lanes can't do that
+    reg = UOp.placeholder((32,), dtypes.int, 0, addrspace=AddrSpace.REG)
+    first = reg.index(0).store(UOp.const(1, dtypes.int))
+    rest = [reg.index(i).store(reg.after(first).index(0).load() if i == 1 else UOp.const(i, dtypes.int)) for i in range(1, 32)]
+    sink = memory_coalescing(UOp.sink(first, *rest), Renderer(Target("DSP")))
+    self.assertEqual(sum(u.src[1].max_numel() for u in sink.toposort() if u.op is Ops.STORE), 32)
+
   def test_store_deps_ignore_reg_stores(self):
     buf, reg = UOp.param(0, dtypes.int, 2), UOp.placeholder((2,), dtypes.int, 1, addrspace=AddrSpace.REG)
     lanes = [buf.index(i).store(UOp.const(i, dtypes.int).after(reg.index(i).store(i))) for i in range(2)]
@@ -343,8 +351,8 @@ class TestFastIdiv(unittest.TestCase):
       uops = to_uops_list([a], ren=Device[Device.DEFAULT].renderer)
       Device[Device.DEFAULT].renderer.render(uops)
       ops = [x.op for x in uops]
-      self.assertIn(Ops.SHR, ops, f"For dtype={dt} divison by power of two did not simplify to shift")
-      self.assertNotIn(Ops.TRUNCDIV, ops, f"For dtype={dt} divison by power of two did not simplify to shift")
+      self.assertIn(Ops.SHR, ops, f"For dtype={dt} division by power of two did not simplify to shift")
+      self.assertNotIn(Ops.TRUNCDIV, ops, f"For dtype={dt} division by power of two did not simplify to shift")
 
   def test_floormod_power_of_two(self):
     # MOD by a power of two lowers to AND (correct floor mod for any sign in two's complement)

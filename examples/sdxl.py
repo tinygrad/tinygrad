@@ -216,7 +216,7 @@ class LegacyDDPMDiscretization:
       alphas_cumprod = self.alphas_cumprod
     sigmas = Tensor((1 - alphas_cumprod) / alphas_cumprod) ** 0.5
     sigmas = Tensor.cat(Tensor.zeros((1,)), sigmas)
-    return sigmas if flip else sigmas.flip(axis=0) # sigmas is "pre-flipped", need to do oposite of flag
+    return sigmas if flip else sigmas.flip(axis=0) # sigmas is "pre-flipped", need to do opposite of flag
 
 
 def append_dims(x:Tensor, t:Tensor) -> Tensor:

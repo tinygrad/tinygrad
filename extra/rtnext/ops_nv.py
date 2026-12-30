@@ -12,7 +12,7 @@ from tinygrad.codegen.compile import lower_linear
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap
+from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap, pluralize
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen import nv_570, mesa
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.renderer.nir import NAKRenderer
-from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_link
+from extra.rtnext.support.system import pci_list, pci_open, host_paddrs, host_unmap, host_link
 from extra.rtnext.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, VRAM_UNCACHED, State, state_for
 from extra.rtnext.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
@@ -532,18 +532,18 @@ class PCIIface:
   def __init__(self, dev, dev_id):
     gpus = pci_list(0x10de, tuple(high << 8 | low for high in PCI_IDS for low in range(0x100)))
     gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
+    if dev_id >= len(gpus): raise RuntimeError(f"NV:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
     self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
     self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
     self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
     System.flock_acquire(f"nv_{self.name}.lock")
 
-    cfg, self.bars = pci_open(self.name)
     state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
     self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
+    self.bars = pci_open(self.name, self.state, 1)
     Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
     # boot
-    self.state.cfg, self.state.reset = cfg, os.open(f"/sys/bus/pci/devices/{self.name}/reset", os.O_WRONLY)
     nv_init(self)
 
   def run(self, fn, *args):
@@ -568,15 +568,17 @@ class PCIIface:
 
   def map(self, buf:Buffer) -> BufferStorage:
     size = round_up(buf.nbytes, 0x1000)
-    if buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
+    if peer:=buf.device.startswith("NV"): paddrs = range(first:=Device[buf.device].iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
     elif buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
     else: paddrs = host_paddrs(buf._buf, size)
     ptes = array.array('Q', [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
-    return BufferStorage(va, len(ptes))
+    return BufferStorage(va, (len(ptes), None if peer else paddrs[0]))
 
   def unmap(self, mapping:BufferStorage):
-    self.write_ptes(mapping.buf, array.array('Q', [0] * mapping.meta))
+    pages, paddr = mapping.meta
+    self.write_ptes(mapping.buf, array.array('Q', [0] * pages))
+    if paddr is not None: host_unmap(paddr, pages * 0x1000)
     self.window.free(mapping.buf)
 
   def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too

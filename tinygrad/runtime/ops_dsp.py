@@ -16,8 +16,18 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
+def render_narrow_stack(ctx, x:UOp) -> str|None:
+  # clang 20 can be wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
+  # so build the vector from words. TODO: clang 23 has the fix
+  if len(set(x.src)) == len(x.src) and all(y.op is Ops.INDEX for y in x.src): return None # a shuffle, like a flip
+  bits = x.dtype.bitsize
+  # a word is made with shifts, clang 20 is wrong for vectors of 4 bytes from comparisons
+  words = ["|".join(f"((unsigned)({ctx[y]})&{2**bits-1})<<{i*bits}" for i,y in enumerate(w)) for w in zip(*[iter(x.src)]*(32//bits), strict=True)]
+  return f"({ctx.render_type(x)})(unsigned __attribute__((vector_size({x.nbytes()})))){{{','.join(words)}}}"
+
 class DSPRenderer(ClangRenderer):
   packed_args = False
+  string_rewrite = PatternMatcher([(UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack)]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 
@@ -139,8 +149,10 @@ def link_objs(cmd:str, objs:list[bytes]) -> bytes:
 class DSPCompiler(ClangCompiler):
   def __init__(self):
     # the DSP has 15768 bytes of stack at entry, 14336 leaves room for its frame. qemu has more
+    # hexagon-vector-combine miscompiles vector (a*b) >> c. if a and b have 16 bits, it keeps only 16 bits of the result
     super().__init__(["hexagon", "hexagonv65", "hvx=v65", "hvx-length=128b"],
-                     extra_options=["-Wall", "-Werror", "-Wframe-larger-than=14336", "-fno-stack-protector"])
+                     extra_options=["-Wall", "-Werror", "-Wframe-larger-than=14336", "-fno-stack-protector",
+                                    "-mllvm", "-hexagon-vector-combine=0"])
 
   # the DSP loader counts a segment's pages from its size alone, so code has to start on a page
   # https://github.com/llvm/llvm-project/issues/157597

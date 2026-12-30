@@ -725,7 +725,8 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
     st[2].store(cur_eq + eq_tot),
   ).barrier().end(ce_eq, r_eq)
 
-  em_done = UOp.group(p_rad, gt_done, eq_done).end(p)
+  # All lanes must finish reading meta[0] before the next radix pass clears it.
+  em_done = UOp.group(p_rad, gt_done, eq_done).barrier().end(p)
   rem_fin = st.after(em_done)[1].load()
   cnt = (meta.after(em_done)[1].load() + st.after(em_done)[2].load().minimum(rem_fin)).cast(dtypes.weakint)
   ck = UOp.range((K_pools + 511) // 512, 16)
@@ -972,7 +973,7 @@ def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_p
     l_i[0].store(al_v * l_i.after(rnd, ms_st)[0].load() + warp_reduce(ps_r.after(p_done)[0].load(), Ops.ADD, masks=(16,), dpp=True)))
 
   # Order V load + b3_v barrier strictly after s_cur_st so all ok_lds/slot_lds reads complete before fill_slots(rnd + 1).
-  # Stage V loads through v_reg (LOOP) then upcast store to v_lds_u32 so add_war_barrier does not inject barriers inside Lidx102.
+  # Stage V loads through v_reg, then upcast the store to v_lds_u32.
   v_lds_u32 = kv_lds.after(b2, s_cur_st).bitcast(dtypes.uint32)
   v_reg = UOp.alloc((d_blks, 4, 2), dtypes.uint32, addrspace=AddrSpace.REG)
   g4, c8 = lane // 8, lane % 8

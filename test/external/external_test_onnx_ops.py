@@ -516,7 +516,7 @@ class TestContribOnnxOps(TestOnnxOps):
     base_inps = {
       "input": np.random.randn(batch_size, seq_len, input_hidden_size).astype(np.float32),
       "weights": np.random.randn(input_hidden_size, hidden_size * 3).astype(np.float32),
-      # bias is required in ORT (segfaults otherwise), eventhough docs says it's optional
+      # bias is required in ORT (segfaults otherwise), even though docs says it's optional
       "bias": np.random.randn(hidden_size * 2 + v_hidden_size).astype(np.float32),
     }
     base_opts = {"num_heads": num_heads}

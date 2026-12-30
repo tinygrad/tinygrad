@@ -84,8 +84,8 @@ def call_post_lift(call:UOp):
   return call.replace(src=(body,)+call.src_without_body)
 
 pm_post_lift = PatternMatcher([
-  # remove NATIVE
-  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0]),
+  # remove NATIVE, but of a c function
+  (UPat(Ops.NATIVE, name="native"), lambda native: native.src[0] if native.src else None),
   # renumber ALLOC
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: UOp.alloc(x.shape, x.dtype, next(ctx), x.addrspace)),
   # recursively call post lift

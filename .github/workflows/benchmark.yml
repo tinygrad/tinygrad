@@ -1,8 +1,6 @@
 name: Benchmarks
 env:
-  # TODO: this rescheduling makes gpt2, mixtral and llama unjitted slower
-  # TODO: very slow for llama 70B and resnet training 6 GPU
-  CAPTURE_PROCESS_REPLAY: "1"
+  CAPTURE_PROCESS_REPLAY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[pr]')) && '1' || '0' }}
   ASSERT_PROCESS_REPLAY: "0"
   PYTHONPATH: .
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -406,27 +404,25 @@ jobs:
   testcomma:
     strategy:
       matrix:
-        dev: ['QCOM', 'QCOM:IR3']
-        model: [driving_supercombo, dmonitoring_model]
         include:
           - model: driving_supercombo
             timing: 20
+            warp: --frame 1928,1208,2048,1216,608,3735552 --warp-to 512x256 --layout yuv420 --frames 2
           - model: dmonitoring_model
             timing: 12
+            warp: --frame 1928,1208,2048,1216,608,4804608 --warp-to 1440x960 --layout luma --border-fill 16 --transform-device NPY
       fail-fast: false
-    name: openpilot ${{ matrix.model }} (DEV=${{ matrix.dev }})
+    name: openpilot ${{ matrix.model }}
     runs-on: comma
-    timeout-minutes: 5
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     env:
-      DEV: ${{ matrix.dev }}
       # sha for https://huggingface.co/commaai/openpilot-lfs
       LFS_SHA: "51b12d20a25b76fa8a5717c2e5af01f148e469e2"
-      BENCHMARK_LOG: ${{ matrix.dev == 'QCOM:IR3' && 'ir3_' || '' }}openpilot_${{ matrix.model }}
-      ASSERT_MIN_STEP_TIME: ${{ matrix.timing }}
+      MODEL: ${{ matrix.model }}
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -435,19 +431,26 @@ jobs:
       run: |
         echo "CACHEDB=/tmp/staging.db" >> $GITHUB_ENV
         rm -f /tmp/staging.db /tmp/staging.db-shm /tmp/staging.db-wal
-    - name: compile
-      run: FLOAT16=1 IMAGE=1 taskset -c 4-7 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/${{ matrix.model }}.onnx" openpilot.safetensors
-    - name: run saved jit
-      run: BENCHMARK_LOG="${BENCHMARK_LOG}_run_pickle" taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
-    - name: Compile driving warp
-      run: |
-        taskset -c 4-7 python examples/openpilot/compile_warp.py --output warp.safetensors --benchmark-runs 1 \
-          --frame "1928,1208,2048,1216,608,${{ matrix.model == 'driving_supercombo' && '3735552' || '4804608' }}" \
-          --warp-to ${{ matrix.model == 'driving_supercombo' && '512x256' || '1440x960' }} \
-          --layout ${{ matrix.model == 'driving_supercombo' && 'yuv420' || 'luma' }} \
-          ${{ matrix.model == 'driving_supercombo' && '--frames 2' || '--border-fill 16 --transform-device NPY' }}
-    - name: run saved warp
-      run: ASSERT_MIN_STEP_TIME=0 BENCHMARK_LOG="${BENCHMARK_LOG}_warp" taskset -c 4-7 python3 examples/openpilot/load_jit.py --run warp.safetensors
+    - name: compile (QCOM)
+      run: DEV=QCOM FLOAT16=1 IMAGE=1 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/$MODEL.onnx" openpilot.safetensors
+    - name: run saved jit (QCOM)
+      env:
+        ASSERT_MIN_STEP_TIME: ${{ matrix.timing }}
+      run: DEV=QCOM BENCHMARK_LOG=openpilot_${MODEL}_run_pickle taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
+    - name: Compile driving warp (QCOM)
+      run: DEV=QCOM python3 examples/openpilot/compile_warp.py --output warp.safetensors --benchmark-runs 1 ${{ matrix.warp }}
+    - name: run saved warp (QCOM)
+      run: DEV=QCOM BENCHMARK_LOG=openpilot_${MODEL}_warp taskset -c 4-7 python3 examples/openpilot/load_jit.py --run warp.safetensors
+    - name: compile (QCOM:IR3)
+      run: DEV=QCOM:IR3 FLOAT16=1 IMAGE=1 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/$MODEL.onnx" ir3_openpilot.safetensors
+    - name: run saved jit (QCOM:IR3)
+      env:
+        ASSERT_MIN_STEP_TIME: ${{ matrix.timing }}
+      run: DEV=QCOM:IR3 BENCHMARK_LOG=ir3_openpilot_${MODEL}_run_pickle taskset -c 4-7 python3 examples/openpilot/load_jit.py --run ir3_openpilot.safetensors
+    - name: Compile driving warp (QCOM:IR3)
+      run: DEV=QCOM:IR3 python3 examples/openpilot/compile_warp.py --output ir3_warp.safetensors --benchmark-runs 1 ${{ matrix.warp }}
+    - name: run saved warp (QCOM:IR3)
+      run: DEV=QCOM:IR3 BENCHMARK_LOG=ir3_openpilot_${MODEL}_warp taskset -c 4-7 python3 examples/openpilot/load_jit.py --run ir3_warp.safetensors
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
@@ -458,7 +461,7 @@ jobs:
     defaults:
       run:
         shell: bash -e -o pipefail {0}
-    if: github.repository_owner == 'tinygrad' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -473,8 +476,7 @@ jobs:
         ln -s /data/imagenet extra/datasets/imagenet
         ln -s /data/testsig-*.so .
         PYTHONPATH=. DEV=CPU QUANT=1 CNT=0 python3 examples/test_onnx_imagenet.py https://github.com/xamcat/mobcat-samples/raw/refs/heads/master/onnx_runtime/InferencingSample/InferencingSample/mobilenetv2-7.onnx /tmp/model.quant.onnx
-        # benchmark on DSP with NOOPT=1, the devectorizer has issues
-        PYTHONPATH=. DEV=DSP NOOPT=1 CNT=2 DEBUG=2 python3 examples/test_onnx_imagenet.py /tmp/model.quant.onnx
+        PYTHONPATH=. DEV=DSP CNT=2 ASSERT_MIN_ACC=100 DEBUG=2 python3 examples/test_onnx_imagenet.py /tmp/model.quant.onnx
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 

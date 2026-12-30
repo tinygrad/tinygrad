@@ -91,16 +91,17 @@ def matmul_relu_kernel(c:UOp, a:UOp, b:UOp) -> UOp:
 
   # T.copy: A_shared <- a, B_shared <- b
   def with_threads(x:UOp): return x.rearrange("(tm ty) (tx tn) -> ty tx tm tn", tm=TM, tn=TN)[ty, tx]
-  A_shared = A_shared.after(with_threads(A_shared).store(with_threads(a)))
-  B_shared = B_shared.after(with_threads(B_shared).store(with_threads(b)))
+  A_store, B_store = with_threads(A_shared).store(with_threads(a)), with_threads(B_shared).store(with_threads(b))
+  barrier = UOp.barrier(A_store, B_store)
+  A_shared, B_shared = A_shared.after(barrier), B_shared.after(barrier)
 
   # T.gemm(A_shared, B_shared, C_local), no WMMA
   kk = UOp.range(BLOCK_K, 11)
   ir = UOp.range(TM, 12)
   jj = UOp.range(TN, 13, AxisType.UPCAST)
   acc = C_local.after(kk)[ir, ty, tx, jj] + A_shared[ir*TM + ty, kk].cast(dtypes.float32) * B_shared[kk, tx*TN + jj].cast(dtypes.float32)
-  # closing the ko loop here too; codegen adds the barrier so no thread overwrites the tiles while others still read them
-  C_local = C_local[ir, ty, tx, jj].set(acc, end=(kk, ir, jj, ko))
+  # barrier before closing ko so no thread overwrites the tiles while others still read them
+  C_local = C_local.after(C_local[ir, ty, tx, jj].store(acc).end(kk, ir, jj).barrier().end(ko))
 
   # c <- C_local (with relu and cast): every thread stores its shard's sub-view of the output tile
   c_st = c.reshape(C_local.shape).store(C_local.relu().cast(c.dtype))

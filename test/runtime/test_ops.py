@@ -1801,7 +1801,7 @@ class TestOps(TensorTestCase):
 
     # max pad size for reflect is exactly once: pad < input size
     helper_test_op([(1,1,5,5)], lambda x: torch.nn.functional.pad(x, (4,4,0,4), mode="reflect"), lambda x:x.pad((4,4,0,4),mode="reflect"))
-    # raise error for relfection padding when: pad >= input size
+    # raise error for reflection padding when: pad >= input size
     self.helper_test_exception([(1,1,5,5)],
                                 lambda x: torch.nn.functional.pad(x, (3,5,0,0),mode="reflect"), lambda x: x.pad((3,5,0,0),mode="reflect"),
                                 expected=(RuntimeError, ValueError))

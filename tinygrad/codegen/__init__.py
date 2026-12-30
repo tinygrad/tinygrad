@@ -11,7 +11,7 @@ from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
 from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
-from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage
+from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage, CompileError
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.dtype import dtypes, AddrSpace
 
@@ -29,7 +29,7 @@ from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
-from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
+from tinygrad.codegen.late.coalesce import dsp_lanes, indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
@@ -119,23 +119,25 @@ def index_lanes(x:UOp) -> list[UOp]:
   if not x.shape: return [x]
   return [x.index(*idx) for idx in itertools.product(*map(range, x.shape))]
 
-def do_devectorize(b:UOp):
+def is_vector_alu(ren:Renderer, u:UOp) -> bool:
+  if ren.target.device != "DSP" or u.ndim != 1 or u.op not in GroupOp.Associative|{Ops.SHL, Ops.SHR, Ops.CAST}: return False
+  if u.shape[0] not in dsp_lanes(u.dtype, *[x.dtype for x in u.src if u.op is Ops.CAST]): return False
+  # an operand that has to be built from computed lanes costs more than the vector op saves
+  return all(x.op is not Ops.STACK or all_same(x.src) or all(y.op is Ops.LOAD for y in x.src) for x in u.src)
+
+def do_devectorize(b:UOp, ctx:Renderer):
   if b.shape == (): return None
   # broadcasting needs to be already unpacked
   if not all(x.shape == b.shape for x in b.src): return None
+  if is_vector_alu(ctx, b): return stack_operands(b)
   src = [b.replace(src=values) for values in zip(*map(index_lanes, b.src), strict=True)]
   return UOp.stack(*src).reshape(b.shape) if b.op is not Ops.STORE else UOp.group(*src)
 
-def do_stack_wmma(u:UOp):
-  if all(x.op in (Ops.STACK, Ops.WMMA) for x in u.src): return None
-  assert len(u.shape) == 1
-  src = []
-  for b in u.src:
-    if b.op != Ops.STACK:
-      src.append(UOp.stack(*[b.index(i) for i in range(b.max_numel())]))
-    else:
-      src.append(b)
-  return u.replace(src=tuple(src))
+def stack_operands(u:UOp):
+  # what isn't a vector value yet becomes a STACK of its lanes
+  done = GroupOp.Elementwise|{Ops.STACK, Ops.WMMA}
+  if all(x.op in done for x in u.src): return None
+  return u.replace(src=tuple(x if x.op in done else UOp.stack(*index_lanes(x)) for x in u.src))
 
 devectorizer2 = pm_mops+PatternMatcher([
   # unpack broadcasting
@@ -143,7 +145,7 @@ devectorizer2 = pm_mops+PatternMatcher([
   # INDEX without src is nothing (TODO: this should be in mop_cleanup)
   (UPat(Ops.INDEX, src=(UPat.var('x'),)), lambda x: x),
   # unpack WMMA
-  (UPat(Ops.WMMA, name="u"), do_stack_wmma),
+  (UPat(Ops.WMMA, name="u"), stack_operands),
   # reshape of a single element shaped value to scalar is an index
   (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
@@ -167,7 +169,7 @@ def fix_group_for_reduce(x:UOp):
   reduce_weak = [x.replace(arg=(AxisType.WEAK, x.axis_id[0]+100, *x.axis_id[1:])) for x in reduce_gfr]
   buf = ret.stage(*reduce_gfr, arg=StageOpts(None, AddrSpace.LOCAL)).index(*reduce_weak)
 
-  # do the final reduce (if/barrier are added in gpudims step)
+  # do the final reduce (the if is added in gpudims step, the barriers in add_local_buffer)
   # NOTE: we remove all horizontal reduces here, they remain in the first reduce
   return buf.reduce(*reduce_weak, arg=(x.arg[0], 0))
 
@@ -229,13 +231,19 @@ pm_expand_value_bitcast = PatternMatcher([
 ])
 
 def add_local_buffer(ctx, x:UOp):
-  upstream_locals = [u for u in x.ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)] if x.arg.addrspace is AddrSpace.LOCAL else []
+  is_local = x.arg.addrspace is AddrSpace.LOCAL
+  ranges = x.ranges if is_local else ()
+  upstream_locals = [u for u in ranges if u.axis_type in (AxisType.WARP, AxisType.LOCAL)]
   buf = UOp.alloc(tuple(int(u.vmax+1) for u in upstream_locals)+x.max_shape, x.dtype, slot=next(ctx), addrspace=x.arg.addrspace)
-  return buf.after(buf.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])).index(*upstream_locals)
+  # all threads must finish reading the previous iteration before this one overwrites it
+  loops = [u for u in ranges if u.axis_type in (AxisType.WEAK, AxisType.LOOP)]
+  dest = buf.after(UOp.barrier(*loops)) if loops else buf
+  st = dest.index(*upstream_locals, *x.src[1:]).store(x.src[0]).end(*x.src[1:])
+  return buf.after(st.barrier() if is_local else st).index(*upstream_locals)
 
 pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.STAGE, name="x"), add_local_buffer),
-  # buffer and alloc are treated the same way, cannocalize to one op
+  # buffer and alloc are treated the same way, canonicalize to one op
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
@@ -250,32 +258,6 @@ pm_prepare_alu = PatternMatcher([
   # float ALUs need a float operand: the decomps expand SIN/LOG2/EXP2 into float polynomials and assert one
   (UPat((Ops.SIN, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
-])
-
-def _is_local_store(x:UOp): return x.op is Ops.STORE and x.src[0].addrspace is AddrSpace.LOCAL
-
-def add_raw_barrier(after:UOp):
-  # loads from a LOCAL buffer that depend (via AFTER) on stores to LOCAL memory need a workgroup barrier
-  if after.addrspace is not AddrSpace.LOCAL: return None
-  # one toposort over all the deps
-  deps = UOp.sink(*after.src[1:]).toposort(gate=lambda x: x.op is not Ops.BARRIER)
-  if not any(_is_local_store(x) for x in deps): return None
-  return after.src[0].after(UOp(Ops.BARRIER, src=after.src[1:]))
-
-def add_war_barrier(end:UOp):
-  # a LOCAL buffer stored and loaded in the same loop needs a barrier at the end of the loop body
-  rngs = [r for r in end.ended_ranges if r.axis_type in (AxisType.WEAK, AxisType.LOOP) and r.vmax > 0]
-  if not rngs or end.src[0].op is Ops.BARRIER: return None
-  sl = end.src[0].backward_slice_with_self
-  # only stores that are inside this loop body (not in the backward slice through AFTER chains from other loops)
-  store_bufs = {x.buf_uop for x in sl if _is_local_store(x) and any(r in x.ranges for r in rngs)}
-  # a load whose buffer matches a local store's buffer is necessarily a local load
-  if not any(x.op is Ops.LOAD and x.src[0].buf_uop in store_bufs for x in sl): return None
-  return end.replace(src=(UOp(Ops.BARRIER, src=(end.src[0],)),)+end.src[1:])
-
-pm_implicit_barriers = PatternMatcher([
-  (UPat(Ops.AFTER, name="after"), add_raw_barrier),
-  (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
@@ -328,7 +310,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, symbolic_simple+pm_expand_broadcast+pm_add_loads, name="*** expand broadcast / add loads")
 
   # devectorize
-  sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
+  sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, ctx=ren, name="devectorize2")
 
   # some coalescing misses without this
   sink = graph_rewrite(sink, sym+pm_bool_storage, name="early symbolic")
@@ -379,9 +361,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
 
   # commit every const still bare so no renderer reads one
   sink = graph_rewrite(sink, pm_cast_const, name="cast consts", walk=True)
-
-  # add implicit barriers (stores/loads through LOCAL memory ordered by AFTER or across loop iterations need workgroup barriers)
-  sink = graph_rewrite(sink, pm_implicit_barriers, name="add implicit barriers")
 
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
@@ -464,7 +443,7 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   if isinstance(ctx, ISARenderer):
     lin_ctx = ctx.linear_ctx_type(ctx, lst)
     lst = line_rewrite(lst, ctx.pre_regalloc_matcher, lin_ctx)
-    regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ctx)
+    regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst)
     lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
     lst = lin_ctx.insert_linearized(lst)
     lst = line_rewrite(lst, ctx.post_regalloc_matcher, lin_ctx)
@@ -481,6 +460,7 @@ def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
 
 def do_compile(ctx:Renderer, prg:UOp, source:UOp) -> UOp|None:
   if DEBUG >= 4: print(source.arg)
+  if isinstance(ctx, ISARenderer): raise CompileError(f"{type(ctx).__name__} can't compile source code")
   lib = ctx.compiler.compile_cached(source.arg)
   if DEBUG >= 7: ctx.compiler.disassemble(lib)
   return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=lib),))
