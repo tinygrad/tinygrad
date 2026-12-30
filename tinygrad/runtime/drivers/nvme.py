@@ -5,7 +5,7 @@ from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import lo32, hi32
 from tinygrad.runtime.autogen import nvme, pci
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, mem_copy, cfg_read, cfg_write, wait_cond
+from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, mem_copy, cfg_read, cfg_write, wait_cond
 
 # **** drives
 

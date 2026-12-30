@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 
-import time, mmap, sys, shutil, os, glob, subprocess, argparse, collections, fcntl
-from tinygrad.helpers import DEBUG, NO_COLOR, colored, ansilen
-from tinygrad.runtime.autogen import libc
-from tinygrad.runtime.autogen.am import am
-from tinygrad.runtime.support.memory import MMIOInterface
-from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager, AMPageTableEntry
-from tinygrad.runtime.support.am.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA
+import time, mmap, sys, shutil, os, glob, subprocess, argparse, collections, ctypes, fcntl, pathlib
+from tinygrad.helpers import DEBUG, NO_COLOR, colored, ansilen, wait_cond
+from tinygrad.runtime.drivers.am import PCI_IDS, VERSION, VERSIONS, MP1, SMU_TABLE, VRAM_USED, ip_for, smu_for
 
 def bold(s): return s if NO_COLOR else f"\033[1m{s}\033[0m"
 
@@ -51,47 +47,39 @@ def same_line(strs:list[list[str]|None], split=8) -> list[str]:
     ret.append(' '.join(line))
   return ret
 
-def get_bar0_size(pcibus):
-  resource_file = f"/sys/bus/pci/devices/{pcibus}/resource"
-  if not os.path.exists(resource_file): raise FileNotFoundError(f"Resource file not found: {resource_file}")
+class AMSMI:
+  def __init__(self, pcibus):
+    self.pcibus, self.sysfs = pcibus, pathlib.Path(f"/sys/bus/pci/devices/{pcibus}")
+    arch = PCI_IDS[int((self.sysfs / "device").read_text(), 16)]
+    self.mp_ver, self.smu = VERSIONS[arch]["mp"], smu_for(arch)
+    self.pci_state = (self.sysfs / "power_state").read_text().strip()
+    if self.pci_state != "D0": return
 
-  with open(resource_file, "r") as f: lines = f.readlines()
-  bar0_info = lines[0].split()
-  if len(bar0_info) < 3: raise ValueError("Unexpected resource file format for BAR0.")
+    self.vram, self.mmio = self.map_bar(0, 1 << 20), self.map_bar(5).cast('I') # the boot memory and the registers
+    if (version:=self.mmio[ip_for(arch, "gc").regSCRATCH_REG7.addr[0]]) != VERSION: raise Exception(f"Unsupported AM version: {version:x}")
+    self.vram_size = self.mmio[0xde3] << 20
 
-  start_hex, end_hex, _flags = bar0_info
-  return int(end_hex, 16) - int(start_hex, 16) + 1
+  def map_bar(self, bar:int, size:int=0) -> memoryview:
+    with open(self.sysfs / f"resource{bar}", "r+b", buffering=0) as f: return memoryview(mmap.mmap(f.fileno(), size))
 
-class AMSMI(AMDev):
-  def __init__(self, pcibus, vram_bar:MMIOInterface, doorbell_bar:MMIOInterface, mmio_bar:MMIOInterface):
-    self.pcibus, self.devfmt = pcibus, pcibus
-    self.vram, self.doorbell64, self.mmio = vram_bar, doorbell_bar, mmio_bar
-    self.is_vf = bool(self.mmio[am.mmRCC_IOV_FUNC_IDENTIFIER] & 1)
-    self.vf_rlc_gated:list[tuple[int, int]] = []
-    self.pci_state = self.read_pci_state()
-    if self.pci_state == "D0": self._init_from_d0()
-
-  def _init_from_d0(self):
-    self._run_discovery()
-    self._build_regs()
-
-    if self.reg("regSCRATCH_REG7").read() != AMDev.Version:
-      raise Exception(f"Unsupported AM version: {self.reg('regSCRATCH_REG7').read():x}")
-
-    self.is_booting = True
-    self.init_sw(smi_dev=True)
-    self.partial_boot = True # do not init anything
-
-  def read_pci_state(self):
-    with open(f"/sys/bus/pci/devices/{self.pcibus}/power_state", "r") as f: return f.read().strip().rstrip()
+  def read_metrics(self):
+    match self.mp_ver:
+      case (13,0,6): table_t, msg = self.smu.MetricsTableV0_t, self.smu.PPSMC_MSG_GetMetricsTable
+      case (13,0,12): table_t, msg = self.smu.MetricsTable_t, self.smu.PPSMC_MSG_GetMetricsTable
+      case _: table_t, msg = self.smu.SmuMetricsExternal_t, self.smu.PPSMC_MSG_TransferTableSmu2Dram
+    resp, arg, msg_reg = [getattr(MP1, f"regMP1_SMN_C2PMSG_{i}").addr[0] for i in (90, 82, 66)]
+    self.mmio[resp] = 0
+    self.mmio[arg] = getattr(self.smu, "TABLE_SMU_METRICS", self.smu.SMU_TABLE_SMU_METRICS)
+    self.mmio[msg_reg] = msg
+    wait_cond(lambda: self.mmio[resp], value=1, msg=f"SMU msg {msg:#x} timeout")
+    return table_t.from_buffer_copy(self.vram[SMU_TABLE:SMU_TABLE + ctypes.sizeof(table_t)])
 
 class SMICtx:
   def __init__(self, dev_filter=None):
     self.dev_filter = dev_filter
     self.devs = []
-    self.opened_pcidevs = []
-    self.opened_pci_resources = {}
-    self.lock_fds = {}
+    self.locks = []
+    self.prev_shown = []
     self.prev_lines_cnt = 0
     self.prev_terminal_width = 0
     self.prev_terminal_height = 0
@@ -117,78 +105,35 @@ class SMICtx:
     tb = gb / 1024.0
     return f"{tb:.2f}TB"
 
-  def _open_am_device(self, pcibus):
-    if pcibus not in self.opened_pci_resources:
-      if not os.path.exists(f"/sys/bus/pci/devices/{pcibus}"):
-        if DEBUG >= 2: print(f"/sys/bus/pci/devices/{pcibus} not found")
-        return
-      bar_fds = {bar: os.open(f"/sys/bus/pci/devices/{pcibus}/resource{bar}", os.O_RDWR | os.O_SYNC) for bar in [0, 2, 5]}
-      bar_size = {0: get_bar0_size(pcibus), 2: os.fstat(bar_fds[2]).st_size, 5: os.fstat(bar_fds[5]).st_size}
+  def rescan_devs(self): # the bars are mapped anew: a boot may resize them
+    self.devs, self.locks = [], []
+    for path in sorted(glob.glob('/tmp/am_*.lock')):
+      if self.dev_filter is not None and path[8:-5] != self.dev_filter: continue
+      try:
+        self.locks.append(open(path))
+        fcntl.lockf(self.locks[-1], fcntl.LOCK_SH | fcntl.LOCK_NB) # fails while the driver boots the gpu
+        self.devs.append(AMSMI(path[8:-5]))
+      except Exception as e:
+        if DEBUG >= 2: print(f"Failed to open AM device {path[8:-5]}: {e}")
 
-      def map_pci_range(bar, fmt='B'):
-        return MMIOInterface(libc.mmap(0, bar_size[bar], mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, bar_fds[bar], 0), bar_size[bar], fmt)
-      self.opened_pci_resources[pcibus] = (map_pci_range(0), None, map_pci_range(5, 'I'))
-
-    try:
-      self.devs.append(AMSMI(pcibus, *self.opened_pci_resources[pcibus]))
-    except Exception as e:
-      if DEBUG >= 2: print(f"Failed to open AM device {pcibus}: {e}")
-      return
-
-    self.opened_pcidevs.append(pcibus)
-    if DEBUG >= 2: print(f"Opened AM device {pcibus}")
-
-  def rescan_devs(self):
-    pattern = os.path.join('/tmp', 'am_*.lock')
-    for d in [f[8:-5] for f in glob.glob(pattern)]:
-      if d.startswith("usb"): continue
-      if self.dev_filter is not None and d != self.dev_filter: continue
-      if d not in self.lock_fds: self.lock_fds[d] = os.open(f"/tmp/am_{d}.lock", os.O_RDONLY)
-      try: fcntl.lockf(self.lock_fds[d], fcntl.LOCK_SH | fcntl.LOCK_NB)
-      except OSError: # the driver is resetting the gpu, no mmio until it is done
-        self.devs, self.opened_pcidevs = [x for x in self.devs if x.pcibus != d], [x for x in self.opened_pcidevs if x != d]
-        continue
-      if d not in self.opened_pcidevs:
-        self._open_am_device(d)
-
-    for d in self.devs:
-      if d.read_pci_state() != d.pci_state:
-        d.pci_state = d.read_pci_state()
-        if d.pci_state == "D0": d._init_from_d0()
-        os.system('clear')
-
-      if d.pci_state == "D0" and d.reg("regSCRATCH_REG7").read() != AMDev.Version:
-        self.devs.remove(d)
-        self.opened_pcidevs.remove(d.pcibus)
-        os.system('clear')
-        if DEBUG >= 2: print(f"Removed AM device {d.pcibus}")
-
-  def collect(self):
-    tables = {}
-    for dev in self.devs:
-      match dev.ip_ver[am.MP1_HWIP]:
-        case (13,0,6): table_t = dev.smu.smu_mod.MetricsTableV0_t
-        case (13,0,12): table_t = dev.smu.smu_mod.MetricsTable_t
-        case _: table_t = dev.smu.smu_mod.SmuMetricsExternal_t
-      tables[dev] = dev.smu.read_table(table_t, getattr(dev.smu.smu_mod, "TABLE_SMU_METRICS", dev.smu.smu_mod.SMU_TABLE_SMU_METRICS)) if dev.pci_state == "D0" else None
-    return tables
+  def collect(self): return {dev: dev.read_metrics() if dev.pci_state == "D0" else None for dev in self.devs}
 
   def _pick_nonzero_avg(self, vals) -> int:
     xs = [x for x in vals if x > 0]
     return int(sum(xs) / len(xs)) if xs else 0
 
   def get_gfx_activity(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return max(0, min(100, self._smuq10_round(metrics.SocketGfxBusy)))
       case _: return metrics.SmuMetrics.AverageGfxActivity
 
   def get_mem_activity(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return max(0, min(100, self._smuq10_round(metrics.DramBandwidthUtilization)))
       case _: return metrics.SmuMetrics.AverageUclkActivity
 
   def get_temps(self, dev, metrics, compact=False):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12):
         temps = {
           "Hotspot": self._smuq10_round(metrics.MaxSocketTemperature),
@@ -198,59 +143,59 @@ class SMICtx:
         if compact: return {k: temps[k] for k in ("Hotspot", "HBM") if temps.get(k, 0) != 0}
         return {k: v for k, v in temps.items() if v != 0}
       case _:
-        temps_keys = [(k, name) for k, name in dev.smu.smu_mod.TEMP_e.items()
-                      if k < dev.smu.smu_mod.TEMP_COUNT and metrics.SmuMetrics.AvgTemperature[k] != 0]
-        if compact: temps_keys = [(k, name) for k, name in temps_keys if k in (dev.smu.smu_mod.TEMP_HOTSPOT, dev.smu.smu_mod.TEMP_MEM)]
+        temps_keys = [(k, name) for k, name in dev.smu.TEMP_e.items()
+                      if k < dev.smu.TEMP_COUNT and metrics.SmuMetrics.AvgTemperature[k] != 0]
+        if compact: temps_keys = [(k, name) for k, name in temps_keys if k in (dev.smu.TEMP_HOTSPOT, dev.smu.TEMP_MEM)]
         return {name: metrics.SmuMetrics.AvgTemperature[k] for k, name in temps_keys}
 
   def get_voltage(self, dev, metrics, compact=False):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return {}
       case _:
-        voltage_keys = [(k, name) for k, name in dev.smu.smu_mod.SVI_PLANE_e.items()
-                        if k < dev.smu.smu_mod.SVI_PLANE_COUNT and metrics.SmuMetrics.AvgVoltage[k] != 0]
+        voltage_keys = [(k, name) for k, name in dev.smu.SVI_PLANE_e.items()
+                        if k < dev.smu.SVI_PLANE_COUNT and metrics.SmuMetrics.AvgVoltage[k] != 0]
         return {name: metrics.SmuMetrics.AvgVoltage[k] for k, name in voltage_keys}
 
   def get_busy_threshold(self, dev):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (14, 0, 2): return 5
       case _: return 15
 
   def get_gfx_freq(self, dev, metrics):
     if metrics is None: return 0
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return self._smuq10_round(metrics.GfxclkFrequency[0])
       case _:
         return metrics.SmuMetrics.AverageGfxclkFrequencyPostDs if self.get_gfx_activity(dev, metrics) <= self.get_busy_threshold(dev) else \
                metrics.SmuMetrics.AverageGfxclkFrequencyPreDs
 
   def get_mem_freq(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return self._smuq10_round(metrics.UclkFrequency)
       case _:
         return metrics.SmuMetrics.AverageMemclkFrequencyPostDs if self.get_mem_activity(dev, metrics) <= self.get_busy_threshold(dev) else \
                metrics.SmuMetrics.AverageMemclkFrequencyPreDs
 
   def get_fckl_freq(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return self._smuq10_round(metrics.FclkFrequency)
       case _:
         return metrics.SmuMetrics.AverageFclkFrequencyPostDs if self.get_mem_activity(dev, metrics) <= self.get_busy_threshold(dev) else \
                metrics.SmuMetrics.AverageFclkFrequencyPreDs
 
   def get_fan_rpm_pwm(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12): return None, None
       case _: return metrics.SmuMetrics.AvgFanRpm, metrics.SmuMetrics.AvgFanPwm
 
   def get_power(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6): return self._smuq10_round(metrics.SocketPower), self._smuq10_round(metrics.MaxSocketPowerLimit)
       case (13,0,12): return self._smuq10_round(metrics.SocketPower), self._smuq10_round(metrics.SocketPowerLimit)
       case _: return metrics.SmuMetrics.AverageSocketPower, metrics.SmuMetrics.dGPU_W_MAX
 
   def get_throttle_info(self, dev, metrics):
-    match dev.ip_ver[am.MP1_HWIP]:
+    match dev.mp_ver:
       case (13,0,6)|(13,0,12):
         throttle_fields = [('ProchotResidencyAcc', 'Prochot'), ('PptResidencyAcc', 'PPT'),
                            ('SocketThmResidencyAcc', 'Socket Thm'), ('VrThmResidencyAcc', 'VR Thm'), ('HbmThmResidencyAcc', 'HBM Thm')]
@@ -264,34 +209,19 @@ class SMICtx:
               if delta > 0 and (pct := min(100, (delta * 100 + acc_delta // 2) // acc_delta)) > 0: active.append((name, pct))
         return active
       case _:
-        smu_mod = dev.smu.smu_mod
-        throttler_names = {getattr(smu_mod, a): a[len('THROTTLER_'):-len('_BIT')]
-                           for a in dir(smu_mod) if a.startswith('THROTTLER_') and a.endswith('_BIT')}
+        throttler_names = {getattr(dev.smu, a): a[len('THROTTLER_'):-len('_BIT')]
+                           for a in dir(dev.smu) if a.startswith('THROTTLER_') and a.endswith('_BIT')}
         active = []
         for i, pct in enumerate(metrics.SmuMetrics.ThrottlingPercentage):
           if pct > 0: active.append((throttler_names.get(i, f"UNK_{i}"), int(pct)))
         return active
 
-  def get_mem_usage(self, dev):
-    usage = 0
-    pt_stack = [dev.mm.root_page_table]
-    while len(pt_stack) > 0:
-      pt = pt_stack.pop()
-      for i in range(512):
-        entry = pt.entries[i]
-
-        if (entry & am.AMDGPU_PTE_VALID) == 0: continue
-        if pt.lv < am.AMDGPU_VM_PDB0 and not dev.gmc.is_pte_huge_page(pt.lv, entry):
-          pt_stack.append(AMPageTableEntry(dev, dev.xgmi2paddr(entry & 0x0000FFFFFFFFF000), lv=pt.lv+1))
-          continue
-        if (entry & am.AMDGPU_PTE_SYSTEM) != 0: continue
-        usage += (1 << ((9 * (3-pt.lv)) + 12))
-    return usage
-
   def draw(self, once):
     terminal_width, terminal_height = shutil.get_terminal_size(fallback=(231, 24))
-    if not once and (self.prev_terminal_width != terminal_width or self.prev_terminal_height != terminal_height):
+    shown = [(dev.pcibus, dev.pci_state) for dev in self.devs]
+    if not once and (self.prev_terminal_width != terminal_width or self.prev_terminal_height != terminal_height or self.prev_shown != shown):
       os.system('clear')
+    self.prev_shown = shown
     self.prev_terminal_width, self.prev_terminal_height = terminal_width, terminal_height
 
     padding = 8
@@ -309,7 +239,7 @@ class SMICtx:
                            [pad(f"PCI State: {dev.pci_state}", col_size)])
         continue
 
-      mem_used = self.get_mem_usage(dev)
+      mem_used = dev.vram[VRAM_USED:VRAM_USED + 4].cast('I')[0] * 0x1000
       mem_total = dev.vram_size
       mem_fmt = f"{mem_used/1024**3:.1f}/{mem_total/1024**3:.1f}G"
 
@@ -423,7 +353,7 @@ if __name__ == "__main__":
     while True:
       smi_ctx.rescan_devs()
       smi_ctx.draw(args.list)
-      for fd in smi_ctx.lock_fds.values(): fcntl.lockf(fd, fcntl.LOCK_UN)
+      for lock in smi_ctx.locks: lock.close()
       if args.list: break
       time.sleep(1)
   except KeyboardInterrupt:

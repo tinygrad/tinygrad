@@ -3,7 +3,7 @@
 import atexit, json, shlex, subprocess, sys, time
 from tinygrad.helpers import getenv
 from extra.bnxt_driver.bnxtdev import BNXTDev, BNXTQP
-from tinygrad.runtime.support.system import PCIDevice
+from extra.mlx_driver.pci import PCIDevice
 
 SIZE, ITERS = getenv("SIZE", 0x2000), getenv("ITERS", 257)
 

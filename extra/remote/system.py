@@ -2,7 +2,7 @@ from __future__ import annotations
 import array, functools, struct, socket, enum, itertools
 from tinygrad.helpers import getenv
 from tinygrad.runtime.support.memory import MMIOInterface
-from tinygrad.runtime.support.system import PCIDevice, System
+from extra.mlx_driver.pci import PCIDevice, System
 
 # *** Remote PCI: memory and program execution on extra/remote/serve.py
 

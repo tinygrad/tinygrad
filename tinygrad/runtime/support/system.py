@@ -1,18 +1,17 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket
-import fcntl
-from tinygrad.device import BufferStorage, Buffer, Device
-from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
+import os, mmap, array, ctypes, fcntl, contextlib, functools, struct, pathlib, dataclasses
+from typing import Callable
+from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
+from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.device import Buffer, BufferSpec, BufferStorage, host_of
+from tinygrad.helpers import DEV, round_up, to_tuple, temp, getenv, pluralize
+from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
+from tinygrad.codegen.compile import compile_linear
+from tinygrad.engine.realize import link_linear
+from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci, vfio
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
-from tinygrad.runtime.support.usb import USB3, CustomASM24Controller, USBMMIOInterface
-
-def filter_visible_devices(devs, device):
-  assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
-  if '-' in (idstr:=DEV.target(device).indices)[1:]: ids = list(range(int(idstr.split('-')[0]), int(idstr.split('-')[1])+1))
-  else: ids = [int(x) for x in idstr.split(',') if x.strip()]
-  assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
-  return [devs[x] for x in ids] if ids else devs
+from tinygrad.runtime.support import c
+from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 
 class FileIOInterface:
   def __init__(self, path:str="", flags:int=os.O_RDONLY, fd:int|None=None):
@@ -46,334 +45,236 @@ class FileIOInterface:
   @staticmethod
   def eventfd(initval, flags=None): return FileIOInterface(fd=os.eventfd(initval, flags))
 
-MAP_FIXED, MAP_FIXED_NOREPLACE = 0x10, 0x100000
-MAP_LOCKED, MAP_POPULATE, MAP_NORESERVE = 0 if OSX else 0x2000, getattr(mmap, "MAP_POPULATE", 0 if OSX else 0x008000), 0x400
+MAP_FIXED, MAP_NORESERVE = 0x10, 0x400
 
-def ipv4_to_gid(ip:str) -> bytes: return bytes(10) + b'\xff\xff' + socket.inet_aton(ip)
-
-class _System:
-  vfio:FileIOInterface|None = None
-  iova = TLSFAllocator(12 << 40, base=4 << 40, block_size=0x1000)
-  def write_sysfs(self, path:str, value:str, msg:str, expected:str|None=None):
-    if FileIOInterface(path, os.O_RDONLY).read().splitlines()[0] != (expected or value):
-      os.system(cmd:=f"sudo sh -c 'echo {value} > {path}'")
-      if FileIOInterface(path, os.O_RDONLY).read().splitlines()[0] != (expected or value): raise RuntimeError(f"{msg}. Please run {cmd} manually.")
-
-  @functools.cached_property
-  def atomic_lib(self): return ctypes.CDLL(ctypes.util.find_library('atomic')) if sys.platform == "linux" else None
-
-  @functools.cached_property
-  def libsys(self): return ctypes.CDLL(ctypes.util.find_library("System"))
-
-  @functools.cached_property
-  def pagemap(self) -> FileIOInterface:
-    self.write_sysfs("/proc/sys/vm/compact_unevictable_allowed", "0", "Failed to disable migration of locked pages")
-    return FileIOInterface("/proc/self/pagemap", os.O_RDONLY)
-
-  @functools.cache
-  def reserve_va(self, va_start, va_size):
-    # cached, runs only once per range. used to not collide with other mappings.
-    FileIOInterface.anon_mmap(va_start, va_size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, 0)
-
-  def memory_barrier(self): lib.atomic_thread_fence(__ATOMIC_SEQ_CST:=5) if (lib:=self.libsys if OSX else self.atomic_lib) is not None else None
-
-  def lock_memory(self, addr:int, size:int):
-    if libc.mlock(ctypes.c_void_p(addr), size): raise RuntimeError(f"Failed to lock memory at {addr:#x} with size {size:#x}")
-
-  @functools.cache
-  def vfio_group(self, grp:str) -> FileIOInterface:
-    for dev in FileIOInterface(f"/sys/kernel/iommu_groups/{grp}/devices").listdir():
-      if FileIOInterface.exists(drv:=f"/sys/bus/pci/devices/{dev}/driver") and not FileIOInterface.readlink(drv).endswith(("/vfio-pci", "/pcieport")):
-        FileIOInterface(f"{drv}/unbind", os.O_WRONLY).write(dev)
-    self.vfio = self.vfio or FileIOInterface("/dev/vfio/vfio", os.O_RDWR)
-    vfio.VFIO_GROUP_SET_CONTAINER(group:=FileIOInterface(f"/dev/vfio/{grp}", os.O_RDWR), ctypes.c_int(self.vfio.fd))
-    with contextlib.suppress(OSError): vfio.VFIO_SET_IOMMU(self.vfio, vfio.VFIO_TYPE1v2_IOMMU) # set iommu works only once for the fd.
-    return group
-
-  def vfio_map(self, vaddr:int, size:int, align:int=1) -> int:
-    iova = self.iova.alloc(size, align)
-    flags = vfio.VFIO_DMA_MAP_FLAG_READ | vfio.VFIO_DMA_MAP_FLAG_WRITE
-    vfio.VFIO_IOMMU_MAP_DMA(self.vfio, vfio.struct_vfio_iommu_type1_dma_map(argsz=32, flags=flags, vaddr=vaddr, iova=iova, size=size))
-    return iova
-
-  def vfio_unmap(self, iova:int, size:int):
-    vfio.VFIO_IOMMU_UNMAP_DMA(self.vfio, vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=iova, size=size))
-    self.iova.free(iova)
-
-  def system_paddrs(self, vaddr:int, size:int) -> list[int]:
-    if self.vfio is not None: return list(range(iova:=self.vfio_map(vaddr, size), iova + size, mmap.PAGESIZE))
-    self.pagemap.seek(vaddr // mmap.PAGESIZE * 8)
-    return [(x & ((1<<55) - 1)) * mmap.PAGESIZE for x in array.array('Q', self.pagemap.read(size//mmap.PAGESIZE*8, binary=True))]
-
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    assert not contiguous or size <= (2 << 20), "Contiguous allocation is only supported for sizes up to 2MB"
-    size = round_up(size, mmap.PAGESIZE)
-    flags = (libc.MAP_HUGETLB if contiguous and size > mmap.PAGESIZE and self.vfio is None else 0) | (MAP_FIXED if vaddr else 0)
-    va = FileIOInterface.anon_mmap(vaddr, size, mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED|mmap.MAP_ANONYMOUS|MAP_POPULATE|MAP_LOCKED|flags, 0)
-    return MMIOInterface(va, size), self.system_paddrs(va, size)
-
-  def pci_scan_bus(self, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None) -> list[str]:
-    all_devs = []
-    if OSX:
-      from tinygrad.runtime.autogen import iokit, corefoundation
-      def read_prop(svc, key) -> int:
-        cfkey = corefoundation.CFStringCreateWithCString(None, key.encode(), corefoundation.kCFStringEncodingUTF8)
-        cfdata = ctypes.cast(iokit.IORegistryEntryCreateCFProperty(svc, ctypes.cast(cfkey, iokit.CFStringRef), None, 0), corefoundation.CFDataRef)
-        corefoundation.CFDataGetBytes(cfdata, corefoundation.CFRange(0, corefoundation.CFDataGetLength(cfdata)), buf:=(ctypes.c_uint8*8)())
-        return int.from_bytes(bytes(buf), "little")
-
-      iokit.IOServiceGetMatchingServices(0, iokit.IOServiceMatching(b"IOPCIDevice"), ctypes.byref(iterator:=ctypes.c_uint()))
-      while svc:=iokit.IOIteratorNext(iterator):
-        if base_class is not None and read_prop(svc, "class-code") >> 16 != base_class: continue
-        all_devs.append((v:=read_prop(svc, "vendor-id"), d:=read_prop(svc, "device-id"), f"{v:x}:{d:x}"))
-    else:
-      try: devs = FileIOInterface("/sys/bus/pci/devices")
-      except FileNotFoundError: raise RuntimeError("no pcie")
-      for pcibus in devs.listdir():
-        if base_class is not None and int(FileIOInterface(f"/sys/bus/pci/devices/{pcibus}/class").read(), 16) >> 16 != base_class: continue
-        all_devs.append((int(FileIOInterface(f"/sys/bus/pci/devices/{pcibus}/vendor").read(), 16),
-                         int(FileIOInterface(f"/sys/bus/pci/devices/{pcibus}/device").read(), 16), pcibus))
-
-    return sorted([val for vndr, device, val in all_devs if vndr == vendor and any((device & mask) in devlist for mask, devlist in devices)])
-
-  @functools.cache
-  def list_devices(self, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    return [(PCIDevice, x) for x in System.pci_scan_bus(vendor, devices, base_class)]
-
-  def pci_probe_device(self, device:str, dev_id:int, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    try: cl, pcibus = (ds:=filter_visible_devices(self.list_devices(vendor, devices, base_class), device))[dev_id]
-    except IndexError: raise RuntimeError(f"{device}:{dev_id} does not exist ({pluralize('device', len(ds))} available)")
-    return cl(device[:2], pcibus)
-
-  def pci_setup_usb_bars(self, usb:CustomASM24Controller, gpu_bus:int, mem_base:int, pref_mem_base:int) -> dict[int, tuple[int, int]]:
-    for bus in range(gpu_bus):
-      # All 3 values must be written at the same time.
-      buses = (0 << 0) | ((bus+1) << 8) | ((gpu_bus) << 16)
-      usb.pcie_cfg_req(pci.PCI_PRIMARY_BUS, bus=bus, dev=0, fn=0, value=buses, size=4)
-
-      usb.pcie_cfg_req(pci.PCI_MEMORY_BASE, bus=bus, dev=0, fn=0, value=(mem_base>>16) & 0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_MEMORY_LIMIT, bus=bus, dev=0, fn=0, value=0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_MEMORY_BASE, bus=bus, dev=0, fn=0, value=(pref_mem_base>>16) & 0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_MEMORY_LIMIT, bus=bus, dev=0, fn=0, value=0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_BASE_UPPER32,  bus=bus, dev=0, fn=0, value=pref_mem_base >> 32, size=4)
-      usb.pcie_cfg_req(pci.PCI_PREF_LIMIT_UPPER32, bus=bus, dev=0, fn=0, value=0xffffffff, size=4)
-
-      usb.pcie_cfg_req(pci.PCI_COMMAND, bus=bus, dev=0, fn=0, value=pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, size=1)
-
-    # resize bar 0
-    cap_ptr = 0x100
-    while cap_ptr:
-      if pci.PCI_EXT_CAP_ID(hdr:=usb.pcie_cfg_req(cap_ptr, bus=gpu_bus, dev=0, fn=0, size=4)) == pci.PCI_EXT_CAP_ID_REBAR:
-        cap = usb.pcie_cfg_req(cap_ptr + 0x04, bus=gpu_bus, dev=0, fn=0, size=4)
-        new_ctrl = (usb.pcie_cfg_req(cap_ptr + 0x08, bus=gpu_bus, dev=0, fn=0, size=4) & ~0x1F00) | ((int(cap >> 4).bit_length() - 1) << 8)
-        usb.pcie_cfg_req(cap_ptr + 0x08, bus=gpu_bus, dev=0, fn=0, value=new_ctrl, size=4)
-
-      cap_ptr = pci.PCI_EXT_CAP_NEXT(hdr)
-
-    mem_space_addr, bar_off, bars = [mem_base, pref_mem_base], 0, {}
-    while bar_off < 24:
-      cfg = usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, size=4)
-      bar_mem, bar_64 = bool(cfg & pci.PCI_BASE_ADDRESS_MEM_PREFETCH), cfg & pci.PCI_BASE_ADDRESS_MEM_TYPE_64
-
-      if (cfg & pci.PCI_BASE_ADDRESS_SPACE) == pci.PCI_BASE_ADDRESS_SPACE_MEMORY:
-        usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, value=0xffffffff, size=4)
-        lo = (usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, size=4) & 0xfffffff0)
-
-        if bar_64: usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, value=0xffffffff, size=4)
-        hi = (usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, size=4) if bar_64 else 0)
-
-        bar_size = ((~(((hi << 32) | lo) & ~0xf)) + 1) & (0xffffffffffffffff if bar_64 else 0xffffffff)
-
-        usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, value=mem_space_addr[bar_mem] & 0xffffffff, size=4)
-        if bar_64: usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, value=mem_space_addr[bar_mem] >> 32, size=4)
-
-        bars[bar_off // 4] = (mem_space_addr[bar_mem], bar_size)
-        mem_space_addr[bar_mem] += round_up(bar_size, 2 << 20)
-
-      bar_off += 8 if bar_64 else 4
-
-    usb.pcie_cfg_req(pci.PCI_COMMAND, bus=gpu_bus, dev=0, fn=0, value=pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, size=1)
-    return bars
-
-  def flock_acquire(self, name:str) -> int:
-    os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
-
-    # Avoid O_CREAT because we don’t want to re-create/replace an existing file (triggers extra perms checks) when opening as non-owner.
-    if os.path.exists(lock_name:=temp(name)): self.lock_fd = os.open(lock_name, os.O_RDWR)
-    else: self.lock_fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
-
-    try: fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError: raise RuntimeError(f"Failed to acquire lock file {name}. `sudo lsof {lock_name}` may help identify the process holding the lock.")
-
-    return self.lock_fd
-
-System = _System()
-
-# *** PCI Devices
-
-class PCIDevice:
-  def __init__(self, devpref:str, pcibus:str):
-    self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    self.pcibus, self.irq_poller, is_vfio = pcibus, None, FileIOInterface.exists(f"/sys/bus/pci/drivers/vfio-pci/{pcibus}") # no root needed
-
-    try: is_vfio or FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/enable", os.O_RDWR)
-    except PermissionError: raise PermissionError(f"Cannot access PCI device {pcibus}: run `extra/amdpci/setup_python_cap.sh` or use sudo")
-
-    if not is_vfio and FileIOInterface.exists(f"/sys/bus/pci/devices/{self.pcibus}/driver"):
-      FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/driver/unbind", os.O_WRONLY).write(self.pcibus)
-    if not is_vfio and FileIOInterface.exists(f"/sys/bus/pci/devices/{self.pcibus}/driver"): raise RuntimeError(f"Driver is bound to {pcibus}")
-
-    # remove sibling functions of the gpu, if any
-    for fn in () if is_vfio else range(1, 8):
-      if FileIOInterface.exists(sib:=f"/sys/bus/pci/devices/{self.pcibus[:-1]}{fn}"): FileIOInterface(f"{sib}/remove", os.O_WRONLY).write("1")
-
-    if FileIOInterface.exists(grp:=f"/sys/bus/pci/devices/{self.pcibus}/iommu_group") and not is_vfio:
-      if not FileIOInterface.exists("/sys/module/vfio_pci"): raise RuntimeError("IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
-      FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/driver_override", os.O_WRONLY).write("vfio-pci")
-      FileIOInterface("/sys/bus/pci/drivers_probe", os.O_WRONLY).write(self.pcibus)
-      if devpref == "AM": FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/reset_method", os.O_WRONLY).write("bus") # no flr on amd
-    if FileIOInterface.exists(grp):
-      group = System.vfio_group(FileIOInterface.readlink(grp).split('/')[-1])
-      self.vfio_dev = FileIOInterface(fd=vfio.VFIO_GROUP_GET_DEVICE_FD(group, ctypes.create_string_buffer(self.pcibus.encode())))
-
-      self.irq_fd = FileIOInterface.eventfd(0, 0)
-      self.irq_poller = select.poll()
-      self.irq_poller.register(self.irq_fd.fd, select.POLLIN)
-
-      irqs = vfio.struct_vfio_irq_set(index=vfio.VFIO_PCI_MSI_IRQ_INDEX, flags=vfio.VFIO_IRQ_SET_DATA_EVENTFD|vfio.VFIO_IRQ_SET_ACTION_TRIGGER,
-        argsz=ctypes.sizeof(vfio.struct_vfio_irq_set) + ctypes.sizeof(ctypes.c_int), count=1)
-      vfio.VFIO_DEVICE_SET_IRQS(self.vfio_dev, (ctypes.c_byte * irqs.argsz).from_buffer(bytearray(bytes(irqs)) + struct.pack('i', self.irq_fd.fd)))
-    else: FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/enable", os.O_RDWR).write("1")
-
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return System.alloc_sysmem(size, vaddr, contiguous)
-
-  def reset_lock(self, lock=True): fcntl.lockf(self.lock_fd, fcntl.LOCK_EX if lock else fcntl.LOCK_UN)
-  def reset(self):
-    if hasattr(self, "vfio_dev"): return vfio.VFIO_DEVICE_RESET(self.vfio_dev)
-    os.system(f"sudo sh -c 'echo 1 > /sys/bus/pci/devices/{self.pcibus}/reset'")
-  def read_config(self, offset:int, size:int): return int.from_bytes((r:=self.region())[0].read(size, True, r[1]+offset), 'little')
-  def write_config(self, offset:int, value:int, size:int): (r:=self.region())[0].write(value.to_bytes(size, 'little'), True, r[1]+offset)
-  def write_config_flush(self, offset:int, value:int, size:int):
-    self.write_config(offset, value, size)
-    self.read_config(offset, size)
-
-  @functools.cache
-  def region(self, idx:int=vfio.VFIO_PCI_CONFIG_REGION_INDEX) -> tuple[FileIOInterface, int]: # fd and offset of a bar or the config space
-    if hasattr(self, "vfio_dev"): return self.vfio_dev, idx << 40 # VFIO_PCI_OFFSET_SHIFT
-    return FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/{f'resource{idx}' if idx < 6 else 'config'}", os.O_RDWR|os.O_SYNC|os.O_CLOEXEC), 0
-  @functools.cache
-  def _sysfs_bar(self, bar_idx:int) -> tuple[int, int]:
-    s, e, _ = FileIOInterface(f"/sys/bus/pci/devices/{self.pcibus}/resource", os.O_RDONLY).read().splitlines()[bar_idx].split()
-    return int(s, 16), int(e, 16) - int(s, 16) + 1
-  def bar_size(self, bar_idx:int) -> int: return self._sysfs_bar(bar_idx)[1]
-  @functools.cache
-  def bar_info(self, bar_idx:int) -> tuple[int, int]: # bus address and size. under vfio, the bar is iommu-mapped here (slow for large bars)
-    addr, sz = self._sysfs_bar(bar_idx)
-    if hasattr(self, "vfio_dev"): addr = System.vfio_map(self.map_bar(bar_idx, size=sz).addr, sz, sz)
-    return addr, sz
-  def map_bar(self, bar:int, off:int=0, size:int|None=None, fmt='B') -> MMIOInterface:
-    (fd, base), sz = self.region(bar), size or (self.bar_size(bar) - off)
-    libc.madvise(loc:=fd.mmap(0, sz, mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED, base+off), sz, libc.MADV_DONTFORK)
-    return MMIOInterface(loc, sz, fmt=fmt)
-  def resize_bar(self, bar_idx:int):
-    rpath = f"/sys/bus/pci/devices/{self.pcibus}/resource{bar_idx}_resize"
-    try: FileIOInterface(rpath, os.O_RDWR).write(str(int(FileIOInterface(rpath, os.O_RDONLY).read(), 16).bit_length() - 1))
-    except OSError as e: raise RuntimeError(f"Cannot resize BAR {bar_idx}: {e}. Ensure the resizable BAR option is enabled.") from e
-
-class USBPCIDevice(PCIDevice):
-  def __init__(self, devpref:str, dev, pcibus):
-    self.pcibus = pcibus
-    self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    usb = USB3(dev)
-    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {usb.product!r}")
-    self.usb: CustomASM24Controller = CustomASM24Controller(usb)
-    self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
-    self.sram = BumpAllocator(size=0x80000, wrap=False) # asm24 controller sram
-
-  def dma_view(self, ctrl_addr, size): return USBMMIOInterface(self.usb, ctrl_addr, size, fmt='B', pcimem=False)
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return self.dma_view(0xf000 + (off:=self.sram.alloc(size)), size), [0x200000 + off]
-
-  def read_config(self, offset:int, size:int): return self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, size=size)
-  def write_config(self, offset:int, value:int, size:int): self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, value=value, size=size)
-
-  def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar_info[bar_idx]  # type: ignore[override]
-  def bar_size(self, bar_idx:int) -> int: return self._bar_info[bar_idx][1]
-  def map_bar(self, bar, off=0, size=None, fmt='B'):
-    return USBMMIOInterface(self.usb, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
-  def resize_bar(self, bar_idx:int): pass # already resized
+def write_sysfs(path:str, value:str, msg:str, expected:str|None=None):
+  if FileIOInterface(path, os.O_RDONLY).read().splitlines()[0] != (expected or value):
+    os.system(cmd:=f"sudo sh -c 'echo {value} > {path}'")
+    if FileIOInterface(path, os.O_RDONLY).read().splitlines()[0] != (expected or value): raise RuntimeError(f"{msg}. Please run {cmd} manually.")
 
 @dataclasses.dataclass
-class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
+class PCIAllocationMeta: has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
 
-class PCIIfaceBase:
-  @property
-  def host(self) -> str|None: return getattr(self.pci_dev, "host", None)
-  def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
+# *** uops helpers
 
-  def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
-               dev_impl_t, base_class:int|None=None):
-    self.pci_dev = System.pci_probe_device(dn:=dev.__class__.__name__[:-6], dev_id, vendor, devices, base_class=base_class)
-    if self.host is None: System.reserve_va(va_start, va_size)
-    with contextlib.suppress(Exception): self.pci_dev.resize_bar(vram_bar)
-    self.dev_impl = dev_impl_t(self.pci_dev)
-    self.dev, self.vram_bar, self.count = dev, vram_bar, len(filter_visible_devices(System.list_devices(vendor, devices, base_class), dn))
+def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
+def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
 
-  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, **kwargs) -> BufferStorage:
-    should_use_sysmem = host or (cpu_access and self.is_bar_small() and not force_devmem)
+def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words of data the program fills in. host: it is here
+  src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), rows, data.ljust(n, b'\0'))
+  return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
 
-    # Align size to huge pages for large allocations, otherwise the unaligned tail falls back to 4KB pages, increasing TLB pressure.
-    size = round_up(size, mmap.PAGESIZE if should_use_sysmem else ((2 << 20) if size >= (8 << 20) else (4 << 10)))
+def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
 
-    if should_use_sysmem:
-      vaddr = self.dev_impl.mm.alloc_vaddr(size:=round_up(size, mmap.PAGESIZE), align=mmap.PAGESIZE)
-      memview, paddrs = self.pci_dev.alloc_sysmem(size, vaddr=vaddr, contiguous=contiguous)
-      mapping = self.dev_impl.mm.map_range(vaddr, size, [(paddr, 0x1000) for paddr in paddrs], aspace=AddrSpace.SYS, snooped=True, uncached=True)
-      return BufferStorage(vaddr, PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=paddrs[0]), memview)
+# *** errors
 
-    mapping = self.dev_impl.mm.valloc(size:=round_up(size, 0x1000), uncached=uncached, contiguous=cpu_access)
-    barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
-    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), barview)
+class ErrorState(c.Struct):
+  _fields_ = [("err", ctypes.c_uint64), ("err_msg", ctypes.c_char * 64)]
 
-  def free(self, storage:BufferStorage):
-    if storage.meta.mapping.aspace is AddrSpace.PHYS: self.dev_impl.mm.vfree(storage.meta.mapping)
-    elif hasattr(self.pci_dev, "vfio_dev"): System.vfio_unmap(storage.meta.hMemory, storage.meta.mapping.size)
-    if storage.meta.has_cpu_mapping and type(storage.host) is MMIOInterface: FileIOInterface.munmap(storage.host.addr, storage.host.nbytes)
+def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
+  start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
+  loop = UOp.loop(next(UOp.unique_num), s, start)
+  read, val = cb(s.after(loop))
+  polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
+  alive = s.after(polled).cfield(ErrorState.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
+  s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
+  if not err: return s
 
-  def unmap(self, mapping:BufferStorage):
-    self.dev_impl.mm.unmap_range(*mapping.meta[:2])
-    if mapping.meta[2] is not None: System.vfio_unmap(mapping.meta[2], mapping.meta[1])
+  # The first error stays, the waits after it do not wait
+  failed = miss.after(s).index(0).load() & s.cfield(ErrorState.err).load().eq(0)
+  words, at = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I"), ErrorState.err_msg.offset // 4
+  def fail(s:UOp) -> UOp:
+    return s.after(s.cfield(ErrorState.err).store(1), *[s.bitcast(dtypes.uint32).index(at + i).store(word) for i, word in enumerate(words)])
+  return UOp.cond(failed, fail, s)
 
-  def p2p_paddrs(self, paddrs:list[tuple[int,int]]) -> tuple[list[tuple[int,int]], AddrSpace]:
-    return [(p + self.pci_dev.bar_info(self.vram_bar)[0], sz) for p, sz in paddrs], AddrSpace.SYS
+# *** vfio: with the iommu on, a bus address is an iova of the container that the gpus of this process are in
 
-  def storage(self, mem:MMIOInterface, paddrs:list[int], snooped:bool=True) -> BufferStorage:
-    va = MemoryManager.alloc_vaddr(size:=round_up(mem.nbytes, 0x1000), 0x1000)
-    mapping = VirtMapping(va, size, [(p, 0x1000) for p in paddrs], AddrSpace.SYS, uncached=True, snooped=snooped)
-    return BufferStorage(va, PCIAllocationMeta(mapping, True), mem)
-  def buffer(self, mem:MMIOInterface, paddrs:list[int], snooped:bool=True) -> Buffer:
-    return Buffer(self.dev.device, mem.nbytes, opaque=self.storage(mem, paddrs, snooped))
+vfio_fds = dict[str, int]() # the open files of /dev/vfio: the container is vfio, the others are iommu groups
+vfio_iova = TLSFAllocator(12 << 40, base=4 << 40, block_size=0x1000)
 
-  def map(self, b:Buffer) -> BufferStorage:
-    if (host:=b.device.split(":")[0] in {"CPU", "PYTHON", "NPY"}):
-      if getattr(getattr(b.host, "dev", None), "host", None) != self.host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
-      if b._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-      lo, size = b._buf, round_up(b.nbytes, 0x1000)
-      if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):
-        raise RuntimeError(f"Host address {lo:#x} is outside the GPU virtual address range")
-      if self.host is None: System.lock_memory(lo, size)
-      paddrs = [(x, 0x1000) for x in (b.meta if self.host is not None else System.system_paddrs(lo, size))]
-      aspace, snooped, uncached = AddrSpace.SYS, True, True
-      if b.options.cpu_access: lo = self.dev_impl.mm.alloc_vaddr(size) # nv semaphores only reach 40 bits
-    elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and ifa.host == self.host:
-      if ifa.is_bar_small(): raise RuntimeError(f"P2P mapping not supported for small bar devices: {b.device} -> {self.dev.device}")
-      lo, size, snooped, uncached = b._buf, b.meta.mapping.size, True, b.meta.mapping.uncached
-      if b.meta.mapping.aspace is AddrSpace.SYS: paddrs, aspace = b.meta.mapping.paddrs, AddrSpace.SYS
-      else: paddrs, aspace = ifa.p2p_paddrs(b.meta.mapping.paddrs)
-    else: raise RuntimeError(f"map failed: {b.device} -> {self.dev.device}")
+def vfio_open(pcibus:str) -> int: # the fd of a device of vfio-pci
+  if (group:=os.path.basename(os.readlink(f"/sys/bus/pci/devices/{pcibus}/iommu_group"))) not in vfio_fds:
+    for dev in os.listdir(f"/sys/kernel/iommu_groups/{group}/devices"): # no other driver may be in the group
+      if os.path.exists(driver:=f"/sys/bus/pci/devices/{dev}/driver") and not os.readlink(driver).endswith(("/vfio-pci", "/pcieport")):
+        with open(f"{driver}/unbind", "w") as file: file.write(dev)
+    for name in ("vfio", group):
+      if name not in vfio_fds: vfio_fds[name] = os.open(f"/dev/vfio/{name}", os.O_RDWR)
+    vfio.VFIO_GROUP_SET_CONTAINER(vfio_fds[group], ctypes.c_int(vfio_fds["vfio"]))
+    with contextlib.suppress(OSError): vfio.VFIO_SET_IOMMU(vfio_fds["vfio"], vfio.VFIO_TYPE1v2_IOMMU) # works only once for the container
+  return vfio.VFIO_GROUP_GET_DEVICE_FD(vfio_fds[group], ctypes.create_string_buffer(pcibus.encode()))
 
-    self.dev_impl.mm.map_range(lo, size, paddrs, aspace=aspace, snooped=snooped, uncached=uncached)
-    return BufferStorage(lo, (lo, size, paddrs[0][0] if host and hasattr(self.pci_dev, "vfio_dev") else None))
+def vfio_map(vaddr:int, size:int, align:int=1) -> int:
+  iova, flags = vfio_iova.alloc(size, align), vfio.VFIO_DMA_MAP_FLAG_READ | vfio.VFIO_DMA_MAP_FLAG_WRITE
+  dma_map = vfio.struct_vfio_iommu_type1_dma_map(argsz=32, flags=flags, vaddr=vaddr, iova=iova, size=size)
+  vfio.VFIO_IOMMU_MAP_DMA(vfio_fds["vfio"], dma_map)
+  return iova
+
+# *** pci
+
+class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
+  _fields_ = [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")]
+
+def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
+  rows = [line.split() for line in pathlib.Path("/proc/bus/pci/devices").read_text().splitlines()]
+  found = [(int(row[0], 16), device) for row in rows if int(row[1][:4], 16) == vendor and (device:=int(row[1][4:], 16)) in devices]
+  return sorted((f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}", device) for x, device in found)
+
+def filter_visible_devices(devs, device):
+  assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
+  if '-' in (idstr:=DEV.target(device).indices)[1:]: ids = list(range(int(idstr.split('-')[0]), int(idstr.split('-')[1])+1))
+  else: ids = [int(x) for x in idstr.split(',') if x.strip()]
+  assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
+  return [devs[x] for x in ids] if ids else devs
+
+def flock_acquire(name:str) -> int: # the process holds it until it exits
+  os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
+
+  # Avoid O_CREAT because we don't want to re-create/replace an existing file (triggers extra perms checks) when opening as non-owner.
+  if os.path.exists(lock_name:=temp(name)): lock_fd = os.open(lock_name, os.O_RDWR)
+  else: lock_fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+
+  try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except OSError: raise RuntimeError(f"Failed to acquire lock file {name}. `sudo lsof {lock_name}` may help identify the process holding the lock.")
+
+  return lock_fd
+
+def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -> dict[int, Buffer]: # its bars: meta is the address on the bus
+  sysfs = f"/sys/bus/pci/devices/{pcibus}"
+  if (iommu:=os.path.exists(f"{sysfs}/iommu_group")) and not os.path.exists("/sys/module/vfio_pci"):
+    raise RuntimeError("IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
+
+  # sysfs gives a device to its user: no driver on it, no functions next to it, enabled. With the iommu on, vfio-pci gives it
+  steps = [("driver/unbind", pcibus), *[(f"../{pcibus[:-1]}{fn}/remove", "1") for fn in range(1, 8)]]
+  steps = [(path, value) for path, value in steps if os.path.exists(f"{sysfs}/{path}")]
+  if not iommu: steps += [("enable", "1")]
+  elif os.path.exists(f"/sys/bus/pci/drivers/vfio-pci/{pcibus}"): steps = [] # it has the device already: no root needed
+  else: steps += [("driver_override", "vfio-pci"), ("subsystem/drivers_probe", pcibus), *[("reset_method", reset_method)] * bool(reset_method)]
+  for path, value in steps:
+    with open(f"{sysfs}/{path}", "w") as file: file.write(value)
+  with contextlib.suppress(OSError):
+    sizes = int((resize:=pathlib.Path(f"{sysfs}/resource{vram_bar}_resize")).read_text(), 16)
+    resize.write_text(str(sizes.bit_length() - 1))
+  if iommu:
+    state.vfio, state.irq = vfio_open(pcibus), os.eventfd(0)
+    state.cfg, state.cfg_off = state.vfio, vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40 # VFIO_PCI_OFFSET_SHIFT is 40
+    irqs = vfio.struct_vfio_irq_set(index=vfio.VFIO_PCI_MSI_IRQ_INDEX, flags=vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER,
+                                    argsz=ctypes.sizeof(vfio.struct_vfio_irq_set) + 4, count=1)
+    vfio.VFIO_DEVICE_SET_IRQS(state.vfio, bytes(irqs) + struct.pack("i", state.irq))
+  else:
+    state.cfg = os.open(f"{sysfs}/config", os.O_RDWR | os.O_SYNC)
+    if os.path.exists(f"{sysfs}/reset"): state.reset = os.open(f"{sysfs}/reset", os.O_WRONLY)
+    # the locked pages it is given stay where they are
+    if (knob:=pathlib.Path("/proc/sys/vm/compact_unevictable_allowed")).read_text().strip() != "0": os.system(cmd:=f"sudo sh -c 'echo 0 > {knob}'")
+    if knob.read_text().strip() != "0": raise RuntimeError(f"Failed to disable migration of locked pages. Please run {cmd} manually.")
+
+  # start, end and flags of each bar are a row of resource
+  bars, rows = {}, [[int(x, 16) for x in line.split()] for line in pathlib.Path(f"{sysfs}/resource").read_text().splitlines()[:6]]
+  for i, (start, end, flags) in enumerate(rows):
+    if not flags & 0x200: continue # io ports
+    fd, off = (state.vfio, i << 40) if iommu else (os.open(f"{sysfs}/resource{i}", os.O_RDWR | os.O_SYNC), 0)
+    addr = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
+    bars[i] = Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
+  return bars
+
+@functools.cache
+def bus_addr(bar:Buffer) -> int: # an iova is mapped on first use: slow for a large bar
+  return vfio_map(bar._buf, bar.nbytes, bar.nbytes) if vfio_fds else bar.meta
+
+@uopfunc
+def do_fd_read(word:UOp, fd:UOp|int, off:UOp|int, size:int) -> UOp:
+  word = word.index(0).set(0)
+  return UOp.ccall(libc.pread, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
+def fd_read(s:UOp, fd:UOp|int, off:UOp|int, size:int) -> tuple[UOp, UOp]:
+  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  return s.after(val:=word.after(do_fd_read(word.after(s), fd, off, size)).index(0).load()), val
+
+@uopfunc
+def fd_write(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int) -> UOp:
+  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG).after(s).index(0).set(UOp.const(val, dtypes.uint32))
+  return UOp.ccall(libc.pwrite, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
+
+def cfg_read(s:UOp, off:UOp|int, size:int) -> tuple[UOp, UOp]:
+  return fd_read(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size)
+
+@uopfunc
+def cfg_write(s:UOp, off:UOp|int, size:int, val:UOp|int) -> UOp:
+  return s.after(fd_write(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size, val)).sink()
+
+@uopfunc
+def pci_reset(s:UOp) -> UOp:
+  vfio_dev, reset = s.cfield(PCIDevState.vfio).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
+  _, base, nr, _ = vfio.VFIO_DEVICE_RESET.args
+  request = UOp.const(base << 8 | nr, dtypes.uint32)
+  s = UOp.cond(vfio_dev.ne(0), lambda s: s.after(UOp.ccall(libc.dll.ioctl, vfio_dev.after(s), request, UOp.const(0, dtypes.uint64))), s)
+  return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
+
+class PCIState(c.Struct): # bars: address, and what it reads after all ones
+  _fields_ = [("bars", ctypes.c_uint64 * 2 * 6)] + [(name, ctypes.c_uint32) for name in ("ids", "cap", "bar")]
+
+@uopfunc
+def pci_setup(state:UOp, bus:int) -> UOp:
+  # The bridges pass on memory from 256 MB, and prefetchable memory from 32 GB
+  enable = pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER
+  bridge = UOp.range(bus, next(UOp.unique_num), dtype=dtypes.int)
+  buses = (bridge.cast(dtypes.uint32) + 1) * 256 + (bus << 16)
+  s = state.after(bridge)
+  for off, size, val in ((pci.PCI_PRIMARY_BUS, 4, buses), (pci.PCI_MEMORY_BASE, 4, 0xffff1000), (pci.PCI_PREF_MEMORY_BASE, 4, 0xffff0000),
+                         (pci.PCI_PREF_BASE_UPPER32, 4, 8), (pci.PCI_PREF_LIMIT_UPPER32, 4, 0xffffffff), (pci.PCI_COMMAND, 1, enable)):
+    s = s.after(fd_write(s, bridge, off, size, val))
+  state = state.after(UOp(Ops.NOOP).after(s).end(bridge))
+
+  # A resizable bar gets its largest size, before the bars get their addresses
+  loop = UOp.loop(next(UOp.unique_num), state.cfield(PCIState.cap).set(0x100))
+  s, hdr = fd_read(state.after(loop), bus, cap:=state.after(loop).cfield(PCIState.cap).load(), 4)
+  def resize(s:UOp) -> UOp:
+    s, sizes = fd_read(s, bus, cap + pci.PCI_REBAR_CAP, 4)
+    s, ctrl = fd_read(s, bus, cap + pci.PCI_REBAR_CTRL, 4)
+    size = (i:=UOp.range(28, next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint32) # bit 4 + size: it can be 1 MB << size
+    largest = ((sizes >> (size + 4)) & 1).ne(0).where(size, 0).reduce(i, arg=Ops.MAX)
+    ctrl = (ctrl & ~pci.PCI_REBAR_CTRL_BAR_SIZE) | (largest << pci.PCI_REBAR_CTRL_BAR_SHIFT)
+    return s.after(fd_write(s, bus, cap + pci.PCI_REBAR_CTRL, 4, ctrl))
+  s = UOp.cond(pci.PCI_EXT_CAP_ID(hdr).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, s)
+  following = hdr.eq(0xffffffff).where(0, pci.PCI_EXT_CAP_NEXT(hdr))
+  state = state.after(s.cfield(PCIState.cap).store(following).backedge(loop, following.ne(0)))
+
+  # A bar has a window of its own: 64 GB if it is prefetchable, else 256 MB
+  loop = UOp.loop(next(UOp.unique_num), state.cfield(PCIState.bar).set(0))
+  i = state.after(loop).cfield(PCIState.bar).load()
+  s, bar = fd_read(state.after(loop), bus, i * 4 + pci.PCI_BASE_ADDRESS_0, 4)
+  wide, pref = [(bar & flag).ne(0) for flag in (pci.PCI_BASE_ADDRESS_MEM_TYPE_64, pci.PCI_BASE_ADDRESS_MEM_PREFETCH)]
+  def assign(s:UOp, half:int, addr:UOp) -> UOp:
+    reg = (i + half) * 4 + pci.PCI_BASE_ADDRESS_0
+    s, mask = fd_read(s.after(fd_write(s, bus, reg, 4, 0xffffffff)), bus, reg, 4)
+    s = s.after(fd_write(s, bus, reg, 4, addr))
+    return mem_store(mem_store(s, s, i * 4 + half, addr), s, i * 4 + half + 2, mask)
+  s = assign(s, 0, pref.where(0, (i + 1) << 28))
+  s = UOp.cond(wide, lambda s: assign(s, 1, pref.where((i + 1) << 4, 0)), s)
+  following = i + 1 + wide.cast(dtypes.uint32) # the upper half of a wide bar is not a bar
+  state = state.after(s.cfield(PCIState.bar).store(following).backedge(loop, following < 6))
+
+  s, ids = fd_read(state.after(fd_write(state, bus, pci.PCI_COMMAND, 1, enable)), bus, pci.PCI_VENDOR_ID, 4)
+  return s.cfield(PCIState.ids).set(ids).sink()
+
+# *** host
+
+def host_paddrs(vaddr:int, size:int) -> list[int]: # where the pages of this machine's memory are, from now on
+  if libc.mlock(vaddr, size): raise RuntimeError(f"Failed to lock memory at {vaddr:#x} with size {size:#x}")
+  if vfio_fds: return list(range(iova:=vfio_map(vaddr, size), iova + size, 0x1000))
+  with open("/proc/self/pagemap", "rb") as pagemap:
+    pagemap.seek(vaddr // 0x1000 * 8)
+    return [(x & ((1 << 55) - 1)) * 0x1000 for x in array.array('Q', pagemap.read(size // 0x1000 * 8))]
+
+def host_unmap(paddr:int, size:int): # what host_paddrs gave to the gpu
+  if not vfio_fds: return
+  vfio.VFIO_IOMMU_UNMAP_DMA(vfio_fds["vfio"], vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=paddr, size=size))
+  vfio_iova.free(paddr)
+
+def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
+  call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
+  if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of() and host_of() not in {u.device for u in call.toposort(enter_calls=True)}:
+    submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
+    call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
+  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
+if DEV.interface.startswith("MOCK"): from test.mockgpu.am.amdriver import pci_list, pci_open, host_paddrs # noqa: F401,F811

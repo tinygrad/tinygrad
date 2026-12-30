@@ -365,7 +365,7 @@ def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any
 def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int, UOp]:
   idx, lin_compiled, dev_str, ctx = task
   with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
-    import tinygrad.runtime.ops_amd, tinygrad.runtime.support.usb  # noqa: F401, E401
+    import tinygrad.runtime.ops_amd, tinygrad.runtime.ops_asm24  # noqa: F401, E401
     return idx, lower_linear(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:

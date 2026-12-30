@@ -1,7 +1,7 @@
 from __future__ import annotations
 import array, ctypes, functools, itertools, struct, time
 from dataclasses import dataclass, replace
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, host_of
@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, ceildiv, fetch, getenv, hi32, lo32, round_do
 from tinygrad.runtime.autogen import pci, nv, nv_570 as nv_gpu, nv_regs
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import TLSFAllocator
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, sleep, wait_cond, cfg_read, cfg_write, pci_reset, bus_addr, host_paddrs
+from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, sleep, wait_cond, cfg_read, cfg_write, pci_reset, bus_addr, host_paddrs
 
 # **** gpus
 
@@ -46,7 +46,7 @@ REGS = {chip: {name: NVReg(*row) if isinstance(row, tuple) else row for header i
 # **** state
 
 class State(PCIDevState):
-  _fields_ = [(name, ctypes.c_uint64) for name in ("vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)]
+  _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("vram_size", "feat")] + [("pci_hdr", ctypes.c_uint32 * 16)])
 
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "nv_state")
 def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 22,), dtypes.uint32, s.device, "nv_mmio")).replace(arg=replace(m.arg, volatile=True))
@@ -131,7 +131,7 @@ def nv_fw(name:str) -> bytes:
   url = f"https://github.com/tinygrad/open-gpu-kernel-modules/releases/download/firmware-570.190/{name}-570.190.bin"
   return fetch(url, subdir="fw", sha256=FW_HASHES[name]).read_bytes()
 
-def vram_init(iface:Any, data:bytes, align=0x1000) -> int: # never freed
+def vram_init(iface:Any, data:bytes|bytearray, align=0x1000) -> int: # never freed
   paddr = iface.vram.alloc(round_up(len(data), 0x1000), align)
   iface.bars[1].host[paddr:paddr + len(data)] = data
   return paddr
@@ -198,7 +198,7 @@ def falcon_reset(s:UOp, chip:str, base:int, riscv=False) -> UOp:
   return WREG32(s, regs["NV_PFALCON_FALCON_DMACTL"].with_base(base), 0x0).sink()
 
 def falcon_start_cpu(s:UOp, chip:str, base:int) -> UOp: # through the alias when it is on
-  cpuctl, alias = REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(base), base + REGS[chip]["NV_PFALCON_FALCON_CPUCTL_ALIAS"]
+  cpuctl, alias = REGS[chip]["NV_PFALCON_FALCON_CPUCTL"].with_base(base), base + cast(int, REGS[chip]["NV_PFALCON_FALCON_CPUCTL_ALIAS"])
   s, val = RREG32(s, cpuctl)
   aliased = (val & cpuctl.mask("alias_en")).ne(0)
   return mem_store(s, mmio_for(s), aliased.where(alias // 4, (cpuctl.base + cpuctl.off) // 4), cpuctl.encode(startcpu=1))
@@ -376,7 +376,7 @@ def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes:
   cot = nv.NVDM_PAYLOAD_COT(version=0x2, size=ctypes.sizeof(nv.NVDM_PAYLOAD_COT), frtsVidmemOffset=0x1c00000, frtsVidmemSize=0x100000)
   cot.gspBootArgsSysmemOffset, cot.gspFmcSysmemOffset = bar1 + fmc_args, bar1 + vram_init(iface, sections["image"])
   for field, name in [(cot.hash384, "hash"), (cot.signature, "signature"), (cot.publicKey, "publickey")]:
-    ctypes.memmove(field, sections[name], len(sections[name]))
+    ctypes.memmove(cast(ctypes.Array, field), sections[name], len(sections[name]))
   return bytes(cot)
 
 # **** gsp
@@ -384,7 +384,7 @@ def fsp_cot_payload(iface:Any, libos_args:int, wpr_meta:int) -> bytes:
 # host memory: page addresses, command queue, message queue
 ROOT, PRIV_ROOT, QUEUE_SIZE = 0xc1000000, 0xc1e00004, 0x40000
 CMDQ, MSGQ, RPC_SIZE = 0x1000, 0x1000 + QUEUE_SIZE, 0x1000 + 2 * QUEUE_SIZE
-WRITE_PTR, READ_PTR, QUEUE_PAGES = nv.msgqTxHeader.writePtr.offset, ctypes.sizeof(nv.msgqTxHeader), QUEUE_SIZE // 0x1000 - 1
+WRITE_PTR, READ_PTR, QUEUE_PAGES = cast(Any, nv.msgqTxHeader).writePtr.offset, ctypes.sizeof(nv.msgqTxHeader), QUEUE_SIZE // 0x1000 - 1
 
 @uopfunc
 def gsp_kick(s:UOp, chip:str) -> UOp: return WREG32(s.after(s.barrier()), REGS[chip]["NV_PGSP_QUEUE_HEAD"][0], 0).sink()
@@ -479,7 +479,7 @@ def gsp_rm_alloc(iface:Any, parent:int, clss:int, params:Any=None, client:int=PR
       params.userdMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=params.hUserdMemory[0] + params.userdOffset[0], size=0x400, addressSpace=2)
 
   data = bytes(params) if params is not None else b""
-  args = nv.rpc_gsp_rm_alloc_v(hClient=client, hParent=parent, hObject=(obj:=next(iface.handles)), hClass=clss, paramsSize=len(data))
+  args:ctypes.Structure = nv.rpc_gsp_rm_alloc_v(hClient=client, hParent=parent, hObject=(obj:=next(iface.handles)), hClass=clss, paramsSize=len(data))
   gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC, bytes(args) + data)
 
   if clss == nv_gpu.NV01_DEVICE_0: iface.device = obj
@@ -521,7 +521,7 @@ def gsp_rm_control(iface:Any, obj:int, cmd:int, params:Any=None, client:int=PRIV
   data = bytes(params) if params is not None else b""
   args = nv.rpc_gsp_rm_control_v(hClient=client, hObject=obj, cmd=cmd, paramsSize=len(data))
   resp = gsp_rpc(iface, nv.NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, bytes(args) + data)
-  res = type(params).from_buffer_copy(resp[ctypes.sizeof(args):]) if params is not None else None
+  res:Any = type(params).from_buffer_copy(resp[ctypes.sizeof(args):]) if params is not None else None
 
   # NOTE: gsp only fills in the channel id, the runlist id (and, on gb20x, the doorbell enable bit) are added by the driver.
   if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN:
