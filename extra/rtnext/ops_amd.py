@@ -777,7 +777,6 @@ class PCIIface:
     # boot
     self.state.force_reset = getenv("AM_RESET", 0) == 1
     self.run(am_init_state)
-    self.state.msg1 = self.state.mc_base + PSP_MSG1
     self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
 
   def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
@@ -853,7 +852,7 @@ class USBIface(PCIIface):
       if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
         libusb.libusb_set_interface_alt_setting(node.handle, 0, 0)
         usb_open(self.host, cfg)
-        self.state.msg1 = gmc_map_msg1(self, self.host_paddrs(sram._buf, sram.nbytes))
+        self.state.msg1 = gmc_map_msg1(self, sram._buf)
 
   def on_device_hang(self): pass # synchronize raises what failed
 
