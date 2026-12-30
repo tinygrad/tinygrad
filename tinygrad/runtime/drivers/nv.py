@@ -131,7 +131,7 @@ def nv_fw(name:str) -> bytes:
   url = f"https://github.com/tinygrad/open-gpu-kernel-modules/releases/download/firmware-570.190/{name}-570.190.bin"
   return fetch(url, subdir="fw", sha256=FW_HASHES[name]).read_bytes()
 
-def vram_init(iface:Any, data:bytes, align=0x1000) -> int: # never freed
+def vram_init(iface:Any, data:bytes|bytearray, align=0x1000) -> int: # never freed
   paddr = iface.vram.alloc(round_up(len(data), 0x1000), align)
   iface.bars[1].host[paddr:paddr + len(data)] = data
   return paddr
