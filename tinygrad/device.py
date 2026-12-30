@@ -40,7 +40,6 @@ class _Device:
     if getenv("RTNEXT") and x == "asm24": return importlib.import_module("extra.rtnext.support.usb").ASM24Device
     if getenv("RTNEXT") and x == "nv": return importlib.import_module("extra.rtnext.ops_nv").NVDevice
     if getenv("RTNEXT") and x == "nvme": return importlib.import_module("extra.rtnext.ops_nvme").NVMEDevice
-    if x == "rdma": return importlib.import_module("extra.bnxt_driver.ops_rdma").RDMADevice
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
