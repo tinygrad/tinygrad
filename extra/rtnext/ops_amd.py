@@ -3,22 +3,27 @@ import array, functools, os, select
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, Allocator, Compiled, Device, DevIface, host_of
-from tinygrad.helpers import DEV, getenv, round_up, to_name
+from tinygrad.helpers import DEV, getenv, pad_bytes, round_up, to_name
+from tinygrad.codegen.hcq2 import make_submit, queue_param
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
+from tinygrad.runtime.autogen import libc, libusb
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, host_paddrs, host_unmap, bus_addr, filter_visible_devices
+from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, pci_setup, mem_copy
+from tinygrad.runtime.support.system import host_paddrs, host_unmap, bus_addr, filter_visible_devices
+from tinygrad.runtime.ops_asm24 import usb_host, usb_mem, usb_open
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_init, am_boot, am_setup_queues, am_fini, am_recover
+from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, psp_prep_msg1, vram_for
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
-from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS
+from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS, ROOT_PT, PSP_MSG1
 from extra.rtnext.queue_amd import CUS, AMDProfiler, QueueState, xccs_for
 
 # *** memory
 
 class AMDAllocator(Allocator['AMDDevice']):
   @functools.cached_property
-  def window(self) -> TLSFAllocator: return TLSFAllocator(HOST_SIZE - 0x1000, base=HOST + 0x1000, block_size=0x1000) # where host memory is mapped
+  def window(self) -> TLSFAllocator: return TLSFAllocator(self.dev.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000) # of host memory
   @functools.cached_property
   def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch) # of a gpu that booted
 
@@ -39,6 +44,7 @@ class AMDAllocator(Allocator['AMDDevice']):
     if isinstance(peer, AMDDevice): # its vram: over xgmi in a hive, else system memory
       start, system = buf.meta + (peer.state.paddr_base if peer.state.hive else bus_addr(peer.bars[0])), not peer.state.hive
       paddrs = list(range(start, start + size, 0x1000))
+    elif buf.device == self.dev.props.get("host"): paddrs = list(range(buf._buf, buf._buf + size, 0x1000)) # its controller is on the bus
     elif isinstance(buf.meta, int): paddrs = list(range(bar:=bus_addr(buf), bar + size, 0x1000)) # a bar of pci_open
     else: paddrs = host_paddrs(buf._buf, size)
     flags = gmc_pte(self.dev.arch, 0, am.AMDGPU_VM_PTB, 0, system=system, uncached=True, snooped=True)
@@ -90,20 +96,72 @@ def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a 
 @uopfunc
 def pci_reset_gpu(s:UOp, arch:str) -> UOp: return am_init(s, arch, [(am_recover,), (am_setup_queues,), (pci_export_queues,)]).sink()
 
+# *** usb: a gpu behind a controller, its programs run on the 8051 in there
+
+USB_HOST_SIZE = 2 << 20 # only the memory of the controller is mapped
+
+@functools.cache
+def usb_dev_cnt() -> int: # a controller has one gpu
+  try: node = Device["ASM24"].device
+  except RuntimeError: return 0
+  row, (bars, pci_id) = AMDDevice.states[0], usb_open(node, bus:=4)
+  row.name, row.ids, row.cfg = node.encode(), pci_id << 16 | 0x1002, bus # the fd of its config space is its bus
+  for i, bar in bars.items(): row.bars[i][:] = bar._buf, bar.options.external_ptr, bar.nbytes
+  return 1
+
+@uopfunc
+def usb_map_msg1(s:UOp, arch:str) -> UOp: # msg1 is the sram of the controller: the GB of the bus it is in is one entry
+  mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
+  sram, table = usb_mem(s.device, "sram").getaddr(s.device), UOp.const(PSP_MSG1, dtypes.uint64)
+  entry = pte(am.AMDGPU_VM_PDB1, sram - sram % (1 << 30), align=1 << 30, system=True, uncached=True)
+  s = s.after(mem.after(s).index(ROOT_PT // 8 + (HOST >> 39)).store(pte(am.AMDGPU_VM_PDB2, table, table=True)))
+  s = s.after(mem.after(s).index(PSP_MSG1 // 8).store(entry))
+  return s.after(s.cfield(State.msg1).store(sram % (1 << 30) + HOST)).sink()
+
+@uopfunc
+def usb_init_gpu(s:UOp, arch:str) -> UOp: # one program of this machine: it loads a block into the 8051 and runs it, then the next
+  node, blocks, kept = s.device, am_init_blocks(arch, False), len(am_init_blocks(arch, True))
+  def run(s:UOp, call:UOp) -> UOp: return s.after(make_submit(call, q=queue_param(node, "COMPUTE:0"), deps=(s,)))
+  def run_blocks(s:UOp, name:str, blocks:list[tuple]) -> UOp:
+    for i, (fn, *args) in enumerate(blocks):
+      if fn is not psp_prep_msg1: s = run(s, am_init(s.without_after, arch, [(fn, *args)], name=f"{name}_{i}"))
+      else: s = mem_copy(s, usb_mem(node, "sram"), 0, pad_bytes(bytes(args[0]) + bytes(4), 16), host=True) # the host fills it
+    return s
+
+  def full(s:UOp) -> UOp: # a reset takes the bars, and ends the copies of a killed process
+    s = run_blocks(s, "usb_reset", blocks[:1])
+    handle = usb_host(node, "usb_control").after(s).cfield(libusb.struct_libusb_transfer.dev_handle).load()
+    s = s.after(UOp.ccall(libusb.libusb_set_interface_alt_setting, handle, 0, 0))
+    s = run(run(s, pci_setup(usb_mem(node, "pci_state"), 4)), usb_map_msg1(s.without_after, arch))
+    return run_blocks(s, "usb_full", blocks[1:-kept])
+
+  s = run_blocks(s, "usb_state", [(am_init_state,)])
+  here = UOp.alloc((1,), dtypes.uint64, device=host_of(), name="partial")
+  partial = here.after(UOp.ccall(libc.memcpy, here.after(s).index(0), s.cfield(State.partial), UOp.const(8, dtypes.uint64))).index(0).load()
+  s = UOp.cond(partial.eq(0), full, s)
+  tables, queues = (gmc_init_tables, USB_HOST_SIZE), [(am_setup_queues,), (pci_export_queues,)]
+  return run_blocks(s, "usb_kept", [*blocks[-kept:], tables, *queues]).sink()
+
 # *** device
 
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
-  timestamp_divider, sleep_timeout_ms, can_recover = 100.0, 200, True # the clock of the gpu ticks 100 times a us
+  timestamp_divider, sleep_timeout_ms = 100.0, 200 # the clock of the gpu ticks 100 times a us
   states = (DevState * 16)()
-  ifaces = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, pci_reset_gpu)}
+  ifaces = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, pci_reset_gpu), "USB": DevIface(usb_dev_cnt, usb_init_gpu, am_fini, None)}
 
   def __init__(self, device:str=""):
     self.iface, self.report = self._select_iface(device), list[str]()
-    self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not getenv("AMD_DISABLE_SDMA")
+    usb, self.can_recover = self.interface == "USB", self.iface.reset is not None
+    self.host_size = USB_HOST_SIZE if usb else HOST_SIZE
+    self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not usb and not getenv("AMD_DISABLE_SDMA")
     self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16] # ih_interrupt_handler prints the name
-    super().__init__(device, AMDAllocator(self), None, arch, CUS.get(arch, {}) | {"copy": self.state.sdma})
+    super().__init__(device, AMDAllocator(self), None, arch, CUS.get(arch, {}) | {"copy": self.state.sdma} | ({"host": self.name} if usb else {}))
     self.target = VERSIONS[arch]["gc"]
+
+    if usb: # the 8051 has no room for the large data of its programs: it is where the first sdma ring would be
+      node, self.vram = Device[self.name], TLSFAllocator(RING_SIZE, base=RINGS + RING_SIZE)
+      node.allocator.gpu, self.error_state = self, node.error_state
 
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
@@ -111,9 +169,12 @@ class AMDDevice(Compiled):
     self.prof = AMDProfiler(self.device)
 
   @functools.cached_property
-  def bars(self) -> dict[int, Buffer]: return pci_bars(self.state) # of a gpu that booted
+  def bars(self) -> dict[int, Buffer]: # of a gpu that booted
+    if self.interface == "PCI": return pci_bars(self.state)
+    return {i: Buffer(self.name, size, options=BufferSpec(external_ptr=start)) for i, (addr, start, size) in enumerate(self.state.bars) if addr}
   @functools.cached_property
-  def vram_used(self) -> MMIOInterface: return self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
+  def vram_used(self) -> MMIOInterface|list[int]: # in pages, am_smi reads it
+    return self.bars[0].host.view(VRAM_USED, 4, fmt='I') if self.interface == "PCI" else [0]
 
   def is_am(self) -> bool: return True
 
@@ -125,6 +186,7 @@ class AMDDevice(Compiled):
     if self.state.fault: raise RuntimeError("Device is in error state")
 
   def on_device_hang(self): # the engines start over, with the queues they had
+    if not self.can_recover: return # synchronize raises what failed
     report, self.report = self.report + ih_interrupt_handler(self), []
     self.run(self.iface.reset)
     if xccs_for(self.device) > 1: self.xcc_barrier_prog.host.view(fmt='I')[0] = 0

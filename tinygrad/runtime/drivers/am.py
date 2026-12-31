@@ -432,9 +432,9 @@ def gmc_map_msg1(iface:Any, paddr:int) -> int: # msg1 in memory of the host: whe
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
 @uopfunc
-def gmc_init_tables(s:UOp, arch:str) -> UOp: # the tables of gmc_init_pages, where every boot has them: the window has nothing in it
+def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # the tables of gmc_init_pages, where every boot has them: the window is empty
   mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
-  gbs, mbs, pdb0 = ceildiv(HOST_SIZE, 1 << 30), HOST_SIZE >> 21, PAGE_TABLES + 3 * 0x1000
+  gbs, mbs, pdb0 = ceildiv(host_size, 1 << 30), host_size >> 21, PAGE_TABLES + 3 * 0x1000
   for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
     s = s.after(UOp.ccall(libc.memset, mem.after(s).index(start // 8), 0, UOp.const(size, dtypes.uint64)))
 
