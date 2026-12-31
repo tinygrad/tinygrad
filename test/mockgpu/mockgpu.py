@@ -1,4 +1,4 @@
-import ctypes, time, os, builtins, fcntl, typing, traceback, sys, importlib
+import ctypes, time, os, builtins, fcntl, typing, traceback, sys, importlib, threading, dataclasses
 from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up, getenv
 from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
@@ -62,6 +62,26 @@ setattr(libc.dll, "mockgpu_pci_open", mockgpu_pci_open)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK, name="fn"), UPat.var("s"))), lambda fn, s:
   UOp.native("mockgpu_pci_open").call(s.index(0)) if fn.arg.name == "pci_dev_open" else None)])
 
+# compiled programs open, map and control the files of the mock the way python does. Those of several gpus boot at once
+files_lock, flock = threading.Lock(), threading.Lock()
+def mock_open(path:bytes, flags:int) -> int:
+  with files_lock: return -1 if (fd:=_open(path.decode(), flags)) is None else fd
+def mock_ioctl(fd:int, request:int, arg:int) -> int:
+  with files_lock: return tracked_fds[fd].ioctl(fd, request, arg) if fd in tracked_fds else libc.dll.ioctl(fd, request, ctypes.c_void_p(arg))
+def mock_mmap(start:int, sz:int, prot:int, flags:int, fd:int, offset:int) -> int:
+  return tracked_fds[fd].mmap(start, sz, prot, flags, fd, offset) if fd in tracked_fds else libc.mmap(start, sz, prot, flags, fd, offset)
+def mock_flock(fd:int, op:int) -> int:
+  if fd not in tracked_fds: return libc.dll.flock(fd, op)
+  if op == fcntl.LOCK_UN: flock.release()
+  else: flock.acquire()
+  return 0
+mocked_libc = {"open": (mock_open, ctypes.c_int, (ctypes.c_char_p, ctypes.c_int)), "flock": (mock_flock, ctypes.c_int, (ctypes.c_int,) * 2),
+               "ioctl": (mock_ioctl, ctypes.c_int, (ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64)),
+               "mmap": (mock_mmap, ctypes.c_uint64, (ctypes.c_uint64,) * 2 + (ctypes.c_int,) * 3 + (ctypes.c_int64,))}
+for name, (fn, restype, argtypes) in mocked_libc.items(): setattr(libc.dll, f"mockgpu_{name}", mock_callback(fn, restype, argtypes))
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.NATIVE, name="fn"), lambda fn:
+  fn.replace(arg=dataclasses.replace(fn.arg, code=f"mockgpu_{fn.arg.code}")) if fn.arg.code in mocked_libc else None)])
+
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
   for d in drivers: d.progress()
@@ -75,6 +95,7 @@ Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="
 
 # this links AMD emulator's kernel back to the original kernel
 QUEUE_AMD = "extra.rtnext.queue_amd" if getenv("RTNEXT") else "tinygrad.runtime.support.queue_amd"
+if getenv("RTNEXT"): sys.modules["tinygrad.runtime.support.queue_amd"] = importlib.import_module(QUEUE_AMD) # tests take its events from ops_amd
 def emit_kernel_info(ctx, call:UOp, prg:UOp) -> list[sint]:
   queue_amd = importlib.import_module(QUEUE_AMD)
   from tinygrad.viz.serve import get_elf_section
