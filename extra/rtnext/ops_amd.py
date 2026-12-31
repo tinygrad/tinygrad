@@ -21,7 +21,6 @@ from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, g
 # *** memory
 
 class AMDAllocator(Allocator['AMDDevice']):
-
   def __init__(self, dev:AMDDevice):
     super().__init__(dev)
     self.window = TLSFAllocator(HOST_SIZE - 0x1000, base=HOST + 0x1000, block_size=0x1000)
@@ -63,12 +62,17 @@ class AMDAllocator(Allocator['AMDDevice']):
   def write_ptes(self, va:int, ptes:array.array): # one write, whatever the size
     self.dev.bars[0].host.view(HOST_PTES + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
 
+# *** state
+
+states = (State * 16)() # a gpu is a row: python and the programs share it
+Compiled.link_bufs["am_states"] = lambda b: Buffer(host_of(), ctypes.sizeof(states), memoryview(states))
+
 # *** pci
 
-def pci_dev_cnt(states:Buffer) -> int: # a row of the states gets what a program cannot find out: which gpu it is
+@functools.cache
+def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu it is
   gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
-  for i, (name, pci_id) in enumerate(gpus):
-    row = State.from_address(states.host.addr + i * ctypes.sizeof(State))
+  for row, (name, pci_id) in zip(states, gpus):
     row.name, row.ids, row.force_reset = name.encode(), pci_id << 16 | 0x1002, getenv("AM_RESET", 0) == 1
   return len(gpus)
 
@@ -77,11 +81,9 @@ def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a 
   s = s.after(pci_dev_open(s, 0, "bus")) # no flr on amd
   return UOp.cond(s.cfield(ErrorState.err).load().eq(0), lambda s: gmc_init_tables(s.after(am_boot(s, arch)), arch), s).sink()
 
-PCIIface = DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)
+IFACES = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)}
 
 # *** device
-
-IFACES = {"PCI": PCIIface}
 
 @functools.cache # a flush of the tlb runs on every unmap of host memory
 @uopfunc
@@ -90,51 +92,43 @@ def gpus(states:UOp, fn:Callable[..., UOp], ids:tuple[int, ...], arch:str, args:
   start = UOp(Ops.BINARY, arg=bytes(ids)).index(i).load().cast(dtypes.int) * ctypes.sizeof(State)
   return fn(states.shrink(((start, start + ctypes.sizeof(State)),)), arch, *args).end(i).sink()
 
-def run_gpus(states:Buffer, fn:Callable[..., UOp], ids:list[int], *args): # one program runs fn for each of the gpus
-  rows = [State.from_address(states.host.addr + i * ctypes.sizeof(State)) for i in ids]
-  arch = DEV.target("AMD").arch or PCI_IDS[rows[0].ids >> 16]
-  linear = host_link(gpus(UOp.extern((states.nbytes,), dtypes.uint8, host_of(), "am_states"), fn, tuple(ids), arch, args))
+def run_gpus(fn:Callable[..., UOp], ids:list[int], *args): # one program runs fn for each of the gpus
+  arch = DEV.target("AMD").arch or PCI_IDS[states[ids[0]].ids >> 16]
+  linear = host_link(gpus(UOp.extern((ctypes.sizeof(states),), dtypes.uint8, host_of(), "am_states"), fn, tuple(ids), arch, args))
   exec_kernel(ExecContext(), call:=linear.src[0].without_after, call.src[0], device=host_of()) # run_linear waits for the host: also for a stuck gpu
-  for row in rows:
+  for row in (states[i] for i in ids):
     err, row.err = row.err, 0
     if err: raise RuntimeError(f"am {row.name.decode()}: {row.err_msg.decode()}")
 
-def init_gpus(states:Buffer, dev:DevIface, ids:list[int]):
-  rows = [State.from_address(states.host.addr + i * ctypes.sizeof(State)) for i in ids]
-  locks = [flock_acquire(f"am_{row.name.decode()}.lock") for row in rows]
+@functools.cache
+def gpu_iface() -> str: # the gpus of AMD are on one interface: the first that has any
+  wanted = DEV.target("AMD").interface.removeprefix("MOCK")
+  found = (name for name, dev in IFACES.items() if wanted in ("", name) and dev.dev_cnt())
+  if (name:=next(found, None)) is None: raise RuntimeError("no AMD gpu found")
+  return name
+
+def init_gpus(ids:list[int]):
+  locks = [flock_acquire(f"am_{states[i].name.decode()}.lock") for i in ids]
   for lock in locks: fcntl.lockf(lock, fcntl.LOCK_EX) # am_smi does not read a gpu that boots
-  run_gpus(states, dev.init, ids)
+  run_gpus(IFACES[gpu_iface()].init, ids)
   for lock in locks: fcntl.lockf(lock, fcntl.LOCK_UN)
-def fini_gpus(states:Buffer, dev:DevIface, ids:list[int]): run_gpus(states, dev.fini, ids)
-def reset_gpus(states:Buffer, dev:DevIface, ids:list[int]): run_gpus(states, dev.reset, ids)
+def fini_gpus(ids:list[int]): run_gpus(IFACES[gpu_iface()].fini, ids)
+def reset_gpus(ids:list[int]): run_gpus(IFACES[gpu_iface()].reset, ids)
 
 @dataclass(frozen=True)
 class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; params:tuple # noqa: E702
 
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
-  timestamp_divider, sleep_timeout_ms, can_recover, host_size = 100.0, 200, True, HOST_SIZE # the clock of the gpu ticks 100 times a us
-  allocator:AMDAllocator
-  states:Buffer # of the type: its gpus are of one interface and one arch
-  interface:str
-  gpu:DevIface
-  gpu_cnt:int
+  timestamp_divider, sleep_timeout_ms, can_recover = 100.0, 200, True # the clock of the gpu ticks 100 times a us
 
   def __init__(self, device:str=""):
-    if not hasattr(AMDDevice, "states"):
-      states, wanted = Buffer(host_of(), size:=16 * ctypes.sizeof(State), initial_value=bytes(size)), DEV.target("AMD").interface.removeprefix("MOCK")
-      found = ((name, iface, cnt) for name, iface in IFACES.items() if wanted in ("", name) and (cnt:=iface.dev_cnt(states)))
-      if (first:=next(found, None)) is None: raise RuntimeError("no AMD gpu found")
-      AMDDevice.states, (AMDDevice.interface, AMDDevice.gpu, AMDDevice.gpu_cnt) = states, first
-      Compiled.link_bufs[to_name(host_of(), "am_states")] = states
-
-    self.id, self.queues, self.report = int(device.split(":")[1]) if ":" in device else 0, dict[str, AMDQueue](), list[str]()
-    if self.id >= AMDDevice.gpu_cnt: raise RuntimeError(f"AMD:{self.id} does not exist ({pluralize('device', AMDDevice.gpu_cnt)} available)")
-    self.state = State.from_address(AMDDevice.states.host.addr + self.id * ctypes.sizeof(State))
+    self.id, self.interface, dev = int(device.split(":")[1]) if ":" in device else 0, gpu_iface(), IFACES[gpu_iface()]
+    if self.id >= (cnt:=dev.dev_cnt()): raise RuntimeError(f"AMD:{self.id} does not exist ({pluralize('device', cnt)} available)")
+    self.state, self.queues, self.report = states[self.id], dict[str, AMDQueue](), list[str]()
     self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
     props = CUS.get(arch, {}) | {"copy": int(not getenv("AMD_DISABLE_SDMA"))}
-    boot = [functools.partial(fn, AMDDevice.states, AMDDevice.gpu) for fn in (init_gpus, fini_gpus, reset_gpus)]
-    super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(lambda: AMDDevice.gpu_cnt, *boot))
+    super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(dev.dev_cnt, init_gpus, fini_gpus, reset_gpus))
     self.target = VERSIONS[arch]["gc"]
 
     # the ring and its pointers are made when a program first links them
@@ -151,7 +145,7 @@ class AMDDevice(Compiled):
   def vram_used(self) -> MMIOInterface: return self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
 
   def is_am(self) -> bool: return True
-  def run(self, fn:Callable[..., UOp], *args): run_gpus(AMDDevice.states, fn, [self.id], *args) # a program of am, on this gpu
+  def run(self, fn:Callable[..., UOp], *args): run_gpus(fn, [self.id], *args) # a program of am, on this gpu
 
   def on_sleep(self):
     if self.state.irq:
