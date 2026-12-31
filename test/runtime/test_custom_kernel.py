@@ -309,6 +309,15 @@ class TestCustomKernel(unittest.TestCase):
       return C[i].store(reg[UOp.const(0).valid(A[i] > 0)].load()).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.empty(4, dtype=dtypes.int).custom_kernel(Tensor([1, 0, 1, 0]), fxn=kernel)[0].tolist(), [5, 0, 5, 0])
 
+  def test_gated_load_far_index(self):
+    # a gated off load does not access its index, which can be far outside the buffer
+    def kernel(C:UOp, A:UOp, I:UOp) -> UOp:
+      i = UOp.range(4, 0)
+      j = I[i].load()
+      return C[i].store(A[j.valid((j >= 0) & (j < 4))].load()).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    idx = Tensor([0, -10**9, 3, -10**9], dtype=dtypes.int)
+    self.assertEqual(Tensor.empty(4, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3, 4]), idx, fxn=kernel)[0].tolist(), [1, 0, 4, 0])
+
   def test_reg_placeholder_then_reduce(self):
     # the accumulator of the reduce does not reuse the slot of a REG placeholder in the kernel
     def kernel(C:UOp, A:UOp) -> UOp:
