@@ -441,4 +441,4 @@ def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it
   return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
-if DEV.interface.startswith("MOCK"): from test.mockgpu.am.amdriver import pci_list, pci_open, host_paddrs # noqa: F401,F811
+if DEV.interface.startswith("MOCK"): from test.mockgpu.am.amdriver import pci_list, host_paddrs # noqa: F401,F811

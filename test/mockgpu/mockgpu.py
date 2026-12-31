@@ -57,7 +57,7 @@ Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.var("regs").index(UPat.var("i"
                                             (UPat.var("regs").index(UPat.var("i")).store(UPat.var("val")), hook_reg)])
 
 @mock_callback
-def mockgpu_pci_open(state:int): mock_pci_open(PCIBUS, PCIDevState.from_address(state), 0) # the files of the mock are python's
+def mockgpu_pci_open(state:int): mock_pci_open(PCIBUS, PCIDevState.from_address(state)) # the files of the mock are python's
 setattr(libc.dll, "mockgpu_pci_open", mockgpu_pci_open)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK, name="fn"), UPat.var("s"))), lambda fn, s:
   UOp.native("mockgpu_pci_open").call(s.index(0)) if fn.arg.name == "pci_dev_open" else None)])
