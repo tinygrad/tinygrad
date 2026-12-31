@@ -12,8 +12,8 @@ from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import hsa
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
-from tinygrad.runtime.support.system import ErrorState, PCIDevState, pci_open_sysfs, pci_bars
+from tinygrad.runtime.support.system import flock_acquire, pci_list, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
+from tinygrad.runtime.support.system import ErrorState, pci_dev_open, pci_bars
 from tinygrad.runtime.support.queue_amd import RING_SIZE, CUS, AMDProfiler, xccs_for
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_boot, am_fini, am_recover, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_vram, gmc_pte, VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED
@@ -74,7 +74,7 @@ def pci_dev_cnt(states:Buffer) -> int: # a row of the states gets what a program
 
 @uopfunc
 def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a gpu
-  s = UOp.cond(s.cfield(PCIDevState.cfg).load().eq(0), lambda s: s.after(pci_open_sysfs(s, 0)), s) # vfio has it open
+  s = s.after(pci_dev_open(s, 0, "bus")) # no flr on amd
   return UOp.cond(s.cfield(ErrorState.err).load().eq(0), lambda s: gmc_init_tables(s.after(am_boot(s, arch)), arch), s).sink()
 
 PCIIface = DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)
@@ -103,8 +103,6 @@ def init_gpus(states:Buffer, dev:DevIface, ids:list[int]):
   rows = [State.from_address(states.host.addr + i * ctypes.sizeof(State)) for i in ids]
   locks = [flock_acquire(f"am_{row.name.decode()}.lock") for row in rows]
   for lock in locks: fcntl.lockf(lock, fcntl.LOCK_EX) # am_smi does not read a gpu that boots
-  for row in rows: # vfio is not a program yet
-    if os.path.exists(f"/sys/bus/pci/devices/{(name:=row.name.decode())}/iommu_group"): pci_open(name, row, 0, "bus")
   run_gpus(states, dev.init, ids)
   for lock in locks: fcntl.lockf(lock, fcntl.LOCK_UN)
 def fini_gpus(states:Buffer, dev:DevIface, ids:list[int]): run_gpus(states, dev.fini, ids)
