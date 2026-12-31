@@ -342,7 +342,7 @@ class WAVEALLOC_RDNA4(PacketType):  # Layout 4: 20->24 bits
   delta = bits[7:5]
   _padding = bits[23:8]
 
-class PERF(PacketType):  # exclude: 1 << 11
+class PERF(PacketType):  # on GFX11, TOKEN_MASK[11] enables EXEC population reports
   encoding = bits[4:0] == 0b10110
   delta = bits[7:5]
   arg = bits[27:8]

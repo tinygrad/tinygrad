@@ -298,7 +298,7 @@ def sqtt_start(devs:tuple[str, ...], slot:UOp) -> list[sint]:
       pkts += wreg(gc.regSQ_THREAD_TRACE_MASK, wtype_include=cs_wtype, simd_sel=SQTT_SIMD_SEL.value, wgp_sel=0, sa_sel=0)
       reg_include = soc.SQ_TT_TOKEN_MASK_SQDEC_BIT | soc.SQ_TT_TOKEN_MASK_SHDEC_BIT | soc.SQ_TT_TOKEN_MASK_GFXUDEC_BIT | \
                     soc.SQ_TT_TOKEN_MASK_COMP_BIT | soc.SQ_TT_TOKEN_MASK_CONTEXT_BIT
-      token_exclude = SQTT_TOKEN_EXCLUDE.value | ((1 << soc.SQ_TT_TOKEN_EXCLUDE_PERF_SHIFT) if gc.version < (12,0,0) else 0)
+      token_exclude = SQTT_TOKEN_EXCLUDE.value
 
       # disable instr tracing
       if not (SQTT_ITRACE_SE_MASK.value >> se) & 0b1:

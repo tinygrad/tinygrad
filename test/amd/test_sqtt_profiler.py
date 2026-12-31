@@ -4,7 +4,7 @@ from tinygrad.dtype import AddrSpace
 from test.helpers import is_hcq2_device, run_schedule, bound_schedule
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
 from tinygrad.device import Compiled, ProfileProgramEvent
-from tinygrad.runtime.ops_amd import ProfileSQTTEvent
+from tinygrad.runtime.ops_amd import ProfileSQTTEvent, gc_for, se_for, sqtt_start, wreg
 from tinygrad.codegen import to_program
 from tinygrad.viz.serve import load_amd_counters, VizData
 from tinygrad.renderer.amd.sqtt import decode, print_packets, map_insts, IMMEDIATE_MASK
@@ -92,6 +92,15 @@ def custom_asm(A, insts, num_threads, lds_size=0) -> UOp:
   lds = UOp.placeholder((lds_size,), dtypes.uint8, addrspace=AddrSpace.LOCAL) if lds_size else None
   return UOp(Ops.PROGRAM, src=(UOp.sink(A, lds, UOp.special(num_threads, "lidx0"), arg=KernelInfo("asm")), \
       UOp(Ops.LINEAR, src=tuple([UOp.native(x).call() for x in insts]))))
+
+class TestSQTTConfig(unittest.TestCase):
+  @Context(DEV="AMD::gfx1100", ALLOW_DEVICE_USAGE=0, SQTT_ITRACE_SE_MASK=1, SQTT_TOKEN_EXCLUDE=0)
+  def test_gfx11_exec_trace_disabled(self):
+    reg = gc_for("AMD").regSQ_THREAD_TRACE_TOKEN_MASK
+    pkts = sqtt_start(("AMD",), UOp.const(0, dtypes.uint64))
+    header = wreg(reg, 0)[:2]
+    masks = [pkts[i+2] for i in range(len(pkts)-2) if pkts[i:i+2] == header]
+    self.assertEqual([reg.decode(mask)["ttrace_exec"] for mask in masks], [0]*se_for("AMD"))
 
 @unittest.skipUnless(Device.DEFAULT == "AMD", "only runs on AMD")
 class TestSQTTProfiler(unittest.TestCase):
