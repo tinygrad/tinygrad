@@ -293,6 +293,22 @@ class TestCustomKernel(unittest.TestCase):
       with self.subTest(split=split):
         self.assertEqual(Tensor.custom_kernel(Tensor.empty(n//2, dtype=dtypes.int), a, fxn=kernel)[0].tolist(), want)
 
+  def test_reg_load_before_loop(self):
+    def kernel(C:UOp, A:UOp) -> UOp:
+      i = UOp.range(4, 0)
+      reg = UOp.placeholder((1,), C.dtype, 0, addrspace=AddrSpace.REG)[0].set(0)
+      reg = reg[0].set(reg[0].load() + A[i], end=i)
+      return C[0].store(reg[0]).sink(arg=KernelInfo(opts_to_apply=()))
+    self.assertEqual(Tensor.empty(1, dtype=dtypes.int).custom_kernel(Tensor([1, 2, 3, 4]), fxn=kernel)[0].item(), 4)
+
+  def test_reg_gated_load(self):
+    # a REG load whose index is gated off reads 0, not the register
+    def kernel(C:UOp, A:UOp) -> UOp:
+      i = UOp.range(4, 0)
+      reg = UOp.placeholder((1,), C.dtype, 0, addrspace=AddrSpace.REG)[0].set(5)
+      return C[i].store(reg[UOp.const(0).valid(A[i] > 0)].load()).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    self.assertEqual(Tensor.empty(4, dtype=dtypes.int).custom_kernel(Tensor([1, 0, 1, 0]), fxn=kernel)[0].tolist(), [5, 0, 5, 0])
+
   def test_reg_placeholder_then_reduce(self):
     # the accumulator of the reduce does not reuse the slot of a REG placeholder in the kernel
     def kernel(C:UOp, A:UOp) -> UOp:
