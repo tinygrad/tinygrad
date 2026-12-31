@@ -362,6 +362,8 @@ class AMDDevice(Compiled):
     self.iface, self.report = self._select_iface(device), list[str]()
     usb, self.can_recover, self.name = self.interface == "USB", self.iface.reset is not None, self.state.name.decode()
     self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not usb and not getenv("AMD_DISABLE_SDMA")
+    self.state.power_limit = max(round(watts), 1) if (watts:=getenv("AM_POWER_LIMIT", 0.0)) > 0 else 0
+    self.state.clocks = ("high", "auto", "low").index(getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high"))
     self.host_size = USB_HOST_SIZE if usb else HOST_SIZE
     allocator:Allocator = KFDAllocator(self) if self.interface == "KFD" else AMDAllocator(self)
 

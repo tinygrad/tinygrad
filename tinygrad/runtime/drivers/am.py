@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import Any, cast
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
+from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, fetch_fw, mv_address, ceildiv
 from tinygrad.runtime.autogen import pci, libc
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
@@ -48,7 +48,7 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
     "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1", # msg1: where the gpu sees it
-    "sdma")] # its engines get rings
+    "sdma", "power_limit", "clocks")] # sdma: its engines get rings. power_limit: in watts, or 0. clocks: high, auto or low
 
 # what the programs link to: the state of a gpu. Its memory is where the state says
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
@@ -120,8 +120,9 @@ def am_late_init(s:UOp, arch:str) -> UOp:
   s = WREG32(s, gc.regSCRATCH_REG6, 1)
 
   # Power and clocks
-  if (watts:=getenv("AM_POWER_LIMIT", 0.0)) > 0: s = s.after(smu_set_power_limit(s, arch, watts))
-  s = s.after(smu_set_clocks(s, arch, {"auto": None, "high": -1, "low": 0}[getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high")]))
+  watts, clocks = [s.cfield(field).load() for field in (State.power_limit, State.clocks)]
+  s = UOp.cond(watts.ne(0), lambda s: smu_set_power_limit(s, arch, watts.cast(dtypes.uint32)), s)
+  for i, level in enumerate((-1, None, 0)): s = UOp.cond(clocks.eq(i), lambda s: smu_set_clocks(s, arch, level), s)
   for set_clockgating_state in [soc_set_clockgating_state, gfx_set_clockgating_state]: s = s.after(set_clockgating_state(s, arch))
 
   # The address space is empty
@@ -506,8 +507,7 @@ def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequenc
   return s.sink()
 
 @uopfunc
-def smu_set_power_limit(s:UOp, arch:str, watts:float) -> UOp:
-  return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetPptLimit, max(int(round(watts)), 1)).sink()
+def smu_set_power_limit(s:UOp, arch:str, watts:UOp) -> UOp: return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetPptLimit, watts).sink()
 
 def smu_aca_read_banks(iface:Any, ue:bool) -> list[list[int]]: # 16 registers of each bank, a register is two dwords
   if not hasattr(smu:=smu_for(iface.arch), 'PPSMC_MSG_QueryValidMcaCount'): return []
