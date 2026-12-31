@@ -1,6 +1,6 @@
 from typing import Callable, Any
 from tinygrad.dtype import AddrSpace, DType, dtypes, truncate
-from tinygrad.helpers import DEBUG, OSX, unwrap, fromimport, Target, is_image_shape, round_up
+from tinygrad.helpers import DEBUG, OSX, unwrap, fromimport, Target, is_image_shape, round_up, suppress_finalizing
 from tinygrad.renderer import Renderer
 from tinygrad.renderer.cstyle import CUDARenderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, range_str
@@ -168,6 +168,7 @@ class NIRRenderer(Renderer):
     mesa.glsl_type_singleton_init_or_ref()
     self._deinit_types = True
 
+  @suppress_finalizing
   def __del__(self):
     if getattr(self, "_deinit_types", False): mesa.glsl_type_singleton_decref()
 
