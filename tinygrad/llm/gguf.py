@@ -186,7 +186,7 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       return d * (bits * 2 - 1)
     if ggml_type == 42:
       d = blocks[:,:2].bitcast(dtypes.float16).cast(dtypes.float32)
-      return d * (q_to_uint8(blocks[:,2:].reshape(-1, 16, 1), 2).flatten(-2).bitcast(dtypes.int8) - 1)
+      return d * (q_to_uint8(blocks[:,2:].unsqueeze(-1), 2).flatten(-2).bitcast(dtypes.int8) - 1)
   raise ValueError(f"GGML type '{ggml_type}' is not supported!")
 
 def _read_unpack(fmt: str, n: int, r:io.BufferedIOBase): return struct.unpack(fmt, r.read(n))[0]
