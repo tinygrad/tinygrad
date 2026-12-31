@@ -297,7 +297,7 @@ def _exec_span_s(linked:UOp, ctx:ExecContext) -> float:
 def _scan_amd_spills(dev:str) -> tuple[int, int, list[tuple[int, str]]]:
   """Inspect compiled AMD ELF descriptors in to_program_cache for VGPR spills (private_segment_size > 0)."""
   if not dev.startswith("AMD"): return 0, 0, []
-  try: from tinygrad.runtime.ops_amd import _amd_program_image
+  try: from tinygrad.runtime.support.queue_amd import _amd_program_image
   except ImportError: return 0, 0, []
   spills: list[tuple[int, str]] = []
   for prg in to_program_cache.values():
