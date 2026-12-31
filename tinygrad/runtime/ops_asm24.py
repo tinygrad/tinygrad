@@ -151,7 +151,7 @@ Compiled.pm_lower["ASM24"] = PatternMatcher([
   (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
    tlp_memcpy(tlp_addr(dst), tlp_addr(src), n.cast(dtypes.uint32)) if on_pcie(src) else
    fw_call("tlp_write", tlp_addr(dst), src, n.cast(dtypes.uint16))),
-  (UPat.native("memset").call(UPat(Ops.INDEX, name="dst"), UPat.const(0), UPat.var("n")),
+  (UPat.native("memset").call(UPat(Ops.INDEX, name="dst"), UPat.const(0).cast(), UPat.var("n")),
    lambda dst, n: tlp_memcpy(tlp_addr(dst), None, n.cast(dtypes.uint32))),
   (UPat.var("b").index(UPat(Ops.STACK, name="idxs")).store(UPat(Ops.STACK, name="vals")), lambda b, idxs, vals:
    UOp.group(*[b.index(idx).store(val) for idx, val in zip(idxs.src, vals.src)])),
@@ -357,7 +357,8 @@ def usb_memcpy(dst:UOp, src:UOp, n:UOp) -> UOp|None: # between this machine and 
 
   # the host fills the sram from its start: a window that no kernel waits for, then a bulk
   args = [UOp.const(0, dtypes.uint32), ceildiv(n, 512).cast(dtypes.uint32), UOp.const(0, dtypes.uint32)]
-  armed = usb_wait(link.after(usb_call(link, dev, usb_start_window(dev, *args), usb_host(dev, "usb_args"))), dev)
+  req = UOp.alloc((16,), dtypes.uint8, device=host_of(), name="usb_args") # its args are written at link: every fill has its own
+  armed = usb_wait(link.after(usb_call(link, dev, usb_start_window(dev, *args), req)), dev)
   return usb_wait(link.after(usb_start_transfer(link.after(armed), dev, "usb_bulk", 0x02, src.src[0].getaddr(host_of()), n)), dev)
 
 def usb_submit(call:UOp, q:UOp) -> UOp:

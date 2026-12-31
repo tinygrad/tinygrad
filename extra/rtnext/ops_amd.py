@@ -321,7 +321,7 @@ def usb_map_msg1(s:UOp, arch:str) -> UOp: # msg1 is the sram of the controller: 
   entry = pte(am.AMDGPU_VM_PDB1, sram - sram % (1 << 30), align=1 << 30, system=True, uncached=True)
   s = s.after(mem.after(s).index(ROOT_PT // 8 + (HOST >> 39)).store(pte(am.AMDGPU_VM_PDB2, table, table=True)))
   s = s.after(mem.after(s).index(PSP_MSG1 // 8).store(entry))
-  return s.after(s.cfield(State.msg1).store(sram % (1 << 30) + HOST)).sink()
+  return s.after(s.cfield(State.msg1).store(sram % (1 << 30) | HOST)).sink() # sdcc loses a sum with a multiple of 1 << 32
 
 @uopfunc
 def usb_init_gpu(s:UOp, arch:str) -> UOp: # one program of this machine: it loads a block into the 8051 and runs it, then the next
