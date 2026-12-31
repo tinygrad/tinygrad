@@ -42,7 +42,7 @@ class ISARenderer(Renderer):
   linear_ctx_type: type[LinearContext] = LinearContext
 
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
+  def fill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
 
 # ***** X86 Ops *****
 
@@ -451,7 +451,7 @@ class X86LinearContext(LinearContext):
       if r in used:
         slot = self.assign_spill_slot(r)
         before.append(self.ren.spill(slot,r))
-        after.append(self.ren.fill(slot,r,r))
+        after.append(self.ren.fill(slot,r))
 
     if self.stack_size > 0:
       before.insert(0, RSP.ins(X86Ops.SUBi, UOp.cconst(self.stack_size, dtypes.i32), regs=(RSP,)))
@@ -685,9 +685,9 @@ class X86Renderer(ISARenderer):
     disp = UOp.cconst(spill_slot, dtypes.int32)
     return RSP.ins(X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm, *fold_address(RSP.index(disp)), x, dtype=dtypes.void)
 
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp:
+  def fill(self, spill_slot:int, x:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)
-    return RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))
+    return RSP.ins(X86Ops.VMOVUPS if rdef(x) in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(x,))
 
   def asm(self, prg:UOp) -> bytes:
     uops = prg.src[1].src

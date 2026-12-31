@@ -96,7 +96,7 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
     r, src = tuple(ctx.reals[i][v] for v in defs), nx.src_without_body
     nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
-  before = [ctx.ren.fill(ctx.spills[v], v, r) for v,r in ctx.insert_before.get(i, [])]
+  before = [ctx.ren.fill(ctx.spills[v], r.cast(v.dtype)) for v,r in ctx.insert_before.get(i, [])]
   after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
 
   return nx, before + [nx] + after
