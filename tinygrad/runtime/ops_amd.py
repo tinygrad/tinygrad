@@ -22,6 +22,7 @@ from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, g
 from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS, ROOT_PT, PSP_MSG1
 from tinygrad.runtime.support.queue_amd import SQTT, PMC, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401 # saved profiles name them here
 from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, QueueState, xccs_for, pmc_on, sqtt_on
+if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 # *** memory
 
@@ -368,6 +369,7 @@ class AMDDevice(Compiled):
       version, props = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node)
       self.target = (version // 10000, version // 100 % 100, version % 100)
       arch = DEV.target("AMD").arch or "gfx%d%x%x" % self.target
+      assert self.target in ((9,4,2), (9,5,0)) or self.target[0] in (11, 12), f"Unsupported arch: {arch}, only RDNA3+ and CDNA3+"
       if (pmc_on() or sqtt_on()) and self.target[0] != 9: kfd_require_profile_mode(node)
     else:
       arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
