@@ -17,10 +17,8 @@ from extra.rtnext.queue_amd import CUS, AMDProfiler, QueueState, xccs_for
 # *** memory
 
 class AMDAllocator(Allocator['AMDDevice']):
-  def __init__(self, dev:AMDDevice):
-    super().__init__(dev)
-    self.window = TLSFAllocator(HOST_SIZE - 0x1000, base=HOST + 0x1000, block_size=0x1000)
-
+  @functools.cached_property
+  def window(self) -> TLSFAllocator: return TLSFAllocator(HOST_SIZE - 0x1000, base=HOST + 0x1000, block_size=0x1000) # where host memory is mapped
   @functools.cached_property
   def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch) # of a gpu that booted
 
@@ -103,7 +101,7 @@ class AMDDevice(Compiled):
   def __init__(self, device:str=""):
     self.iface, self.report = self._select_iface(device), list[str]()
     self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not getenv("AMD_DISABLE_SDMA")
-    self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
+    arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
     super().__init__(device, AMDAllocator(self), None, arch, CUS.get(arch, {}) | {"copy": self.state.sdma})
     self.target = VERSIONS[arch]["gc"]
 
