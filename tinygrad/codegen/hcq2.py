@@ -457,6 +457,6 @@ def compile_on(call:UOp, dev:str) -> tuple[UOp, tuple[UOp, ...]]: # the call of 
   fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
   return to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:]), patches
 
-def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program
+def submit_on(call:UOp, dev:str, queue:str, deps:tuple[UOp, ...]=()) -> UOp: # another host gets a program
   program, patches = compile_on(call, dev)
-  return make_submit(program, q=queue_param(dev, queue), deps=patches)
+  return make_submit(program, q=queue_param(dev, queue), deps=(*patches, *deps))
