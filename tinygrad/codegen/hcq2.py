@@ -375,7 +375,8 @@ def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
   # submit(lines) -> patched cmdbuf
   q, lines, deps = s.without_after.src[1], s.without_after.body.src, s.src[1:]
   blob, patches = encode_words(renderer(Device.target_for(q.device)).select(q, lines))
-  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, name=to_name("cmdbuf", q.arg.name)).after(*deps)
+  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, spec=BufferSpec(uncached=True, cpu_access=True),
+                     name=to_name("cmdbuf", q.arg.name)).after(*deps)
   stream = patch(cmdbuf, loopify_patches(patches), blob)
 
   # nested linears (like kernargs) merge into a buffer, patched before the stream
