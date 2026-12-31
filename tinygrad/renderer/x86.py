@@ -594,7 +594,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     if len(src) > 4: address, rest = src[1:5], src[:1] + src[5:]
     else: address, rest = (src[1], None, None, None), src[:1] + src[2:]
     # cmp reg, rm doesn't define a new register
-    return _encode(x, *address, *rest) if x.dtype is not dtypes.void else _encode(rest[0], *address)
+    return _encode(x, *address, *rest) if x.body.arg.code is not X86Ops.CMP else _encode(rest[0], *address)
 
   return None
 
