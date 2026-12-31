@@ -193,9 +193,9 @@ class ISARenderer(Renderer):
     (UPat(Ops.BUFFER, name="x"), alloc_buffer),
     (UPat(Ops.CALL, name="x"), alloc_vregs),
     (UPat(Ops.RANGE, name="x"), lower_range),
+    # without local threads there is nothing to wait for
+    (UPat(Ops.BARRIER, name="x"), lambda ctx,x: None if ctx.ren.has_local else (x, [])),
     (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), lower_end),
-    (UPat(GroupOp.ALU|{Ops.LOAD, Ops.STORE, Ops.BACKEDGE, Ops.SPECIAL, Ops.WMMA}, name="x"), unsupported),
-    (UPat(Ops.STACK, dtypes.all, name="x"), unsupported),
   ])
 
   ops: Any # the instructions, the shared rules use its LABEL, MOVi, ADDi, JMP and RET

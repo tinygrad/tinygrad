@@ -75,5 +75,19 @@ class TestX86(unittest.TestCase):
     src = Tensor([2, 1<<28], dtype=dtypes.int).realize()
     self.assertEqual(Tensor.empty_like(src).custom_kernel(src, fxn=kernel)[0].tolist(), [9, 0])
 
+  def test_nested_loop_end(self):
+    from tinygrad.renderer.x86 import X86Ops, RAX
+    # the branch of the outer loop reads the inner one too, only the inner branch jumps back to it
+    def kernel(buf:UOp) -> UOp:
+      def in_rax(x:UOp): return x.ins(X86Ops.MOV, regs=(UOp.stack(RAX),)).index(0, 0)
+      step = in_rax(buf[2].load())
+      outer, inner = UOp.loop(0), UOp.loop(1)
+      store = buf[0].store(buf.after(inner, outer)[0].load()+step)
+      done = store.backedge(inner, (buf.after(inner, outer)[0].load()<4) & (in_rax(buf.after(store)[3].load())<100))
+      end = inner.backedge(outer, buf.after(done)[1].load()<0)
+      return buf.after(end, done)[4].store(1).sink(arg=KernelInfo(opts_to_apply=()))
+    buf = Tensor([0, 0, 2, 99, 0], dtype=dtypes.int).realize()
+    self.assertEqual(buf.custom_kernel(fxn=kernel)[0].tolist(), [6, 0, 2, 99, 1])
+
 if __name__ == '__main__':
   unittest.main()

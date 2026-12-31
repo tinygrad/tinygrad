@@ -1,28 +1,33 @@
 from tinygrad.uop.ops import UOp, Ops
-from tinygrad.renderer.isa import vdef, regs, LinearContext
+from tinygrad.renderer.isa import vdef, regs, unsupported, LinearContext
 
 def regalloc(ctx:LinearContext, lst:list[UOp]) -> list[UOp]:
-  uops = [u for u in lst if u.op in {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}]
+  # Only operands and ordering nodes disappear here. An empty STACK is the anchor of UOp.group.
+  uops = []
+  for u in lst:
+    if u.op in {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}: uops.append(u)
+    elif u.op not in {Ops.CONST, Ops.CAST, Ops.BITCAST, Ops.AFTER, Ops.NOOP, Ops.SINK} and u is not UOp(Ops.STACK): unsupported(u)
   ren, choices = ctx.ren, ctx.choices
   # compute live ranges
   lr: dict[UOp, list[int]] = {}
   definitions = [regs(u) for u in uops]
   operands = [{j:v for j,s in enumerate(u.src) if (v:=vdef(s)) is not None} for u in uops]
-  loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
+  loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the jump back, whose src[1] is that RANGE
   for idx,u in reversed(list(enumerate(uops))):
     defs, uses = definitions[idx], operands[idx]
     for v in (*defs, *uses.values()): lr.setdefault(v, []).insert(0, idx)
     for v in defs:
       if v not in choices: choices[v] = (v,) if v.arg.slot >= 0 else ren.reg_class(v)
       if (n:=max((e for s,e in loops.items() if s <= lr[v][-1] < e), default=None)): lr[v].append(n)
-    if u.op is Ops.RANGE: loops[idx] = max(j for j,x in enumerate(uops) if u in x.src)
+    if u.op is Ops.RANGE: loops[idx] = max(j for j,x in enumerate(uops) if x.src[1:2] == (u,))
 
   spills: dict[UOp, int] = {} # mapping from virtual to stack offset
   code: list[list[UOp]] = [[] for _ in uops]
   stores: list[tuple[int, UOp, UOp]] = [] # a definition needs a store only if it spills later
   replaced: dict[UOp, UOp] = {}
   live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
-  live_ins: dict[int, dict[UOp, UOp]] = {} # registers at loop entry, keyed by the backedge that restores them
+  # At the backedge restore loop inputs, then merge with the path that skipped the body.
+  live_ins: dict[int, tuple[dict[UOp, UOp], dict[UOp, UOp]]] = {}
 
   def next_use(v:UOp, i:int) -> int: return next((j for j in lr[v] if j >= i), len(uops))
   # a value isn't read after i if it has no next use, or if the same block writes its register next
@@ -64,21 +69,23 @@ def regalloc(ctx:LinearContext, lst:list[UOp]) -> list[UOp]:
     if u.op is Ops.RANGE:
       # values needed first get registers first, only values used in the loop need to be restored at its end
       used_in_loop = (v for v in live.keys() | spills.keys() if next_use(v, i) < loops[i])
-      live_in = live_ins[loops[i]] = {}
+      live_in: dict[UOp, UOp] = {}
       for v in sorted(used_in_loop, key=lambda k: (next_use(k, i), lr[k][0], k.key)):
         # if all the possible registers are already in live_in there's no space for this var
         if set(choices[v]).issubset(live_in.values()): continue
         if v not in live: fill(v, i)
         live_in[v] = live[v]
+      live_ins[loops[i]] = live_in, live.copy()
 
-    # loop epilogue at the loop's last reader, reload registers that were live at loop entry
-    if (entry:=live_ins.pop(i, None)) is not None:
+    # loop epilogue at the jump back, reload registers that were live at loop entry
+    if i in live_ins:
+      entry, skipped = live_ins.pop(i)
       # TODO: if a uop is in a different reg in live out vs live in move between registers instead of loading
       # TODO: don't reload if first use in loop is a load
       for v,r in entry.items():
         if live.get(v) is not r: fill(v, i, r)
-      # a spilled var that only got a register inside the loop must be forced to reload from spill slot
-      for v in (live.keys() & spills.keys()) - entry.keys(): live.pop(v)
+      # A register is valid after the loop only if both paths agree, even before a spill slot exists.
+      live = {v:r for v,r in live.items() if skipped.get(v) is r}
 
     if u.op is Ops.CALL:
       ins = inputs[1].ins(u.body.arg.code, *inputs[2:], dtype=u.dtype, regs=tuple(live[v] for v in defs))
