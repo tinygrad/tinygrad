@@ -1521,8 +1521,7 @@ class Transformer(LLMRunner):
     return model, kv
 
   @staticmethod
-  def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0) -> tuple[Transformer, dict]:
+  def hf_load(path:str|pathlib.Path, shard:int=1) -> tuple[dict, dict[str, Tensor]]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
@@ -1552,7 +1551,12 @@ class Transformer(LLMRunner):
         source = f'model.layers.{layer}.' + source
         sources[f'blk.{layer}.{key}'] = [source.format(i) for i in range(cfg['n_routed_experts'])] if '{}' in source else source
     shard_map = {name: shard_axes[key] for name in sources if (key:=re.sub(r'^blk\.\d+\.', '', name)) in shard_axes}
-    state_dict = hf_load(path, devices, sources, shard_map)
+    return cfg, hf_load(path, devices, sources, shard_map)
+
+  @staticmethod
+  def from_hf(path:str|pathlib.Path|tuple[dict, dict[str, Tensor]], max_context:int|None=None,
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0) -> tuple[Transformer, dict]:
+    cfg, state_dict = (path[0], path[1].copy()) if isinstance(path, tuple) else Transformer.hf_load(path, shard=shard)
     block_size = tuple(cfg['quantization_config']['weight_block_size'])
     nope, value = cfg['qk_nope_head_dim'], cfg['v_head_dim']
     step = math.gcd(block_size[0], nope, value)
@@ -1572,8 +1576,9 @@ class Transformer(LLMRunner):
       indexer=IndexerConfig(cfg['index_n_heads'], cfg['index_head_dim'], cfg['index_topk'], rope_dim=cfg['qk_rope_head_dim'],
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
-    model = Transformer(config, devices if shard > 1 else None)
-    for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
+    devices = d if isinstance(d:=state_dict['token_embd.weight'].device, tuple) else None
+    model = Transformer(config, devices)
+    for p in (nn.state.get_parameters(model) if devices else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
       prefix = f'blk.{i}.'

@@ -33,7 +33,7 @@ def wrap(x: Tensor, dev: torch.device|None=None) -> torch.Tensor:
   x._strides = strides_for_shape(x.shape) # always recalculate
   if (not hasattr(x, '_storage_offset')) or (not x.uop.is_realized): x._storage_offset = calculate_storage_offset(x)
   # a deviceless tinygrad value takes the device from the op context
-  idx = _to_torch_device(x.device).index if x.device is not None else (dev.index if dev is not None else 0)
+  idx = _to_torch_device(x.device).index if x.device is not None else (dev.index or 0) if dev is not None else 0
   x._torch_device = f"{Device.DEFAULT}:{idx}"
   return mod.wrap(x, _to_torch_dtype(x.dtype), idx)
 def _update_torch_metadata(tensor: torch.Tensor, tiny: Tensor) -> None:
@@ -63,6 +63,7 @@ def unwrap_args(args, kwargs):
 def wrap_view_op(fn):
   @functools.wraps(fn)
   def _wrap(*args, **kwargs):
+    dev = args[0].device
     args, kwargs = unwrap_args(args, kwargs)
     ret = fn(*args, **kwargs)
     base = canonical_base(args[0])
@@ -70,7 +71,7 @@ def wrap_view_op(fn):
     base._views = getattr(base, "_views", set())
     base._views.add(weakref.ref(ret))
     ret._view_ops = _get_view_ops(args[0]) + [(fn, args[1:], kwargs)]
-    return wrap(ret)
+    return wrap(ret, dev)
   return _wrap
 
 # NOTE: list assignment raises IndexError on an out of range dim, and the index must be a tuple: a list of all ints is one advanced index
@@ -141,36 +142,24 @@ def _index_put_impl_(self, indices, values, accumulate=False, unsafe=False):
   _apply_inplace(unwrap(self), unwrap(ret))
   return self
 
-@torch.library.impl("aten::index_put", "privateuseone")
-def index_put(self, indices, values, accumulate=False):
-  return aten.index_put(self.cpu(), [z.cpu() if isinstance(z, torch.Tensor) else None for z in indices], values.clone().cpu(), accumulate).tiny()
-
 @torch.library.impl("aten::randperm.generator_out", "privateuseone")
 def randperm_generator(n, generator=None, out=None):
   if generator is not None: raise NotImplementedError("tinygrad torch backend does not support torch.Generator for randperm")
   return out.copy_(wrap(Tensor.randperm(n, device=unwrap(out).device)))
 
-@torch.library.impl("aten::_linalg_eigh", "privateuseone")
-# TODO: move to tinygrad
-def _linalg_eigh(self, UPLO: str = 'U'):
-  w, v = torch.linalg.eigh(self.cpu(), UPLO=UPLO)
-  return w.tiny(), v.tiny()
-
-@torch.library.impl("aten::_linalg_det", "privateuseone")
-# TODO: move to tinygrad
-def _linalg_det(self: torch.Tensor):
-  result = aten._linalg_det(self.cpu())
-  return result[0].tiny(), result[1].tiny(), result[2].tiny()
-
-def upsample_backward(grad_out, output_size, input_size, *args, f=None): return f(grad_out.cpu(), output_size, input_size, *args).tiny()
+# TODO: move _linalg_eigh and _linalg_det to tinygrad
+def _cpu_fallback(op, x, *args):
+  out = op(x.cpu(), *args)
+  return tuple(t.to(x.device) for t in out) if isinstance(out, tuple) else out.to(x.device)
 
 for i in [
+  "_linalg_eigh", "_linalg_det",
   "upsample_linear1d_backward", "upsample_nearest1d_backward", "_upsample_nearest_exact1d_backward",
   "upsample_nearest2d_backward", "_upsample_nearest_exact2d_backward",
   "upsample_nearest3d_backward", "_upsample_nearest_exact3d_backward",
   "upsample_trilinear3d_backward", "upsample_bilinear2d_backward"
 ]:
-  torch.library.impl(f"aten::{i}", "privateuseone")(functools.partial(upsample_backward, f=getattr(aten, i)))
+  torch.library.impl(f"aten::{i}", "privateuseone")(functools.partial(_cpu_fallback, getattr(aten, i)))
 
 # *** end bad functions on CPU ***
 
@@ -205,32 +194,33 @@ def as_strided(tensor:torch.Tensor, size, stride, storage_offset=None):
 def _reshape_alias(tensor:torch.Tensor, size, stride):
   return _as_strided(tensor, size, stride)
 
+def _conv(input, weight, bias, stride, padding, dilation, transposed, output_padding, groups):
+  if transposed: return input.conv_transpose2d(weight, bias, groups, stride, dilation, padding, output_padding)
+  return input.conv2d(weight, bias, groups, stride, dilation, padding)
+
 @torch.library.impl("aten::convolution_overrideable", "privateuseone")
 def convolution_overrideable(input, weight, bias, stride, padding, dilation, transposed, output_padding, groups):
   if TORCH_DEBUG >= 1:
     print(f"convolution {input.shape=} {weight.shape=} {stride=} {padding=} {dilation=} {transposed=} {output_padding=} {groups=}")
-  input, weight, bias = unwrap(input), unwrap(weight), unwrap(bias) if bias is not None else None
-  if not transposed: return wrap(input.conv2d(weight, bias, groups=groups, stride=stride, dilation=dilation, padding=padding))
-  return wrap(input.conv_transpose2d(weight, bias, groups=groups, stride=stride, dilation=dilation, padding=padding, output_padding=output_padding))
+  out = _conv(unwrap(input), unwrap(weight), unwrap(bias) if bias is not None else None, stride, padding, dilation, transposed, output_padding, groups)
+  return wrap(out, input.device)
 
 @torch.library.impl("aten::convolution_backward_overrideable", "privateuseone")
 def convolution_backward_overrideable(grad_out, input, weight, stride, padding, dilation, transposed, output_padding, groups, output_mask):
   if TORCH_DEBUG >= 1:
     print(f"convolution_backward {input.shape=} {weight.shape=} {stride=} {padding=} {dilation=} {transposed=} {output_padding=} {groups=}")
-  grad_out, input, weight, bias = unwrap(grad_out).detach(), unwrap(input).detach(), unwrap(weight).detach(), Tensor.zeros(weight.shape[0], device=_from_torch_device(weight.device))
-  if not transposed: out = Tensor.conv2d(input, weight, bias, groups=groups, stride=stride, dilation=dilation, padding=padding)
-  else:
-    bias = Tensor.zeros(weight.shape[1] * groups)
-    out = Tensor.conv_transpose2d(input, weight, bias, groups=groups, stride=stride, dilation=dilation, padding=padding, output_padding=output_padding)
-  grads = out.gradient(*[t for t,m in zip([input, weight, bias], output_mask) if m], gradient=grad_out)
-  return tuple([wrap(grads.pop(0)) if m else None for m in output_mask])
+  bias = Tensor.zeros(grad_out.shape[1], dtype=_from_torch_dtype(weight.dtype), device=_from_torch_device(weight.device))
+  input, weight = unwrap(input).detach(), unwrap(weight).detach()
+  out = _conv(input, weight, bias, stride, padding, dilation, transposed, output_padding, groups)
+  grads = out.gradient(*[t for t,m in zip([input, weight, bias], output_mask) if m], gradient=unwrap(grad_out).detach())
+  return tuple(wrap(grads.pop(0), grad_out.device) if m else None for m in output_mask)
 
 # the functional scatters. without an impl aten falls back to a path that assumes a real storage: "self.has_storage() INTERNAL ASSERT FAILED"
 def _scatter_into(self, src, dim, index):
-  out = unwrap(self).clone()
+  out = unwrap(self).clone(_from_torch_device(self.device))
   slices = [slice(None)] * out.ndim
   slices[dim] = index
-  out[slices] = unwrap(src).cast(out.dtype)  # torch casts src to self's dtype, tinygrad setitem demands they already match
+  out[tuple(slices)] = unwrap(src).cast(out.dtype)  # torch casts src to self's dtype, tinygrad setitem demands they already match
   return wrap(out)
 
 @torch.library.impl("aten::slice_scatter", "privateuseone")
@@ -242,26 +232,10 @@ def select_scatter(self, src, dim, index): return _scatter_into(self, src, dim, 
 @torch.library.impl("aten::diagonal_scatter", "privateuseone")
 def diagonal_scatter(self, src, offset=0, dim1=0, dim2=1):
   # a diagonal is not one axis, so scatter through the flat indices it picks out
-  base, out = unwrap(self), unwrap(self).clone().reshape(-1)
+  base, out = unwrap(self), unwrap(self).clone(_from_torch_device(self.device)).reshape(-1)
   idx = Tensor.arange(base.numel(), dtype=dtypes.int32).reshape(base.shape).diagonal(offset, dim1, dim2).reshape(-1)
   out[idx] = unwrap(src).cast(base.dtype).reshape(-1)
   return wrap(out.reshape(base.shape))
-
-@torch.library.impl("aten::slice_backward", "privateuseone")
-def slice_backward(grad_out, input_sizes, dim, start, end, step):
-  grad_input = Tensor.zeros(input_sizes).contiguous()
-  slices = [slice(None)] * len(input_sizes)
-  slices[dim] = slice(start, end, step)
-  grad_input[slices] = unwrap(grad_out)
-  return wrap(grad_input)
-
-@torch.library.impl("aten::select_backward", "privateuseone")
-def select_backward(grad_out, input_sizes, dim, index):
-  grad_input = Tensor.zeros(input_sizes).contiguous()
-  slices = [slice(None)] * len(input_sizes)
-  slices[dim] = index
-  grad_input[slices] = unwrap(grad_out)
-  return wrap(grad_input)
 
 def avg_pool(self, kernel_size, stride=[], padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None):
   return wrap(unwrap(self).avg_pool2d(kernel_size, stride if stride != [] else None, padding=padding, ceil_mode=ceil_mode, count_include_pad=count_include_pad))
@@ -275,12 +249,11 @@ for dim in [2, 3]:
   torch.library.impl(f"aten::avg_pool{dim}d", "privateuseone")(avg_pool)
   torch.library.impl(f"aten::avg_pool{dim}d_backward", "privateuseone")(avg_pool_backward)
 
-def pad_forward(self, padding, mode=None): return wrap(Tensor.pad(unwrap(self), padding, mode=mode))
+def pad_forward(self, padding, mode=None): return wrap(unwrap(self).pad(padding, mode=mode), self.device)
 
 def pad_backward(grad_out, self, padding, mode):
-  self, grad_out = unwrap(self), unwrap(grad_out)
-  out = Tensor.pad(self, padding, mode=mode)
-  return wrap(out.gradient(self, gradient=grad_out)[0])
+  out = unwrap(pad_forward(self, padding, mode))
+  return wrap(out.gradient(unwrap(self), gradient=unwrap(grad_out))[0], self.device)
 
 for dim in [1, 2, 3]:
   for pad_type, mode in [("replication", "replicate"), ("reflection", "reflect")]:
@@ -289,7 +262,7 @@ for dim in [1, 2, 3]:
 
 # the schemas are all positional: (self, output_size, align_corners, *scales) for linear, (self, output_size, *scales) for nearest.
 def upsample(self, size, *args, mode=None):
-  return wrap(Tensor.interpolate(unwrap(self), size, mode=mode, align_corners=args[0] if mode == "linear" else False))
+  return wrap(Tensor.interpolate(unwrap(self), size, mode=mode, align_corners=args[0] if mode == "linear" else False), self.device)
 for i,pre in enumerate(["", "bi", "tri"]):
   torch.library.impl(f"aten::upsample_{pre}linear{i+1}d", "privateuseone")(functools.partial(upsample, mode="linear"))
   torch.library.impl(f"aten::upsample_nearest{i+1}d", "privateuseone")(functools.partial(upsample, mode="nearest"))
@@ -301,7 +274,6 @@ def _copy_between_devices(src, dest, cast_dtype, to_device, non_blocking=False):
     if dest_t.uop.has_buffer_identity() or dest_t.uop.is_realized: src_t = src_t.contiguous()
     _apply_inplace(dest_t, src_t.cast(cast_dtype).to(to_device))
   elif src.is_tiny and dest.is_cpu:
-    dest.resize_(src.numel()).resize_(src.shape)
     dest.copy_(torch.from_numpy(unwrap(src).cast(cast_dtype).numpy()))
   elif src.is_cpu and dest.is_tiny:
     unwrap(dest).assign(Tensor(src.numpy()).cast(cast_dtype).to(to_device))
@@ -314,13 +286,6 @@ def _copy_from(src: torch.Tensor, dest, non_blocking=False):
   to_device = _from_torch_device(dest.device)
   _copy_between_devices(src, dest, cast_dtype, to_device, non_blocking)
   return dest
-
-@torch.library.impl("aten::copy_", "privateuseone")
-def copy_(self, src, non_blocking=False):
-  cast_dtype = _from_torch_dtype(self.dtype)
-  to_device = _from_torch_device(self.device)
-  _copy_between_devices(src, self, cast_dtype, to_device, non_blocking)
-  return self
 
 @torch.library.impl("aten::cat.out", "privateuseone")
 def cat_out(tensors: list[torch.Tensor], dim: int=0, *, out: torch.Tensor):
@@ -335,14 +300,14 @@ def cat_out(tensors: list[torch.Tensor], dim: int=0, *, out: torch.Tensor):
 def topk_values(input, k, dim=None, largest=True, sorted=True, values=None, indices=None):
   out_values, out_indices = unwrap(input).topk(k, dim if dim is not None else -1, largest, sorted)
   _apply_inplace(unwrap(values), out_values)
-  _apply_inplace(unwrap(indices), out_indices.cast(dtypes.int64))
+  _apply_inplace(unwrap(indices), out_indices)
   return values, indices
 
 @torch.library.impl("aten::sort.values_stable", "privateuseone")
 def sort_values(input, dim=-1, descending=False, stable=True, values=None, indices=None):
   out_values, out_indices = unwrap(input).sort(dim, descending)
   _apply_inplace(unwrap(values), out_values)
-  _apply_inplace(unwrap(indices), out_indices.cast(dtypes.int64))
+  _apply_inplace(unwrap(indices), out_indices)
   return values, indices
 
 # register some decompositions
@@ -404,6 +369,7 @@ decomps = [
   aten.leaky_relu_backward,
   aten.nll_loss2d_forward,
   aten.unfold_backward,
+  aten.slice_backward, aten.select_backward,
   # NOTE: many of these don't work or cause infinite loops
   #aten.var_mean,
   #aten.var,
@@ -560,17 +526,17 @@ tiny_backend = {**tiny_backend_out, **{
   "aten.repeat": lambda x,*repeats: Tensor.repeat(x,*repeats).contiguous(), # not a view
   "aten._softmax": lambda self,dim,half_to_float: self.softmax(dim),
   "aten._log_softmax": lambda self,dim,half_to_float: self.log_softmax(dim),
-  "aten.random_": lambda self: Tensor.randint(*self.shape, low=self.dtype.min, high=self.dtype.max, device=self.device, dtype=self.dtype),
-  "aten.random_.from": lambda self, from_, to: Tensor.randint(*self.shape, low=from_, high=to, device=self.device, dtype=self.dtype),
-  "aten.uniform_": lambda self, low=0, high=1: Tensor.uniform(*self.shape, low=low, high=high, dtype=self.dtype),
-  "aten.normal_": lambda self, mean=0, std=1: Tensor.normal(*self.shape, mean=mean, std=std, dtype=self.dtype),
+  "aten.random_": lambda self: Tensor.randint(*self.shape, low=self.dtype.min, high=self.dtype.max, device=self._torch_device, dtype=self.dtype),
+  "aten.random_.from": lambda self, from_, to: Tensor.randint(*self.shape, low=from_, high=to, device=self._torch_device, dtype=self.dtype),
+  "aten.uniform_": lambda self, low=0, high=1: Tensor.uniform(*self.shape, low=low, high=high, device=self._torch_device, dtype=self.dtype),
+  "aten.normal_": lambda self, mean=0, std=1: Tensor.normal(*self.shape, mean=mean, std=std, device=self._torch_device, dtype=self.dtype),
   # these don't work in out form, they have size 0
   "aten.abs": Tensor.abs,
   "aten.logical_not": Tensor.logical_not,
   # compare against zero first: logical_* is bool-valued for any input dtype, while | is bitwise
   "aten.logical_or": lambda x, y: (x != 0) | (y != 0),
   "aten.logical_or_": lambda x, y: (x != 0) | (y != 0),
-  "aten.multinomial": Tensor.multinomial,
+  "aten.multinomial": lambda self, num_samples, replacement=False: self.multinomial(num_samples, replacement).cast(dtypes.int64),
   "aten.masked_fill_.Scalar": lambda self, mask, value: self.masked_fill(mask, value),
   "aten.masked_fill_.Tensor": lambda self, mask, value: self.masked_fill(mask, value),
   "aten.masked_fill.Scalar": Tensor.masked_fill,
@@ -602,21 +568,17 @@ tiny_backend = {**tiny_backend_out, **{
   "aten.max_pool2d_with_indices_backward": lambda grad_out,self,kernel_size,stride=None,padding=0,dilation=1,ceil_mode=False,indices=None: Tensor.max_unpool2d(grad_out, indices, output_size=self.shape),
   "aten.max_unpool2d": lambda self,indices,output_size: Tensor.max_unpool2d(self, indices, output_size=output_size),
   "aten._linalg_svd": lambda self,full_matrices=False: Tensor.svd(self, full_matrices),
-  "aten.topk": Tensor.topk,
   "aten.constant_pad_nd": lambda self, padding, value=0.0: self.pad(padding, mode="constant", value=value).contiguous(),
   "aten.cumsum": lambda self, dim: self.cumsum(dim),
   "aten.logsumexp": lambda self, axis, keepdim=False: self.logsumexp(axis, keepdim=keepdim),
   "aten.roll": Tensor.roll,
   "aten.logcumsumexp": Tensor.logcumsumexp,
   "aten.lerp.Tensor": Tensor.lerp,
-  "aten.ones_like": lambda self, dtype=None, device=None, **kwargs:
-    self.ones_like(**{k: v for k, v in {"dtype": _from_torch_dtype(dtype) if dtype else None,
-                                        "device": _from_torch_device(device) if device else None}.items() if v is not None}),
   "aten.max.dim": lambda self, dim, keepdim=False: (self.max(dim, keepdim), self.argmax(dim, keepdim).cast(dtype=dtypes.int64)),
   "aten.min.dim": lambda self, dim, keepdim=False: (self.min(dim, keepdim), self.argmin(dim, keepdim).cast(dtype=dtypes.int64)),
   "aten.cummax": lambda self, dim: ((r := self.cummax(dim))[0], r[1].cast(dtypes.int64)),
   "aten.cummin": lambda self, dim: ((r := self.cummin(dim))[0], r[1].cast(dtypes.int64)),
-  "aten.nonzero": Tensor.nonzero,
+  "aten.nonzero": lambda self: self.nonzero().cast(dtypes.int64),
   "aten.unfold": Tensor.unfold,
 }}
 
@@ -625,7 +587,7 @@ def wrap_fxn(k,f):
     if TORCH_DEBUG:
       print(k, len(args), [x.shape if isinstance(x, torch.Tensor) else x for x in args],
                           {k:v.shape if isinstance(v, torch.Tensor) else v for k,v in kwargs.items()})
-    dev = next((a.device for a in args if isinstance(a, torch.Tensor) and a.device.type == "tiny"), None)
+    dev = next((a.device for a in args if isinstance(a, torch.Tensor) and a.device.type == "tiny"), kwargs.get("device"))
     args, kwargs = unwrap_args(args, kwargs)
     out = f(*args, **kwargs)
     if isinstance(out, Tensor): return wrap(out, dev)
@@ -688,7 +650,7 @@ for k,v in tiny_backend.items():
   torch.library.impl(k.replace("aten.", "aten::"), "privateuseone")(fxn)
 
 @torch.library.impl("aten::equal", "privateuseone")
-def equal(x: torch.Tensor, y: torch.Tensor): return (x==y).all().item()
+def equal(x: torch.Tensor, y: torch.Tensor): return x.shape == y.shape and (x==y).all().item()
 
 if TORCH_DEBUG:
   from torch.utils._python_dispatch import TorchDispatchMode
@@ -713,10 +675,10 @@ def native_batch_norm(input, weight, bias, running_mean, running_var, training, 
       numel_ratio = input_t.numel() / (input_t.numel() - input_t.shape[1])
       running_mean_t.assign((1 - momentum) * running_mean_t + momentum * batch_mean.detach())
       running_var_t.assign((1 - momentum) * running_var_t + momentum * numel_ratio * batch_var.detach())
-    return wrap(out), wrap(batch_mean), wrap(batch_invstd)
+    return tuple(wrap(t, input.device) for t in (out, batch_mean, batch_invstd))
   else:
     out = input_t.batchnorm(weight_t, bias_t, running_mean_t, running_var_t.add(eps).rsqrt())
-    return wrap(out), wrap(running_mean_t), wrap(running_var_t.add(eps).rsqrt())
+    return tuple(wrap(t, input.device) for t in (out, running_mean_t, running_var_t.add(eps).rsqrt()))
 
 @torch.library.impl("aten::native_batch_norm_backward", "privateuseone")
 def native_batch_norm_backward(grad_out, input, weight, running_mean, running_var, save_mean, save_invstd, train, eps, output_mask):
@@ -730,8 +692,7 @@ def native_batch_norm_backward(grad_out, input, weight, running_mean, running_va
   grad_input = grad_out_t if not train else \
     grad_out_t - (grad_bias.reshape(shape) + xhat * grad_weight.reshape(shape)) / (input_t.numel() // input_t.shape[1])
   grad_input = grad_input * invstd.reshape(shape) * (unwrap(weight).reshape(shape) if weight is not None else 1)
-  return (wrap(grad_input) if output_mask[0] else None, wrap(grad_weight) if output_mask[1] else None,
-          wrap(grad_bias) if output_mask[2] else None)
+  return tuple(wrap(t, input.device) if m else None for t,m in zip((grad_input, grad_weight, grad_bias), output_mask))
 
 # _pad_circular is not CompositeImplicitAutograd (unlike reflect/replicate pad)
 # we need torch.autograd.Function with explicit AutogradPrivateUse1 registration

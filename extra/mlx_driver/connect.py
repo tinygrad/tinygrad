@@ -28,7 +28,7 @@ assert remote_info, "failed to get remote connection info"
 print("booting local")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 from extra.mlx_driver.mlxdev import MLXDev, MLXQP
-from tinygrad.runtime.support.system import PCIDevice
+from extra.mlx_driver.pci import PCIDevice
 
 local_dev = MLXDev(PCIDevice("mlx5", LOCAL_PCI), ip=LOCAL_IP)
 local_qp = MLXQP(local_dev)

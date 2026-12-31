@@ -1,10 +1,11 @@
 import os, signal, subprocess, sys, unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Tensor, Device, TinyJit, dtypes
+from tinygrad import Context, Tensor, Device, TinyJit, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
 from tinygrad.uop.ops import Ops, UOp, KernelInfo
+from tinygrad.codegen import to_program
 from tinygrad.runtime.ops_dsp import DSPCompiler
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
@@ -36,6 +37,19 @@ class TestDSPVector(unittest.TestCase):
     a, b = [[[(i*m + j*11) % 2000 - 1000 for i in range(1024)] for j in range(16)] for m in (37, 53)]
     out = sum(Tensor(x, dtype=dtypes.int16).realize().int() * Tensor(y, dtype=dtypes.int32).realize() for x,y in zip(a, b))
     self.assertEqual(out.tolist(), [sum(x[i]*y[i] for x,y in zip(a, b)) for i in range(1024)])
+
+  @Context(TC_OPT=1)
+  def test_widening_matmul(self):
+    # in column zero the last two products sum to 2**31, only adding them to the running sum one by one fits in int32
+    a = np.array([[1000+i, 2000, -32768, -32768] for i in range(8)], dtype=np.int16)
+    b = np.array([[-1000, -1000-j, -32768+j, -32768] for j in range(256)], dtype=np.int16).T.copy()
+    ta, tb = Tensor(a).realize(), Tensor(b).realize()
+    def matmul(): return (ta.int() @ tb.int()) >> 2
+    uops = to_program(matmul().schedule_linear().src[-1].body, Device.default.renderer).src[1].src
+    # the output of the core stays a vector: 32 lanes in both ops, and no lane is read alone
+    for op in (Ops.WMMA, Ops.SHR): self.assertEqual({u.max_numel() for u in uops if u.op is op}, {32})
+    self.assertFalse(any(u.op is Ops.INDEX and u.src[0].op in (Ops.WMMA, Ops.SHR) for u in uops))
+    np.testing.assert_equal(matmul().numpy(), (a.astype(np.int64) @ b) >> 2)
 
   def test_repeat(self):
     for dt in (dtypes.uint8, dtypes.int16):
@@ -103,7 +117,55 @@ class TestDSPCompiler(unittest.TestCase):
     with self.assertRaises(subprocess.CalledProcessError): compile_frame(16384)
 
 @unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
+class TestDSPPrefetch(unittest.TestCase):
+  def fetches(self, x):
+    prg = to_program(x.schedule_linear().src[-1].body, Device.default.renderer)
+    return [u for u in prg.src[0].toposort() if u.op is Ops.CALL]
+
+  def starts(self, x): return [u.src[1] for u in self.fetches(x)]
+
+  def test_size(self): # a step reads 128 lines of 128 bytes, its last load starts in line 127. a fetch asks for 64 more
+    x, i = Tensor.empty(32, 4096), UOp.variable("i", 0, 3).bind(1)
+    for y in (x.sum(1), x.flip(1) + 1, x.roll(9, 1) + 1, Tensor.empty(32, 4, 4096)[:, i] + 1):
+      (fetch,) = self.fetches(y)
+      self.assertIn(f", {128<<32 | 128<<16 | 127 + 64}ll", fetch.body.arg.code)
+
+  def test_next_step(self):
+    (start,) = self.starts(Tensor.empty(17, 4097).sum(1))
+    (r,) = start.ranges
+    for step, row in ((0, 1), (7, 8), (16, 16)): # the last step has no next one
+      self.assertEqual(start.src[1].substitute({r: r.const_like(step)}).ssimplify(), row*4097)
+
+  def test_flipped_inner_loop(self): # the loads of a step go down, a fetch goes up from the lowest one
+    (start,) = self.starts(Tensor.empty(17, 4096).flip(1) + 1)
+    (r,) = start.ranges
+    self.assertEqual(start.src[1].substitute({r: r.const_like(0)}).ssimplify(), 4096)
+
+  def test_starts_in_buffer(self): # the rows of a pad are before and after the buffer
+    x = Tensor.empty(64, 64)
+    for y in (x.pad(((9, 9), (0, 0))), x.pad(((0, 0), (9, 9))), x.flip(0), x[5:]):
+      (start,) = self.starts(y + 1)
+      (r,) = start.ranges
+      for step in (0, r.vmax): self.assertIn(start.src[1].substitute({r: r.const_like(step)}).ssimplify(), range(x.numel()))
+
+  def test_start_index_dtype(self): # the last element of the buffer doesn't fit the dtype of the index
+    i = UOp.variable("i", 0, 31, dtypes.int8).bind(5)
+    for y, numel in ((Tensor.empty(200)[i] + Tensor.empty(37), 200), (Tensor.empty(3, 1<<30, dtype=dtypes.uint8)[0, :4096] + 1, 3<<30)):
+      start = next(s for s in self.starts(y) if s.src[0].max_numel() == numel)
+      self.assertTrue(0 <= start.src[1].vmin <= start.src[1].vmax < numel)
+
+  def test_step_larger_than_cache(self): # every step of a sum over the first axis spans the whole buffer
+    self.assertEqual(len(self.starts(Tensor.empty(256, 256).sum(0))), 1)
+    self.assertEqual(len(self.starts(Tensor.empty(512, 512).sum(1))), 1)
+    self.assertEqual(self.starts(Tensor.empty(512, 512).sum(0)), [])
+    self.assertEqual(self.starts((Tensor.empty(300, 300) + Tensor.empty(300, 300)).sum(0)), []) # each of them fits, both don't
+
+@unittest.skipUnless(Device.DEFAULT == "DSP", "only tests for DSP")
 class TestDSPMemory(unittest.TestCase):
+  def test_from_blob(self):
+    x = np.arange(4)
+    with self.assertRaisesRegex(AssertionError, "external pointer"): Tensor.from_blob(x.ctypes.data, x.shape)
+
   def test_freed_memory_is_reused(self): # 4 GB in all, which is more than the DSP can address
     for i in range(64): Buffer("DSP", (64 << 20) + i, preallocate=True)
     self.assertEqual((Tensor([1, 2, 3]) + 1).tolist(), [2, 3, 4])

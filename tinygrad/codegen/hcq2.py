@@ -161,19 +161,8 @@ def unwrap_call(call:UOp) -> UOp|None:
                                                                    else a for a in call.src[1:]])) for i in range(n)))
 pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
 
-def split_rdma(dst:UOp, src:UOp) -> UOp|None:
-  devs = [to_tuple(b.device)[0] for b in (dst, src)]
-  if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
-
-  if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
-  from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
-  if None in (nics:=[rdma_nic_for(Device[d], Device[min(devs)]) for d in devs]): return None
-  pair = (min(devs), max(devs))
-  return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
-
 def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
-  if any(d.startswith("RDMA") for d in devs): return None # over the nic
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
@@ -195,7 +184,6 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   return call.replace(src=(ast, *args))
 
 pm_insert_copy_staging = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True), split_rdma),
   (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), stage_copy),
 ])
 
@@ -387,7 +375,8 @@ def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
   # submit(lines) -> patched cmdbuf
   q, lines, deps = s.without_after.src[1], s.without_after.body.src, s.src[1:]
   blob, patches = encode_words(renderer(Device.target_for(q.device)).select(q, lines))
-  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, name=to_name("cmdbuf", q.arg.name)).after(*deps)
+  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, spec=BufferSpec(uncached=True, cpu_access=True),
+                     name=to_name("cmdbuf", q.arg.name)).after(*deps)
   stream = patch(cmdbuf, loopify_patches(patches), blob)
 
   # nested linears (like kernargs) merge into a buffer, patched before the stream

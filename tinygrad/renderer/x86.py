@@ -42,7 +42,7 @@ class ISARenderer(Renderer):
   linear_ctx_type: type[LinearContext] = LinearContext
 
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
+  def fill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
 
 # ***** X86 Ops *****
 
@@ -121,6 +121,9 @@ class X86GroupOp:
                X86Ops.VPEXTRW, X86Ops.VPEXTRD, X86Ops.VPINSRW, X86Ops.VPINSRD, X86Ops.VCVTPS2PH}
 
 # ***** X86 legalization *****
+# only a REG buffer with one element is a register, a larger one is memory whatever the shape it's viewed as
+def in_register(addr:UOp) -> bool: return addr.addrspace is AddrSpace.REG and addr.buf_uop.max_numel() == 1
+
 extra_matcher = PatternMatcher([
   # bool CMPNE is XOR, bool CMPEQ is XOR+XOR, bool CMPLT is XOR+AND
   (UPat.var('x', dtypes.bool).alu(Ops.CMPNE, UPat.var('y')), lambda x,y: x^y),
@@ -157,12 +160,11 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.NEG, name="x"), lambda x: x.const_like(-0.0).alu(Ops.SUB, *x.src)),
   # TODO: add support for mod, requires support for accessing the 2nd+ reg of a multi output instruction
   (UPat(Ops.TRUNCMOD, src=(UPat.var("x"), UPat.var("y"))), lambda x,y: x - y * x.alu(Ops.TRUNCDIV, y)),
+  # a register has no address, so the gate selects the value. gated memory selects the address, the ungated one can be out of bounds
   (UPat(Ops.INDEX, name="addr").load(UPat.var("alt"), UPat.var("gate")),
-    lambda addr,alt,gate: gate.where(addr.load(), alt) if addr.src[0].addrspace is AddrSpace.REG else None),
+    lambda addr,alt,gate: gate.where(addr.load(), alt) if in_register(addr) else None),
   (UPat(Ops.INDEX, name="addr").store(UPat.var("val"), UPat.var("gate")),
-    lambda addr,val,gate: addr.store(gate.where(val, addr.load())) if addr.src[0].addrspace is AddrSpace.REG else None),
-  # vector BUFFERs get modeled in scratch space
-  (UPat(Ops.BUFFER, name="x"), lambda x: scratch_buffer(x.dtype, n, x.arg.slot) if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
+    lambda addr,val,gate: addr.store(gate.where(val, addr.load())) if in_register(addr) else None),
 ])
 
 # ***** X86 pre instruction selection *****
@@ -182,6 +184,9 @@ def gated_store(ctx:itertools.count, addr:UOp, gate:UOp, val:UOp):
 
 # legalize the new style graph for isel. NOTE: this runs after the spec is verified, some of these rewrites violate it
 pre_isel_matcher = PatternMatcher([
+  # vector BUFFERs get modeled in scratch space
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx))
+   if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
   # canonicalize REG buffer slots
   (UPat(Ops.BUFFER, name="x"), lambda ctx,x: UOp.placeholder(x.shape, x.dtype, next(ctx), AddrSpace.REG)
    if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
@@ -451,7 +456,7 @@ class X86LinearContext(LinearContext):
       if r in used:
         slot = self.assign_spill_slot(r)
         before.append(self.ren.spill(slot,r))
-        after.append(self.ren.fill(slot,r,r))
+        after.append(self.ren.fill(slot,r))
 
     if self.stack_size > 0:
       before.insert(0, RSP.ins(X86Ops.SUBi, UOp.cconst(self.stack_size, dtypes.i32), regs=(RSP,)))
@@ -594,7 +599,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
     if len(src) > 4: address, rest = src[1:5], src[:1] + src[5:]
     else: address, rest = (src[1], None, None, None), src[:1] + src[2:]
     # cmp reg, rm doesn't define a new register
-    return _encode(x, *address, *rest) if x.dtype is not dtypes.void else _encode(rest[0], *address)
+    return _encode(x, *address, *rest) if x.body.arg.code is not X86Ops.CMP else _encode(rest[0], *address)
 
   return None
 
@@ -685,9 +690,9 @@ class X86Renderer(ISARenderer):
     disp = UOp.cconst(spill_slot, dtypes.int32)
     return RSP.ins(X86Ops.VMOVUPSm if rdef(x) in XMM else X86Ops.MOVm, *fold_address(RSP.index(disp)), x, dtype=dtypes.void)
 
-  def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp:
+  def fill(self, spill_slot:int, x:UOp) -> UOp:
     disp = UOp.cconst(spill_slot, dtypes.int32)
-    return RSP.ins(X86Ops.VMOVUPS if reg in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(reg,))
+    return RSP.ins(X86Ops.VMOVUPS if rdef(x) in XMM else X86Ops.MOV, *fold_address(RSP.index(disp)), dtype=x.dtype, regs=(x,))
 
   def asm(self, prg:UOp) -> bytes:
     uops = prg.src[1].src

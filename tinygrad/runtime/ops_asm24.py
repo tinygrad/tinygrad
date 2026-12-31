@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re, functools
+from typing import Any, cast
 from dataclasses import replace
 from tinygrad.helpers import DEV, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
@@ -11,7 +12,7 @@ from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.runtime.support.memory import BumpAllocator, TLSFAllocator, MMIOInterface
 from tinygrad.engine.realize import LinkCtx, resolve_extern, run_linear
-from extra.rtnext.support.system import PCIState, pci_setup, host_link, mem_load, mem_store
+from tinygrad.runtime.support.system import PCIState, pci_setup, host_link, mem_load, mem_store
 
 Device.get_class(host_of()) # brings the stock usb rules: these go in front of them
 
@@ -229,7 +230,7 @@ def link_program(dev:ASM24Device, prg:UOp) -> Buffer:
   return dev.images.setdefault(obj, Buffer(host_of(), len(image), initial_value=image))
 
 Compiled.pm_link = PatternMatcher([(UPat(Ops.PROGRAM, name="prg").f(Ops.GETADDR, name="g"), lambda g, prg:
-  UOp.const(link_program(Device[g.arg], prg).host.addr, dtypes.uint64) if g.arg.startswith("ASM24") else None)]) + Compiled.pm_link
+  UOp.const(link_program(cast(ASM24Device, Device[g.arg]), prg).host.addr, dtypes.uint64) if g.arg.startswith("ASM24") else None)]) + Compiled.pm_link
 
 # *** 3. 8051 -> host
 
@@ -340,6 +341,12 @@ def usb_copy_windows(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   if out: done = UOp.ccall(libc.memcpy, ptr + start, stage.after(done), end - start)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
+def usb_fill(dst:UOp, src:UOp, n:UOp) -> UOp|None: # the host fills the sram from its start: a window that no kernel waits for, then a bulk
+  if not (dev:=to_tuple(dst.device)[0]).startswith("ASM24") or src.device == dst.device: return None
+  link, args = usb_host(dev, "usb_link"), [UOp.const(0, dtypes.uint32), ceildiv(n, 512).cast(dtypes.uint32), UOp.const(0, dtypes.uint32)]
+  armed = usb_wait(link.after(usb_call(link, dev, usb_start_window(dev, *args), usb_host(dev, "usb_args"))), dev)
+  return usb_wait(link.after(usb_start_transfer(link.after(armed), dev, "usb_bulk", 0x02, src.src[0].getaddr(host_of()), n)), dev)
+
 def usb_submit(call:UOp, q:UOp) -> UOp:
   dev, link = q.device, usb_host(q.device, "usb_link")
   args = get_call_kernel_args(call, call.body, (dev,))
@@ -358,6 +365,7 @@ Compiled.pm_encode += PatternMatcher([
    lambda call, q: submit_on(call, q.device, "COMPUTE:0")),
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
    .after(allow_any_len=True, name="s"), usb_copy_submit),
+  (UPat.native("memcpy").call(UPat(Ops.INDEX, name="dst"), UPat(Ops.INDEX, name="src"), UPat.var("n")), usb_fill),
 ])
 
 # *** memory
@@ -396,6 +404,7 @@ class USBMMIOInterface(MMIOInterface):
 
 class ASM24Device(Compiled):
   renderers = [SDCCRenderer]
+  allocator:ASM24Allocator
 
   def __init__(self, device:str=""):
     libusb.libusb_init(None)
@@ -427,7 +436,7 @@ class ASM24Device(Compiled):
 class ASM24Allocator(Allocator[ASM24Device]):
   def __init__(self, dev:ASM24Device):
     super().__init__(dev)
-    self.xdata, self.gpu = TLSFAllocator(0x3000, base=0x1000), None
+    self.xdata, self.gpu = TLSFAllocator(0x3000, base=0x1000), cast(Any, None)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     pool, base = (self.xdata, 0) if size < FAR_SIZE or options.external_ptr else (self.gpu.vram, self.gpu.bars[0]._buf)
@@ -438,11 +447,11 @@ class ASM24Allocator(Allocator[ASM24Device]):
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
 
 def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
-  words, found = [Compiled.link_bufs[to_name(node, name)] for name in ("words", "pci_state")]
+  words, found = [cast(Buffer, Compiled.link_bufs[to_name(node, name)]) for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
   run_linear(host_link(pci_setup(usb_mem(node, "pci_state"), bus)), update_stats=False)
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16
 
-if DEV.interface == "MOCKUSB": from test.mockgpu.asm24 import ASM24Device # noqa: F811
+if DEV.interface == "MOCKUSB": from test.mockgpu.asm24 import ASM24Device # type: ignore[assignment] # noqa: F811

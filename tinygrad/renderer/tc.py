@@ -16,6 +16,11 @@ class TensorCore: # D = A * B + C, A is (M x K), B is (K x N), C and D are (M x 
     # tile bit of each tc axis in creation order, n then m then the k unrolls. split j of a dim is bit j
     used = self.frag_a[0] + self.frag_a[1] + self.frag_c[0] + self.frag_c[1]
     return [f"{d}{i}" for d in "nmk" for i in range(1+max([int(c[1:]) for c in used if c[0] == d], default=-1))]
+  def factors(self, mul:UOp) -> tuple[UOp, ...]:
+    # an integer core multiplies exactly in dtype_out, so it takes what the factors are cast from
+    if dtypes.is_int(self.dtype_in) and all(x.op is Ops.CAST and x.dtype == self.dtype_out for x in mul.src):
+      return tuple(x.src[0] for x in mul.src)
+    return mul.src
   def relabel(self) -> list[dict[str, str]]:
     # tc axis -> fragment slot axis, per operand
     return [{c: y for y,c in zip(self.frag_c[0] + self.base_upcast_axes()[:len(f[1])][::-1], f[0]+f[1])} for f in (self.frag_a, self.frag_b)]
@@ -147,3 +152,10 @@ metal = [TensorCore(dtype_in=di, dtype_out=do, frag_a=(("k1", "m0", "m1", "k2", 
   frag_b=(("n1", "k0", "k1", "n2", "k2"), ("n0",)), frag_c=(("n1", "m0", "m1", "n2", "m2"), ("n0",)))
   for di,do in [(dtypes.float,dtypes.float),(dtypes.half,dtypes.float),
                 (dtypes.half,dtypes.half),(dtypes.bfloat16,dtypes.float),(dtypes.bfloat16,dtypes.bfloat16)]]
+
+# ***** Qualcomm DSP *****
+
+# vmpyh multiplies pairs of int16 and returns the even and the odd products, so k is the low bit
+# (32,1,2)
+hexagon = [TensorCore(dtype_in=dtypes.int16, dtype_out=dtypes.int32, frag_a=((), ("k0",)), frag_b=((), ("k0", "n0", "n1", "n2", "n3", "n4")),
+  frag_c=((), ("n0", "n1", "n2", "n3", "n4")))]

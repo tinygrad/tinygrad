@@ -9,7 +9,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.renderer import Estimates
 from tinygrad.renderer.llvmir import CPULLVMRenderer
 from tinygrad.runtime.autogen import libc
-from extra.rtnext.support.usb import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface
+from tinygrad.runtime.ops_asm24 import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface, usb_fill
 from test.mockgpu.am.amdriver import PCI_VENDOR, PCI_DEVICE
 from test.mockgpu.mockgpu import mock_callback, hook_reg, kick_gpus
 from test.mockgpu.usb import _mock_usb_state as state
@@ -81,7 +81,7 @@ def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp:
 Compiled.pm_encode = PatternMatcher([
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat()), lambda call: call),
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
-   .after(allow_any_len=True, name="s"), usb_copy_submit)]) + Compiled.pm_encode
+   .after(allow_any_len=True, name="s"), usb_copy_submit)]) + PatternMatcher([(p, f) for p, f in Compiled.pm_encode.patterns if f is not usb_fill])
 
 # *** a submit rings on the controller, the gpu runs at its end on the cpu, when the copies are there
 

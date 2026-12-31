@@ -3,8 +3,8 @@
 import atexit, time
 from tinygrad.helpers import getenv
 from tinygrad.runtime.autogen import bnxt
-from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP
-from tinygrad.runtime.support.system import PCIDevice
+from extra.bnxt_driver.bnxtdev import BNXTDev, BNXTQP
+from extra.mlx_driver.pci import PCIDevice
 
 if __name__ == "__main__":
   dev = BNXTDev(PCIDevice("bnxt", getenv("BNXT_PCI", "0000:41:00.0")))

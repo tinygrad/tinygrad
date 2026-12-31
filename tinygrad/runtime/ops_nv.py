@@ -1,26 +1,28 @@
 from __future__ import annotations
 import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
-from typing import Any
+from typing import Any, cast
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import patch, to_name, make_submit, queue_param, timeline, HCQInfo, QueueRenderer, assemble
 from tinygrad.codegen.hcq2 import layout_args, pack_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
-from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
-from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
+from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
+from tinygrad.runtime.support.system import FileIOInterface, PCIAllocationMeta, filter_visible_devices, MAP_FIXED
 from tinygrad.uop.ops import sint, Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_linear
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Allocator, Compiled, Device, host_of
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap
+from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, PROFILE, ContextVar, VIZ, ProfileEvent, unwrap, pluralize
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime import autogen
 from tinygrad.runtime.autogen import nv_570, mesa
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
-from tinygrad.runtime.support.nv.nvdev import NVDev, NVMemoryManager
 from tinygrad.renderer.nir import NAKRenderer
+from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link
+from tinygrad.runtime.drivers.nv import CLASSES, HOST, HOST_SIZE, PCI_IDS, ROOT, VRAM, VRAM_UNCACHED, State, state_for
+from tinygrad.runtime.drivers.nv import nv_init, nv_fini, mmu_invalidate, mmu_pte, gsp_read_msgs, gsp_rm_alloc, gsp_rm_control
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
 
 nv_gpu = nv_570 # default to 570
@@ -526,34 +528,73 @@ class NVKIface:
 
   def sleep(self, tm:int): pass
 
-class PCIIface(PCIIfaceBase):
+class PCIIface:
+  vram:TLSFAllocator
+  host_ptes:int
+  fault:bool
+
   def __init__(self, dev, dev_id):
-    # PCIIface's MAP_FIXED mmap will overwrite UVM allocations made by NVKIface, so don't try PCIIface if kernel driver was already used.
-    if NVKIface.root is not None: raise RuntimeError("Cannot use PCIIface after NVKIface has been initialized (would corrupt UVM memory)")
-    super().__init__(dev, dev_id, vendor=0x10de, devices=((0xff00, (0x2200,0x2400,0x2500,0x2600,0x2700,0x2800,0x2b00,0x2c00,0x2d00,0x2f00)),),
-      base_class=0x03, vram_bar=1, va_start=NVMemoryManager.va_allocator.base, va_size=NVMemoryManager.va_allocator.size, dev_impl_t=NVDev)
+    gpus = pci_list(0x10de, tuple(high << 8 | low for high in PCI_IDS for low in range(0x100)))
+    gpus = filter_visible_devices([(name, pci_id) for name, pci_id in gpus if name.endswith(".0")], "NV")
+    if dev_id >= len(gpus): raise RuntimeError(f"NV:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
+    self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
+    self.chip, self.host_dev, self.root, self.gpu_instance = PCI_IDS[pci_id >> 8], Device.canonicalize(f"{host_of()}:{dev_id}"), ROOT, 0
+    self.gpfifo_class, self.compute_class, self.dma_class, self.viddec_class = CLASSES[self.chip]
+    flock_acquire(f"nv_{self.name}.lock")
 
-    self.root, self.gpu_instance = 0xc1000000, 0
-    self.rm_alloc(0, nv_gpu.NV01_ROOT, nv_gpu.NV0000_ALLOC_PARAMETERS())
+    state = Buffer(host_of(), ctypes.sizeof(State), initial_value=bytes(ctypes.sizeof(State)))
+    self.state, self.window = State.from_address(state.host.addr), TLSFAllocator(HOST_SIZE, base=HOST, block_size=0x1000)
+    self.bars = pci_open(self.name, self.state, 1)
+    Compiled.link_bufs |= {to_name(self.host_dev, n): b for n, b in (("nv_state", state), ("nv_mmio", self.bars[0]))}
 
-    # Setup classes for the GPU
-    self.gpfifo_class, self.compute_class, self.dma_class = (gsp:=self.dev_impl.gsp).gpfifo_class, gsp.compute_class, gsp.dma_class
-    self.viddec_class = gsp.viddec_class
+    # boot
+    nv_init(self)
 
-  def setup_usermode(self): return 0xce000000, self.pci_dev.map_bar(bar=0, fmt='I', off=0xbb0000, size=0x10000)
+  def run(self, fn, *args):
+    run_linear(host_link(fn(state_for(self.host_dev), self.chip, *args)), update_stats=False)
+    err, self.state.err = self.state.err, 0
+    if err: raise RuntimeError(f"nv {self.name}: {self.state.err_msg.decode()}")
+
+  def setup_usermode(self): return 0xce000000, self.bars[0].host.view(0xbb0000, 0x10000, fmt='I')
   def setup_vm(self, vaspace): pass
   def setup_gpfifo_vm(self, gpfifo): pass
 
-  def rm_alloc(self, parent, clss, params=None, root=None) -> int: return self.dev_impl.gsp.rpc_rm_alloc(parent, clss, params, self.root)
-  def rm_control(self, obj, cmd, params=None, **kwargs): return self.dev_impl.gsp.rpc_rm_control(obj, cmd, params, self.root, **kwargs)
+  def rm_alloc(self, parent, clss, params=None, root=None) -> int: return gsp_rm_alloc(self, parent, clss, params, ROOT)
+  def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT, **kwargs)
 
-  def device_fini(self):
-    self.dev_impl.gsp.rpc_free(self.root)
-    self.dev_impl.fini()
+  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
+    paddr = self.vram.alloc(size:=round_up(size, 0x1000))
+    va = (VRAM_UNCACHED if host or uncached else VRAM) + paddr
+    view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
+    return BufferStorage(va, PCIAllocationMeta(view is not None, hMemory=paddr), view)
+
+  def free(self, storage:BufferStorage): self.vram.free(storage.meta.hMemory)
+
+  def map(self, buf:Buffer) -> BufferStorage:
+    size = round_up(buf.nbytes, 0x1000)
+    if peer:=buf.device.startswith("NV"):
+      paddrs:range|list[int] = range(first:=cast(NVDevice, Device[buf.device]).iface.bar_addrs[1] + buf.meta.hMemory, first + size, 0x1000)
+    elif buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
+    else: paddrs = host_paddrs(buf._buf, size)
+    ptes = array.array('Q', [mmu_pte(self.chip, paddr, system=True, uncached=True) for paddr in paddrs])
+    self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
+    return BufferStorage(va, (len(ptes), None if peer else paddrs[0]))
+
+  def unmap(self, mapping:BufferStorage):
+    pages, paddr = mapping.meta
+    self.write_ptes(mapping.buf, array.array('Q', [0] * pages))
+    if paddr is not None: host_unmap(paddr, pages * 0x1000)
+    self.window.free(mapping.buf)
+
+  def write_ptes(self, va:int, ptes:array.array): # the mmu caches invalid entries too
+    self.bars[1].host.view(self.host_ptes + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
+    self.run(mmu_invalidate)
+
+  def device_fini(self): nv_fini(self)
 
   def sleep(self, timeout):
-    for _ in self.dev_impl.gsp.stat_q.read_resp(): pass
-    if self.dev_impl.is_err_state: raise RuntimeError("Device fault detected")
+    for _ in gsp_read_msgs(self): pass
+    if self.fault: raise RuntimeError("Device fault detected")
 
 class MOCKIface(NVKIface): pass
 
@@ -712,15 +753,13 @@ class NVDevice(Compiled):
     sm_errors = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
       nv_gpu.NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS(hTargetChannel=self.debug_channel, numSMsToRead=100))
 
-    if sm_errors.mmuFault.valid:
-      mmu = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO,
-        nv_gpu.NV83DE_CTRL_DEBUG_READ_MMU_FAULT_INFO_PARAMS())
-      for i in range(mmu.count):
-        pfinfo = mmu.mmuFaultInfoList[i]
-        report += [f"MMU fault: 0x{pfinfo.faultAddress:X} | {NV_PFAULT_FAULT_TYPE[pfinfo.faultType]} | {NV_PFAULT_ACCESS_TYPE[pfinfo.accessType]}"]
-    else:
-      for i, e in enumerate(sm_errors.smErrorStateArray):
-        if e.hwwGlobalEsr or e.hwwWarpEsr: report += [f"SM {i} fault: esr={e.hwwGlobalEsr} warp_esr={e.hwwWarpEsr:#x} warp_pc={e.hwwWarpEsrPc64:#x}"]
+    mmu = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO,
+      nv_gpu.NV83DE_CTRL_DEBUG_READ_MMU_FAULT_INFO_PARAMS())
+    for i in range(mmu.count):
+      pfinfo = mmu.mmuFaultInfoList[i]
+      report += [f"MMU fault: 0x{pfinfo.faultAddress:X} | {NV_PFAULT_FAULT_TYPE[pfinfo.faultType]} | {NV_PFAULT_ACCESS_TYPE[pfinfo.accessType]}"]
+    for i, e in enumerate(sm_errors.smErrorStateArray):
+      if e.hwwGlobalEsr or e.hwwWarpEsr: report += [f"SM {i} fault: esr={e.hwwGlobalEsr} warp_esr={e.hwwWarpEsr:#x} warp_pc={e.hwwWarpEsrPc64:#x}"]
 
     raise RuntimeError("\n".join(report))
 

@@ -93,6 +93,10 @@ string_rewrite = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(name="loc"), UPat.var("var"))), lambda ctx, loc, var:
    f"mov.{'pred' if var.dtype == dtypes.bool else 'b'+ctx.types[var.dtype][1:]} {ctx.r[loc]}, {ctx.r[var]};" \
      if loc.addrspace == AddrSpace.REG else None),
+  (UPat(Ops.LOAD, name="x", src=(UPat(name="loc"),), allow_any_len=True), lambda ctx, x, loc:
+   [f"mov.b{ctx.types[x.dtype][1:]} {ctx.r[x]}, {ctx.r[loc]};"] +
+   ([f"@!{ctx.r[x.src[2]]} mov.b{ctx.types[x.dtype][1:]} {ctx.r[x]}, {ctx.r[x.src[1]]};"] if len(x.src) == 3 else [])
+     if loc.addrspace == AddrSpace.REG else None),
   (UPat(Ops.STORE, src=(UPat((Ops.INDEX, Ops.SHRINK), name="loc"), UPat.var("var"))),
    lambda ctx, loc, var: f"st.{mem_type(loc)}" + \
     f"{f'.v{cnt}' if ((cnt:=var.max_numel())>1) else ''}.{ctx.mem_types[var.dtype]} " + \
@@ -192,11 +196,11 @@ class PTXRenderer(Renderer):
       if u.op is Ops.BUFFER and u.addrspace == AddrSpace.REG:
         r[u] = [ssa("reg", u, self.types[u.dtype]) for _ in range(u.max_numel())]
         continue
-      if u.op in {Ops.INDEX, Ops.SHRINK, Ops.LOAD} and u.src[0].addrspace in (AddrSpace.REG, AddrSpace.ALU):
-        # on REG, INDEX/SHRINK pick the register (must be CONST) and LOAD is a noop
-        if u.op is not Ops.LOAD and not (u.src[1].op is Ops.CAST and u.src[1].src[0].op is Ops.CONST):
+      if u.op in {Ops.INDEX, Ops.SHRINK} and u.src[0].addrspace in (AddrSpace.REG, AddrSpace.ALU):
+        # on REG, INDEX/SHRINK pick the register (must be CONST)
+        if not (u.src[1].op is Ops.CAST and u.src[1].src[0].op is Ops.CONST):
           raise RuntimeError(f"PTX does not support dynamic register indexing: {u}")
-        r[u] = r[u.src[0]] if u.op is Ops.LOAD else r[u.src[0]][u.src[1].src[0].val]
+        r[u] = r[u.src[0]][u.src[1].src[0].val]
         continue
       if u.op is Ops.SPECIAL: r[u] = "%" + u.arg
       elif u.op is Ops.LOAD:

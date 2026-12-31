@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from tinygrad.helpers import ceildiv, getenv, wait_cond, DEBUG
 from tinygrad.runtime.autogen import bnxt, pci
 from tinygrad.runtime.support.memory import MMIOInterface
-from tinygrad.runtime.support.system import PCIDevice, System
+from extra.mlx_driver.pci import PCIDevice, System
 
 BNXT_DEBUG = getenv("BNXT_DEBUG", 0)
 BNXT_ACCESS, BNXT_INIT_MASK, BNXT_RTR_MASK, BNXT_RTS_MASK = 3, 0xd, 0x41515ad, 0xae005

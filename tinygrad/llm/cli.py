@@ -99,13 +99,17 @@ def main():
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
     ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
+    if args.jit: args.max_context, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
     if args.export or args.jit:
-      ggufs = [gguf_parse(p) for p in files]
-      if args.shard == 1: refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
+      if path.is_dir():
+        hf = Transformer.hf_load(path, shard=args.shard)
+        refs |= hf[1]
+      else:
+        ggufs = [gguf_parse(p) for p in files]
+        if args.shard == 1: refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
     if args.jit:
-      args.max_context, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
       caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
-      jits, (kv, entries) = jit_load(args.jit, refs={**refs, "caches":caches}), ggufs[0]
+      jits, (kv, entries) = jit_load(args.jit, refs={**refs, "caches":caches}), (hf[0], {}) if path.is_dir() else ggufs[0]
       ple_writes: list[Callable] = []
       if (ple_entry := entries.get('per_layer_token_embd.weight')) is not None:
         ple = PLEConfig.from_kv(kv, ple_entry[1][1])
@@ -114,8 +118,8 @@ def main():
           ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, args.max_context))
       spec_jit = jits.pop("spec", None)
       model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
-                        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=len(kv['tokenizer.ggml.tokens']))
-    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard, max_slots=args.slots)
+        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens']))
+    elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard, max_slots=args.slots)
     else:
       draft = ggufs[1] if args.draft else None
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,

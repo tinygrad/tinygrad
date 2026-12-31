@@ -1,6 +1,6 @@
 import base64, ctypes, pathlib, tempfile, hashlib
 from tinygrad.renderer import Compiler
-from tinygrad.helpers import system, data64
+from tinygrad.helpers import system, data64, suppress_finalizing
 from tinygrad.runtime.autogen import mesa, llvm, libc
 from tinygrad.runtime.support.compiler_llvm import CPULLVMCompiler, expect, cerr
 
@@ -101,6 +101,7 @@ class IR3Compiler(Compiler):
     self.nir_options = bytes(mesa.ir3_get_compiler_options(self.cc).contents)
     super().__init__(f"compile_ir3_{arch}")
 
+  @suppress_finalizing
   def __del__(self): mesa.ir3_compiler_destroy(self.cc)
 
   def __reduce__(self): return IR3Compiler, (self.arch,)

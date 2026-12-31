@@ -112,6 +112,7 @@ def dsp_lanes(*dts:DType) -> list[int]:
 
 def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   if getenv("DMC"): return sink
+  is_dsp = ctx.target.device == "DSP"
 
   # collect
   memory: defaultdict[tuple[Ops, UOp, UOp|None, UOp, object, int|tuple[int, int]], dict[int, list[UOp]]] = defaultdict(dict)
@@ -125,7 +126,7 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
       assert u.src[0].op is Ops.INDEX, f"memory coalescing should be on INDEX, not {u.src[0].op}"
       buf, idx_u = u.src[0].src
       # REG lanes are scalars, except on DSP where a vector ALU uses them together
-      if buf.addrspace == AddrSpace.REG and ctx.target.device != "DSP": continue
+      if buf.addrspace == AddrSpace.REG and not is_dsp: continue
       if buf.buf_uop.op is Ops.PARAM and buf.buf_uop.arg.volatile: continue # volatile accesses never merge
       idx, valid = idx_u.get_idx(), idx_u.get_valid()
       if idx.is_invalid: continue
@@ -141,24 +142,20 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
   # build replacements
   replacements = {}
   for (op,buf,_,_,ld_arg,_),offsets in memory.items():
-    # allowed lengths (copied in)
-    lengths = []
-    must_divide = True
-    if ctx.target.device == "DSP":
+    if is_dsp:
       # one vector register, or half of one
       lengths = [n for n in dsp_lanes(buf.dtype) if n*buf.dtype.itemsize <= 128] or [128//buf.dtype.itemsize]
-      must_divide = False
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
-    lengths.append(1)  # worst case, it's not folded
+    else: lengths = []
     # do the grouping
     for _,group in itertools.groupby(enumerate(sorted(offsets.keys())), lambda x: x[1]-x[0]):
       full_grp = [offsets[x] for _,x in group]
       while len(full_grp):
         # the group starts at its first access's index, valid included
         offset = full_grp[0][0].src[0].src[1]
-        length = [l for l in lengths if l <= len(full_grp) and (not must_divide or offset.get_idx().divides(l) is not None)][0]
+        length = next((l for l in lengths if l <= len(full_grp) and (is_dsp or offset.get_idx().divides(l) is not None)), 1)
         grp, full_grp = full_grp[:length], full_grp[length:]
         assert op is not Ops.STORE or all(len(g) == 1 for g in grp), "attempting multiple stores"
         if length == 1: continue

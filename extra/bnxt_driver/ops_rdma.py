@@ -5,7 +5,7 @@ from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compil
 from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes, DType
 from tinygrad.helpers import round_up, ceildiv, unwrap, to_tuple
 from tinygrad.runtime.autogen import bnxt
-from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP, db_value, send_wqe, recv_wqe, WQE_SIZE, RING_ENTRIES, CQ_ENTRIES, MTU
+from extra.bnxt_driver.bnxtdev import BNXTDev, BNXTQP, db_value, send_wqe, recv_wqe, WQE_SIZE, RING_ENTRIES, CQ_ENTRIES, MTU
 from tinygrad.codegen.hcq2 import to_name
 from tinygrad.runtime.support.memory import AddrSpace, MemoryManager
 from tinygrad.runtime.support.system import PCIIfaceBase, System, filter_visible_devices

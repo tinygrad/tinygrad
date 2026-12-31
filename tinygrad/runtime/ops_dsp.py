@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, functools, os, mmap, tempfile, pathlib, array, threading, contextlib, signal, time, weakref
 from dataclasses import replace
 from tinygrad.device import Buffer, BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, host_of
-from tinygrad.renderer import TinyELF
+from tinygrad.renderer import TinyELF, tc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.codegen.hcq2 import cstruct, patch, get_call_kernel_args
@@ -16,6 +16,30 @@ if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-i
 
 remote_arg = 'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;'
 
+L2_SIZE = 1 << 20 # inferred from times on the chip
+
+def prefetch(x:UOp, r:UOp) -> UOp|None:
+  # the DSP fetches nothing ahead by itself, so each step of an outermost loop asks for the memory of the next step
+  if x.ranges or any(s.op is Ops.CALL for s in x.src[0].src): return None # not outermost, or already done
+  # the last load of each buffer, if its index doesn't depend on memory
+  loads = {i.src[0]: i.src[1] for u in x.toposort() if u.op is Ops.LOAD and
+           not (i:=u.src[0]).op_in_backward_slice_with_self(Ops.LOAD, Ops.STORE)}
+  fetches, size = [], 0
+  for b, idx in loads.items():
+    first = idx.substitute({q: q.const_like(0) for q in idx.ranges if q is not r})
+    # how far the inner loops go below (a flip) and above the first load, without the range of variables
+    base, step = [i.substitute({r: r.const_like(0)}).simplify() for i in (first, idx)]
+    below, above = step.vmin - base.vmin, step.vmax - base.vmax
+    size += (span:=(above - below)*b.dtype.itemsize)
+    lines = (span + 8192) // 128 # 8 KB is memory latency (.6 us) * bandwidth (13 GB/s)
+    # the start has to be mapped, and a padded load can be outside of the buffer
+    start = first.substitute({r: (r + 1).minimum(r.src[0] - 1)}, walk=True) + below
+    start = start.maximum(0).minimum(min(b.max_numel() - 1, idx.dtype.max))
+    fetches.append(UOp.native(f"__builtin_HEXAGON_Y5_l2fetch({{0}}, {128<<32 | 128<<16 | lines}ll);", fmt=True).call(b.index(start)))
+  # if this step and the next don't fit in the cache, a fetch pushes out what is in use
+  if 2*size > L2_SIZE: return None
+  return UOp.group(x.src[0], *fetches).end(r)
+
 def render_narrow_stack(ctx, x:UOp) -> str|None:
   # clang 20 can be wrong when a 32-bit word repeats in a vector of 8 or 16 bit lanes, it splats only the low lane of the word. it splats words right,
   # so build the vector from words. TODO: clang 23 has the fix
@@ -27,7 +51,15 @@ def render_narrow_stack(ctx, x:UOp) -> str|None:
 
 class DSPRenderer(ClangRenderer):
   packed_args = False
-  string_rewrite = PatternMatcher([(UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack)]) + ClangRenderer.string_rewrite
+  tensor_cores = tc.hexagon
+  extra_matcher = PatternMatcher([(UPat().end(UPat(Ops.RANGE, name="r"), name="x"), prefetch)]) + ClangRenderer.extra_matcher
+  string_rewrite = PatternMatcher([
+    # vdmpy adds the products too, but saturates
+    (UPat(Ops.WMMA, name="x"), lambda ctx,x:
+      f"({{ __auto_type p = __builtin_HEXAGON_V6_vmpyh_128B({ctx[x.src[1]]}, __builtin_bit_cast(int, {ctx[x.src[0]]})); "
+      f"{ctx[x.src[2]]} + __builtin_HEXAGON_V6_lo_128B(p) + __builtin_HEXAGON_V6_hi_128B(p); }})"),
+    (UPat(Ops.STACK, dtypes.int8s+dtypes.int16s, name="x"), render_narrow_stack),
+  ]) + ClangRenderer.string_rewrite
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 
@@ -125,6 +157,7 @@ class DSPAllocator(Allocator['DSPDevice']):
     self.freed:list[BufferStorage] = []
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    assert options.external_ptr is None, "the DSP can't use an external pointer"
     while self.freed: (storage:=self.freed.pop()).meta.free(storage.buf)
     for chunk in self.chunks:
       with contextlib.suppress(MemoryError): return self._suballoc(*chunk, size)
@@ -175,7 +208,7 @@ class FastRPCIface:
     qcom_dsp.FASTRPC_IOCTL_CONTROL(self.rpc_fd, req=0x3)
     qcom_dsp.FASTRPC_IOCTL_INIT(self.rpc_fd, flags=0x1, file=shell_addr, filelen=sz, filefd=shell_fd)
     qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=3, sc=rpc_sc(method=3, ins=0, outs=0))
-    RPCListener(self).start()
+    threading.Thread(target=self.listen, daemon=True).start()
 
   def ion_alloc(self, size:int) -> tuple[int, int]:
     b = qcom_dsp.ION_IOC_ALLOC(self.ion_fd, len=size, align=0x200, heap_id_mask=1<<qcom_dsp.ION_SYSTEM_HEAP_ID, flags=qcom_dsp.ION_FLAG_CACHED)
@@ -206,9 +239,9 @@ class FastRPCIface:
     finally: signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
   def open_lib(self, objs:tuple[bytes, ...]) -> int:
-    self.binded_lib, self.binded_lib_off = (lib:=DSPCompiler().link(list(objs))), 0
+    self.lib = DSPCompiler().link(list(objs)) # the listener serves it
     # the DSP knows a library by its name, opening the name of one that is still open gives that one
-    fp = f"file:///tinylib{hash(lib)}?entry&_modver=1.0&_dom=cdsp\0"
+    fp = f"file:///tinylib{hash(self.lib)}?entry&_modver=1.0&_dom=cdsp\0"
     self.rpc(0, 0, [memoryview(array.array('I', [len(fp), 0xff])), memoryview(bytearray(fp.encode()))],
              [ret:=memoryview(bytearray(8)), err:=memoryview(bytearray(0xff))])
     if ret.cast('i')[1] < 0: raise RuntimeError(f"Cannot open lib: {err.tobytes().split(bytes(1))[0].decode()}")
@@ -222,14 +255,9 @@ class FastRPCIface:
     if addr[0] in (0, 0xffffffff): raise RuntimeError(f"can't map {size} bytes on the DSP")
     return addr[0]
 
-class RPCListener(threading.Thread):
-  def __init__(self, iface:FastRPCIface):
-    super().__init__()
-    self.iface, self.daemon = iface, True
-
-  def run(self):
+  def listen(self):
     # Setup initial request arguments.
-    context, status, TINYFD = 0, 0xffffffff, 0xffff
+    context, status = 0, 0xffffffff
     req_args = rpc_prep_args([msg_send:=memoryview(bytearray(0x10)).cast('I'), out_buf:=memoryview(bytearray(0x10000)).cast('I'),
                               msg_recv:=memoryview(bytearray(0x10)).cast('I'), in_buf:=memoryview(bytearray(0x10000)).cast('I')])
     req_args[1].buf.len = 0
@@ -238,7 +266,7 @@ class RPCListener(threading.Thread):
       # Update message request and send it.
       msg_send[:] = array.array('I', [context, status, req_args[1].buf.len, in_buf.nbytes])
 
-      try: qcom_dsp.FASTRPC_IOCTL_INVOKE(self.iface.rpc_fd, handle=0x3, sc=0x04020200, pra=req_args)
+      try: qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0x3, sc=0x04020200, pra=req_args)
       except OSError:
         time.sleep(.01) # if the connection is gone this never ends
         continue
@@ -261,20 +289,16 @@ class RPCListener(threading.Thread):
       status = 0
       if sc == 0x20200: pass # greeting
       elif sc == 0x13050100: # open
-        try: out_args[0].cast('I')[0] = TINYFD if (name:=in_args[3].tobytes()[:-1].decode()).startswith("tinylib") else os.open(name, os.O_RDONLY)
-        except OSError: out_args[0].cast('i')[0] = -1 # not an error status: this DSP waits forever after any, even with no outputs
-      elif sc == 0x3010000:
-        if (fd:=in_args[0].cast('I')[0]) != TINYFD: os.close(fd)
-      elif sc == 0x9010000: # seek
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          assert in_args[0].cast('I')[2] == qcom_dsp.APPS_STD_SEEK_SET, "Supported only SEEK_SET"
-          self.iface.binded_lib_off = in_args[0].cast('I')[1]
-        else: os.lseek(fd, in_args[0].cast('I')[1], in_args[0].cast('I')[2])
+        name = in_args[3].tobytes()[:-1].decode()
+        try:
+          if name.startswith("tinylib"): os.pwrite(fd:=os.memfd_create(name), self.lib, 0)
+          else: fd = os.open(name, os.O_RDONLY)
+        except OSError: fd = -1 # not an error status: this DSP waits forever after any, even with no outputs
+        out_args[0].cast('i')[0] = fd
+      elif sc == 0x3010000: os.close(in_args[0].cast('I')[0])
+      elif sc == 0x9010000: os.lseek(*in_args[0].cast('i')[:3])
       elif sc == 0x4010200: # read
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          buf = self.iface.binded_lib[self.iface.binded_lib_off:self.iface.binded_lib_off+in_args[0].cast('I')[1]]
-          self.iface.binded_lib_off += len(buf)
-        else: buf = os.read(fd, in_args[0].cast('I')[1])
+        buf = os.read(*in_args[0].cast('I')[:2])
         out_args[1][:len(buf)] = buf
         out_args[0].cast('I')[0:2] = array.array('I', [len(buf), int(len(buf) == 0)])
       elif sc == 0x1f020100: # stat
@@ -282,7 +306,7 @@ class RPCListener(threading.Thread):
         out_stat = qcom_dsp.struct_apps_std_STAT.from_address(mv_address(out_args[0]))
         for f in out_stat._real_fields_: out_stat.__setattr__(f[0], int(getattr(stat, f"st_{f[0]}", 0)))
       elif sc == 0x2010100: # mmap
-        st = qcom_dsp.FASTRPC_IOCTL_MMAP(self.iface.rpc_fd, fd=-1, flags=in_args[0].cast('I')[2], vaddrin=0, size=in_args[0].cast('Q')[3])
+        st = qcom_dsp.FASTRPC_IOCTL_MMAP(self.rpc_fd, fd=-1, flags=in_args[0].cast('I')[2], vaddrin=0, size=in_args[0].cast('Q')[3])
         out_args[0].cast('Q')[0:2] = array.array('Q', [0, st.vaddrout])
       else: raise RuntimeError(f"Unknown op: {sc=:X}")
 

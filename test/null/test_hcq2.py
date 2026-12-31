@@ -2,7 +2,7 @@ import unittest
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, Variable, dtypes
-from tinygrad.device import Compiled, ProfileGraphEvent, host_of
+from tinygrad.device import BufferSpec, Compiled, ProfileGraphEvent, host_of
 from tinygrad.helpers import Context, GlobalCounters, unwrap, to_tuple, perf_counter_us
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, ParamArg
 from tinygrad.uop.uir import render_uir, parse_uir
@@ -255,6 +255,10 @@ class TestHCQ2Link(unittest.TestCase):
     for step in range(3):
       run_linear(linked, jit=True)
       self.assertEqual([cmdbuf.host.view(o, 4, fmt="I")[0] for o in offs], [step] * 10)
+
+  def test_cmdbuf_is_uncached(self):
+    cmdbufs = [u for u in compiled_chain(1)[1].toposort(enter_calls=True) if u.op is Ops.ALLOC and (u.arg.name or "").startswith("cmdbuf")]
+    self.assertTrue(cmdbufs and all(u.arg.spec == BufferSpec(uncached=True, cpu_access=True) for u in cmdbufs))
 
 if __name__ == "__main__":
   unittest.main()
