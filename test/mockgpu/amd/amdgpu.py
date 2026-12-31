@@ -180,6 +180,8 @@ class PM4Executor(AMDQueue):
 
   def _exec_set_reg(self, n, off):
     reg = off + self._next_dword()
+    # ops_amd writes the full user SGPR block in one packet. Dispatches can reuse it.
+    if reg == regCOMPUTE_USER_DATA_0 and n >= 2: self.gpu.user_data_count = n
     for i in range(n):
       self.gpu.regs[reg] = self._next_dword()
       reg += 1
@@ -190,10 +192,7 @@ class PM4Executor(AMDQueue):
     _ = self._next_dword() # flags
 
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
-    n_user = max((a - regCOMPUTE_USER_DATA_0 + 1 for a, se in self.gpu.regs.regs
-                  if se == 0 and regCOMPUTE_USER_DATA_0 <= a < regCOMPUTE_USER_DATA_0 + 16), default=2)
-    user_data = tuple(self.gpu.regs.regs.get((regCOMPUTE_USER_DATA_0 + i, 0), 0) for i in range(n_user))
-    for k in [k for k in self.gpu.regs.regs if regCOMPUTE_USER_DATA_0 <= k[0] < regCOMPUTE_USER_DATA_0 + 16]: del self.gpu.regs.regs[k]
+    user_data = tuple(self.gpu.regs[regCOMPUTE_USER_DATA_0 + i] for i in range(self.gpu.user_data_count))
     args_addr = user_data[-2] + (user_data[-1] << 32)
     lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
     rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
@@ -335,6 +334,7 @@ class AMDGPU(VirtGPU):
   def __init__(self, gpuid):
     super().__init__(gpuid)
     self.regs = AMDGPURegisters()
+    self.user_data_count = 2
     self.mapped_ranges = set()
     self.queues = []
     self.arch = MOCKGPU_ARCH
