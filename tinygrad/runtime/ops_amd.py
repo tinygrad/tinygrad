@@ -1,385 +1,57 @@
 from __future__ import annotations
-from typing import Any, Callable, cast
-import os, array, ctypes, functools, mmap, errno, contextlib, itertools, atexit, select, fcntl
-from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import to_name
-from tinygrad.uop.ops import UOp, uopfunc
-from tinygrad.engine.realize import run_linear, exec_kernel, ExecContext
-from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
-from tinygrad.dtype import dtypes
-from tinygrad.helpers import DEV, getenv, round_up, pluralize, pad_bytes
+import array, atexit, contextlib, ctypes, errno, fcntl, functools, itertools, mmap, os, select
+from dataclasses import replace
+from typing import Any, cast
+from tinygrad.uop.ops import Ops, UOp, uopfunc
+from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.device import Buffer, BufferSpec, BufferStorage, Allocator, Compiled, Device, DevIface, host_of
+from tinygrad.helpers import DEV, getenv, pad_bytes, round_up, to_name
+from tinygrad.codegen.hcq2 import make_submit, queue_param
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
-from tinygrad.runtime.autogen import kfd, hsa, amdgpu_drm, libusb
+from tinygrad.runtime.autogen import amdgpu_drm, kfd, libc, libusb
 from tinygrad.runtime.autogen.am import am
+from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, mem_copy
-from tinygrad.runtime.support.system import flock_acquire, pci_list, pci_open, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
+from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, wait_cond, write_sysfs, mem_copy, filter_visible_devices
+from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, pci_setup, host_paddrs, host_unmap, bus_addr
+from tinygrad.runtime.ops_asm24 import ASM24Device, usb_host, usb_mem, usb_open
+from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, ips_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
+from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, psp_prep_msg1, vram_for
+from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
+from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS, ROOT_PT, PSP_MSG1
 from tinygrad.runtime.support.queue_amd import SQTT, PMC, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401 # saved profiles name them here
-from tinygrad.runtime.support.queue_amd import RING_SIZE, CUS, AMDProfiler, xccs_for, pmc_on, sqtt_on
-from tinygrad.runtime.ops_asm24 import ASM24Device, usb_open, usb_mem
-from tinygrad.runtime.drivers.am import PCI_IDS, State, state_for, am_init, am_fini, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
-from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, am_reset, am_recover, psp_prep_msg1, VERSIONS
-from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_pages, gmc_map_msg1, gmc_pte, VRAM, HOST, HOST_SIZE, VRAM_USED
-if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
+from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, QueueState, xccs_for, pmc_on, sqtt_on
 
-# *****************
-# the gpu of the kernel's amdgpu: the kernel boots it, maps its memory and makes its queues
-
-class KFDAllocator(Allocator['AMDDevice']):
-  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    return self.dev.iface.alloc(size, host=options.host, uncached=options.uncached, cpu_access=options.cpu_access or not self.dev.props["copy"])
-
-  def _free(self, storage:BufferStorage, options:BufferSpec):
-    self.dev.synchronize()
-    self.dev.iface.free(storage)
-  def _map(self, buf:Buffer) -> BufferStorage: return self.dev.iface.map(buf)
-  def _unmap(self, mapping:BufferStorage): self.dev.iface.unmap(mapping)
-
-class KFDIface:
-  kfd:FileIOInterface|None = None
-  event_page:Buffer
-  gpus:list[FileIOInterface] = []
-  count:int = 0
-  can_recover = False
-
-  def _is_usable_gpu(self, gpu_id):
-    with contextlib.suppress(OSError): return int(gpu_id.read()) != 0
-    return False
-
-  def __init__(self, dev, device_id):
-    self.dev = dev
-
-    kfd_topo_path = "/sys/devices/virtual/kfd/kfd/topology/nodes"
-
-    # Initialize KFD interface during first run
-    if KFDIface.kfd is None:
-      KFDIface.kfd = FileIOInterface("/dev/kfd", os.O_RDWR)
-      gpus = [g for g in FileIOInterface(kfd_topo_path).listdir() if self._is_usable_gpu(FileIOInterface(f"{kfd_topo_path}/{g}/gpu_id"))]
-      KFDIface.gpus = filter_visible_devices(sorted(gpus, key=lambda x: int(x.split('/')[-1])), "AMD")
-      KFDIface.count = len(KFDIface.gpus)
-
-    if device_id >= len(KFDIface.gpus): raise RuntimeError(f"No device found for {device_id}. Requesting more devices than the system has?")
-
-    self.gpu_id = int(FileIOInterface(f"{kfd_topo_path}/{KFDIface.gpus[device_id]}/gpu_id").read())
-    self.props = {(p:=l.split())[0]: int(p[1]) for l in FileIOInterface(f"{kfd_topo_path}/{KFDIface.gpus[device_id]}/properties").read().splitlines()}
-    self.dev_sysfs_path = f"/sys/class/drm/renderD{self.props['drm_render_minor']}/device"
-    ip_base = f"{self.dev_sysfs_path}/ip_discovery/die/0"
-    id2ip = {am.GC_HWID: am.GC_HWIP, am.SDMA0_HWID: am.SDMA0_HWIP, am.NBIF_HWID: am.NBIF_HWIP}
-    ip_hw = [(id2ip[int(hwid)], int(hwid)) for hwid in FileIOInterface(ip_base).listdir() if hwid.isnumeric() and int(hwid) in id2ip]
-    self.ip_versions = {ip:tuple(int(FileIOInterface(f'{ip_base}/{hw}/0/{part}').read()) for part in ['major','minor','revision']) for ip,hw in ip_hw}
-    self.drm_fd = FileIOInterface(f"/dev/dri/renderD{self.props['drm_render_minor']}", os.O_RDWR)
-
-    self.kfd_ver = ((ver_st:=kfd.AMDKFD_IOC_GET_VERSION(KFDIface.kfd)).major_version, ver_st.minor_version)
-    kfd.AMDKFD_IOC_ACQUIRE_VM(KFDIface.kfd, drm_fd=self.drm_fd.fd, gpu_id=self.gpu_id)
-    if self.kfd_ver >= (1,14): kfd.AMDKFD_IOC_RUNTIME_ENABLE(KFDIface.kfd, mode_mask=0)
-
-    self.target:tuple[int, ...] = ((trgt:=self.props['gfx_target_version']) // 10000, (trgt // 100) % 100, trgt % 100)
-    self.arch = "gfx%d%x%x" % self.target
-    assert (self.target in ((9,4,2),(9,5,0))) or self.target[0] in (11, 12), f"Unsupported arch: {self.arch}, only RDNA3+ and CDNA3+"
-
-    self.xccs = self.props.get('num_xcc', 1)
-    self.se_cnt = self.props['array_count'] // self.props['simd_arrays_per_engine'] // self.xccs
-    self.cu_cnt = self.props['simd_count'] // self.props['simd_per_cu'] // self.xccs
-    self.waves_per_cu = self.props['max_waves_per_simd'] * self.props['simd_per_cu']
-    self.wave_cnt = (self.cu_cnt * self.waves_per_cu) if self.target[0] != 9 else min(self.cu_cnt * 40, self.se_cnt * self.xccs * 512)
-
-    gc, nbio = ("%d.%d.%d" % self.ip_versions[ip] for ip in (am.GC_HWIP, am.NBIF_HWIP))
-    wgps = itertools.product(range(self.se_cnt), range(2), range(self.props['cu_per_simd_array'] // 2))
-    wgp_mask = sum(1 << i for i, (se, sa, wgp) in enumerate(wgps) if self.is_wgp_active(0, se, sa, wgp))
-    self.target_props = {"gc": gc, "nbio": nbio, "xccs": self.xccs, "se": self.se_cnt, "cu": self.cu_cnt, "doorbells": self.xccs,
-                         "cu_per_sa": self.props['cu_per_simd_array'], "lds": self.props['lds_size_in_kb'], "wgp_mask": wgp_mask}
-    if pmc_on() or sqtt_on(): self.require_profile_mode()
-
-  @property
-  def copy(self) -> int: # the kernel may have no sdma queue left
-    if getenv("AMD_DISABLE_SDMA"): return 0
-    with contextlib.suppress(OSError):
-      self.dev.queue("COPY:0")
-      return 1
-    return 0
-
-  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, cpu_addr=None) -> BufferStorage:
-    flags = kfd.KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE | kfd.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE | kfd.KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
-
-    if uncached: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | kfd.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED | kfd.KFD_IOC_ALLOC_MEM_FLAGS_GTT
-    else: flags |= (kfd.KFD_IOC_ALLOC_MEM_FLAGS_USERPTR if host else kfd.KFD_IOC_ALLOC_MEM_FLAGS_VRAM)
-
-    # Make mapped cpu address to be uncachable
-    if cpu_addr is not None: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | kfd.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
-
-    if cpu_access or host: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
-
-    if flags & kfd.KFD_IOC_ALLOC_MEM_FLAGS_USERPTR:
-      buf = addr = cpu_addr or FileIOInterface.anon_mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS, 0)
-    else: buf, addr = 0, FileIOInterface.anon_mmap(0, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, 0)
-
-    try: mem = kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(self.kfd, va_addr=addr, size=size, gpu_id=self.gpu_id, flags=flags, mmap_offset=buf)
-    except OSError as e:
-      if e.errno == errno.EINVAL and (flags & kfd.KFD_IOC_ALLOC_MEM_FLAGS_VRAM) and cpu_access:
-        raise MemoryError("Cannot allocate host-visible VRAM. Ensure the resizable BAR option is enabled on your system.") from e
-      if e.errno == errno.ENOMEM: raise MemoryError(f"Cannot allocate {size} bytes: no memory is available.") from e
-      raise
-
-    if not (flags & kfd.KFD_IOC_ALLOC_MEM_FLAGS_USERPTR):
-      buf = self.drm_fd.mmap(mem.va_addr, mem.size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, mem.mmap_offset)
-      assert addr == buf == mem.va_addr
-
-    self._map_handle(mem.handle)
-    return BufferStorage(mem.va_addr, mem, MMIOInterface(mem.va_addr, mem.size, fmt='B') if cpu_access or host else None)
-
-  def free(self, storage:BufferStorage):
-    self._unmap_handle(storage.meta.handle)
-    if storage.buf: FileIOInterface.munmap(storage.buf, storage.meta.size)
-    kfd.AMDKFD_IOC_FREE_MEMORY_OF_GPU(self.kfd, handle=storage.meta.handle)
-
-  def unmap(self, mapping:BufferStorage):
-    handle, owned = mapping.meta
-    self._unmap_handle(handle)
-    if owned: kfd.AMDKFD_IOC_FREE_MEMORY_OF_GPU(self.kfd, handle=handle)
-
-  def map(self, buf:Buffer) -> BufferStorage:
-    if buf.device.split(":")[0] in {"CPU", "PYTHON", "NPY"}:
-      if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-      return replace(mem:=self.alloc(buf.nbytes, host=True, cpu_addr=buf._buf), meta=(mem.meta.handle, True))
-    self._map_handle(buf.meta.handle)
-    return BufferStorage(buf._buf, (buf.meta.handle, False))
-
-  def _map_handle(self, handle):
-    gpus = (ctypes.c_int32 * 1)(self.gpu_id)
-    stm = kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU(self.kfd, handle=handle, device_ids_array_ptr=ctypes.addressof(gpus), n_devices=1)
-    assert stm.n_success == 1
-
-  def _unmap_handle(self, handle):
-    gpus = (ctypes.c_int32 * 1)(self.gpu_id)
-    stm = kfd.AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU(self.kfd, handle=handle, device_ids_array_ptr=ctypes.addressof(gpus), n_devices=1)
-    assert stm.n_success == 1
-
-  def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop_buffer:Buffer|None, idx:int) -> Buffer:
-    if not hasattr(self, 'queue_event_arr'):
-      if not hasattr(KFDIface, 'event_page'):
-        KFDIface.event_page = Buffer(self.dev.device, 0x8000, options=BufferSpec(uncached=True), preallocate=True, allocator=self.dev.allocator)
-        kfd.AMDKFD_IOC_CREATE_EVENT(KFDIface.kfd, event_page_offset=KFDIface.event_page.meta.handle)
-      else: self._map_handle(KFDIface.event_page.meta.handle)
-      self.queue_event_arr = (kfd.struct_kfd_event_data * 3)(*[kfd.struct_kfd_event_data(event_id=kfd.AMDKFD_IOC_CREATE_EVENT(
-        KFDIface.kfd, event_type=t, auto_reset=int(t == kfd.KFD_IOC_EVENT_SIGNAL)).event_id)
-        for t in (kfd.KFD_IOC_EVENT_SIGNAL, kfd.KFD_IOC_EVENT_MEMORY, kfd.KFD_IOC_EVENT_HW_EXCEPTION)])
-
-    queue_type, ctl_stack_size, ctx_save_restore_size, cwsr_buffer = kfd.KFD_IOC_QUEUE_TYPE_SDMA, 0, 0, None
-    if eop_buffer is not None:
-      # https://gitlab.freedesktop.org/agd5f/linux/-/blob/a1fc9f584c4aaf8bc1ebfa459fc57a3f26a290d8/drivers/gpu/drm/amd/amdkfd/kfd_queue.c#L391
-      sgrp_size_per_cu, hwreg_size_per_cu = 0x4000, 0x1000
-      lds_size_per_cu = self.props["lds_size_in_kb"] << 10 if self.target[:2] == (9,5) else 0x10000
-      vgpr_size_per_cu = 0x60000 if self.target in {(11,0,0), (11,0,1), (11,5,1), (12,0,0), (12,0,1)} else 0x80000 if self.target[0] == 9 else 0x40000
-      wg_data_size = round_up((vgpr_size_per_cu + sgrp_size_per_cu + lds_size_per_cu + hwreg_size_per_cu) * self.cu_cnt, mmap.PAGESIZE)
-      ctl_stack_size = round_up((12 if self.target[0] != 9 else 8) * self.wave_cnt + 8 + 40, mmap.PAGESIZE)
-      queue_type, ctx_save_restore_size = kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, wg_data_size + ctl_stack_size
-      cwsr_buffer_size = round_up((ctx_save_restore_size + round_up(self.wave_cnt * 32, 64)) * self.xccs, mmap.PAGESIZE)
-      self.cwsr_buffer = cwsr_buffer = Buffer(self.dev.device, cwsr_buffer_size, preallocate=True, allocator=self.dev.allocator)
-
-    # a pm4 compute queue runs on one xcc: each xcc gets its queue on the same ring, their doorbells are in a row
-    xccs = self.xccs if queue_type == kfd.KFD_IOC_QUEUE_TYPE_COMPUTE else 1
-    queues = [kfd.AMDKFD_IOC_CREATE_QUEUE(KFDIface.kfd, ring_base_address=ring._buf, ring_size=ring.nbytes, gpu_id=self.gpu_id,
-      queue_type=queue_type, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE|(xcc_id<<8), queue_priority=getenv("AMD_KFD_QUEUE_PRIORITY", 7),
-      eop_buffer_address=eop_buffer._buf if eop_buffer else 0, eop_buffer_size=eop_buffer.nbytes if eop_buffer else 0,
-      ctl_stack_size=ctl_stack_size, ctx_save_restore_address=cwsr_buffer._buf if cwsr_buffer else 0, ctx_save_restore_size=ctx_save_restore_size,
-      write_pointer_address=gart._buf+wptr, read_pointer_address=gart._buf+rptr+8*xcc_id) for xcc_id in range(xccs)]
-
-    if not hasattr(self, 'doorbells'):
-      self.doorbells_base = queues[0].doorbell_offset & (~0x1fff) # doorbell is two pages
-      self.doorbells = cast(FileIOInterface, KFDIface.kfd).mmap(0, 0x2000, mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED, self.doorbells_base)
-
-    return Buffer("CPU", 8 * xccs,
-      options=BufferSpec(external_ptr=self.doorbells + queues[0].doorbell_offset - self.doorbells_base), preallocate=True)
-
-  def sleep(self, tm:int):
-    kfd.AMDKFD_IOC_WAIT_EVENTS(KFDIface.kfd, events_ptr=ctypes.addressof(self.queue_event_arr), num_events=3, wait_for_all=0, timeout=tm)
-    if self.queue_event_arr[1].memory_exception_data.gpu_id or self.queue_event_arr[2].hw_exception_data.gpu_id: self.on_device_hang()
-
-  def on_device_hang(self):
-    def _str(st): return ' '.join(f'{k[0]}={getattr(st, k[0])}' for k in st._real_fields_)
-
-    # try to collect fault info if not already set from sleep().
-    if not self.queue_event_arr[1].memory_exception_data.gpu_id and not self.queue_event_arr[2].hw_exception_data.gpu_id:
-      with contextlib.suppress(RuntimeError): self.sleep(tm=1)
-
-    report = []
-    if self.queue_event_arr[1].memory_exception_data.gpu_id:
-      report += [f"MMU fault: 0x{self.queue_event_arr[1].memory_exception_data.va:X} | {_str(self.queue_event_arr[1].memory_exception_data.failure)}"]
-    if self.queue_event_arr[2].hw_exception_data.gpu_id: report += [f"HW fault: {_str(self.queue_event_arr[2].hw_exception_data)}"]
-
-    raise RuntimeError("\n".join(report))
-
-  def require_profile_mode(self, can_set_mode=True):
-    if self.target[0] == 9: return
-    fn = f'{self.dev_sysfs_path}/power_dpm_force_performance_level'
-    if (perflevel:=FileIOInterface(fn).read().strip()) != 'profile_standard':
-      if can_set_mode:
-        atexit.register(lambda: os.system(f"echo '{perflevel}' | sudo tee {fn} > /dev/null"))
-        os.system(f"echo 'profile_standard' | sudo tee {fn} > /dev/null")
-        self.require_profile_mode(can_set_mode=False)
-      else:
-        raise RuntimeError("PMC/SQTT requires stable power state: run `amd-smi set -l stable_std` for KFD iface")
-
-  @functools.cached_property
-  def drm_dev_info(self) -> amdgpu_drm.struct_drm_amdgpu_info_device:
-    amdgpu_drm.DRM_IOCTL_AMDGPU_INFO(self.drm_fd, query=amdgpu_drm.AMDGPU_INFO_DEV_INFO,
-      return_pointer=ctypes.addressof(inf:=amdgpu_drm.struct_drm_amdgpu_info_device()), return_size=ctypes.sizeof(inf))
-    return inf
-  def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return ((self.drm_dev_info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3) == 0x3
-
-# *****************
-# the gpu of a pci device: am boots it, python and the programs of am share its state
-
-class PCIIface:
-  host_size, copy, can_recover = HOST_SIZE, int(not getenv("AMD_DISABLE_SDMA")), True
-  host_paddrs, host_unmap = staticmethod(host_paddrs), staticmethod(host_unmap)
-  target_props:dict[str, Any] = {} # its arch says it all
-  vram_used:Any
-
-  def __init__(self, dev:AMDDevice, dev_id:int):
-    self.dev, self.report = dev, list[str]()
-    gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
-    if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
-    self.count, (self.name, pci_id) = len(gpus), gpus[dev_id]
-    self.arch, self.host_dev = DEV.target("AMD").arch or PCI_IDS[pci_id], Device.canonicalize(f"{host_of()}:{dev_id}")
-
-    # the memory of the gpu, and its state: python and the programs share it
-    fcntl.lockf(lock_fd:=flock_acquire(f"am_{self.name}.lock"), fcntl.LOCK_EX) # am_smi does not read a gpu that boots
-    state = Buffer(host_of(), sz:=ctypes.sizeof(State), initial_value=bytes(sz))
-    self.state = State.from_address(state.host.addr)
-    self.bars = pci_open(self.name, self.state, 0, "bus") # no flr on amd
-
-    # what the programs link to
-    Compiled.link_bufs[to_name(self.host_dev, "am_state")] = state
-
-    # boot
-    self.state.force_reset = getenv("AM_RESET", 0) == 1
-    self.run(am_init_state)
-    self.run(am_init, am_init_blocks(self.arch, bool(self.state.partial)))
-    self.vram_used = self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
-    self.vram_used[0] = 0
-    fcntl.lockf(lock_fd, fcntl.LOCK_UN)
-
-  def run(self, fn:Callable[..., UOp], *args): # a program of am, on this gpu
-    linear = host_link(fn(state_for(self.host_dev), self.arch, *args))
-    exec_kernel(ExecContext(), call:=linear.src[0].without_after, call.src[0], device=host_of()) # run_linear waits for the host: also for a stuck gpu
-    err, self.state.err = self.state.err, 0
-    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
-
-  def create_queue(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer|None, idx:int) -> Buffer: # its doorbell. sdma has no eop
-    ring_va, gart_va = ring.get_buf(self.dev.device), gart.get_buf(self.dev.device)
-    args = (ring_va, ring.nbytes, gart_va + rptr, gart_va + wptr)
-    if eop is None: self.run(sdma_setup_ring, *args, idx)
-    else: self.run(gfx_setup_ring, *args, eop._buf, eop.nbytes, idx)
-    doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA if eop is None else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
-    return self.bars[2].view(8, doorbell * 8).ensure_allocated()
-
-  def p2p_paddrs(self, paddr:int, size:int) -> tuple[list[int], bool]: # its vram, for another gpu: over xgmi in a hive, else system memory
-    start = paddr + (self.state.paddr_base if self.state.hive else bus_addr(self.bars[0]))
-    return list(range(start, start + size, 0x1000)), not self.state.hive
-
-  def sleep(self, timeout:int):
-    if self.state.irq:
-      (poller:=select.poll()).register(self.state.irq, select.POLLIN)
-      if poller.poll(timeout): os.read(self.state.irq, 8)
-    self.report = ih_interrupt_handler(self)
-    if self.state.fault: raise RuntimeError("Device is in error state")
-
-  def on_device_hang(self): # the engines start over, with the queues they had
-    report, self.report = self.report + ih_interrupt_handler(self), []
-    self.run(am_recover)
-    for q in self.dev.queues.values():
-      q.put_value.host[:] = q.write_ptr.host[:] = bytes(8)
-      self.create_queue(*q.params)
-    if xccs_for(self.dev.device) > 1: self.dev.xcc_barrier_prog.host.view(fmt='I')[0] = 0
-    for tl in (x.timeline.host.view(fmt='Q') for x in (self.dev, Device[host_of(self.dev.device)])): tl[0] = tl[1] # the host waits on this device too
-    self.dev.error_state.host.view(fmt='q')[0] = 0
-    raise RuntimeError("\n".join(["Device hang detected", *report]))
-
-  def device_fini(self):
-    ih_interrupt_handler(self)
-    self.run(am_fini)
-
-# the gpu behind a usb controller: am runs on the 8051, a block at a time
-
-@uopfunc
-def usb_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp: # msg1 is the sram of the 8051: vram is far from it, the host fills its sram fast
-  return mem_copy(s, usb_mem(s.device, "sram", dtypes.uint32), 0, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
-
-class USBIface(PCIIface):
-  host_size, copy, can_recover = 2 << 20, 0, False # kernels copy, its sdma is not used
-
-  def host_paddrs(self, addr:int, size:int) -> list[int]: return list(range(addr, addr + size, 0x1000))
-  def host_unmap(self, paddr:int, size:int): pass
-
-  def __init__(self, dev:AMDDevice, dev_id:int):
-    self.dev, self.count, self.host = dev, 1, Device.canonicalize(f"ASM24:{dev_id}")
-    self.name, node = self.host, cast(ASM24Device, Device[self.host])
-    self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
-    dev.error_state = node.error_state
-    self.arch = DEV.target("AMD").arch or PCI_IDS[pci_id]
-
-    self.state = State.from_buffer(bytearray(sz:=ctypes.sizeof(State)))
-    sram = cast(Buffer, Compiled.link_bufs[to_name(self.host, "sram")]).ensure_allocated()
-    for i, bar in self.bars.items(): self.state.bars[i][0] = bar._buf
-    self.node_state = cast(Buffer, Compiled.link_bufs.setdefault(to_name(self.host, "am_state"), Buffer(self.host, sz))) # programs stay linked to it
-
-    # the 8051 has no room for the large data of its programs: it is in vram, past what a boot uses
-    self.state.cfg, self.state.force_reset = cfg, getenv("AM_RESET", 0) == 1
-    self.vram, node.allocator.gpu = TLSFAllocator(16 << 20, base=256 << 20), self
-    self.vram_used = [0]
-    self.run(am_init_state)
-    blocks = am_init_blocks(self.arch, bool(self.state.partial))
-    # all are built before one compiles: that moves the numbers of the loops, and their cache keys
-    blocks = [(usb_prep_msg1, *args) if init_hw is psp_prep_msg1 else (init_hw, *args) for init_hw, *args in blocks]
-    steps = [(init_hw, init_hw(state_for(self.host), self.arch, *args)) for init_hw, *args in blocks]
-    for init_hw, program in steps:
-      self.run_program(program)
-      if init_hw is am_reset: # a reset takes the bars, and ends the copies of a killed process
-        libusb.libusb_set_interface_alt_setting(node.handle, 0, 0)
-        usb_open(self.host, cfg)
-        self.state.msg1 = gmc_map_msg1(self, sram._buf)
-
-  def on_device_hang(self): pass # synchronize raises what failed
-
-  def run(self, fn:Callable[..., UOp], *args): self.run_program(fn(state_for(self.host), self.arch, *args))
-
-  def run_program(self, program:UOp):
-    self.node_state.host[:] = bytes(self.state)
-    run_linear(host_link(program), update_stats=False)
-    ctypes.memmove(ctypes.addressof(self.state), self.node_state.host[:], ctypes.sizeof(State))
-    err, self.state.err = self.state.err, 0
-    if err: raise RuntimeError(f"am {self.name}: {self.state.err_msg.decode()}")
-
-# *****************
-# the device: its memory is planned here
+# *** memory
 
 class AMDAllocator(Allocator['AMDDevice']):
-  def __init__(self, dev:AMDDevice):
-    super().__init__(dev)
-    dev.iface.vram, self.host_ptes = gmc_init_pages(dev.iface)
-    self.window = TLSFAllocator(dev.iface.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
+  @functools.cached_property
+  def window(self) -> TLSFAllocator: return TLSFAllocator(self.dev.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000) # of host memory
+  @functools.cached_property
+  def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch) # of a gpu that booted
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
-    self.dev.iface.vram_used[0] += size // 0x1000
+    paddr = self.vram.alloc(size:=round_up(size, 0x1000))
+    self.dev.vram_used[0] += size // 0x1000
     cpu_access = options.host or options.cpu_access or not self.dev.props["copy"]
-    return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size) if cpu_access else None)
+    return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.bars[0].host.view(paddr, size) if cpu_access else None)
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
-    vram = self.dev.iface.vram
-    self.dev.iface.vram_used[0] -= vram.blocks[storage.meta - vram.base][0] // 0x1000
-    vram.free(storage.meta)
+    self.dev.vram_used[0] -= self.vram.blocks[storage.meta - self.vram.base][0] // 0x1000
+    self.vram.free(storage.meta)
 
   def _map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it, or memory of another gpu
-    iface, peer, size, system = self.dev.iface, Device[buf.device], round_up(buf.nbytes, 0x1000), True
+    peer, size, system = Device[buf.device], round_up(buf.nbytes, 0x1000), True
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
-    if isinstance(peer, AMDDevice): paddrs, system = peer.iface.p2p_paddrs(buf.meta, size)
+    if isinstance(peer, AMDDevice): # its vram: over xgmi in a hive, else system memory
+      start, system = buf.meta + (peer.state.paddr_base if peer.state.hive else bus_addr(peer.bars[0])), not peer.state.hive
+      paddrs = list(range(start, start + size, 0x1000))
+    elif buf.device == self.dev.props.get("host"): paddrs = list(range(buf._buf, buf._buf + size, 0x1000)) # its controller is on the bus
     elif isinstance(buf.meta, int): paddrs = list(range(bar:=bus_addr(buf), bar + size, 0x1000)) # a bar of pci_open
-    else: paddrs = iface.host_paddrs(buf._buf, size)
-    flags = gmc_pte(iface.arch, 0, am.AMDGPU_VM_PTB, 0, system=system, uncached=True, snooped=True)
+    else: paddrs = host_paddrs(buf._buf, size)
+    flags = gmc_pte(self.dev.arch, 0, am.AMDGPU_VM_PTB, 0, system=system, uncached=True, snooped=True)
     ptes = array.array('Q', [paddr | flags for paddr in paddrs])
     self.write_ptes(va:=self.window.alloc(len(ptes) * 0x1000), ptes)
     return BufferStorage(va, (len(ptes), None if isinstance(buf.meta, int) else paddrs[0]))
@@ -387,57 +59,362 @@ class AMDAllocator(Allocator['AMDDevice']):
   def _unmap(self, mapping:BufferStorage):
     pages, paddr = mapping.meta
     self.write_ptes(mapping.buf, array.array('Q', bytes(pages * 8)))
-    self.dev.iface.run(gmc_flush_tlb)
-    if paddr is not None: self.dev.iface.host_unmap(paddr, pages * 0x1000)
+    self.dev.run(gmc_flush_tlb)
+    if paddr is not None: host_unmap(paddr, pages * 0x1000)
     self.window.free(mapping.buf)
 
   def write_ptes(self, va:int, ptes:array.array): # one write, whatever the size
-    self.dev.iface.bars[0].host.view(self.host_ptes + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
+    self.dev.bars[0].host.view(HOST_PTES + (va - HOST) // 0x1000 * 8, len(ptes) * 8, fmt='Q')[:] = ptes
 
-@dataclass(frozen=True)
-class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; params:tuple # noqa: E702
+# *** state
 
-def _mock(iface, name=None): return type(name or f"MOCK{iface.__name__}", (iface,), {})
+class DevState(State):
+  _fields_ = [("queues", QueueState * (1 + SDMA_RINGS)), ("kfd", ctypes.c_int32), ("drm", ctypes.c_int32)] + \
+             [(name, ctypes.c_uint32) for name in ("gpu_id", "render_minor", "xccs", "queue_priority", "ctl_stack_size", "ctx_save_restore_size")] + \
+             [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3)] # queues: compute, then the sdma engines
+
+# *** kfd: the kernel boots the gpu, maps its memory and makes its queues
+
+KFD_MEM = kfd.KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE | kfd.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE | kfd.KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+KFD_VRAM = KFD_MEM | kfd.KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+KFD_UNCACHED = KFD_MEM | kfd.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | kfd.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED
+KFD_GTT = KFD_UNCACHED | kfd.KFD_IOC_ALLOC_MEM_FLAGS_GTT | kfd.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+
+kfd_event_page = (ctypes.c_uint64 * 1)() # its handle: a process has one, for all its gpus
+Compiled.link_bufs["kfd_event_page"] = lambda b: Buffer(host_of(), 8, memoryview(kfd_event_page))
+
+@functools.cache
+def kfd_nodes() -> list[dict[str, int]]: # the gpus of the kernel: the properties of each, and its shader engines and cus in an xcc
+  nodes, path = [], "/sys/devices/virtual/kfd/kfd/topology/nodes"
+  for i in sorted(FileIOInterface(path).listdir(), key=int) if FileIOInterface.exists("/dev/kfd") else []:
+    with contextlib.suppress(OSError): # the gpu may be of another container
+      node = {"num_xcc": 1, "gpu_id": int(FileIOInterface(f"{path}/{i}/gpu_id").read())}
+      node |= {(prop:=line.split())[0]: int(prop[1]) for line in FileIOInterface(f"{path}/{i}/properties").read().splitlines()}
+      if node["gpu_id"] == 0: continue # a cpu
+      node["se"] = node["array_count"] // node["simd_arrays_per_engine"] // node["num_xcc"]
+      node["cu"] = node["simd_count"] // node["simd_per_cu"] // node["num_xcc"]
+      nodes.append(node)
+  return filter_visible_devices(nodes, "AMD")
+
+@functools.cache
+def kfd_dev_cnt() -> int: # a row gets which gpu it is, and what its queues need
+  for row, node in zip(AMDDevice.states, kfd_nodes()):
+    row.gpu_id, row.render_minor, row.xccs = node["gpu_id"], node["drm_render_minor"], node["num_xcc"]
+    row.queue_priority = getenv("AMD_KFD_QUEUE_PRIORITY", 7)
+
+    # https://gitlab.freedesktop.org/agd5f/linux/-/blob/a1fc9f584c4aaf8bc1ebfa459fc57a3f26a290d8/drivers/gpu/drm/amd/amdkfd/kfd_queue.c#L391
+    cu, target, gfx9 = node["cu"], node["gfx_target_version"], node["gfx_target_version"] < 100000
+    waves = min(cu * 40, node["se"] * row.xccs * 512) if gfx9 else cu * node["max_waves_per_simd"] * node["simd_per_cu"]
+    vgprs = 0x60000 if target in {110000, 110001, 110501, 120000, 120001} else 0x80000 if gfx9 else 0x40000
+    lds, sgprs, hwregs = node["lds_size_in_kb"] << 10 if target // 100 == 905 else 0x10000, 0x4000, 0x1000
+    row.ctl_stack_size = round_up((8 if gfx9 else 12) * waves + 48, mmap.PAGESIZE)
+    row.ctx_save_restore_size = round_up((vgprs + sgprs + lds + hwregs) * cu, mmap.PAGESIZE) + row.ctl_stack_size
+    row.cwsr_size = round_up((row.ctx_save_restore_size + round_up(waves * 32, 64)) * row.xccs, mmap.PAGESIZE)
+  return len(kfd_nodes())
+
+def kfd_props(node:dict[str, int]) -> dict[str, Any]: # what the compiler has to know
+  ips = f"/sys/class/drm/renderD{node['drm_render_minor']}/device/ip_discovery/die/0"
+  vers = [[FileIOInterface(f"{ips}/{ip}/0/{part}").read().strip() for part in ("major", "minor", "revision")] for ip in (am.GC_HWID, am.NBIF_HWID)]
+
+  drm, info = FileIOInterface(f"/dev/dri/renderD{node['drm_render_minor']}", os.O_RDWR), amdgpu_drm.struct_drm_amdgpu_info_device()
+  amdgpu_drm.DRM_IOCTL_AMDGPU_INFO(drm, query=amdgpu_drm.AMDGPU_INFO_DEV_INFO, return_pointer=ctypes.addressof(info), return_size=ctypes.sizeof(info))
+  wgps = itertools.product(range(node["se"]), range(2), range(node["cu_per_simd_array"] // 2))
+  wgp_mask = sum(((info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3 == 0x3) << i for i, (se, sa, wgp) in enumerate(wgps))
+  props = {"gc": ".".join(vers[0]), "nbio": ".".join(vers[1]), "se": node["se"], "cu": node["cu"], "cu_per_sa": node["cu_per_simd_array"]}
+  return props | {"xccs": node["num_xcc"], "doorbells": node["num_xcc"], "lds": node["lds_size_in_kb"], "wgp_mask": wgp_mask, "copy_queues": 1}
+
+def kfd_ioctl(s:UOp, ioctl:functools.partial, outs:tuple[str, ...]=(), err:str="", **fields:UOp|int) -> list[UOp]: # the kernel fills in outs
+  fd, struct_t = s.cfield(DevState.kfd).load().cast(dtypes.int32), ioctl.args[3]
+  words = [UOp.const(0, dtypes.uint64)] * (struct_t.SIZE // 8)
+  for field, val in ((getattr(struct_t, name), val) for name, val in fields.items()):
+    words[field.offset // 8] |= UOp.const(val, dtypes.uint64) << field.offset % 8 * 8
+  args = UOp.placeholder((len(words),), dtypes.uint64, addrspace=AddrSpace.REG)
+  args = args.after(*[args.after(s).index(i).store(word) for i, word in enumerate(words)])
+  rc = UOp.ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd(ioctl), dtypes.uint32), args.index(0))
+  s = wait_cond(s.after(rc), lambda s: (s, rc.eq(0)), timeout_ms=0, err=err or f"{struct_t.__name__[len('struct_kfd_'):-len('_args')]} failed")
+  got = [(args.after(s).index(field.offset // 8).load() >> field.offset % 8 * 8, field.size) for field in (getattr(struct_t, name) for name in outs)]
+  return [s] + [word.cast({4: dtypes.uint32, 8: dtypes.uint64}[size]) for word, size in got]
+
+def kfd_map(s:UOp, handle:UOp) -> UOp:
+  gpus = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  addr = UOp.ccall(libc.memset, gpus.after(s).index(0), 0, UOp.const(4, dtypes.uint64)) # it returns where the memory is
+  s = s.after(gpus.after(addr).index(0).store(s.cfield(DevState.gpu_id).load()))
+  return kfd_ioctl(s, kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, handle=handle, device_ids_array_ptr=addr, n_devices=1)[0]
+
+def kfd_mmap(s:UOp, addr:UOp|int, size:UOp|int, prot:int, flags:int, fd:UOp|int, offset:UOp|int) -> UOp:
+  size, offset = UOp.const(size, dtypes.uint64), UOp.const(offset, dtypes.int64)
+  return UOp.ccall(libc.mmap, UOp.const(addr, dtypes.uint64).after(s), size, prot, flags, fd, offset)
+
+def kfd_alloc(s:UOp, size:UOp|int, flags:int) -> tuple[UOp, UOp, UOp]: # memory at one address here and on the gpu, and its handle
+  gpu_id, drm = s.cfield(DevState.gpu_id).load(), s.cfield(DevState.drm).load().cast(dtypes.int32)
+  va = kfd_mmap(s, 0, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+  s, handle, offset = kfd_ioctl(s, kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, ("handle", "mmap_offset"), va_addr=va, size=size, gpu_id=gpu_id, flags=flags)
+  mapped = kfd_mmap(s, va, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, drm, offset)
+  return kfd_map(s.after(mapped), handle), va, handle
+
+@uopfunc
+def kfd_make_events(s:UOp, arch:str) -> UOp:
+  page, fd = UOp.extern((1,), dtypes.uint64, s.device, "kfd_event_page"), s.cfield(DevState.kfd).load().cast(dtypes.int32)
+  def make_page(s:UOp) -> UOp:
+    s, _, handle = kfd_alloc(s, 0x8000, KFD_GTT)
+    s = kfd_ioctl(s, kfd.AMDKFD_IOC_CREATE_EVENT, event_page_offset=handle)[0]
+    return s.after(page.after(s).index(0).store(handle))
+  s = s.after(UOp.ccall(libc.dll.flock, fd, fcntl.LOCK_EX)) # the first of the gpus that boot at once makes the page
+  s = UOp.cond(page.after(s).index(0).load().eq(0), make_page, s)
+  s = s.after(UOp.ccall(libc.dll.flock, fd.after(s), fcntl.LOCK_UN))
+  s = kfd_map(s, page.after(s).index(0).load())
+
+  for i, kind in enumerate((kfd.KFD_IOC_EVENT_SIGNAL, kfd.KFD_IOC_EVENT_MEMORY, kfd.KFD_IOC_EVENT_HW_EXCEPTION)):
+    s, event_id = kfd_ioctl(s, kfd.AMDKFD_IOC_CREATE_EVENT, ("event_id",), event_type=kind, auto_reset=int(kind == kfd.KFD_IOC_EVENT_SIGNAL))
+    s = s.after(s.cfield(DevState.events).reshape((3, -1))[i].cfield(kfd.struct_kfd_event_data.event_id).store(event_id))
+  return s.sink()
+
+@uopfunc
+def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp: # compute has a queue on every xcc: their ring is the same, their doorbells are in a row
+  s, ring, _ = kfd_alloc(s, RING_SIZE, KFD_GTT)
+  s, ptrs, _ = kfd_alloc(s, 0x1000, KFD_GTT) # the write pointer, then the read pointer of each xcc
+  args:dict[str, UOp|int] = dict(ring_base_address=ring, ring_size=RING_SIZE, write_pointer_address=ptrs)
+  args |= {name: s.cfield(getattr(DevState, name)).load() for name in ("gpu_id", "queue_priority")}
+  if i == 0:
+    s, eop, _ = kfd_alloc(s, 0x1000, KFD_VRAM)
+    s, cwsr, _ = kfd_alloc(s, s.cfield(DevState.cwsr_size).load(), KFD_VRAM)
+    args |= dict(eop_buffer_address=eop, eop_buffer_size=0x1000, ctx_save_restore_address=cwsr)
+    args |= {name: s.cfield(getattr(DevState, name)).load() for name in ("ctx_save_restore_size", "ctl_stack_size")}
+    kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, s.cfield(DevState.xccs).load(), ""
+  else: kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_SDMA, UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1"
+
+  state = s.cfield(DevState.queues).reshape((1 + SDMA_RINGS, -1))[i]
+  slot = (xcc:=UOp.range(xccs.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint64) * 8
+  args |= dict(queue_type=kind, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, read_pointer_address=ptrs + 8 + slot)
+  made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args)
+  s = s.after(UOp(Ops.NOOP).after(state.after(made).cfield(QueueState.doorbell).store(doorbell - slot)).end(xcc))
+
+  # the doorbells of a process are two pages of /dev/kfd
+  offset, fd = state.after(s).cfield(QueueState.doorbell).load(), s.cfield(DevState.kfd).load().cast(dtypes.int32)
+  page = kfd_mmap(s, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, offset & ~0x1fff)
+  row = [(QueueState.ring, ring), (QueueState.write_ptr, ptrs), (QueueState.doorbell, page + (offset & 0x1fff)), (QueueState.put_value, 0)]
+  return s.after(*[state.after(page).cfield(field).store(val) for field, val in row]).sink()
+
+@uopfunc
+def kfd_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a gpu of the kernel to its queues
+  path = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
+  minor, fmt = s.cfield(DevState.render_minor).load(), UOp(Ops.BINARY, arg=b"/dev/dri/renderD%d\0")
+  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), fmt.index(0), minor)
+  files = [UOp(Ops.BINARY, arg=b"/dev/kfd\0").index(0), path.after(named).index(0)]
+  fds = [UOp.ccall(libc.dll.open, file, os.O_RDWR | os.O_CLOEXEC) for file in files]
+  s = s.after(*[s.cfield(field).store(fd.cast(dtypes.uint32)) for field, fd in zip((DevState.kfd, DevState.drm), fds)])
+  s = wait_cond(s, lambda s: (s, (fds[0] >= 0) & (fds[1] >= 0)), timeout_ms=0, err="/dev/kfd or its render node does not open")
+
+  s, major, minor = kfd_ioctl(s, kfd.AMDKFD_IOC_GET_VERSION, ("major_version", "minor_version"))
+  s = kfd_ioctl(s, kfd.AMDKFD_IOC_ACQUIRE_VM, drm_fd=s.cfield(DevState.drm).load(), gpu_id=s.cfield(DevState.gpu_id).load())[0]
+  s = UOp.cond((major << 16 | minor) >= (1 << 16 | 14), lambda s: kfd_ioctl(s, kfd.AMDKFD_IOC_RUNTIME_ENABLE, mode_mask=0)[0], s)
+  s = s.after(kfd_make_events(s, arch))
+  s = s.after(kfd_make_queue(s, arch, 0))
+  return UOp.cond(s.cfield(DevState.sdma).load().ne(0), lambda s: s.after(kfd_make_queue(s, arch, 1)), s).sink()
+
+class KFDAllocator(Allocator['AMDDevice']):
+  @functools.cached_property
+  def kfd(self) -> FileIOInterface: return FileIOInterface(fd=self.dev.state.kfd) # of a gpu that booted
+  @functools.cached_property
+  def drm(self) -> FileIOInterface: return FileIOInterface(fd=self.dev.state.drm)
+
+  def _alloc(self, size:int, options:BufferSpec, cpu_addr:int|None=None) -> BufferStorage: # cpu_addr: the memory is there already
+    cpu_access, userptr = options.host or options.cpu_access or not self.dev.props["copy"], options.host and not options.uncached
+    flags = KFD_UNCACHED if options.uncached or cpu_addr else KFD_MEM
+    if options.uncached: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_GTT
+    else: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_USERPTR if userptr else kfd.KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+    if cpu_access: flags |= kfd.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC
+
+    prot, kind = (mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED) if userptr else (0, mmap.MAP_PRIVATE | MAP_NORESERVE)
+    addr = cpu_addr or FileIOInterface.anon_mmap(0, size, prot, kind | mmap.MAP_ANONYMOUS, 0)
+    args = dict(va_addr=addr, size=size, gpu_id=self.dev.state.gpu_id, flags=flags, mmap_offset=addr if userptr else 0)
+    try: mem = kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(self.kfd, **args)
+    except OSError as e:
+      hint = ". Ensure the resizable BAR option is enabled on your system" if e.errno == errno.EINVAL and cpu_access and not userptr else ""
+      raise MemoryError(f"Cannot allocate {size} bytes{hint}") from e
+    if not userptr: self.drm.mmap(addr, mem.size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, mem.mmap_offset)
+    self.gpu_map(kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, mem.handle)
+    return BufferStorage(addr, mem, MMIOInterface(addr, mem.size, fmt='B') if cpu_access else None)
+
+  def _free(self, storage:BufferStorage, options:BufferSpec):
+    self.dev.synchronize()
+    self.gpu_map(kfd.AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, storage.meta.handle)
+    FileIOInterface.munmap(storage.buf, storage.meta.size)
+    kfd.AMDKFD_IOC_FREE_MEMORY_OF_GPU(self.kfd, handle=storage.meta.handle)
+
+  def _map(self, buf:Buffer) -> BufferStorage: # host memory gets a handle of this gpu, memory of another gpu has one
+    if isinstance(Device[buf.device], AMDDevice):
+      self.gpu_map(kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, buf.meta.handle)
+      return BufferStorage(buf._buf, (buf.meta.handle, False))
+    if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
+    return replace(mem:=self._alloc(buf.nbytes, BufferSpec(host=True), buf._buf), meta=(mem.meta.handle, True))
+
+  def _unmap(self, mapping:BufferStorage):
+    handle, owned = mapping.meta
+    self.gpu_map(kfd.AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, handle)
+    if owned: kfd.AMDKFD_IOC_FREE_MEMORY_OF_GPU(self.kfd, handle=handle)
+
+  def gpu_map(self, ioctl:functools.partial, handle:int):
+    gpus = (ctypes.c_uint32 * 1)(self.dev.state.gpu_id)
+    assert ioctl(self.kfd, handle=handle, device_ids_array_ptr=ctypes.addressof(gpus), n_devices=1).n_success == 1
+
+def kfd_wait_events(dev:AMDDevice, timeout_ms:int) -> list[str]: # what the gpu faulted with
+  events, fd = dev.state.events, cast(KFDAllocator, dev.allocator).kfd
+  kfd.AMDKFD_IOC_WAIT_EVENTS(fd, events_ptr=ctypes.addressof(events), num_events=3, wait_for_all=0, timeout=timeout_ms)
+  def _str(st): return ' '.join(f'{k[0]}={getattr(st, k[0])}' for k in st._real_fields_)
+  mem, hw = events[1].memory_exception_data, events[2].hw_exception_data
+  report = [f"MMU fault: 0x{mem.va:X} | {_str(mem.failure)}"] if mem.gpu_id else []
+  if hw.gpu_id: report += [f"HW fault: {_str(hw)}"]
+  dev.state.fault = len(report) > 0
+  return report
+
+def kfd_require_profile_mode(node:dict[str, int]): # pmc and sqtt need a stable power state
+  power = f"/sys/class/drm/renderD{node['drm_render_minor']}/device/power_dpm_force_performance_level"
+  atexit.register(write_sysfs, power, FileIOInterface(power).read().strip(), "Failed to restore the power state")
+  write_sysfs(power, "profile_standard", "PMC/SQTT requires a stable power state")
+
+# *** pci
+
+@functools.cache
+def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu it is
+  gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
+  for row, (name, pci_id) in zip(AMDDevice.states, gpus): row.name, row.ids = name.encode(), pci_id << 16 | 0x1002
+  return len(gpus)
+
+@uopfunc
+def pci_export_queues(s:UOp, arch:str) -> UOp:
+  bars = s.cfield(DevState.bars).bitcast(dtypes.uint64).reshape((6, 3))
+  vram, doorbells = [bars.index(bar, 0).load() for bar in (0, 2)]
+  for i in range(1 + SDMA_RINGS):
+    queue = s.cfield(DevState.queues).reshape((1 + SDMA_RINGS, -1))[i]
+    ring, write_ptr = vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8
+    doorbell = doorbells + 8 * (am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0)
+    row = [(QueueState.ring, ring), (QueueState.write_ptr, write_ptr), (QueueState.doorbell, doorbell), (QueueState.put_value, 0)]
+    s = s.after(*[queue.cfield(field).store(val) for field, val in row])
+  return s.sink()
+
+@uopfunc
+def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a gpu
+  s = s.after(pci_dev_open(s, "am", 0, "bus")) # no flr on amd
+  s = s.after(am_init(s, arch, [(am_boot,), (gmc_init_tables,), (am_setup_queues,), (pci_export_queues,)]))
+  return pci_lockf(s, os.F_ULOCK).sink()
+
+@uopfunc
+def pci_reset_gpu(s:UOp, arch:str) -> UOp: return am_init(s, arch, [(am_recover,), (am_setup_queues,), (pci_export_queues,)]).sink()
+
+# *** usb: a gpu behind a controller, its programs run on the 8051 in there
+
+USB_HOST_SIZE = 2 << 20 # only the memory of the controller is mapped
+
+@functools.cache
+def usb_dev_cnt() -> int: # a controller has one gpu
+  try: node = Device["ASM24"].device
+  except RuntimeError: return 0
+  row, (bars, pci_id) = AMDDevice.states[0], usb_open(node, bus:=4)
+  row.name, row.ids, row.cfg = node.encode(), pci_id << 16 | 0x1002, bus # the fd of its config space is its bus
+  for i, bar in bars.items(): row.bars[i][:] = bar._buf, bar.options.external_ptr, bar.nbytes
+  return 1
+
+@uopfunc
+def usb_map_msg1(s:UOp, arch:str) -> UOp: # msg1 is the sram of the controller: the GB of the bus it is in is one entry
+  mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
+  sram, table = usb_mem(s.device, "sram").getaddr(s.device), UOp.const(PSP_MSG1, dtypes.uint64)
+  entry = pte(am.AMDGPU_VM_PDB1, sram - sram % (1 << 30), align=1 << 30, system=True, uncached=True)
+  s = s.after(mem.after(s).index(ROOT_PT // 8 + (HOST >> 39)).store(pte(am.AMDGPU_VM_PDB2, table, table=True)))
+  s = s.after(mem.after(s).index(PSP_MSG1 // 8).store(entry))
+  return s.after(s.cfield(State.msg1).store(sram % (1 << 30) | HOST)).sink() # sdcc loses a sum with a multiple of 1 << 32
+
+@uopfunc
+def usb_init_gpu(s:UOp, arch:str) -> UOp: # one program of this machine: it loads a block into the 8051 and runs it, then the next
+  node, blocks, kept = s.device, am_init_blocks(arch, False), len(am_init_blocks(arch, True))
+  def run(s:UOp, call:UOp) -> UOp: return s.after(make_submit(call, q=queue_param(node, "COMPUTE:0"), deps=(s,)))
+  def run_blocks(s:UOp, name:str, blocks:list[tuple]) -> UOp:
+    for i, (fn, *args) in enumerate(blocks):
+      if fn is not psp_prep_msg1: s = run(s, am_init(s.without_after, arch, [(fn, *args)], name=f"{name}_{i}"))
+      else: s = mem_copy(s, usb_mem(node, "sram"), 0, pad_bytes(bytes(args[0]) + bytes(4), 16), host=True) # the host fills it
+    return s
+
+  def full(s:UOp) -> UOp: # a reset takes the bars, and ends the copies of a killed process
+    s = run_blocks(s, "usb_reset", blocks[:1])
+    handle = usb_host(node, "usb_control").after(s).cfield(libusb.struct_libusb_transfer.dev_handle).load()
+    s = s.after(UOp.ccall(libusb.libusb_set_interface_alt_setting, handle, 0, 0))
+    s = run(run(s, pci_setup(usb_mem(node, "pci_state"), 4)), usb_map_msg1(s.without_after, arch))
+    return run_blocks(s, "usb_full", blocks[1:-kept])
+
+  s = run_blocks(s, "usb_state", [(am_init_state,)])
+  here = UOp.alloc((1,), dtypes.uint64, device=host_of(), name="partial")
+  partial = here.after(UOp.ccall(libc.memcpy, here.after(s).index(0), s.cfield(State.partial), UOp.const(8, dtypes.uint64))).index(0).load()
+  s = UOp.cond(partial.eq(0), full, s)
+  tables, queues = (gmc_init_tables, USB_HOST_SIZE), [(am_setup_queues,), (pci_export_queues,)]
+  return run_blocks(s, "usb_kept", [*blocks[-kept:], tables, *queues]).sink()
+
+# *** device
 
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
-  ifaces = [KFDIface, PCIIface, USBIface, _mock(KFDIface, "MOCKIface"), _mock(KFDIface), _mock(PCIIface), _mock(USBIface)]
-  timestamp_divider = 100.0  # AMD GPU clock: ticks/us
-  sleep_timeout_ms = 200
-
-  def is_am(self) -> bool: return isinstance(self.iface, PCIIface)
+  timestamp_divider, sleep_timeout_ms = 100.0, 200 # the clock of the gpu ticks 100 times a us
+  states = (DevState * 16)()
+  ifaces = {"KFD": DevIface(kfd_dev_cnt, kfd_init_gpu, None, None), "PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, pci_reset_gpu),
+            "USB": DevIface(usb_dev_cnt, usb_init_gpu, am_fini, None)}
 
   def __init__(self, device:str=""):
-    self.iface = self._select_iface(device)
-    self.can_recover, self.queues = self.iface.can_recover, dict[str, AMDQueue]()
-    allocator = KFDAllocator(self) if isinstance(self.iface, KFDIface) else AMDAllocator(self)
-    super().__init__(device, allocator, None, arch=(arch:=self.iface.arch), props=CUS.get(arch, {}) | self.iface.target_props | {"copy": 0})
-    self.props["copy"] = self.iface.copy # queue setup allocates buffers that check it
-    self.target = self.iface.target if isinstance(self.iface, KFDIface) else VERSIONS[arch]["gc"]
+    self.iface, self.report = self._select_iface(device), list[str]()
+    usb, self.can_recover, self.name = self.interface == "USB", self.iface.reset is not None, self.state.name.decode()
+    self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not usb and not getenv("AMD_DISABLE_SDMA")
+    self.host_size = USB_HOST_SIZE if usb else HOST_SIZE
+    allocator:Allocator = KFDAllocator(self) if self.interface == "KFD" else AMDAllocator(self)
 
-    # the ring and its pointers are made when a program first links them
-    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(8)])
-    Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, q=q: getattr(self.queue(q), n) for q in queues for n in names}
+    if self.interface == "KFD":
+      version, props = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node)
+      self.target = (version // 10000, version // 100 % 100, version % 100)
+      arch = DEV.target("AMD").arch or "gfx%d%x%x" % self.target
+      if (pmc_on() or sqtt_on()) and self.target[0] != 9: kfd_require_profile_mode(node)
+    else:
+      arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
+      props, self.target = {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)} | ({"host": self.name} if usb else {}), VERSIONS[arch]["gc"]
+    super().__init__(device, allocator, None, arch, CUS.get(arch, {}) | props | {"copy": self.state.sdma})
+
+    if usb: # the 8051 has no room for the large data of its programs: it is where the first sdma ring would be
+      controller, self.vram = cast(ASM24Device, Device[self.name]), TLSFAllocator(RING_SIZE, base=RINGS + RING_SIZE)
+      controller.allocator.gpu, self.error_state = self, controller.error_state
+
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
-
     self.prof = AMDProfiler(self.device)
 
-  def on_device_hang(self): self.iface.on_device_hang()
+  @functools.cached_property
+  def bars(self) -> dict[int, Buffer]: # of a gpu that booted
+    if self.interface == "PCI": return pci_bars(self.state)
+    return {i: Buffer(self.name, size, options=BufferSpec(external_ptr=start)) for i, (addr, start, size) in enumerate(self.state.bars) if addr}
+  @functools.cached_property
+  def vram_used(self) -> MMIOInterface|list[int]: # in pages, am_smi reads it
+    return self.bars[0].host.view(VRAM_USED, 4, fmt='I') if self.interface == "PCI" else [0]
 
-  def queue(self, name:str) -> AMDQueue:
-    if name in self.queues: return self.queues[name]
-    rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
-    spec = BufferSpec(uncached=True, cpu_access=True)
-    ring_dev, allocator = (self.device, self.allocator) if isinstance(self.iface, (KFDIface, USBIface)) else (host_of(), None)
-    ring = Buffer(ring_dev, RING_SIZE, options=spec, preallocate=True, allocator=allocator)
-    gart = Buffer(ring_dev, 0x100, options=spec, initial_value=bytes(0x100), allocator=allocator)
-    eop = Buffer(self.device, 0x1000, preallocate=True, allocator=self.allocator) if name.startswith("COMPUTE") else None
-    doorbell = self.iface.create_queue(*(params:=(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))))
-    put_value = Buffer(self.props.get("host", host_of()), 8, initial_value=bytes(8))
-    self.queues[name] = AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, put_value, params)
-    return self.queues[name]
+  def is_am(self) -> bool: return self.interface != "KFD"
+
+  def on_sleep(self):
+    if self.state.irq:
+      (poller:=select.poll()).register(self.state.irq, select.POLLIN)
+      if poller.poll(self.sleep_timeout_ms): os.read(self.state.irq, 8)
+    self.report = ih_interrupt_handler(self) if self.is_am() else kfd_wait_events(self, self.sleep_timeout_ms)
+    if self.state.fault: raise RuntimeError("Device is in error state")
+
+  def on_device_hang(self): # the engines start over, with the queues they had
+    if self.interface == "KFD": raise RuntimeError("\n".join(["Device hang detected", *kfd_wait_events(self, 1)]))
+    if not self.can_recover: return # a usb gpu: synchronize raises what failed
+    report, self.report = self.report + ih_interrupt_handler(self), []
+    self.run(self.iface.reset)
+    if xccs_for(self.device) > 1: self.xcc_barrier_prog.host.view(fmt='I')[0] = 0
+    for tl in (x.timeline.host.view(fmt='Q') for x in (self, Device[host_of(self.device)])): tl[0] = tl[1] # the host waits on this device too
+    self.error_state.host.view(fmt='q')[0] = 0
+    raise RuntimeError("\n".join(["Device hang detected", *report]))
+
+  def finalize(self):
+    super().finalize()
+    if not self.is_am(): return
+    ih_interrupt_handler(self)
+    self.run(self.iface.fini)
 
   @functools.cached_property
   def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did

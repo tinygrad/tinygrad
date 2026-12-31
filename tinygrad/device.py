@@ -337,7 +337,7 @@ def select_renderer(t:Target) -> Renderer:
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
 @dataclass
-class DevIface: dev_cnt:Callable; init:Callable; fini:Callable; reset:Callable # noqa: E702
+class DevIface: dev_cnt:Callable; init:Callable; fini:Callable|None; reset:Callable|None # noqa: E702
 
 @functools.cache # a flush of the tlb runs on every unmap of host memory
 def row_call(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple) -> UOp: # a device is a row of the states: a program takes its number
