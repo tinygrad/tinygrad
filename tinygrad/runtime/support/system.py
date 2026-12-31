@@ -432,12 +432,13 @@ def host_unmap(paddr:int, size:int): # what host_paddrs gave to the gpu
   vfio.VFIO_IOMMU_UNMAP_DMA(vfio_fds[-1], vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=paddr, size=size))
   vfio_iova.free(paddr)
 
-def host_link(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
+def host_call(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
   call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
   if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of() and host_of() not in {u.device for u in call.toposort(enter_calls=True)}:
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
     call = UOp.sink(submit, arg=KernelInfo(f"submit_{fn.body.arg.name}", estimates=Estimates(), optimized=True)).call()
-  return link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True, profile=False))
+  return UOp(Ops.LINEAR, src=(call,))
+def host_link(fn:UOp) -> UOp: return link_linear(compile_linear(host_call(fn), beam=0, cache=True, profile=False))
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
 if DEV.interface.startswith("MOCK"): from test.mockgpu.am.amdriver import pci_list, host_paddrs # noqa: F401,F811

@@ -4,7 +4,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
 import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics, ctypes
-from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
+from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored, SCACHE, srccache_get, srccache_put
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
 from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, to_name, dedup
@@ -339,9 +339,16 @@ def select_renderer(t:Target) -> Renderer:
 class DevIface: dev_cnt:Callable; init:Callable; fini:Callable|None; reset:Callable|None # noqa: E702
 
 @functools.cache # a flush of the tlb runs on every unmap of host memory
-def row_call(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple) -> UOp: # a device is a row of the states: a program takes its number
+def row_program(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple, config:tuple) -> UOp: # the disk has it before it is built
+  from tinygrad.codegen.compile import compile_linear
+  from tinygrad.runtime.support.system import host_call
+  key = repr((states.key, size, fn.__module__, fn.__qualname__, arch, args, config))
+  if SCACHE >= 2 and (hit:=srccache_get("row_program", key)) is not None: return hit
+
+  # a device is a row of the states: a program takes its number
   start = UOp.variable("row", 0, states.max_numel() // size - 1) * size
-  return fn(states.shrink(((start, start + size),)), arch, *args)
+  linear = compile_linear(host_call(fn(states.shrink(((start, start + size),)), arch, *args)), beam=0, profile=False)
+  return srccache_put("row_program", key, linear) if SCACHE >= 2 else linear
 
 class Compiled:
   ifaces:list[Callable]|dict[str, DevIface] = []
@@ -378,10 +385,11 @@ class Compiled:
     return unwrap(self.runtime_t)(self, obj, links=links)
 
   def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map): # one program, for each of the ids or for this device
-    from tinygrad.engine.realize import exec_kernel, ExecContext
-    from tinygrad.runtime.support.system import host_link
+    from tinygrad.engine.realize import exec_kernel, link_linear, ExecContext
+    from tinygrad.codegen.compile import compile_config, get_targets
     states = UOp.extern(((rows:=self.rows).nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
-    linear = host_link(row_call(states, size:=ctypes.sizeof(self.state), fn, self.arch, args))
+    config = (*compile_config(), *get_targets(states)) # the hosts too
+    linear = link_linear(row_program(states, size:=ctypes.sizeof(self.state), fn, self.arch, args, config))
     call = linear.src[0].without_after
     def run_row(i:int): exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()) # run_linear waits for a stuck gpu
     # what the runtime adds to the state of its driver is of the programs: python does not write it
