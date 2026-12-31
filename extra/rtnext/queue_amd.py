@@ -55,19 +55,21 @@ def queue_mems(queue:UOp) -> list[UOp]: # the boot left the addresses in the sta
   return [UOp.param(0, dt, n, name=name).replace(op=Ops.REFPARAM, src=(UOp.const(n), addr)) for (name, dt, n), addr in zip(mems, addrs)]
 
 @uopfunc
-def amd_push(cmdbuf:UOp, words:UOp, queue:UOp) -> UOp:
+def amd_push(cmdbuf:UOp, words:UOp, queue:UOp, doorbells:int) -> UOp: # kfd has a doorbell for each xcc
   (ring, wptr, doorbell), put = queue_mems(queue), QueueState.put_value
   rs, n, p = ring.max_numel(), words.max_numel() // 4, queue.cfield(put).load()
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
   for dst, src, count in ((tail, 0, first), (0, first, n - first)):
     cmdbuf = UOp.ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
   w = queue.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).cfield(put).store(nxt)
-  return UOp.sink(doorbell.after(w).index(0).store(nxt))
+  return UOp.sink(*[doorbell.after(w).index(i).store(nxt) for i in range(doorbells)])
 
-def gc_for(dev:str) -> AMDIP: return ip_for(Device.target_for(dev).arch, "gc")
+def gc_for(dev:str) -> AMDIP: return ip_for((t:=Device.target_for(dev)).arch, "gc", t.get("gc", ""))
 def hdp_flush_for(dev:str) -> list[AMDReg]:
-  return [getattr(ip_for(Device.target_for(dev).arch, "nbio"), f"regBIF_BX_PF0_GPU_HDP_FLUSH_{x}") for x in ("REQ", "DONE")]
-def xccs_for(dev:str) -> int: return 1 if "MOCK" in (t:=Device.target_for(dev)).interface else len(ips_for(t.arch, "gc"))
+  nbio = ip_for((t:=Device.target_for(dev)).arch, "nbio", t.get("nbio", ""))
+  return [getattr(nbio, f"regBIF_BX_PF{int(nbio.version[:2] == (7, 11))}_GPU_HDP_FLUSH_{x}") for x in ("REQ", "DONE")]
+def xccs_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("xccs", 1 if "MOCK" in t.interface else len(ips_for(t.arch, "gc")))
+def lds_for(dev:str) -> int: return (t:=Device.target_for(dev)).get("lds", 160 if t.arch == "gfx950" else 64)
 def waves_for(dev:str) -> UOp: return UOp.extern((), dtypes.u32, None, to_name(dev, "waves"))
 def scratch_wavesize(dev:str, psize:int) -> int: # the scratch of a wave (64 lanes), in units of 256 bytes (1024 on gfx9)
   return ceildiv(max(psize, 128) * 64, 256 if gc_for(dev).version[0] != 9 else 1024)
@@ -196,7 +198,7 @@ def pmc_start(dev:str) -> list[sint]: # every submit
 
 def pmc_read(devs:tuple[str, ...], slot:UOp) -> list[sint]:
   dev, gc, sched = devs[0], gc_for(devs[0]), pmc_schedule(devs[0])
-  pmc_size = sum(smp.size for smp, _, _ in sched)
+  pmc_size, wgp_mask = sum(smp.size for smp, _, _ in sched), Device.target_for(dev).get("wgp_mask", -1)
   buf = prof_buf(dev, "pmc_buf", dtypes.uint8, pmc_size * prof_slots()).getaddr(devs) + slot * pmc_size
   pkts = set_grbm(gc) + wreg(gc.regCP_PERFMON_CNTL if gc.version[0] <= 11 else gc.regCP_PERFMON_CNTL_1, perfmon_state=1, perfmon_sample_enable=1)
 
@@ -207,6 +209,7 @@ def pmc_read(devs:tuple[str, ...], slot:UOp) -> list[sint]:
       block = list[sint]()
       for inst, se_idx, sa_idx, wgp_idx in itertools.product(range(smp.inst), range(smp.se), range(smp.sa), range(smp.wgp)):
         loff = next(offset)
+        if smp.wgp > 1 and not (wgp_mask >> ((se_idx * smp.sa + sa_idx) * smp.wgp + wgp_idx)) & 1: continue
         grbm = {'se':se_idx} | ({'sh':sa_idx, 'wgp':wgp_idx} if gc.version[0] != 9 else {})
         block += set_grbm(gc, **({'instance':inst} if smp.inst > 1 else grbm))
 
@@ -409,7 +412,7 @@ def mec_release(ctx:MECCtx, address:UOp, value, data_sel:int, int_sel:int, cache
 
 def mec_start(ctx:MECCtx) -> list[sint]:
   pkts = acquire_mem(ctx.gc, gli=0, gl2=0)
-  if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch
+  if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch. kfd leaves that unset on a pm4 queue
     pkts += wreg(ctx.gc.regCOMPUTE_TG_CHUNK_SIZE, 1)
     xcc_id = AMDReg("regCOMPUTE_CURRENT_LOGIC_XCC_ID", 0xe25, 0, {}, ctx.gc.bases)
     for xcc in range(ctx.xccs): pkts += pred_exec(ctx.xccs, 1 << xcc, wreg(xcc_id, xcc))
@@ -439,7 +442,7 @@ def amd_compute_submit(s:UOp, q:UOp, renderer:type[QueueRenderer]=MECRenderer) -
   # the ring gets an indirect buffer packet: 4 dwords, put stays aligned so it never wraps mid packet
   blob = struct.pack("IIII", pm4.PACKET3(pm4.PACKET3_INDIRECT_BUFFER, 2), 0, 0, cmdbuf.max_numel() // 4 | pm4.INDIRECT_BUFFER_VALID)
   ib = UOp.alloc((16,), dtypes.uint8, device=host_of(dev), name=to_name("ib", q.arg.name))
-  return amd_push(cmdbuf, patch(ib, [(4, cmdbuf.storage_base.getaddr(devs))], blob), queue_state(q))
+  return amd_push(cmdbuf, patch(ib, [(4, cmdbuf.storage_base.getaddr(devs))], blob), queue_state(q), Device.target_for(dev).get("doorbells", 1))
 
 @dataclass(frozen=True)
 class AMDProgramData:
@@ -459,7 +462,7 @@ def _amd_program_image(dev:str, lib:bytes) -> tuple[AMDProgramData, bytes]:
     image[off:off+8] = struct.pack('<q', sym - off + addent)
   desc = amdgpu_kd.llvm_amdhsa_kernel_descriptor_t.from_buffer_copy(
     bytes(image[rodata:rodata+ctypes.sizeof(amdgpu_kd.llvm_amdhsa_kernel_descriptor_t)]))
-  if (lds:=((desc.group_segment_fixed_size+511)//512)&0x1FF) > (160 if Device.target_for(dev).arch == "gfx950" else 64)*1024//512:
+  if (lds:=((desc.group_segment_fixed_size+511)//512)&0x1FF) > lds_for(dev)*1024//512:
     raise RuntimeError("Too many resources requested: group_segment_size")
   edp = desc.kernel_code_properties & hsa.AMD_KERNEL_CODE_PROPERTIES_ENABLE_SGPR_DISPATCH_PTR
 

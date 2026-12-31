@@ -34,10 +34,11 @@ NAVI:dict[str, list[tuple[int, ...]]] = dict(
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
 @functools.cache
-def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the registers of each are its own
+def ips_for(arch:str, ip:str, ver:str="") -> list[AMDIP]: # an ip block by instance: the registers of each are its own. kfd says the version
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
-  return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
-def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
+  major, minor, rev = map(int, (ver or "%d.%d.%d" % VERSIONS[arch][ip]).split("."))
+  return [AMDIP(name, (major, minor, rev), {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
+def ip_for(arch:str, ip:str, ver:str="") -> AMDIP: return ips_for(arch, ip, ver)[0]
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
