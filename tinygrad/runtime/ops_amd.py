@@ -376,7 +376,8 @@ class AMDDevice(Compiled):
       if (pmc_on() or sqtt_on()) and self.target[0] != 9: kfd_require_profile_mode(node)
     else:
       arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
-      props, self.target = {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)} | ({"host": self.name} if usb else {}), VERSIONS[arch]["gc"]
+      self.target, props = VERSIONS[arch]["gc"], {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)}
+      if usb: props["host"] = self.name
     super().__init__(device, allocator, None, arch, CUS.get(arch, {}) | props | {"copy": self.state.sdma})
 
     if usb: # the 8051 has no room for the large data of its programs: it is where the first sdma ring would be
