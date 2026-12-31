@@ -38,7 +38,8 @@ def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the reg
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
   return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
 def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
-def rings_for(arch:str) -> int: return 1 + min(len(ips_for(arch, "sdma")), SDMA_RINGS)
+def rings_for(arch:str) -> int: # the compute ring, then one of each sdma engine that copies
+  return 1 + (0 if getenv("AMD_DISABLE_SDMA") else min(len(ips_for(arch, "sdma")), SDMA_RINGS))
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
