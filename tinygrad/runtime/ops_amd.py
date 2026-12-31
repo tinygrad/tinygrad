@@ -138,9 +138,8 @@ def kfd_ioctl(s:UOp, ioctl:functools.partial, outs:tuple[str, ...]=(), err:str="
 
 def kfd_map(s:UOp, handle:UOp) -> UOp:
   gpus = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  addr = UOp.ccall(libc.memset, gpus.after(s).index(0), 0, UOp.const(4, dtypes.uint64)) # it returns where the memory is
-  s = s.after(gpus.after(addr).index(0).store(s.cfield(DevState.gpu_id).load()))
-  return kfd_ioctl(s, kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, handle=handle, device_ids_array_ptr=addr, n_devices=1)[0]
+  addr = UOp.ccall(libc.memcpy, gpus.after(s).index(0), s.cfield(DevState.gpu_id), UOp.const(4, dtypes.uint64)) # it returns where the ids are
+  return kfd_ioctl(s.after(addr), kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, handle=handle, device_ids_array_ptr=addr, n_devices=1)[0]
 
 def kfd_mmap(s:UOp, addr:UOp|int, size:UOp|int, prot:int, flags:int, fd:UOp|int, offset:UOp|int) -> UOp:
   size, offset = UOp.const(size, dtypes.uint64), UOp.const(offset, dtypes.int64)
