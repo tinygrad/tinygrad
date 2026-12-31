@@ -60,9 +60,10 @@ class PCIAllocationMeta: has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
 def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
 def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
 
-def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words of data the program fills in. host: it is here
-  src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), rows, data.ljust(n, b'\0'))
-  return s.after(UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64)))
+def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words the program fills in, there. host: data is here
+  src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), (), data.ljust(n, b'\0'))
+  copied = UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64))
+  return s.after(patch(mem.bitcast(dtypes.uint8).after(copied), [(addr + off, val) for off, val in rows]))
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
 
@@ -314,12 +315,15 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
       listed = more.after(UOp.cond(entry.ne(0), unbind, s.after(loop))).index(0).store(entry.ne(0))
       s = s.after(listed.backedge(loop, more.after(listed).index(0).load()))
 
-      container = UOp.ccall(libc.dll.openat, devs.after(s), UOp(Ops.BINARY, arg=b"vfio\0").index(0), os.O_RDWR)
-      s = UOp.cond(fds.after(s).index(1023).load().eq(0), lambda s: s.after(fds.after(s).index(1023).store(container.after(s))), s)
+      def contain(s:UOp) -> UOp: # the first group opens the container
+        return s.after(fds.after(s).index(1023).store(UOp.ccall(libc.dll.openat, devs.after(s), UOp(Ops.BINARY, arg=b"vfio\0").index(0), os.O_RDWR)))
+      s = UOp.cond(fds.after(s).index(1023).load().eq(0), contain, s)
       s = s.after(fds.after(s).index(group).store(UOp.ccall(libc.dll.openat, devs.after(s), number, os.O_RDWR)))
       joined = vfio_ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_SET_CONTAINER, fds.after(s).index(1023))
       return s.after(vfio_ioctl(fds.after(joined).index(1023).load(), vfio.VFIO_SET_IOMMU, vfio.VFIO_TYPE1v2_IOMMU)) # once for the container
+    s = s.after(UOp.ccall(libc.dll.flock, devs, fcntl.LOCK_EX)) # the devices that boot at once share the groups and the container
     s = UOp.cond(fds.after(s).index(group).load().eq(0), join, s)
+    s = s.after(UOp.ccall(libc.dll.flock, devs.after(s), fcntl.LOCK_UN))
 
     device = vfio_ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_GET_DEVICE_FD, name)
     irq = UOp.ccall(libc.dll.eventfd, UOp.const(0, dtypes.uint32).after(device), 0)
