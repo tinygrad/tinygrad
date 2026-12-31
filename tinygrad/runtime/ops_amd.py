@@ -365,18 +365,18 @@ class AMDDevice(Compiled):
     self.state.power_limit = max(round(watts), 1) if (watts:=getenv("AM_POWER_LIMIT", 0.0)) > 0 else 0
     self.state.clocks = ("high", "auto", "low").index(getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high"))
     self.host_size = USB_HOST_SIZE if usb else HOST_SIZE
-    allocator:Allocator = KFDAllocator(self) if self.interface == "KFD" else AMDAllocator(self)
 
-    if self.interface == "KFD":
-      version, props = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node)
+    if self.is_am():
+      allocator:Allocator = AMDAllocator(self)
+      arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
+      self.target, props = VERSIONS[arch]["gc"], {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)}
+      if usb: props["host"] = self.name
+    else:
+      version, props, allocator = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node), KFDAllocator(self)
       self.target = (version // 10000, version // 100 % 100, version % 100)
       arch = DEV.target("AMD").arch or "gfx%d%x%x" % self.target
       assert self.target in ((9,4,2), (9,5,0)) or self.target[0] in (11, 12), f"Unsupported arch: {arch}, only RDNA3+ and CDNA3+"
       if (pmc_on() or sqtt_on()) and self.target[0] != 9: kfd_require_profile_mode(node)
-    else:
-      arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
-      self.target, props = VERSIONS[arch]["gc"], {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)}
-      if usb: props["host"] = self.name
     super().__init__(device, allocator, None, arch, CUS.get(arch, {}) | props | {"copy": self.state.sdma})
 
     if usb: # the 8051 has no room for the large data of its programs: it is where the first sdma ring would be
@@ -406,7 +406,7 @@ class AMDDevice(Compiled):
     if self.state.fault: raise RuntimeError("Device is in error state")
 
   def on_device_hang(self): # the engines start over, with the queues they had
-    if self.interface == "KFD": raise RuntimeError("\n".join(["Device hang detected", *kfd_wait_events(self, 1)]))
+    if not self.is_am(): raise RuntimeError("\n".join(["Device hang detected", *kfd_wait_events(self, 1)]))
     if not self.can_recover: return # a usb gpu: synchronize raises what failed
     report, self.report = self.report + ih_interrupt_handler(self), []
     self.run(self.iface.reset)
