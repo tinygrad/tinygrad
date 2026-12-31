@@ -336,7 +336,7 @@ def select_renderer(t:Target) -> Renderer:
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
 @dataclass
-class DevIface: init:Callable; fini:Callable; reset:Callable # noqa: E702
+class DevIface: dev_cnt:Callable; init:Callable; fini:Callable; reset:Callable # noqa: E702
 
 class Compiled:
   ifaces:list[Callable] = []
@@ -401,7 +401,8 @@ class Compiled:
     """
     Returns the number of physical accelerators available to the runtime.
     """
-    return self.iface.count if hasattr(self, 'iface') else 1
+    if isinstance(iface:=getattr(self, 'iface', None), DevIface): return iface.dev_cnt()
+    return iface.count if iface is not None else 1
 
   def on_device_hang(self): raise RuntimeError(f"{self.device} hang detected")
 

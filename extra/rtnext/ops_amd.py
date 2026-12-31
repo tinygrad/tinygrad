@@ -77,11 +77,11 @@ def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a 
   s = UOp.cond(s.cfield(PCIDevState.cfg).load().eq(0), lambda s: s.after(pci_open_sysfs(s, 0)), s) # vfio has it open
   return UOp.cond(s.cfield(ErrorState.err).load().eq(0), lambda s: gmc_init_tables(s.after(am_boot(s, arch)), arch), s).sink()
 
-PCIIface = DevIface(pci_init_gpu, am_fini, am_recover)
+PCIIface = DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)
 
 # *** device
 
-IFACES = {"PCI": (pci_dev_cnt, PCIIface)}
+IFACES = {"PCI": PCIIface}
 
 @functools.cache # a flush of the tlb runs on every unmap of host memory
 @uopfunc
@@ -125,7 +125,7 @@ class AMDDevice(Compiled):
   def __init__(self, device:str=""):
     if not hasattr(AMDDevice, "states"):
       states, wanted = Buffer(host_of(), size:=16 * ctypes.sizeof(State), initial_value=bytes(size)), DEV.target("AMD").interface.removeprefix("MOCK")
-      found = ((name, iface, cnt) for name, (dev_cnt, iface) in IFACES.items() if wanted in ("", name) and (cnt:=dev_cnt(states)))
+      found = ((name, iface, cnt) for name, iface in IFACES.items() if wanted in ("", name) and (cnt:=iface.dev_cnt(states)))
       if (first:=next(found, None)) is None: raise RuntimeError("no AMD gpu found")
       AMDDevice.states, (AMDDevice.interface, AMDDevice.gpu, AMDDevice.gpu_cnt) = states, first
       Compiled.link_bufs[to_name(host_of(), "am_states")] = states
@@ -136,7 +136,7 @@ class AMDDevice(Compiled):
     self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
     props = CUS.get(arch, {}) | {"copy": int(not getenv("AMD_DISABLE_SDMA"))}
     boot = [functools.partial(fn, AMDDevice.states, AMDDevice.gpu) for fn in (init_gpus, fini_gpus, reset_gpus)]
-    super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(*boot))
+    super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(lambda: AMDDevice.gpu_cnt, *boot))
     self.target = VERSIONS[arch]["gc"]
 
     # the ring and its pointers are made when a program first links them
@@ -152,7 +152,6 @@ class AMDDevice(Compiled):
   @functools.cached_property
   def vram_used(self) -> MMIOInterface: return self.bars[0].host.view(VRAM_USED, 4, fmt='I') # in pages, am_smi reads it
 
-  def count(self) -> int: return AMDDevice.gpu_cnt
   def is_am(self) -> bool: return True
   def run(self, fn:Callable[..., UOp], *args): run_gpus(AMDDevice.states, fn, [self.id], *args) # a program of am, on this gpu
 
