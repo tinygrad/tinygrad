@@ -1,5 +1,5 @@
 from __future__ import annotations
-import array, ctypes, functools, os, select
+import array, functools, os, select
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, Allocator, Compiled, Device, DevIface, host_of
@@ -101,7 +101,7 @@ class AMDDevice(Compiled):
   def __init__(self, device:str=""):
     self.iface, self.report = self._select_iface(device), list[str]()
     self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not getenv("AMD_DISABLE_SDMA")
-    arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
+    self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16] # ih_interrupt_handler prints the name
     super().__init__(device, AMDAllocator(self), None, arch, CUS.get(arch, {}) | {"copy": self.state.sdma})
     self.target = VERSIONS[arch]["gc"]
 
