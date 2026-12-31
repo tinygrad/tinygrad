@@ -117,7 +117,8 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
   _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] +
                         [("bars", ctypes.c_uint64 * 3 * 6)] + # of a bar: its address here, its address on the bus, its size
-                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32)]) # where it is on the bus, what it is
+                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32), # where it is on the bus, what it is
+                         ("lock_path", ctypes.c_char * 128)])
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
   addr = s.without_after.cfield(PCIDevState.bars).bitcast(dtypes.uint64).reshape((6, 3)).index(bar, 0).load()
@@ -244,10 +245,8 @@ def pci_lockf(s:UOp, cmd:int) -> UOp: # am_smi does not read a gpu that boots
 
 @uopfunc
 def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: # the process holds the lock of a device until it exits
-  lock_name = temp(f"{driver}_%s.lock").encode() + b"\0"
-  path = UOp.placeholder((len(lock_name) + 16,), dtypes.uint8, addrspace=AddrSpace.REG)
-  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), UOp(Ops.BINARY, arg=lock_name).index(0), s.cfield(PCIDevState.name).index(0))
-  umask = UOp.ccall(libc.dll.umask, UOp.const(0, dtypes.uint32).after(named)) # every user can open the file
+  path = s.cfield(PCIDevState.lock_path)
+  umask = UOp.ccall(libc.dll.umask, UOp.const(0, dtypes.uint32).after(s)) # every user can open the file
   made = UOp.ccall(libc.close, UOp.ccall(libc.dll.open, path.after(umask).index(0), os.O_CREAT | os.O_EXCL, 0o666))
   lock = UOp.ccall(libc.dll.open, path.after(made).index(0), os.O_RDWR | os.O_CLOEXEC)
   s = s.after(s.cfield(PCIDevState.lock).store(lock.cast(dtypes.uint32)))

@@ -5,7 +5,7 @@ from typing import Any, cast
 from tinygrad.uop.ops import Ops, UOp, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, Allocator, Compiled, Device, DevIface, host_of
-from tinygrad.helpers import DEV, getenv, pad_bytes, round_up, to_name
+from tinygrad.helpers import DEV, getenv, pad_bytes, round_up, temp, to_name
 from tinygrad.codegen.hcq2 import make_submit, queue_param
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
@@ -279,7 +279,8 @@ def kfd_require_profile_mode(node:dict[str, int]): # pmc and sqtt need a stable 
 @functools.cache
 def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu it is
   gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
-  for row, (name, pci_id) in zip(AMDDevice.states, gpus): row.name, row.ids = name.encode(), pci_id << 16 | 0x1002
+  for row, (name, pci_id) in zip(AMDDevice.states, gpus):
+    row.name, row.ids, row.lock_path = name.encode(), pci_id << 16 | 0x1002, temp(f"am_{name}.lock").encode()
   return len(gpus)
 
 @uopfunc
