@@ -1,5 +1,5 @@
 from __future__ import annotations
-import array, ctypes, functools
+import ctypes, functools
 from dataclasses import replace
 from typing import Any, cast
 from tinygrad.uop.ops import UOp, uopfunc
@@ -423,17 +423,11 @@ def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:Any, table=False, align=0x10
   elif gfx9: flags |= {am.AMDGPU_VM_PDB1: am.AMDGPU_PDE_BFS(0x9), am.AMDGPU_VM_PDB0: am.AMDGPU_PTE_TF}.get(lv, 0)
   return flags | (paddr + (0 if system else paddr_base))
 
-def gmc_map_msg1(iface:Any, paddr:int) -> int: # msg1 in memory of the host: where a gpu that boots sees it. The GB of the bus it is in is one entry
-  mem, pte = iface.bars[0].host.view(fmt='Q'), functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
-  mem[(HOST >> 39) + ROOT_PT // 8] = pte(am.AMDGPU_VM_PDB2, PSP_MSG1, table=True)
-  mem[PSP_MSG1 // 8] = pte(am.AMDGPU_VM_PDB1, paddr - paddr % (1 << 30), align=1 << 30, system=True, uncached=True)
-  return HOST + paddr % (1 << 30)
-
 # the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
 @uopfunc
-def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # the tables of gmc_init_pages, where every boot has them: the window is empty
+def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # every boot has them at the same place: the window is empty
   mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
   gbs, mbs, pdb0 = ceildiv(host_size, 1 << 30), host_size >> 21, PAGE_TABLES + 3 * 0x1000
   for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
@@ -458,22 +452,6 @@ def gmc_vram(state:State, arch:str) -> TLSFAllocator: # the vram after boot memo
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
   return phys
-
-def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
-  state, mem, pte = iface.state, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
-  phys = gmc_vram(state, iface.arch)
-
-  # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
-  gbs, mbs, vram_gbs = ceildiv(iface.host_size, 1 << 30), iface.host_size >> 21, ceildiv(state.vram_size, 1 << 30)
-  tables = phys.alloc((3 + gbs + mbs) * 0x1000)
-  pdb0, ptb = tables + 3 * 0x1000, tables + (3 + gbs) * 0x1000
-  parts = [[pte(am.AMDGPU_VM_PDB1, i << 30, align=1 << 30, uncached=uncached) for i in range(vram_gbs)] for uncached in (False, True)]
-  parts += [[pte(am.AMDGPU_VM_PDB1, pdb0 + i * 0x1000, table=True) for i in range(gbs)]]
-  words = array.array('Q', [x for part in parts for x in part + [0] * (512 - len(part))])
-  words.extend([pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(mbs)] + [0] * (gbs * 512 - mbs))
-  mem[tables:ptb + mbs * 0x1000] = words.tobytes() + bytes(mbs * 0x1000)
-  for i, va in enumerate((*VRAM, HOST)): mem.view(ROOT_PT, 0x1000, fmt='Q')[va >> 39] = pte(am.AMDGPU_VM_PDB2, tables + i * 0x1000, table=True)
-  return phys, ptb
 
 # **** smu
 
