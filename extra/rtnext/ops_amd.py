@@ -7,13 +7,12 @@ from tinygrad.helpers import DEV, getenv, round_up, to_name
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen.am import am
-from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, host_paddrs, host_unmap, bus_addr, filter_visible_devices
-from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, xccs_for
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_init, am_boot, am_setup_queues, am_fini, am_recover
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
 from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS
+from extra.rtnext.queue_amd import CUS, AMDProfiler, QueueState, xccs_for
 
 # *** memory
 
@@ -61,9 +60,6 @@ class AMDAllocator(Allocator['AMDDevice']):
 
 # *** state
 
-class QueueState(c.Struct): # where the host sees a queue. put_value is its copy of the write pointer
-  _fields_ = [(name, ctypes.c_uint64) for name in ("ring", "write_ptr", "doorbell", "put_value")]
-
 class DevState(State):
   _fields_ = [("queues", QueueState * (1 + SDMA_RINGS))] # compute, then the sdma engines
 
@@ -80,10 +76,11 @@ def pci_export_queues(s:UOp, arch:str) -> UOp:
   bars = s.cfield(DevState.bars).bitcast(dtypes.uint64).reshape((6, 3))
   vram, doorbells = [bars.index(bar, 0).load() for bar in (0, 2)]
   for i in range(1 + SDMA_RINGS):
-    doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
     queue = s.cfield(DevState.queues).reshape((1 + SDMA_RINGS, -1))[i]
-    s = s.after(queue.cfield(QueueState.ring).store(vram + RINGS + i * RING_SIZE), queue.cfield(QueueState.put_value).store(0),
-                queue.cfield(QueueState.write_ptr).store(vram + QUEUE_PTRS + i * 16 + 8), queue.cfield(QueueState.doorbell).store(doorbells + doorbell * 8))
+    ring, write_ptr = vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8
+    doorbell = doorbells + 8 * (am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0)
+    row = [(QueueState.ring, ring), (QueueState.write_ptr, write_ptr), (QueueState.doorbell, doorbell), (QueueState.put_value, 0)]
+    s = s.after(*[queue.cfield(field).store(val) for field, val in row])
   return s.sink()
 
 @uopfunc
@@ -110,9 +107,6 @@ class AMDDevice(Compiled):
     super().__init__(device, AMDAllocator(self), None, arch, CUS.get(arch, {}) | {"copy": self.state.sdma})
     self.target = VERSIONS[arch]["gc"]
 
-    # the boot leaves the addresses of the queues in the state
-    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(SDMA_RINGS)])
-    Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, i=i: self.queue_buffer(b, n, i) for i, q in enumerate(queues) for n in names}
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
@@ -144,11 +138,6 @@ class AMDDevice(Compiled):
     super().finalize()
     ih_interrupt_handler(self)
     self.run(self.iface.fini)
-
-  def queue_buffer(self, b:UOp, name:str, idx:int) -> Buffer:
-    queue = self.state.queues[idx]
-    addr = ctypes.addressof(queue) + QueueState.put_value.offset if name == "put_value" else getattr(queue, name)
-    return Buffer(host_of(), b.max_numel() * b.dtype.itemsize, options=BufferSpec(external_ptr=addr), preallocate=True)
 
   @functools.cached_property
   def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did
