@@ -14,7 +14,7 @@ from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import flock_acquire, pci_list, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
 from tinygrad.runtime.support.system import pci_dev_open, pci_bars
 from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, xccs_for
-from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, rings_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
+from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_init, am_boot, am_setup_queues, am_fini, am_recover
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
 from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS
 
@@ -79,13 +79,14 @@ Compiled.link_bufs["am_states"] = lambda b: Buffer(host_of(), ctypes.sizeof(stat
 def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu it is
   gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
   for row, (name, pci_id) in zip(states, gpus):
-    row.name, row.ids, row.force_reset = name.encode(), pci_id << 16 | 0x1002, getenv("AM_RESET", 0) == 1
+    row.name, row.ids = name.encode(), pci_id << 16 | 0x1002
+    row.force_reset, row.sdma = getenv("AM_RESET", 0) == 1, not getenv("AMD_DISABLE_SDMA")
   return len(gpus)
 
 @uopfunc
 def pci_export_queues(s:UOp, arch:str) -> UOp:
   vram, doorbells = [s.bitcast(dtypes.uint64).index(DevState.bars.offset // 8 + bar * 3).load() for bar in (0, 2)]
-  for i in range(rings_for(arch)):
+  for i in range(1 + SDMA_RINGS):
     doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
     row = (vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8, doorbells + doorbell * 8, 0)
     first = (DevState.queues.offset + i * ctypes.sizeof(QueueState)) // 8
@@ -143,12 +144,12 @@ class AMDDevice(Compiled):
     if self.id >= (cnt:=dev.dev_cnt()): raise RuntimeError(f"AMD:{self.id} does not exist ({pluralize('device', cnt)} available)")
     self.state, self.report = states[self.id], list[str]()
     self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
-    props = CUS.get(arch, {}) | {"copy": int(not getenv("AMD_DISABLE_SDMA"))}
+    props = CUS.get(arch, {}) | {"copy": self.state.sdma}
     super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(dev.dev_cnt, init_gpus, fini_gpus, reset_gpus))
     self.target = VERSIONS[arch]["gc"]
 
     # the boot leaves the addresses of the queues in the state
-    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(rings_for(arch) - 1)])
+    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(SDMA_RINGS)])
     Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, i=i: self.queue_buffer(b, n, i) for i, q in enumerate(queues) for n in names}
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}

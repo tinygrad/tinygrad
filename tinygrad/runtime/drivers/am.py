@@ -38,8 +38,6 @@ def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the reg
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
   return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
 def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
-def rings_for(arch:str) -> int: # the compute ring, then one of each sdma engine that copies
-  return 1 + (0 if getenv("AMD_DISABLE_SDMA") else min(len(ips_for(arch, "sdma")), SDMA_RINGS))
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
@@ -48,7 +46,8 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1")] # msg1: where the gpu sees it
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1", # msg1: where the gpu sees it
+    "sdma")] # its engines get rings
 
 # what the programs link to: the state of a gpu. Its memory is where the state says
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
@@ -131,10 +130,11 @@ def am_late_init(s:UOp, arch:str) -> UOp:
 @uopfunc
 def am_setup_queues(s:UOp, arch:str) -> UOp:
   s = mem_copy(s, vram_for(s), QUEUE_PTRS, bytes(0x1000))
-  for i in range(rings_for(arch)):
+  for i in range(1 + min(len(ips_for(arch, "sdma")), SDMA_RINGS)):
     ptrs = VRAM[1] + QUEUE_PTRS + i * 16
     args = (VRAM[1] + RINGS + i * RING_SIZE, RING_SIZE, ptrs, ptrs + 8)
-    s = s.after(sdma_setup_ring(s, arch, *args, i - 1) if i else gfx_setup_ring(s, arch, *args, VRAM[1] + QUEUE_EOP, 0x1000, 0))
+    if i == 0: s = s.after(gfx_setup_ring(s, arch, *args, VRAM[1] + QUEUE_EOP, 0x1000, 0))
+    else: s = UOp.cond(s.cfield(State.sdma).load().ne(0), lambda s: sdma_setup_ring(s, arch, *args, i - 1), s)
   return s.sink()
 
 @uopfunc
