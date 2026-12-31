@@ -1,7 +1,7 @@
 import pathlib, tempfile, unittest
 import numpy as np
 from test.helpers import needs_devices
-from tinygrad import Tensor, TinyJit, Variable, Device
+from tinygrad import Tensor, TinyJit, Variable, Device, dtypes
 from tinygrad.engine.jit import JitError, jit_save, jit_load
 from tinygrad.nn.state import safe_save, safe_load, safe_load_metadata
 
@@ -50,6 +50,12 @@ class TestJitSave(unittest.TestCase):
     self.assertEqual(loaded["step"](self.x).tolist(), list(range(1, 1025)))
     self.assertEqual(loaded["read"](self.x).tolist(), list(range(3, 2051, 2)))
     with self.assertRaises(KeyError): jit_load(self.fn)
+
+  def test_fp8(self):
+    for dt in dtypes.fp8_fnuz:
+      fp8 = Tensor(np.arange(16, 32, dtype=np.uint8)).bitcast(dt).realize()
+      jit_save(self._capture(lambda: fp8.bitcast(dtypes.uint8).clone()), self.fn)
+      np.testing.assert_equal(jit_load(self.fn)().numpy(), np.arange(16, 32, dtype=np.uint8))
 
   @needs_devices(3)
   def test_multi(self):
