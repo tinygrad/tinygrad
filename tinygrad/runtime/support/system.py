@@ -82,9 +82,10 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
 
   # The first error stays, the waits after it do not wait
   failed = miss.after(s).index(0).load() & s.cfield(ErrorState.err).load().eq(0)
-  words, at = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I"), ErrorState.err_msg.offset // 4
+  words = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I")
   def fail(s:UOp) -> UOp:
-    return s.after(s.cfield(ErrorState.err).store(1), *[s.bitcast(dtypes.uint32).index(at + i).store(word) for i, word in enumerate(words)])
+    msg = s.cfield(ErrorState.err_msg).bitcast(dtypes.uint32)
+    return s.after(s.cfield(ErrorState.err).store(1), *[msg.index(i).store(word) for i, word in enumerate(words)])
   return UOp.cond(failed, fail, s)
 
 # *** vfio: with the iommu on, a bus address is an iova of the container that the gpus of this process are in
@@ -118,7 +119,7 @@ class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg.
                         [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32)]) # where it is on the bus, what it is
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
-  addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar * 3).load()
+  addr = s.without_after.cfield(PCIDevState.bars).bitcast(dtypes.uint64).reshape((6, 3)).index(bar, 0).load()
   return UOp.param(0, dtype, numel, name=name, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(numel), addr))
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
