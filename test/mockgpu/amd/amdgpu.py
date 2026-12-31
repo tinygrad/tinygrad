@@ -190,7 +190,13 @@ class PM4Executor(AMDQueue):
     _ = self._next_dword() # flags
 
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
-    args_addr = self.gpu.regs[regCOMPUTE_USER_DATA_0] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + 1] << 32)
+    written = [a - regCOMPUTE_USER_DATA_0 for a, se in self.gpu.regs.regs
+               if se == 0 and regCOMPUTE_USER_DATA_0 <= a < regCOMPUTE_USER_DATA_0 + 16]
+    n_user = max(written) + 1 if written else 2
+    def user_pair(i): return self.gpu.regs[regCOMPUTE_USER_DATA_0 + i] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + i + 1] << 32)
+    kernarg_sgpr = max(n_user - 2, 0)
+    args_addr = user_pair(kernarg_sgpr)
+    dispatch_addr = user_pair(kernarg_sgpr - 2) if kernarg_sgpr >= 2 else 0
     lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
     rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
 
@@ -210,7 +216,8 @@ class PM4Executor(AMDQueue):
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, dispatch_ptr=dispatch_addr, kernarg_sgpr=kernarg_sgpr)
+    for k in [k for k in self.gpu.regs.regs if regCOMPUTE_USER_DATA_0 <= k[0] < regCOMPUTE_USER_DATA_0 + 16]: del self.gpu.regs.regs[k]
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
 
   def _exec_indirect_buffer(self, n):
