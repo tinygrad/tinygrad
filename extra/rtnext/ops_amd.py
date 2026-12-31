@@ -1,7 +1,6 @@
 from __future__ import annotations
 from typing import Callable
 import array, ctypes, fcntl, functools, os, select
-from dataclasses import dataclass
 from tinygrad.uop.ops import Ops, UOp, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, Allocator, Compiled, Device, DevIface, host_of
@@ -9,14 +8,15 @@ from tinygrad.helpers import DEV, getenv, round_up, pluralize, to_name
 from tinygrad.engine.realize import exec_kernel, ExecContext
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
-from tinygrad.runtime.autogen import hsa
 from tinygrad.runtime.autogen.am import am
+from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import flock_acquire, pci_list, host_paddrs, host_unmap, host_link, bus_addr, filter_visible_devices
-from tinygrad.runtime.support.system import ErrorState, pci_dev_open, pci_bars
-from tinygrad.runtime.support.queue_amd import RING_SIZE, CUS, AMDProfiler, xccs_for
-from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, am_boot, am_fini, am_recover, gmc_flush_tlb, gfx_setup_ring, sdma_setup_ring
-from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_vram, gmc_pte, VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED
+from tinygrad.runtime.support.system import pci_dev_open, pci_bars
+from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, xccs_for
+from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, rings_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
+from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
+from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS
 
 # *** memory
 
@@ -64,7 +64,13 @@ class AMDAllocator(Allocator['AMDDevice']):
 
 # *** state
 
-states = (State * 16)() # a gpu is a row: python and the programs share it
+class QueueState(c.Struct): # where the host sees a queue. put_value is its copy of the write pointer
+  _fields_ = [(name, ctypes.c_uint64) for name in ("ring", "write_ptr", "doorbell", "put_value")]
+
+class DevState(State):
+  _fields_ = [("queues", QueueState * (1 + SDMA_RINGS))] # compute, then the sdma engines
+
+states = (DevState * 16)() # a gpu is a row: python and the programs share it
 Compiled.link_bufs["am_states"] = lambda b: Buffer(host_of(), ctypes.sizeof(states), memoryview(states))
 
 # *** pci
@@ -77,11 +83,24 @@ def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu
   return len(gpus)
 
 @uopfunc
+def pci_export_queues(s:UOp, arch:str) -> UOp:
+  vram, doorbells = [s.bitcast(dtypes.uint64).index(DevState.bars.offset // 8 + bar * 3).load() for bar in (0, 2)]
+  for i in range(rings_for(arch)):
+    doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
+    row = (vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8, doorbells + doorbell * 8, 0)
+    first = (DevState.queues.offset + i * ctypes.sizeof(QueueState)) // 8
+    s = s.after(*[s.bitcast(dtypes.uint64).index(first + j).store(val) for j, val in enumerate(row)])
+  return s.sink()
+
+@uopfunc
 def pci_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a pci device to a gpu
   s = s.after(pci_dev_open(s, 0, "bus")) # no flr on amd
-  return UOp.cond(s.cfield(ErrorState.err).load().eq(0), lambda s: gmc_init_tables(s.after(am_boot(s, arch)), arch), s).sink()
+  return am_init(s, arch, [(am_boot,), (gmc_init_tables,), (am_setup_queues,), (pci_export_queues,)]).sink()
 
-IFACES = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)}
+@uopfunc
+def pci_reset_gpu(s:UOp, arch:str) -> UOp: return am_init(s, arch, [(am_recover,), (am_setup_queues,), (pci_export_queues,)]).sink()
+
+IFACES = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, pci_reset_gpu)}
 
 # *** device
 
@@ -89,8 +108,8 @@ IFACES = {"PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, am_recover)}
 @uopfunc
 def gpus(states:UOp, fn:Callable[..., UOp], ids:tuple[int, ...], arch:str, args:tuple) -> UOp: # a gpu is a row of the states
   i = UOp.range(len(ids), next(UOp.unique_num), dtype=dtypes.int)
-  start = UOp(Ops.BINARY, arg=bytes(ids)).index(i).load().cast(dtypes.int) * ctypes.sizeof(State)
-  return fn(states.shrink(((start, start + ctypes.sizeof(State)),)), arch, *args).end(i).sink()
+  start = UOp(Ops.BINARY, arg=bytes(ids)).index(i).load().cast(dtypes.int) * ctypes.sizeof(DevState)
+  return fn(states.shrink(((start, start + ctypes.sizeof(DevState)),)), arch, *args).end(i).sink()
 
 def run_gpus(fn:Callable[..., UOp], ids:list[int], *args): # one program runs fn for each of the gpus
   arch = DEV.target("AMD").arch or PCI_IDS[states[ids[0]].ids >> 16]
@@ -115,9 +134,6 @@ def init_gpus(ids:list[int]):
 def fini_gpus(ids:list[int]): run_gpus(IFACES[gpu_iface()].fini, ids)
 def reset_gpus(ids:list[int]): run_gpus(IFACES[gpu_iface()].reset, ids)
 
-@dataclass(frozen=True)
-class AMDQueue: ring:Buffer; write_ptr:Buffer; doorbell:Buffer; put_value:Buffer; params:tuple # noqa: E702
-
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
   timestamp_divider, sleep_timeout_ms, can_recover = 100.0, 200, True # the clock of the gpu ticks 100 times a us
@@ -125,15 +141,15 @@ class AMDDevice(Compiled):
   def __init__(self, device:str=""):
     self.id, self.interface, dev = int(device.split(":")[1]) if ":" in device else 0, gpu_iface(), IFACES[gpu_iface()]
     if self.id >= (cnt:=dev.dev_cnt()): raise RuntimeError(f"AMD:{self.id} does not exist ({pluralize('device', cnt)} available)")
-    self.state, self.queues, self.report = states[self.id], dict[str, AMDQueue](), list[str]()
+    self.state, self.report = states[self.id], list[str]()
     self.name, arch = self.state.name.decode(), DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
     props = CUS.get(arch, {}) | {"copy": int(not getenv("AMD_DISABLE_SDMA"))}
     super().__init__(device, AMDAllocator(self), None, arch, props, DevIface(dev.dev_cnt, init_gpus, fini_gpus, reset_gpus))
     self.target = VERSIONS[arch]["gc"]
 
-    # the ring and its pointers are made when a program first links them
-    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(8)])
-    Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, q=q: getattr(self.queue(q), n) for q in queues for n in names}
+    # the boot leaves the addresses of the queues in the state
+    names, queues = ("ring", "write_ptr", "doorbell", "put_value"), ("COMPUTE:0", *[f"COPY:{i}" for i in range(rings_for(arch) - 1)])
+    Compiled.link_bufs |= {to_name(self.device, n, q): lambda b, n=n, i=i: self.queue_buffer(b, n, i) for i, q in enumerate(queues) for n in names}
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
     Compiled.link_bufs |= {to_name(self.device, "xcc_barrier_prog"): lambda b: self.xcc_barrier_prog}
@@ -157,9 +173,6 @@ class AMDDevice(Compiled):
   def on_device_hang(self): # the engines start over, with the queues they had
     report, self.report = self.report + ih_interrupt_handler(self), []
     self.iface.reset([self.id])
-    for q in self.queues.values():
-      q.put_value.host[:] = q.write_ptr.host[:] = bytes(8)
-      self.setup_ring(*q.params)
     if xccs_for(self.device) > 1: self.xcc_barrier_prog.host.view(fmt='I')[0] = 0
     for tl in (x.timeline.host.view(fmt='Q') for x in (self, Device[host_of(self.device)])): tl[0] = tl[1] # the host waits on this device too
     self.error_state.host.view(fmt='q')[0] = 0
@@ -170,25 +183,10 @@ class AMDDevice(Compiled):
     ih_interrupt_handler(self)
     self.iface.fini([self.id])
 
-  def queue(self, name:str) -> AMDQueue:
-    if name in self.queues: return self.queues[name]
-    rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
-    spec = BufferSpec(uncached=True, cpu_access=True)
-    ring = Buffer(host_of(), RING_SIZE, options=spec, preallocate=True)
-    gart = Buffer(host_of(), 0x100, options=spec, initial_value=bytes(0x100))
-    eop = Buffer(self.device, 0x1000, preallocate=True, allocator=self.allocator) if name.startswith("COMPUTE") else None
-    doorbell = self.setup_ring(*(params:=(ring, gart, rptr, wptr, eop, int(name.split(":")[1]))))
-    put_value = Buffer(host_of(), 8, initial_value=bytes(8))
-    self.queues[name] = AMDQueue(ring, gart.view(8, wptr).ensure_allocated(), doorbell, put_value, params)
-    return self.queues[name]
-
-  def setup_ring(self, ring:Buffer, gart:Buffer, rptr:int, wptr:int, eop:Buffer|None, idx:int) -> Buffer: # its doorbell. sdma has no eop
-    ring_va, gart_va = ring.get_buf(self.device), gart.get_buf(self.device)
-    args = (ring_va, ring.nbytes, gart_va + rptr, gart_va + wptr)
-    if eop is None: self.run(sdma_setup_ring, *args, idx)
-    else: self.run(gfx_setup_ring, *args, eop._buf, eop.nbytes, idx)
-    doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + idx * 0xA if eop is None else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0
-    return self.bars[2].view(8, doorbell * 8).ensure_allocated()
+  def queue_buffer(self, b:UOp, name:str, idx:int) -> Buffer:
+    queue = self.state.queues[idx]
+    addr = ctypes.addressof(queue) + QueueState.put_value.offset if name == "put_value" else getattr(queue, name)
+    return Buffer(host_of(), b.max_numel() * b.dtype.itemsize, options=BufferSpec(external_ptr=addr), preallocate=True)
 
   @functools.cached_property
   def xcc_barrier_prog(self) -> Buffer: # a count, and at 256 the program: a wave flushes its l2, counts in and spins until all xccs did

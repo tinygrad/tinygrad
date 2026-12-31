@@ -10,14 +10,14 @@ from tinygrad.helpers import getenv, round_up, data64_le, ceildiv, PROFILE, Prof
 from tinygrad.runtime.autogen import hsa, amdgpu_kd, libc
 from tinygrad.runtime.autogen.am import pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
-from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
+from tinygrad.runtime.support.amd import RING_SIZE, AMDReg, AMDIP, import_module, import_soc, import_pmc
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
   ContextVar("SQTT_ITRACE_SE_MASK", 0b11), ContextVar("SQTT_LIMIT_SE", 0), ContextVar("SQTT_SIMD_SEL", 0), ContextVar("SQTT_TOKEN_EXCLUDE", 0)
 PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 
-RING_SIZE, SDMA_MAX_COPY = 16 << 20, 1 << 30
+SDMA_MAX_COPY = 1 << 30
 # of an xcc: shader engines, cus, cus of a shader array
 CUS = {"gfx942": dict(se=4, cu=40, cu_per_sa=10), "gfx950": dict(se=4, cu=36, cu_per_sa=9), "gfx1100": dict(se=6, cu=96, cu_per_sa=8),
        "gfx1102": dict(se=2, cu=32, cu_per_sa=8), "gfx1200": dict(se=2, cu=32, cu_per_sa=8), "gfx1201": dict(se=4, cu=64, cu_per_sa=8)}

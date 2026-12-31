@@ -8,7 +8,7 @@ from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, m
 from tinygrad.runtime.autogen import pci, libc
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
-from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
+from tinygrad.runtime.support.amd import RING_SIZE, AMDIP, AMDReg, import_module, import_soc
 from tinygrad.runtime.support.system import PCIDevState, pci_bar, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
@@ -38,6 +38,7 @@ def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the reg
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
   return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
 def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
+def rings_for(arch:str) -> int: return 1 + min(len(ips_for(arch, "sdma")), SDMA_RINGS)
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
@@ -53,11 +54,14 @@ def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtype
 def mmio_for(s:UOp) -> UOp: return pci_bar(s, 5, dtypes.uint32, 1 << 19, "am_mmio")
 def vram_for(s:UOp) -> UOp: return pci_bar(s, 0, dtypes.uint32, 1 << 38, "am_vram")
 
-# boot memory is the first 68MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
-VERSION = 0xA0000011
+# boot memory is the first 213MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
+VERSION = 0xA0000012
 ROOT_PT, SYSTEM_PAGE, FAULT_PAGE, IH_RINGS, IH_RING_SIZE = 0x0, 0x1000, 0x2000, ((0x3000, 0x43000, ""), (0x44000, 0x84000, "_RING1")), 256 << 10
 PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1 = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000
-SMU_TABLE, MQDS, VRAM_USED, PAGE_TABLES, HOST_PTES, TMR = 0x97000, 0x9b000, 0xab000, 0x300000, 0x400000, 0x4400000
+SMU_TABLE, MQDS, VRAM_USED, PAGE_TABLES, HOST_PTES = 0x97000, 0x9b000, 0xab000, 0x300000, 0x400000
+SDMA_RINGS, RINGS = 8, 0x4400000 # the compute ring, then the sdma rings
+QUEUE_PTRS = RINGS + (1 + SDMA_RINGS) * RING_SIZE # of a queue: its read pointer, its write pointer
+QUEUE_EOP, TMR = QUEUE_PTRS + 0x1000, QUEUE_PTRS + 0x100000
 
 # **** boot, finalization and recovery
 
@@ -122,6 +126,15 @@ def am_late_init(s:UOp, arch:str) -> UOp:
   # The address space is empty
   s = mem_copy(s, vram_for(s), ROOT_PT, bytes(0x1000))
   return gmc_flush_tlb(s, arch).sink()
+
+@uopfunc
+def am_setup_queues(s:UOp, arch:str) -> UOp:
+  s = mem_copy(s, vram_for(s), QUEUE_PTRS, bytes(0x1000))
+  for i in range(rings_for(arch)):
+    ptrs = VRAM[1] + QUEUE_PTRS + i * 16
+    args = (VRAM[1] + RINGS + i * RING_SIZE, RING_SIZE, ptrs, ptrs + 8)
+    s = s.after(sdma_setup_ring(s, arch, *args, i - 1) if i else gfx_setup_ring(s, arch, *args, VRAM[1] + QUEUE_EOP, 0x1000, 0))
+  return s.sink()
 
 @uopfunc
 def am_fini(s:UOp, arch:str) -> UOp:
