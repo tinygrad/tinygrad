@@ -115,7 +115,7 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
   _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] +
                         [("bars", ctypes.c_uint64 * 3 * 6)] + # of a bar: its address here, its address on the bus, its size
-                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint64)]) # where it is on the bus, its vendor and device
+                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32)]) # where it is on the bus, what it is
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
   addr = s.without_after.bitcast(dtypes.uint64).index(PCIDevState.bars.offset // 8 + bar * 3).load()
@@ -231,15 +231,32 @@ def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar tha
     s, high = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4 + 4, 4) if i < 5 else (s, UOp.const(0, dtypes.uint32))
     wide = (low & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
     on_bus = (low & ~0xf).cast(dtypes.uint64) | wide.where(high.cast(dtypes.uint64) << 32, 0)
-    row = s.bitcast(dtypes.uint64).shrink(((first:=PCIDevState.bars.offset // 8 + i * 3, first + 3),))
-    return s.after(*[row.index(j).store(val) for j, val in enumerate((addr, on_bus, size))])
+    bars = s.cfield(PCIDevState.bars).bitcast(dtypes.uint64).reshape((6, 3))
+    return s.after(*[bars.index(i, j).store(val) for j, val in enumerate((addr, on_bus, size))])
   return UOp.cond(addr.ne(0xffffffffffffffff), mapped, s)
 
 libc.dll.fdopendir.restype = libc.dll.readdir.restype = ctypes.c_void_p # they return pointers
 
+def pci_lockf(s:UOp, cmd:int) -> UOp: # am_smi does not read a gpu that boots
+  return s.after(UOp.ccall(libc.dll.lockf, s.cfield(PCIDevState.lock).load().cast(dtypes.int32), cmd, UOp.const(0, dtypes.int64)))
+
 @uopfunc
-def pci_dev_open(s:UOp, vram_bar:int, reset_method:str="") -> UOp: # a device is given to its user: by sysfs, or by vfio-pci with the iommu on
-  name, one = s.bitcast(dtypes.uint8).index(PCIDevState.name.offset), UOp(Ops.BINARY, arg=b"1").index(0)
+def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: # the process holds the lock of a device until it exits
+  lock_name = temp(f"{driver}_%s.lock").encode() + b"\0"
+  path = UOp.placeholder((len(lock_name) + 16,), dtypes.uint8, addrspace=AddrSpace.REG)
+  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), UOp(Ops.BINARY, arg=lock_name).index(0), s.cfield(PCIDevState.name).index(0))
+  umask = UOp.ccall(libc.dll.umask, UOp.const(0, dtypes.uint32).after(named)) # every user can open the file
+  made = UOp.ccall(libc.close, UOp.ccall(libc.dll.open, path.after(umask).index(0), os.O_CREAT | os.O_EXCL, 0o666))
+  lock = UOp.ccall(libc.dll.open, path.after(made).index(0), os.O_RDWR | os.O_CLOEXEC)
+  s = s.after(s.cfield(PCIDevState.lock).store(lock.cast(dtypes.uint32)))
+  locked = UOp.ccall(libc.dll.flock, lock.after(s), fcntl.LOCK_EX | fcntl.LOCK_NB).eq(0)
+  s = wait_cond(s, lambda s: (s, locked), timeout_ms=0, err=f"another process has it, `sudo lsof | grep {driver}_` finds it")
+  return UOp.cond(s.cfield(PCIDevState.err).load().eq(0), lambda s: s.after(pci_dev_take(s, vram_bar, reset_method)), s).sink()
+
+@uopfunc
+def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is given to its user: by sysfs, or by vfio-pci with the iommu on
+  s = pci_lockf(s, os.F_LOCK)
+  name, one = s.cfield(PCIDevState.name).index(0), UOp(Ops.BINARY, arg=b"1").index(0)
   bus = UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=b"/sys/bus/pci/devices\0").index(0), os.O_RDONLY)
   dev = UOp.ccall(libc.dll.openat, bus, name, os.O_RDONLY)
   vfio_pci, pcieport = (UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=f"/sys/bus/pci/drivers/{x}\0".encode()).index(0), os.O_RDONLY)

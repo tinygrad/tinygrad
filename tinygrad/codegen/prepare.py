@@ -95,7 +95,17 @@ pm_views = PatternMatcher([
    lambda a,x: a.src[0].index(*x.src[1:]).after(*a.src[1:]) if a.addrspace is AddrSpace.ALU else None),
 ])
 
-pm_mops = pm_views+PatternMatcher([(UPat(GroupOp.Movement, name="r").f(Ops.INDEX, allow_any_len=True, name="idx"), _mop_index)])
+def _flat_block(x:UOp, rows:UOp, block:UOp, out:UOp): # a block of a flat buffer seen with a shape is a shrink of it, if it is in one piece
+  if len(x.shape) != 1 or not all_int(rows.shape) or not all_int(sum(block.marg, ())): return None
+  strides = [prod(rows.shape[i + 1:]) for i in range(len(rows.shape))]
+  start, last = [sum((off + n * (size - 1)) * stride for (off, size), stride in zip(block.marg, strides)) for n in (0, 1)]
+  return x.shrink(((start, last + 1),)).reshape(out.shape) if last + 1 - start == prod(out.shape) else None
+
+pm_mops = pm_views+PatternMatcher([
+  (UPat(GroupOp.Movement, name="r").f(Ops.INDEX, allow_any_len=True, name="idx"), _mop_index),
+  (UPat(Ops.RESHAPE, src=(UPat(Ops.SHRINK, src=(UPat(Ops.RESHAPE, src=(UPat.var("x"), UPat()), name="rows"), UPat(), UPat()), name="block"), UPat()),
+        name="out"), _flat_block),
+])
 
 # *****************
 # 0. do some cleanup rewrites, mostly copied from the old stuff

@@ -1238,7 +1238,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
     return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
-  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer, to load or store
+  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer: a scalar to load or store, a view of anything larger
+    if field.size > 8: return self.shrink(((field.offset, field.offset + field.size),))
     return self.bitcast({d.itemsize: d for d in dtypes.uints}[field.size]).index(field.offset // field.size)
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
