@@ -61,6 +61,7 @@ tests = [start, single_tensor, two_plus_two, two_plus_two_schedule, two_plus_two
          nn_batchnorm, nn_conv2d, plus, mnist, mnist_backward]
 
 if __name__ == "__main__":
+  Device.default.renderer # the renderers create UOps when they are imported
   gc.disable()
   start_uops = uops_allocated()
   # there's a few consts created as default values

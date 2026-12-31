@@ -477,11 +477,19 @@ jobs:
         ln -s /data/testsig-*.so .
         PYTHONPATH=. DEV=CPU QUANT=1 CNT=0 python3 examples/test_onnx_imagenet.py https://github.com/xamcat/mobcat-samples/raw/refs/heads/master/onnx_runtime/InferencingSample/InferencingSample/mobilenetv2-7.onnx /tmp/model.quant.onnx
         PYTHONPATH=. DEV=DSP CNT=2 ASSERT_MIN_ACC=100 DEBUG=2 python3 examples/test_onnx_imagenet.py /tmp/model.quant.onnx
+    - name: benchmark MobileNetV2 on DSP:HEXAGON
+      run: PYTHONPATH=. DEV=DSP:HEXAGON CNT=2 ASSERT_MIN_ACC=100 DEBUG=2 python3 examples/test_onnx_imagenet.py /tmp/model.quant.onnx
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 
   testcommadsp:
-    name: openpilot dmonitoring_model (DEV=DSP)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {dev: 'DSP', log: 'dsp', timing: 50}
+          - {dev: 'DSP:HEXAGON', log: 'dsp_hexagon', timing: 130}
+    name: openpilot dmonitoring_model (DEV=${{ matrix.dev }})
     runs-on: comma
     timeout-minutes: 10
     defaults:
@@ -489,7 +497,7 @@ jobs:
         shell: bash -e -o pipefail {0}
     if: github.repository_owner == 'tinygrad' && (github.event_name != 'pull_request' || github.event.pull_request.author_association == 'COLLABORATOR')
     env:
-      DEV: DSP
+      DEV: ${{ matrix.dev }}
       # sha for https://huggingface.co/commaai/openpilot-lfs
       LFS_SHA: "51b12d20a25b76fa8a5717c2e5af01f148e469e2"
     steps:
@@ -505,7 +513,7 @@ jobs:
         ln -s /data/testsig-*.so .
         ASSERT_MAX_ERROR=0.1 taskset -c 4-7 python3 examples/openpilot/compile_onnx.py "https://huggingface.co/commaai/openpilot-lfs/resolve/$LFS_SHA/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx" openpilot.safetensors --quantize int16 --benchmark-runs 1
     - name: run saved jit
-      run: BENCHMARK_LOG=dsp_openpilot_dmonitoring_model_run_pickle ASSERT_MIN_STEP_TIME=50 taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
+      run: BENCHMARK_LOG=${{ matrix.log }}_openpilot_dmonitoring_model_run_pickle ASSERT_MIN_STEP_TIME=${{ matrix.timing }} taskset -c 4-7 python3 examples/openpilot/load_jit.py --run openpilot.safetensors
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
 

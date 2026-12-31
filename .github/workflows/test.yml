@@ -240,7 +240,7 @@ jobs:
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
     - name: Repo line count
-      run: MAX_LINE_COUNT=26500 python sz.py
+      run: MAX_LINE_COUNT=27000 python sz.py
 
   spec:
     strategy:
@@ -463,6 +463,31 @@ jobs:
       run: DEV=MOCK+DSP python -m pytest -n=auto test/test_tiny.py test/runtime/test_transcendental.py::TestTranscendentalVectorized test/runtime/test_hcq2.py test/runtime/test_profiler.py test/device/dsp --durations=20
     - name: Run process replay tests
       uses: ./.github/actions/process-replay
+
+  testdsphexagon:
+    name: Linux (DSP:HEXAGON)
+    runs-on: *linux
+    timeout-minutes: 10
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v6
+    - name: Setup Environment
+      uses: ./.github/actions/setup-tinygrad
+      with:
+        key: dsp-minimal
+        deps: testing
+        llvm: "true"
+        qemu: "true"
+    - name: Set env
+      run: printf "DEV=MOCK+DSP:HEXAGON" >> $GITHUB_ENV
+    - name: Check renderer and print some source
+      run: |
+        python -c "from tinygrad import Device; r = type(Device.default.renderer).__name__; assert r == 'HexagonRenderer', r"
+        DEBUG=4 python test/test_tiny.py TestTiny.test_plus
+    - name: Run tests
+      run: |
+        python -m pytest -n=auto test/test_tiny.py test/device/dsp/test_hexagon.py test/runtime/test_after.py \
+          test/runtime/test_hcq2.py test/runtime/test_profiler.py --durations=20
 
   testlinux:
     strategy:

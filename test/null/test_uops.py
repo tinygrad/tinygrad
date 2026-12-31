@@ -78,7 +78,9 @@ class TestMemoryCoalescing(unittest.TestCase):
     reg = UOp.placeholder((32,), dtypes.int, 0, addrspace=AddrSpace.REG)
     first = reg.index(0).store(UOp.const(1, dtypes.int))
     rest = [reg.index(i).store(reg.after(first).index(0).load() if i == 1 else UOp.const(i, dtypes.int)) for i in range(1, 32)]
-    sink = memory_coalescing(UOp.sink(first, *rest), Renderer(Target("DSP")))
+    ren = Renderer(Target())
+    ren.vector_dtypes = (dtypes.int,)
+    sink = memory_coalescing(UOp.sink(first, *rest), ren)
     self.assertEqual(sum(u.src[1].max_numel() for u in sink.toposort() if u.op is Ops.STORE), 32)
 
   def test_store_deps_ignore_reg_stores(self):

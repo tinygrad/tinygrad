@@ -5,7 +5,7 @@ from tinygrad.helpers import DEV, Target
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import UOp, KernelInfo
 from tinygrad.renderer.nir import LVPRenderer
-from tinygrad.renderer.x86 import X86Renderer, X86Ops, RAX, RCX, vreg
+from tinygrad.renderer.x86 import X86Renderer, X86Ops, RAX, RCX
 from tinygrad.renderer.cstyle import TCCRenderer
 from tinygrad.codegen import to_program
 if DEV.renderer == "LLVM": from test.runtime import test_ops
@@ -34,9 +34,8 @@ class TestOps(unittest.TestCase):
 @unittest.skipUnless(DEV.renderer == "X86", "requires the x86 renderer")
 class TestX86(unittest.TestCase):
   def test_reg_liveness(self):
-    slots = iter(range(-1, -5, -1))
     def c(n:int): return UOp.cconst(n, dtypes.i32)
-    def r(*cons:UOp): return vreg(next(slots), dtypes.i32, tuple(cons))
+    def r(*cons:UOp): return UOp.stack(*cons)
     def custom_shr(out:UOp) -> UOp:
       dst = c(0x1234).ins(X86Ops.MOVi, regs=(r(RCX, RAX),))
       cnt = c(3).ins(X86Ops.MOVi, regs=(r(RCX),))
@@ -75,6 +74,20 @@ class TestX86(unittest.TestCase):
       return out[i].store(buf.after(buf[idx].store(9))[idx].load()).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     src = Tensor([2, 1<<28], dtype=dtypes.int).realize()
     self.assertEqual(Tensor.empty_like(src).custom_kernel(src, fxn=kernel)[0].tolist(), [9, 0])
+
+  def test_nested_loop_end(self):
+    from tinygrad.renderer.x86 import X86Ops, RAX
+    # the branch of the outer loop reads the inner one too, only the inner branch jumps back to it
+    def kernel(buf:UOp) -> UOp:
+      def in_rax(x:UOp): return x.ins(X86Ops.MOV, regs=(UOp.stack(RAX),)).index(0, 0)
+      step = in_rax(buf[2].load())
+      outer, inner = UOp.loop(0), UOp.loop(1)
+      store = buf[0].store(buf.after(inner, outer)[0].load()+step)
+      done = store.backedge(inner, (buf.after(inner, outer)[0].load()<4) & (in_rax(buf.after(store)[3].load())<100))
+      end = inner.backedge(outer, buf.after(done)[1].load()<0)
+      return buf.after(end, done)[4].store(1).sink(arg=KernelInfo(opts_to_apply=()))
+    buf = Tensor([0, 0, 2, 99, 0], dtype=dtypes.int).realize()
+    self.assertEqual(buf.custom_kernel(fxn=kernel)[0].tolist(), [6, 0, 2, 99, 1])
 
 if __name__ == '__main__':
   unittest.main()
