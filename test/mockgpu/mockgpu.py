@@ -1,5 +1,5 @@
-import ctypes, time, os, builtins, fcntl, typing, traceback, sys, importlib, threading, dataclasses
-from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up, getenv
+import ctypes, time, os, builtins, fcntl, typing, traceback, sys, threading, dataclasses
+from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up
 from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import sint, UOp, UPat, Ops, PatternMatcher, KernelInfo
@@ -37,7 +37,7 @@ def hook_doorbells(s:UOp) -> UOp|None:
   hooks = tuple(UOp.native("mockgpu_doorbell").call(b.getaddr(host_of(d)).after(c)) for c in s.toposort() if c.op is Ops.CALL
                 for b in c.src[1:] if b.op is Ops.EXTERN and "doorbell" in str(b.arg.name) and (d:=to_tuple(b.device)[0]).split(":")[0] in mocked)
   hooks += tuple(UOp.native("mockgpu_doorbell").call(b.src[1].after(st)) for st in s.toposort() if st.op is Ops.STORE
-                 for b in [st.buf_uop] if b.op is Ops.REFPARAM and b.arg.name == "doorbell") # of rtnext
+                 for b in [st.buf_uop] if b.op is Ops.REFPARAM and b.arg.name == "doorbell") # of amd
   return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
 
@@ -94,10 +94,8 @@ def kick_gpus(body:UOp, loop:UOp, cond:UOp) -> UOp|None: # each iteration of a s
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="body"), UPat(name="loop"), UPat(name="cond"))), kick_gpus)])
 
 # this links AMD emulator's kernel back to the original kernel
-QUEUE_AMD = "extra.rtnext.queue_amd" if getenv("RTNEXT") else "tinygrad.runtime.support.queue_amd"
-if getenv("RTNEXT"): sys.modules["tinygrad.runtime.support.queue_amd"] = importlib.import_module(QUEUE_AMD) # tests take its events from ops_amd
 def emit_kernel_info(ctx, call:UOp, prg:UOp) -> list[sint]:
-  queue_amd = importlib.import_module(QUEUE_AMD)
+  from tinygrad.runtime.support import queue_amd
   from tinygrad.viz.serve import get_elf_section
   name = prg.src[0].arg.name.encode() + b"\x00"
   text = get_elf_section(prg.src[3].arg, ".text").header
@@ -105,7 +103,7 @@ def emit_kernel_info(ctx, call:UOp, prg:UOp) -> list[sint]:
   nop = queue_amd.pkt3(queue_amd.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
   return nop + queue_amd.mec_exec(ctx, call, prg)
 def mock_amd_compute_submit(s:UOp, q:UOp) -> UOp:
-  queue_amd = importlib.import_module(QUEUE_AMD)
+  from tinygrad.runtime.support import queue_amd
   pm_mock_pm4 = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), emit_kernel_info)])
   mock_renderer = type("MockMECRenderer", (queue_amd.MECRenderer,), {"isel_matcher": pm_mock_pm4 + queue_amd.MECRenderer.isel_matcher})
   return queue_amd.amd_compute_submit(s, q, mock_renderer)
