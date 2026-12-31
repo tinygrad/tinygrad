@@ -81,7 +81,7 @@ atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_de
 def host_of(dev:str="") -> str:
   local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
-  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
+  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._made_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 # TODO: this and its uses (hcq2 stage_copy, enqueue and merge_batch, ops_disk) go once a usb gpu's host is its controller
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
@@ -382,14 +382,22 @@ class Compiled:
   def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map): # one program, for each of the ids or for this device
     from tinygrad.engine.realize import exec_kernel, ExecContext
     from tinygrad.runtime.support.system import host_link
-    states = UOp.extern((ctypes.sizeof(self.states),), dtypes.uint8, host_of(), to_name(dev:=self.device.split(":")[0], "states"))
-    linear = host_link(row_call(states, ctypes.sizeof(self.state), fn, self.arch, args))
+    states = UOp.extern(((rows:=self.rows).nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
+    linear = host_link(row_call(states, size:=ctypes.sizeof(self.state), fn, self.arch, args))
     call = linear.src[0].without_after
     def run_row(i:int): exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()) # run_linear waits for a stuck gpu
+    # what the runtime adds to the state of its driver is of the programs: python does not write it
+    if rows.device != host_of(): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
     list(each(run_row, ids:=ids or (self.id,)))
+    if rows.device != host_of(): ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
     for i in ids:
       err, self.states[i].err = self.states[i].err, 0
       if err: raise RuntimeError(f"{dev}:{i}: {self.states[i].err_msg.decode()}")
+
+  @functools.cached_property
+  def rows(self) -> Buffer: # the states of the devices, on their host: python has a copy if that is not this machine
+    size = ctypes.sizeof(self.state) * self.count()
+    return Buffer(host:=host_of(self.device), size, memoryview(self.states) if host == host_of() else None).ensure_allocated()
 
   @functools.cached_property
   def timeline(self) -> Buffer: # [the signal, the value the last submitted batch signals]
@@ -446,7 +454,7 @@ class Compiled:
       self.interface = next((name for name in names if self.ifaces[name].dev_cnt()), names[0])
       self.iface:Any = self.ifaces[self.interface]
       if device_id >= (cnt:=self.count()): raise RuntimeError(f"{dev}:{device_id} does not exist ({pluralize('device', cnt)} available)")
-      Compiled.link_bufs[to_name(dev, "states")] = lambda b: Buffer(host_of(), b.max_numel(), memoryview(self.states))
+      Compiled.link_bufs[to_name(dev, "states")] = lambda b: self.rows
       self.id, self.state = device_id, self.states[device_id]
       return self.iface
     filtered = select_by_name(self.ifaces, lambda i: i.__name__[:-5], t.interface, f"{dev} has no interface {t.interface!r}")

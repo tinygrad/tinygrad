@@ -36,8 +36,8 @@ mocked = {t.device for t in DEV.value if t.interface.startswith("MOCK")}
 def hook_doorbells(s:UOp) -> UOp|None:
   hooks = tuple(UOp.native("mockgpu_doorbell").call(b.getaddr(host_of(d)).after(c)) for c in s.toposort() if c.op is Ops.CALL
                 for b in c.src[1:] if b.op is Ops.EXTERN and "doorbell" in str(b.arg.name) and (d:=to_tuple(b.device)[0]).split(":")[0] in mocked)
-  hooks += tuple(UOp.native("mockgpu_doorbell").call(b.src[1].after(c)) for c in s.toposort() if c.op is Ops.CALL
-                 for b in c.src[1:] if b.op is Ops.REFPARAM and b.arg.name == "doorbell") # of rtnext
+  hooks += tuple(UOp.native("mockgpu_doorbell").call(b.src[1].after(st)) for st in s.toposort() if st.op is Ops.STORE
+                 for b in [st.buf_uop] if b.op is Ops.REFPARAM and b.arg.name == "doorbell") # of rtnext
   return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
 

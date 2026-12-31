@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen.am import pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.amd import RING_SIZE, AMDReg, AMDIP, import_module, import_soc, import_pmc
-from tinygrad.runtime.drivers.am import SDMA_RINGS, ip_for, ips_for
+from tinygrad.runtime.drivers.am import ip_for, ips_for
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
@@ -43,25 +43,25 @@ class ProfilePMCEvent(ProfileEvent): device:str; kern:int; sched:list[PMCSample]
 class QueueState(c.Struct): # where the host sees a queue. put_value is its copy of the write pointer
   _fields_ = [(name, ctypes.c_uint64) for name in ("ring", "write_ptr", "doorbell", "put_value")]
 
-def queue_args(q:UOp) -> list[UOp]: # the row of a gpu has its queues: compute, then the sdma engines
-  states, (kind, nth) = Device.get_class(q.device).states, q.arg.name.split(":")
-  rows = UOp.extern((ctypes.sizeof(states),), dtypes.uint8, host_of(), to_name(q.device.split(":")[0], "states")).reshape((len(states), -1))
-  queues = rows[int(q.device.partition(":")[2] or 0)].cfield(states._type_.queues).reshape((1 + SDMA_RINGS, -1))
-  queue = queues[0 if kind == "COMPUTE" else 1 + int(nth)]
+def queue_state(q:UOp) -> UOp: # the row of a gpu has its queues: compute, then the sdma engines
+  state, (dev, _, row), (kind, nth) = Device.get_class(q.device).states._type_, q.device.partition(":"), q.arg.name.split(":")
+  rows = UOp.extern((ctypes.sizeof(state) * (int(row or 0) + 1),), dtypes.uint8, host_of(q.device), to_name(dev, "states"))
+  off = int(row or 0) * ctypes.sizeof(state) + state.queues.offset + (0 if kind == "COMPUTE" else 1 + int(nth)) * ctypes.sizeof(QueueState)
+  return rows.shrink(((off, off + ctypes.sizeof(QueueState)),))
 
-  # the boot left the addresses in the state
-  mems = [("ring", dtypes.uint32, RING_SIZE // 4), ("write_ptr", dtypes.uint64, 1), ("doorbell", dtypes.uint64, 1)]
+def queue_mems(queue:UOp) -> list[UOp]: # the boot left the addresses in the state. the pointers are in a page each
+  mems = [("ring", dtypes.uint32, RING_SIZE // 4), ("write_ptr", dtypes.uint64, 0x1000 // 8), ("doorbell", dtypes.uint64, 0x1000 // 8)]
   addrs = [queue.cfield(getattr(QueueState, name)).load() for name, _, _ in mems]
-  refs = [UOp.param(0, dt, n, name=name).replace(op=Ops.REFPARAM, src=(UOp.const(n), addr)) for (name, dt, n), addr in zip(mems, addrs)]
-  return refs + [queue.cfield(QueueState.put_value)]
+  return [UOp.param(0, dt, n, name=name).replace(op=Ops.REFPARAM, src=(UOp.const(n), addr)) for (name, dt, n), addr in zip(mems, addrs)]
 
 @uopfunc
-def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
-  rs, n, p = ring.max_numel(), words.max_numel() // 4, put.index(0).load()
+def amd_push(cmdbuf:UOp, words:UOp, queue:UOp) -> UOp:
+  (ring, wptr, doorbell), put = queue_mems(queue), QueueState.put_value
+  rs, n, p = ring.max_numel(), words.max_numel() // 4, queue.cfield(put).load()
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
   for dst, src, count in ((tail, 0, first), (0, first, n - first)):
     cmdbuf = UOp.ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
-  w = put.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
+  w = queue.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).cfield(put).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
 def gc_for(dev:str) -> AMDIP: return ip_for(Device.target_for(dev).arch, "gc")
@@ -439,7 +439,7 @@ def amd_compute_submit(s:UOp, q:UOp, renderer:type[QueueRenderer]=MECRenderer) -
   # the ring gets an indirect buffer packet: 4 dwords, put stays aligned so it never wraps mid packet
   blob = struct.pack("IIII", pm4.PACKET3(pm4.PACKET3_INDIRECT_BUFFER, 2), 0, 0, cmdbuf.max_numel() // 4 | pm4.INDIRECT_BUFFER_VALID)
   ib = UOp.alloc((16,), dtypes.uint8, device=host_of(dev), name=to_name("ib", q.arg.name))
-  return amd_push(cmdbuf, patch(ib, [(4, cmdbuf.storage_base.getaddr(devs))], blob), *queue_args(q))
+  return amd_push(cmdbuf, patch(ib, [(4, cmdbuf.storage_base.getaddr(devs))], blob), queue_state(q))
 
 @dataclass(frozen=True)
 class AMDProgramData:
@@ -517,16 +517,17 @@ class SDMARenderer(QueueRenderer):
     return SDMACtx((q.device,), gc:=gc_for(q.device), import_module("sdma", (4, 0, 0) if gc.version[0] == 9 else (6, 0, 0)))
 
 @uopfunc
-def amd_sdma_push(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UOp:
+def amd_sdma_push(cmdbuf:UOp, queue:UOp) -> UOp:
   # a command buffer is in one piece in the ring: one that does not fit before the end starts at 0, the tail is zeros. put is in bytes
-  rs, size, p = ring.max_numel() * 4, cmdbuf.max_numel(), put.index(0).load()
+  (ring, wptr, doorbell), put = queue_mems(queue), QueueState.put_value
+  rs, size, p = ring.max_numel() * 4, cmdbuf.max_numel(), queue.cfield(put).load()
   if size > rs: raise RuntimeError(f"SDMA command buffer ({size} bytes) exceeds ring size ({rs} bytes)")
   tail = (p % rs).cast(dtypes.int)
   fits = (size <= rs - tail).cast(dtypes.int)
   start, pad = fits * tail, (1 - fits) * (rs - tail)
   zeros = UOp.ccall(libc.memset, ring.after(cmdbuf).index(tail // 4), 0, pad.cast(dtypes.uint64))
   copy = UOp.ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size, dtypes.uint64))
-  w = put.after(wptr.after(copy).index(0).store(nxt:=p + (pad + size).cast(p.dtype)).barrier()).index(0).store(nxt)
+  w = queue.after(wptr.after(copy).index(0).store(nxt:=p + (pad + size).cast(p.dtype)).barrier()).cfield(put).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
 # *****************
@@ -585,6 +586,6 @@ class AMDProfiler:
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("amd_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"), amd_compute_submit),
   (UPat.sink(arg=KernelInfo("amd_copy_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"),
-   lambda s, q: amd_sdma_push(assemble(s, SDMARenderer, host_of(q.device)), *queue_args(q))),
+   lambda s, q: amd_sdma_push(assemble(s, SDMARenderer, host_of(q.device)), queue_state(q))),
 ])
 
