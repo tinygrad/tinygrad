@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace, field
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
 import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics, ctypes
 from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
@@ -10,7 +11,7 @@ from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canon
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
-from tinygrad.uop.ops import Ops, UOp, PatternMatcher, uopfunc
+from tinygrad.uop.ops import UOp, PatternMatcher
 
 # **************** Device ****************
 
@@ -37,11 +38,11 @@ class _Device:
       if not isinstance(getattr(d, "iface", None), DevIface): self._opened_devices[ix] = d
       if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
     return self._made_devices[ix]
-  def open(self, ixs:list[str]): # the devices of a type that boots by programs boot at once
+  def open(self, ixs:list[str]): # the devices of a type that boots by programs boot at once: one program, a thread of the host each
     devs = {ix: d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)) is not self._opened_devices.get(ix)}
     for t in dedup(map(type, devs.values())):
       same = [d for d in devs.values() if type(d) is t]
-      same[0].run(same[0].iface.init, ids=tuple(d.id for d in same))
+      with ThreadPoolExecutor(len(same)) as pool: same[0].run(same[0].iface.init, ids=tuple(d.id for d in same), each=pool.map)
     self._opened_devices |= devs
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def get_class(self, ix:str):
@@ -339,11 +340,9 @@ def select_renderer(t:Target) -> Renderer:
 class DevIface: dev_cnt:Callable; init:Callable; fini:Callable; reset:Callable # noqa: E702
 
 @functools.cache # a flush of the tlb runs on every unmap of host memory
-@uopfunc
-def each_row(states:UOp, size:int, fn:Callable[..., UOp], ids:tuple[int, ...], arch:str, args:tuple) -> UOp: # a device is a row of the states
-  i = UOp.range(len(ids), next(UOp.unique_num), dtype=dtypes.int)
-  start = UOp(Ops.BINARY, arg=bytes(ids)).index(i).load().cast(dtypes.int) * size
-  return fn(states.shrink(((start, start + size),)), arch, *args).end(i).sink()
+def row_call(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple) -> UOp: # a device is a row of the states: a program takes its number
+  start = UOp.variable("row", 0, states.max_numel() // size - 1) * size
+  return fn(states.shrink(((start, start + size),)), arch, *args)
 
 class Compiled:
   ifaces:list[Callable]|dict[str, DevIface] = []
@@ -380,12 +379,14 @@ class Compiled:
   def runtime(self, obj:TinyELF, links:dict[str,Program[Self]]={}) -> Program[Self]:
     return unwrap(self.runtime_t)(self, obj, links=links)
 
-  def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=()): # one program runs fn for each of the ids, or for this device
+  def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map): # one program, for each of the ids or for this device
     from tinygrad.engine.realize import exec_kernel, ExecContext
     from tinygrad.runtime.support.system import host_link
     states = UOp.extern((ctypes.sizeof(self.states),), dtypes.uint8, host_of(), to_name(dev:=self.device.split(":")[0], "states"))
-    linear = host_link(each_row(states, ctypes.sizeof(self.state), fn, ids:=ids or (self.id,), self.arch, args))
-    exec_kernel(ExecContext(), call:=linear.src[0].without_after, call.src[0], device=host_of()) # run_linear waits for the host: also for a stuck gpu
+    linear = host_link(row_call(states, ctypes.sizeof(self.state), fn, self.arch, args))
+    call = linear.src[0].without_after
+    def run_row(i:int): exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()) # run_linear waits for a stuck gpu
+    list(each(run_row, ids:=ids or (self.id,)))
     for i in ids:
       err, self.states[i].err = self.states[i].err, 0
       if err: raise RuntimeError(f"{dev}:{i}: {self.states[i].err_msg.decode()}")
