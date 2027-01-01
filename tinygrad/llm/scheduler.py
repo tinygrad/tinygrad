@@ -2,13 +2,13 @@ from __future__ import annotations
 import array
 import queue
 from dataclasses import dataclass, field
-from typing import Any, Callable, TYPE_CHECKING, cast
+from typing import Any, Callable, cast
 from tinygrad import Device, Tensor, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec
 from tinygrad.helpers import to_tuple
 
-if TYPE_CHECKING:
-  from tinygrad.llm.model import Transformer
+from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.model import Transformer
 
 def _new_decode_tokens(batch_size:int, device:str) -> tuple[memoryview, Tensor]:
   buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=BufferSpec(host=True, cpu_access=True)).ensure_allocated()
@@ -216,18 +216,21 @@ class SlotState:
   last_used: int = 0
 
 class ModelAdapter:
-  def __init__(self, model:Transformer, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
-    assert model.config.max_slots > 0, "fixed-slot execution requires max_slots > 0"
-    assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
+  def __init__(self, model:LLMRunner, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
+    slots = getattr(model, 'max_slots', getattr(getattr(model, 'config', None), 'max_slots', 0))
+    assert slots > 0, "fixed-slot execution requires max_slots > 0"
+    self._serial_decode = not isinstance(model, Transformer)
+    if not self._serial_decode or not isinstance(model, LLMRunner):
+      assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
     self.max_context = model.max_context
     self.prefill_chunk = (model._buckets[-1] if model._buckets else 1) if prefill_chunk is None else prefill_chunk
     assert self.prefill_chunk > 0, "prefill_chunk must be positive"
-    self.prefill_chunk = min(self.prefill_chunk, self.max_context)
-    self.slots = [SlotState(i) for i in range(model.config.max_slots)]
+    if not self._serial_decode: self.prefill_chunk = min(self.prefill_chunk, self.max_context)
+    self.slots = [SlotState(i) for i in range(slots)]
     self._clock = 0
     # Host-mapped decode inputs are an explicit optimized-path assumption; False uses ordinary Tensor inputs.
-    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens else None
+    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens and not self._serial_decode else None
     self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
@@ -279,7 +282,8 @@ class ModelAdapter:
     assert count <= chunk
     tokens = Tensor([history[start:end] + [0] * (chunk - count)], dtype=dtypes.int32)
     if chunk > 1: tokens = tokens[:, :UOp.variable("toks", 1, chunk).bind(count)]
-    out = self.model(tokens, (start,), Tensor([req.temperature]), cache_slots=(state.id,)).realize()
+    kwargs = {"prefill": True} if self._serial_decode else {}
+    out = self.model(tokens, (start,), Tensor([req.temperature]), cache_slots=(state.id,), **kwargs).realize()
     emitted = not replay and not req.generated and end == req.prefill_target
     result = StepResult([int(out.item())] if emitted else [], end)
     state.tokens.extend(history[start:end])
@@ -294,6 +298,15 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
+    if self._serial_decode:
+      results = []
+      for req, state in zip(reqs, states):
+        out = self.model(Tensor([[req.history[-1]]], dtype=dtypes.int32), (req.n,), Tensor([req.temperature]), cache_slots=(state.id,)).realize()
+        n = req.n + 1
+        state.tokens.append(req.history[-1])
+        self._touch(state)
+        results.append(StepResult([int(out.item())], n))
+      return results
     if self._decode_tokens is not None:
       if (batch_size := len(reqs)) not in self._decode_tokens:
         self._decode_tokens[batch_size] = _new_decode_tokens(batch_size, Device.DEFAULT)
@@ -313,6 +326,7 @@ class ModelAdapter:
     except Exception:
       # A later request must not overwrite host tokens while a failed asynchronous submission is still in flight.
       if self._decode_tokens is not None:
+        assert isinstance(self.model, Transformer)
         for dev in to_tuple(self.model.token_embd.weight.device): Device[cast(str, dev)].synchronize()
       raise
     assert len(decoded) == len(reqs)

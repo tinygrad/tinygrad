@@ -25,14 +25,18 @@ def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
-               caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0):
-    assert 1 in jits, "jits must include decode bucket 1"
-    self.jits, self.weights, self.max_context = jits, weights, max_context
+               caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None,
+               n_draft:int=0, vocab_size:int=0, max_slots:int=0,
+               prefill_jits:dict|None=None, rollout_jits:dict|None=None):
+    assert 1 in jits or 1 in (rollout_jits or {}), "jits must include decode bucket 1"
+    self.jits, self.weights, self.max_context, self.max_slots = jits, weights, max_context, max_slots
+    self.prefill_jits, self.rollout_jits = (prefill_jits if prefill_jits is not None else getattr(self, 'prefill_jits', {}),
+                                            rollout_jits if rollout_jits is not None else getattr(self, 'rollout_jits', {}))
     self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
     use_spec = spec_jit is not None and max_context > n_draft + 2
     self.ple_writes, self.vocab_size = ple_writes or [], vocab_size
     self.spec_jit, self.n_draft = (spec_jit, n_draft) if use_spec else (None, 0)
-    self._buckets = sorted(cs for cs in jits if cs > 1)
+    self._buckets = sorted(cs for cs in jits if cs > 1) or sorted({key[1] if isinstance(key, tuple) else key for key in self.prefill_jits})
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
 
@@ -40,8 +44,21 @@ class LLMRunner:
   def caches(self) -> list[UOp]:
     return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
 
-  def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
-    return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
+  def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor,
+               cache_slots:tuple[int, ...]|None=None, prefill:bool|None=None) -> Tensor:
+    if cache_slots is None and self.max_slots: cache_slots = tuple(range(tokens.shape[0]))
+    positions = tuple(p if isinstance(p, UOp) else UOp.variable(
+      f"start_pos_{b}" if len(start_pos) > 1 else "start_pos", 0, self.max_context-1).bind(p) for b,p in enumerate(start_pos))
+    if cache_slots is None or not len(cache_slots): return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *positions)
+    assert self.max_slots > 0 and len(cache_slots) == tokens.shape[0], "expected one cache slot per batch row"
+    assert len(set(cache_slots)) == len(cache_slots) and all(0 <= slot < self.max_slots for slot in cache_slots), "invalid cache slot"
+    slots = tuple(UOp.variable(f"cache_slot_{b}", 0, self.max_slots-1).bind(slot) for b,slot in enumerate(cache_slots))
+    if self.max_slots:
+      prefill = (tokens.max_shape[1] != 1) if prefill is None else prefill
+      jits = self.prefill_jits if prefill else self.rollout_jits
+      key = (tokens.shape[0], tokens.max_shape[1]) if prefill else tokens.shape[0]
+      return jits[key](tokens.contiguous(), temperature, *positions, *slots)
+    return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *positions)
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):

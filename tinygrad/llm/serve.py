@@ -232,7 +232,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                temperature:float=0.0):
     self.model, self.model_name, self.tok, self.template, self.temperature = model, model_name, tok, template, temperature
     self.scheduler = None
-    if isinstance(model, Transformer) and model.config.max_slots > 0:
+    if model.max_slots > 0:
       self.scheduler = Scheduler(ModelAdapter(model), is_end=tok.is_end)
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     self._wake, self._stopping = threading.Event(), False
