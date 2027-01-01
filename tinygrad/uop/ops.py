@@ -583,7 +583,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def barrier(self, *src:UOp, arg=None): return UOp(Ops.BARRIER, src=(self,)+src, arg=arg)
   def ins(self, op, *src:UOp, dtype:DType|None=None, regs:tuple[UOp, ...]=()) -> UOp:
     dtype = self.dtype if dtype is None else dtype
-    native = UOp.native(op, regs[0].index(0).cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
+    native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
     return native.call(self, *src)
   def contract(self, *rngs:UOp):
     assert all(x.axis_type == AxisType.UPCAST for x in rngs), "all contract ranges must be upcast"
