@@ -40,10 +40,10 @@ class ProfilePMCEvent(ProfileEvent): device:str; kern:int; sched:list[PMCSample]
 # *****************
 # PM4
 
-class QueueState(c.Struct): # where the host sees a queue. put_value is its copy of the write pointer
+class QueueState(c.Struct): # put_value: the host copy of write_ptr
   _fields_ = [(name, ctypes.c_uint64) for name in ("ring", "write_ptr", "doorbell", "put_value")]
 
-def queue_state(q:UOp) -> UOp: # the row of a gpu has its queues: compute, then the sdma engines
+def queue_state(q:UOp) -> UOp:
   state, (dev, _, row), (kind, nth) = Device.get_class(q.device).states._type_, q.device.partition(":"), q.arg.name.split(":")
   start = int(row or 0) * (size:=ctypes.sizeof(state))
   s = UOp.extern((start + size,), dtypes.uint8, host_of(q.device), to_name(dev, "states")).shrink(((start, start + size),))
@@ -53,13 +53,13 @@ def queue_export(s:UOp, queue:UOp, ring:UOp, write_ptr:UOp, doorbell:UOp) -> UOp
   addrs = [(QueueState.ring, ring), (QueueState.write_ptr, write_ptr), (QueueState.doorbell, doorbell)]
   return s.after(*[queue.cfield(field).store(addr) for field, addr in addrs], queue.cfield(QueueState.put_value).store(0))
 
-def queue_mems(queue:UOp) -> list[UOp]: # the boot left the addresses in the state. the pointers are in a page each
+def queue_mems(queue:UOp) -> list[UOp]:
   mems = [("ring", dtypes.uint32, RING_SIZE // 4), ("write_ptr", dtypes.uint64, 0x1000 // 8), ("doorbell", dtypes.uint64, 0x1000 // 8)]
   addrs = [queue.cfield(getattr(QueueState, name)).load() for name, _, _ in mems]
   return [UOp.param(0, dt, n, name=name).replace(op=Ops.REFPARAM, src=(UOp.const(n), addr)) for (name, dt, n), addr in zip(mems, addrs)]
 
 @uopfunc
-def amd_push(cmdbuf:UOp, words:UOp, queue:UOp, doorbells:int) -> UOp: # kfd has a doorbell for each xcc
+def amd_push(cmdbuf:UOp, words:UOp, queue:UOp, doorbells:int) -> UOp: # kfd: a doorbell per xcc
   (ring, wptr, doorbell), put = queue_mems(queue), QueueState.put_value
   rs, n, p = ring.max_numel(), words.max_numel() // 4, queue.cfield(put).load()
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
@@ -525,7 +525,7 @@ class SDMARenderer(QueueRenderer):
 
 @uopfunc
 def amd_sdma_push(cmdbuf:UOp, queue:UOp) -> UOp:
-  # a command buffer is in one piece in the ring: one that does not fit before the end starts at 0, the tail is zeros. put is in bytes
+  # a command buffer never wraps. put is in bytes
   (ring, wptr, doorbell), put = queue_mems(queue), QueueState.put_value
   rs, size, p = ring.max_numel() * 4, cmdbuf.max_numel(), queue.cfield(put).load()
   if size > rs: raise RuntimeError(f"SDMA command buffer ({size} bytes) exceeds ring size ({rs} bytes)")
@@ -538,7 +538,7 @@ def amd_sdma_push(cmdbuf:UOp, queue:UOp) -> UOp:
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 
 # *****************
-# the profile of a device: what the gpu writes for each kernel, and what was read of it
+# profile
 
 class AMDProfiler:
   def __init__(self, device:str):

@@ -99,7 +99,7 @@ def timer_sleep(ms:UOp) -> UOp:
   return (now:=get_time_ms(loop)).backedge(loop, now - start < ms).sink()
 
 @uopfunc
-def tlp_memcpy(dst:UOp, src:UOp|None, n:UOp) -> UOp: # of whole dwords, zeros without a src
+def tlp_memcpy(dst:UOp, src:UOp|None, n:UOp) -> UOp: # zeros without a src
   i, j = UOp.range(ceildiv(n, 256), next(UOp.unique_num), dtype=dtypes.uint32), UOp.range(64, next(UOp.unique_num), dtype=dtypes.int)
   off, size = (i * 256).cast(dtypes.uint64), (i < n // 256).where(256, n % 256).cast(dtypes.uint16)
   block = UOp.placeholder((64,), dtypes.uint32, addrspace=AddrSpace.REG).after(i)
@@ -138,7 +138,7 @@ def to_symbol(b:UOp) -> UOp: # its symbol is near memory, or a cell with the add
 
 def symbol_address(g:UOp) -> UOp|None:
   b, offset = g.src[0].buffer_view
-  if b.op is Ops.REFPARAM: return b.src[1] + offset # a bar, at the address the state has
+  if b.op is Ops.REFPARAM: return b.src[1] + offset # a bar
   if b.op is not Ops.EXTERN: return None
   return to_symbol(b).bitcast(dtypes.uint64).index(0).load() + offset
 
@@ -252,7 +252,7 @@ def usb_start_transfer(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UO
     return link.after(xfer.after(rc).cfield(t.status).store((rc < 0).where(1, 0xff).cast(dtypes.uint32)))
   return UOp.cond(link.bitcast(dtypes.uint64).index(0).load().eq(0) & n.ne(0), submit, link).sink()
 
-def usb_reset_link(s:UOp, dev:str) -> UOp: # ends the copies of a killed process
+def usb_reset_link(s:UOp, dev:str) -> UOp: # drops stale copies
   handle = usb_host(dev, "usb_control").after(s).cfield(libusb.struct_libusb_transfer.dev_handle).load()
   return s.after(UOp.ccall(libusb.libusb_set_interface_alt_setting, handle, 0, 0))
 
@@ -349,20 +349,20 @@ def usb_copy_windows(link:UOp, dev:str, out:bool, ptr:UOp, n:UOp) -> UOp:
   if out: done = UOp.ccall(libc.memcpy, ptr + start, stage.after(done), end - start)
   return UOp(Ops.NOOP).after(done).end(i).sink()
 
-def usb_sparse(dst:UOp, src:UOp, blob:UOp, n:UOp) -> UOp|None: # a copy of zeros but for a few words keeps no data on the controller
+def usb_sparse(dst:UOp, src:UOp, blob:UOp, n:UOp) -> UOp|None: # mostly zeros: no blob on the 8051
   if not str(src.device).startswith("ASM24") or len(words:=[(i, w) for i, w in enumerate(memoryview(blob.arg).cast("I")) if w]) > 4: return None
   zeros = UOp.ccall(libc.memset, dst, 0, n)
   return UOp.group(zeros, *[dst.src[0].after(zeros).index(dst.src[1] + i).store(UOp.const(w, dtypes.uint32)) for i, w in words])
 
-def usb_memcpy(dst:UOp, src:UOp, n:UOp) -> UOp|None: # between this machine and the controller
+def usb_memcpy(dst:UOp, src:UOp, n:UOp) -> UOp|None:
   devs = [to_tuple(b.device)[0] for b in (dst, src)]
   if (dev:=next((d for d in devs if str(d).startswith("ASM24")), None)) is None or host_of() not in devs: return None
   link = usb_host(dev, "usb_link").after(dst.src[0])
   if src.device == dev: return usb_mem_access(link, dev, False, False, tlp_addr(src), tlp_addr(dst), n)
 
-  # the host fills the sram from its start: a window that no kernel waits for, then a bulk
+  # a window no kernel waits for, then a bulk
   args = [UOp.const(0, dtypes.uint32), ceildiv(n, 512).cast(dtypes.uint32), UOp.const(0, dtypes.uint32)]
-  req = UOp.alloc((16,), dtypes.uint8, device=host_of(), name="usb_args") # its args are written at link: every fill has its own
+  req = UOp.alloc((16,), dtypes.uint8, device=host_of(), name="usb_args") # filled at link, one per copy
   armed = usb_wait(link.after(usb_call(link, dev, usb_start_window(dev, *args), req)), dev)
   return usb_wait(link.after(usb_start_transfer(link.after(armed), dev, "usb_bulk", 0x02, src.src[0].getaddr(host_of()), n)), dev)
 
@@ -379,7 +379,7 @@ def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp: # in turns with its 
 Compiled.pm_encode += PatternMatcher([
   (UPat(Ops.SINK, name="fn").f(Ops.GETADDR, name="g"), lambda fn, g: # the address of a function is that of its program
    g.replace(src=(compile_on(fn.call(), g.arg)[0].body,))),
-  (UPat.sink(arg=KernelInfo("asm24_compute_submit"), name="cmds").call(UPat(name="q")).after(allow_any_len=True, name="s"), # its queue waits
+  (UPat.sink(arg=KernelInfo("asm24_compute_submit"), name="cmds").call(UPat(name="q")).after(allow_any_len=True, name="s"),
    lambda cmds, q, s: cmds.call(q.after(*s.src[1:]))),
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")), usb_submit),
   (UPat.sink(UPat(Ops.SINK).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")),

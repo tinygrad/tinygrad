@@ -34,7 +34,7 @@ NAVI:dict[str, list[tuple[int, ...]]] = dict(
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
 @functools.cache
-def ips_for(arch:str, ip:str, ver:str="") -> list[AMDIP]: # an ip block by instance: the registers of each are its own. kfd says the version
+def ips_for(arch:str, ip:str, ver:str="") -> list[AMDIP]: # one per instance
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
   major, minor, rev = map(int, (ver or "%d.%d.%d" % VERSIONS[arch][ip]).split("."))
   return [AMDIP(name, (major, minor, rev), {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
@@ -47,21 +47,20 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1", # msg1: where the gpu sees it
-    "sdma", "power_limit", "clocks")] # sdma: its engines get rings. power_limit: in watts, or 0. clocks: high, auto or low
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1",
+    "sdma", "power_limit", "clocks")] # power_limit: watts or 0. clocks: high, auto, low
 
-# what the programs link to: the state of a gpu. Its memory is where the state says
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
 def mmio_for(s:UOp) -> UOp: return pci_bar(s, 5, dtypes.uint32, 1 << 19, "am_mmio")
 def vram_for(s:UOp) -> UOp: return pci_bar(s, 0, dtypes.uint32, 1 << 38, "am_vram")
 
-# boot memory is the first 213MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
+# boot memory: the first 213MB of vram
 VERSION = 0xA0000012
 ROOT_PT, SYSTEM_PAGE, FAULT_PAGE, IH_RINGS, IH_RING_SIZE = 0x0, 0x1000, 0x2000, ((0x3000, 0x43000, ""), (0x44000, 0x84000, "_RING1")), 256 << 10
 PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1 = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000
 SMU_TABLE, MQDS, VRAM_USED, PAGE_TABLES, HOST_PTES = 0x97000, 0x9b000, 0xab000, 0x300000, 0x400000
-SDMA_RINGS, RINGS = 8, 0x4400000 # the compute ring, then the sdma rings
-QUEUE_PTRS = RINGS + (1 + SDMA_RINGS) * RING_SIZE # of a queue: its read pointer, its write pointer
+SDMA_RINGS, RINGS = 8, 0x4400000 # compute, then sdma
+QUEUE_PTRS = RINGS + (1 + SDMA_RINGS) * RING_SIZE # read, then write pointer
 QUEUE_EOP, TMR = QUEUE_PTRS + 0x1000, QUEUE_PTRS + 0x100000
 
 # **** boot, finalization and recovery
@@ -102,7 +101,7 @@ def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one pro
   return s.sink()
 
 @uopfunc
-def am_boot(s:UOp, arch:str) -> UOp: # of a gpu in any state, in one program: one that am booted and finalized keeps the first blocks
+def am_boot(s:UOp, arch:str) -> UOp:
   s = s.after(am_init_state(s, arch))
   blocks, kept = am_init_blocks(arch, False), len(am_init_blocks(arch, True))
   s = UOp.cond(s.cfield(State.partial).load().eq(0), lambda s: am_init(s, arch, blocks[:-kept]), s)
@@ -428,7 +427,7 @@ def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:Any, table=False, align=0x10
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
 @uopfunc
-def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # every boot has them at the same place: the window is empty
+def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp:
   mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
   gbs, mbs, pdb0 = ceildiv(host_size, 1 << 30), host_size >> 21, PAGE_TABLES + 3 * 0x1000
   for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
@@ -440,16 +439,16 @@ def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # every bo
     entry = pte(am.AMDGPU_VM_PDB1, gb.cast(dtypes.uint64) << 30, align=1 << 30, uncached=uncached)
     s = s.after(mem.after(s).index(PAGE_TABLES // 8 + part * 512 + gb).store(entry).end(gb))
 
-  # a table of the window is 512 entries: of 2MB for each of its GBs, of 4KB for each of its 2MBs
+  # 512 entries a table: of 2MB, then of 4KB
   for lv, at, count, below in ((am.AMDGPU_VM_PDB1, PAGE_TABLES + 2 * 0x1000, gbs, pdb0), (am.AMDGPU_VM_PDB0, pdb0, mbs, HOST_PTES)):
     i = UOp.range(count, next(UOp.unique_num), dtype=dtypes.int)
     s = s.after(mem.after(s).index(at // 8 + i).store(pte(lv, i.cast(dtypes.uint64) * 0x1000 + below, table=True)).end(i))
   for part, va in enumerate((*VRAM, HOST)):
     root = pte(am.AMDGPU_VM_PDB2, UOp.const(PAGE_TABLES + part * 0x1000, dtypes.uint64), table=True)
     s = s.after(mem.after(s).index(ROOT_PT // 8 + (va >> 39)).store(root))
-  return mem_store(s, vram_for(s), VRAM_USED // 4, 0).sink() # none of the vram is used
+  return mem_store(s, vram_for(s), VRAM_USED // 4, 0).sink()
 
-def gmc_vram(state:State, arch:str) -> TLSFAllocator: # the vram after boot memory and the tmr, less what the gpu keeps at its end
+def gmc_vram(state:State, arch:str) -> TLSFAllocator:
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
   return phys
