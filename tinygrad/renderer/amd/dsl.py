@@ -1,11 +1,12 @@
 # dsl.py - clean DSL for AMD assembly
 from typing import Any
+from tinygrad.uop.ops import Reg as BaseReg
 
 # ══════════════════════════════════════════════════════════════
 # Registers - unified src encoding space (0-511)
 # ══════════════════════════════════════════════════════════════
 
-class Reg:
+class Reg(BaseReg):
   # Register names vary by arch: RDNA has NULL@124/M0@125, CDNA has M0@124/reserved@125
   # RDNA4 has DPP8@233, CDNA has SDWA@249/DPP@250/VCCZ@251/EXECZ@252
   _NAMES = {102: "FLAT_SCRATCH_LO", 103: "FLAT_SCRATCH_HI", 104: "XNACK_MASK_LO", 105: "XNACK_MASK_HI",
@@ -16,17 +17,10 @@ class Reg:
   _PAIRS = {106: "VCC", 126: "EXEC"}
 
   def __init__(self, offset: int = 0, sz: int = 512, *, neg: bool = False, abs_: bool = False, hi: bool = False):
-    self.offset, self.sz = offset, sz
+    super().__init__(offset, sz)
     self.neg, self.abs_, self.hi = neg, abs_, hi
 
   def __hash__(self): return hash((self.offset, self.sz, self.neg, self.abs_, self.hi))
-  def __getitem__(self, key):
-    if isinstance(key, slice):
-      start, stop = key.start or 0, key.stop or (self.sz - 1)
-      if start < 0 or stop >= self.sz: raise RuntimeError(f"slice [{start}:{stop}] out of bounds for size {self.sz}")
-      return Reg(self.offset + start, stop - start + 1)
-    if key < 0 or key >= self.sz: raise RuntimeError(f"index {key} out of bounds for size {self.sz}")
-    return Reg(self.offset + key, 1)
   def __eq__(self, other):
     if isinstance(other, Reg):
       return (self.offset == other.offset and self.sz == other.sz and
