@@ -527,10 +527,6 @@ jobs:
       run: |
         echo "CACHEDB=/tmp/staging.db" >> $GITHUB_ENV
         rm -f /tmp/staging.db /tmp/staging.db-shm /tmp/staging.db-wal
-    - name: install sdcc
-      run: |
-        sudo apt-get -o Acquire::ForceIPv4=true update
-        sudo apt-get -o Acquire::ForceIPv4=true install -y sdcc
     - name: reset chestnut
       run: |
         python3 extra/usbgpu/debug.py -rnw
