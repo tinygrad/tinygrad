@@ -292,15 +292,18 @@ USB_HOST_SIZE = 2 << 20 # controller memory only
 
 @functools.cache
 def usb_dev_cnt() -> int:
-  try: controller = cast(ASM24Device, Device["ASM24"])
+  try: Device["ASM24"]
   except RuntimeError: return 0
-  row, (bars, pci_id) = amd_states[0], usb_open(controller.device)
+  return 1
+
+def usb_fill_row(row:DevState):
+  controller = cast(ASM24Device, Device["ASM24"])
+  bars, pci_id = usb_open(controller.device)
   row.name, row.ids, row.cfg = controller.device.encode(), pci_id << 16 | 0x1002, GPU_BUS # a bus, not an fd
   for i, bar in bars.items(): row.bars[i][:] = bar._buf, bar.options.external_ptr, bar.nbytes
 
   # no sdma on usb: its ring has the large data of the 8051
   controller.allocator.vram = TLSFAllocator(RING_SIZE, base=bars[0]._buf + RINGS + RING_SIZE)
-  return 1
 
 @uopfunc
 def usb_map_msg1(s:UOp, arch:str) -> UOp:
@@ -345,7 +348,8 @@ class AMDDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface, self.report = self._select_iface(device), list[str]()
-    usb, self.can_recover, self.name = self.interface == "USB", self.iface.reset is not None, self.state.name.decode()
+    if (usb:=self.interface == "USB"): usb_fill_row(self.state)
+    self.can_recover, self.name = self.iface.reset is not None, self.state.name.decode()
 
     # knobs of the boot
     self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not usb and not getenv("AMD_DISABLE_SDMA")
