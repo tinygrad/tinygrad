@@ -118,7 +118,7 @@ def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> 
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
   groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
   for o, w in rows:
-    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(o.ranges))
+    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(r for r in o.ranges if r not in buf.ranges))
     groups[(w.dtype, phase, _is_link_patch(w), rngs)].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
