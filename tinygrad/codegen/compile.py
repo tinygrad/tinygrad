@@ -89,7 +89,7 @@ def canonical_alloc_slots(linear:UOp) -> UOp:
   allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
   return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
 
-def compile_config() -> tuple: # what else a compiled linear depends on
+def compile_config() -> tuple: # part of the cache key
   return (tuple(DEV.value), NO_MEMORY_PLANNER.value, *[x.value for x in to_program_config+schedule_config])
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:

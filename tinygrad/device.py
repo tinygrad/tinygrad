@@ -32,13 +32,13 @@ class _Device:
     assert ALLOW_DEVICE_USAGE or ix.split(":")[0] in ["DISK", "NPY", "PYTHON"], f"usage of device {ix} disallowed"
     if ix not in self._opened_devices: self.open([ix])
     return self._opened_devices[ix]
-  def make(self, ix:str) -> Compiled: # a device that boots by programs has its target before it boots. The others are open once made
+  def make(self, ix:str) -> Compiled:
     if ix not in self._made_devices:
       self._made_devices[ix] = d = self.get_class(ix)(ix)
       if not isinstance(getattr(d, "iface", None), DevIface): self._opened_devices[ix] = d
       if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
     return self._made_devices[ix]
-  def open(self, ixs:list[str]): # the devices of a type that boots by programs boot at once: one program, a thread of the host each
+  def open(self, ixs:list[str]): # a type boots at once, a thread each
     devs = {ix: d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)) is not self._opened_devices.get(ix)}
     for t in dedup(map(type, devs.values())):
       same = [d for d in devs.values() if type(d) is t]
@@ -338,21 +338,20 @@ def select_renderer(t:Target) -> Renderer:
 @dataclass
 class DevIface: dev_cnt:Callable; init:Callable; fini:Callable|None; reset:Callable|None # noqa: E702
 
-@functools.cache # a flush of the tlb runs on every unmap of host memory
-def row_program(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple, config:tuple) -> UOp: # the disk has it before it is built
+@functools.cache # hot: every unmap flushes the tlb
+def row_program(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple, config:tuple) -> UOp:
   from tinygrad.codegen.compile import compile_linear
   from tinygrad.runtime.support.system import host_call
   key = repr((states.key, size, fn.__module__, fn.__qualname__, arch, args, config))
   if SCACHE >= 2 and (hit:=srccache_get("row_program", key)) is not None: return hit
 
-  # a device is a row of the states: a program takes its number
   start = UOp.variable("row", 0, states.max_numel() // size - 1) * size
   linear = compile_linear(host_call(fn(states.shrink(((start, start + size),)), arch, *args)), beam=0, profile=False)
   return srccache_put("row_program", key, linear) if SCACHE >= 2 else linear
 
 class Compiled:
   ifaces:list[Callable]|dict[str, DevIface] = []
-  states:Any = None # a device that boots by programs is a row: python and the programs share it
+  states:Any = None # a row per device
   renderers:list[type[Renderer]] = []
   profile_events:list[ProfileEvent] = [ProfileDeviceEvent("CPU")] # NOTE: CPU is the default device.
 
@@ -384,7 +383,7 @@ class Compiled:
   def runtime(self, obj:TinyELF, links:dict[str,Program[Self]]={}) -> Program[Self]:
     return unwrap(self.runtime_t)(self, obj, links=links)
 
-  def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map): # one program, for each of the ids or for this device
+  def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map):
     from tinygrad.engine.realize import exec_kernel, link_linear, ExecContext
     from tinygrad.codegen.compile import compile_config, get_targets
     states = UOp.extern(((rows:=self.rows).nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
@@ -392,7 +391,7 @@ class Compiled:
     linear = link_linear(row_program(states, size:=ctypes.sizeof(self.state), fn, self.arch, args, config))
     call = linear.src[0].without_after
     def run_row(i:int): exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()) # run_linear waits for a stuck gpu
-    # what the runtime adds to the state of its driver is of the programs: python does not write it
+    # python owns only the base state
     if rows.device != host_of(): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
     list(each(run_row, ids:=ids or (self.id,)))
     if rows.device != host_of(): ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
@@ -401,7 +400,7 @@ class Compiled:
       if err: raise RuntimeError(f"{dev}:{i}: {self.states[i].err_msg.decode()}")
 
   @functools.cached_property
-  def rows(self) -> Buffer: # the states of the devices, on their host: python has a copy if that is not this machine
+  def rows(self) -> Buffer:
     size = ctypes.sizeof(self.state) * self.count()
     return Buffer(host:=host_of(self.device), size, memoryview(self.states) if host == host_of() else None).ensure_allocated()
 
@@ -455,7 +454,7 @@ class Compiled:
     assert (v:=getenv(k:=f'{type(self).__name__[:-6].upper()}_IFACE', "")) == "",  \
       f"{k}={v} is deprecated, use DEV={replace(DEV.target(type(self).__name__[:-6]), interface=v)} instead"
     t = DEV.target(dev:=type(self).__name__[:-6])
-    if isinstance(self.ifaces, dict): # the devices of a type are on one interface: the first that has any
+    if isinstance(self.ifaces, dict): # the first with devices
       names = select_by_name(list(self.ifaces), str, t.interface.removeprefix("MOCK"), f"{dev} has no interface {t.interface!r}")
       self.interface = next((name for name in names if self.ifaces[name].dev_cnt()), names[0])
       self.iface:Any = self.ifaces[self.interface]

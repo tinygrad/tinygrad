@@ -94,5 +94,5 @@ def run_gpu(s:UOp) -> UOp:
   return progress.sink(arg=replace(SUBMIT, name="hcq_submit_cpu"))
 
 Compiled.pm_lower["ASM24"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), lambda s: s.replace(arg=replace(SUBMIT, name="hcq_submit_asm24")))])
-Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), run_gpu), # there is no usb to set up
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), run_gpu), # no usb to set up
   (UPat.native("libusb_set_interface_alt_setting").call(allow_any_len=True), lambda: UOp(Ops.NOOP))])
