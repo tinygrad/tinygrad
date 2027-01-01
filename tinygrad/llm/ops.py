@@ -198,27 +198,43 @@ def loop_ctrl(msgs:Tensor, h:Tensor, w_down:Tensor, w_forget:Tensor, w_gain:Tens
   return None if out is None else out.reshape(B, Tm, D).shrink_to(*h.shape[:2], D)
 
 def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, sw:int, causal:bool, ring:int,
-               q_len:int|UOp|None=None) -> Tensor|None:
-  if not (len(start_pos) == 1 and (target := amd_target(q.device)) is not None): return None
+               q_len:int|UOp|None=None, cache_slots:tuple[int|UOp, ...]=()) -> Tensor|None:
+  if (target := amd_target(q.device)) is None or len(start_pos) != (len(cache_slots) or 1): return None
   kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2] if q_len is None else q_len, start_pos[0]
   q_in = (q if not isinstance(q.shape[2], UOp) else q.pad_to((*q.shape[:2], q.max_shape[2], q.shape[3]))).half()
   q_shard = tuple(int(d) for d in q_in.uop.max_shard_shape)
   sh_b, sh_h, sh_m, D = q_shard
-  _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
+  _, sh_s, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
+  if cache_slots and sh_s > 64: return None
   q_axis, attn = q_in.uop.axis, None
-  if (((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256))
-      and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 16 and N_phys % 64 == 0):
-    sw_eff = sw + sh_m - 1 if sw and not causal else sw
-    c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff else ceildiv(N_phys, 64))
-    attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, sp, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
-                       n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
-                       causal=int(causal), ring=int(ring > 0))
-  elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0 and sw <= 65536:
+  if ((((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256))
+       and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 16 and N_phys % 64 == 0)
+      and (not cache_slots or (causal and sw == 0 and ring == 0))):
+    if cache_slots:
+      rows = [Tensor.stack(*(Tensor(x) for x in values)) for values in (start_pos, cache_slots)]
+      info = Tensor.stack(*rows).cast(dtypes.int32).to(q_in.device).contiguous()
+      c = min(max(1, max(8, 64 // (sh_b * sh_hkv))), 64, ceildiv(N_phys, 64))
+      attn = _run_kernel("amd_flash_decode_slots", q_shard, q_in.device, q_in, kv, info, axis=q_axis,
+                         B=sh_b, cache_rows=sh_s, H_KV=sh_hkv, G=group, d_blks=D // 64, n_blks=N_phys // 64, C=c,
+                         valid_kv_offset=1, arch=target[0])
+    else:
+      sw_eff = sw + sh_m - 1 if sw and not causal else sw
+      c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff else ceildiv(N_phys, 64))
+      attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, sp, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
+                         n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
+                         causal=int(causal), ring=int(ring > 0))
+  elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 \
+      and (q_t := int(q_in.shape[2])) % 32 == 0 and sw <= 65536 \
+      and (not cache_slots or (len(start_pos) == 1 and target[0] == 12 and sw == 0 and ring == 0)):
     var_q = isinstance(T_real, UOp) or T_real != q_t
-    attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, sp,
-                       T_real, axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
-                       d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=0 if var_q else q_t, q_start_from_end=int(not var_q),
-                       window=sw, ring=int(ring > 0), extent=0)
+    kw = dict(H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32, d_blks=D // 64, n_blks=N_phys // 32,
+              valid_kv_offset=0 if var_q else q_t, q_start_from_end=int(not var_q))
+    if cache_slots:
+      attn = _run_kernel("rdna4_flash_attn_slots", q_shard, q_in.device, q_in, kv, sp, T_real, cache_slots[0], axis=q_axis,
+                         cache_rows=sh_s, **kw)
+    else:
+      attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, sp, T_real,
+                         axis=q_axis, B=sh_b, window=sw, ring=int(ring > 0), extent=0, **kw)
   return None if attn is None else (attn if not isinstance(q.shape[2], UOp) else attn[:, :, :T_real])
 
 def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:int|UOp, *, window:int, ring:int) -> Tensor|None:

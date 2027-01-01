@@ -2,6 +2,7 @@ import functools, math
 
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
+from tinygrad.renderer import Estimates
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 WARP_SIZE, WMMA_M, WMMA_N, WMMA_K, DECODE_C_CAP = 32, 16, 16, 16, 64
@@ -185,8 +186,9 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
 @functools.cache
 def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv:UOp, *, valid_kv_len:UOp, d_blks:UOp, group:UOp, waves:UOp,
                                         g_split:int|UOp=1, lanes_per_tok:UOp, c_cap:int|UOp=DECODE_C_CAP, rel:UOp|None=None,
-                                        window:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True, ring:UOp|None=None, q_len:UOp|None=None) -> UOp:
-  vlen, (_, B, H_KV, max_n, _), T = _unbind(valid_kv_len), cache_kv.shape, q.shape[2]
+                                        window:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True, ring:UOp|None=None, q_len:UOp|None=None,
+                                        positions:UOp|None=None, cache_slots:UOp|None=None, position_offset:UOp|int=0) -> UOp:
+  vlen, (_, S, H_KV, max_n, _), T, B = _unbind(valid_kv_len), cache_kv.shape, q.shape[2], q.shape[0]
   ql = _unbind(q_len).minimum(T).maximum(1) if q_len is not None else T
   D, PARTIALS = d_blks * 64, out.shape[2] // T
   single_chunk = stats is None
@@ -194,16 +196,19 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   step_stride, u32_pl = waves_n * toks_per_w, (d_blks * 32) // lanes_per_tok
   dpl, scale_l2 = u32_pl * 2, D.cast(dtypes.float32).rsqrt() * LOG2E
   part_cap = PARTIALS.minimum(c_cap) if isinstance(PARTIALS, UOp) else PARTIALS
-  live_chunks = UOp.const(1, dtypes.weakint) if single_chunk else _live_decode_chunks(vlen + causal * (ql - 1), part_cap)
+  launch_chunks = UOp.const(1, dtypes.weakint) if single_chunk else (
+    part_cap if positions is not None else _live_decode_chunks(vlen + causal * (ql - 1), part_cap))
   tok, bk = UOp.range(ql, 0, AxisType.GLOBAL), UOp.range(B * H_KV, 1, AxisType.GLOBAL)
+  b, kv_head = bk // H_KV, bk % H_KV
   is_ring = ring > 0 if ring is not None else UOp.const(False)
+  if positions is not None: vlen = positions.index(b).load().cast(dtypes.weakint) + position_offset
   vlen = is_ring.where(v := vlen + causal * tok, v.minimum(max_n))
   nkv = vlen if window is None else (window > 0).where(vlen.minimum(window), vlen)
   nkv = is_ring.where(nkv.minimum(max_n), nkv)
   kv0, total_steps = vlen - nkv, (nkv + step_stride - 1) // step_stride
-  block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(live_chunks, 2, AxisType.GLOBAL)
+  row_chunks = launch_chunks if positions is None or single_chunk else _live_decode_chunks(vlen + causal * (ql - 1), part_cap)
+  block_chunk = UOp.const(0, dtypes.weakint) if single_chunk else UOp.range(launch_chunks, 2, AxisType.GLOBAL)
   lane, wave = UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP), UOp.range(waves, 3, axis_type=AxisType.LOCAL)
-  b, kv_head = bk // H_KV, bk % H_KV
   zerof, neg_inf = UOp.const(0.0, dtypes.float32), UOp.const(-1e30, dtypes.float32)
   z32, zw = UOp.const(0, dtypes.uint32), UOp.const(0, dtypes.weakint)
   wg_i, wn_i = wave % g_split, wave // g_split
@@ -215,13 +220,16 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
     q[b, kv_head * group + g_base + h_q, tok, sub_l * dpl + 2 * w_q].load().float() * scale_l2,
     q[b, kv_head * group + g_base + h_q, tok, sub_l * dpl + 2 * w_q + 1].load().float() * scale_l2)).end(w_q, h_q))
   acc_reg, max_reg, sum_reg = _reg((Gw, dpl), 0.0), _reg((Gw,), -1e30), _reg((Gw,), 0.0)
-  base_st, rem_st = total_steps // live_chunks, total_steps % live_chunks
+  base_st, rem_st = total_steps // row_chunks, total_steps % row_chunks
   step_start = block_chunk * base_st + block_chunk.minimum(rem_st)
   step_end = step_start + base_st + (block_chunk < rem_st).where(UOp.const(1, dtypes.weakint), zw)
+  active_chunk = block_chunk < row_chunks
+  step_start, step_end = active_chunk.where(step_start, zw), active_chunk.where(step_end, zw)
   full_end = step_end.minimum(nkv // step_stride)
   n_full, n_tail = (full_end - step_start).maximum(0), (step_end - full_end.maximum(step_start)).maximum(0)
   kv_u32, row_u32, bh_st = cache_kv.flatten().bitcast(dtypes.uint32), d_blks * 32, max_n * (d_blks * 32)
-  v_off_u32, bh_base = B * H_KV * bh_st, (b * H_KV + kv_head) * bh_st + sub_l * u32_pl
+  cache_b = b if cache_slots is None else cache_slots.index(b).load().cast(dtypes.weakint)
+  v_off_u32, bh_base = S * H_KV * bh_st, (cache_b * H_KV + kv_head) * bh_st + sub_l * u32_pl
 
   def load_into(kb:UOp, vb:UOp, st_idx:UOp, dep:tuple[UOp, ...], masked:bool, rid:int) -> tuple[UOp, UOp]:
     ks_i = st_idx * step_stride + w_tok_id
@@ -308,12 +316,15 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
     sts += [stats[b, q_h.valid(vf & d2_f.eq(0)), out_c, 0].store(M_val),
             stats[b, q_h.valid(vf & d2_f.eq(0)), out_c, 1].store(lsum)]
   end_axes = (fi, lane, wave, tok, bk) if single_chunk else (fi, lane, wave, block_chunk, tok, bk)
+  # Device-side row lengths have no host symbolic value; preserve empty estimates instead of recomputing them.
+  est = Estimates() if positions is not None else None
   return UOp.group(*sts).end(*end_axes).sink(
-    arg=KernelInfo(name="flash_decode_direct" if single_chunk else "flash_decode_partial", opts_to_apply=()))
+    arg=KernelInfo(name="flash_decode_direct" if single_chunk else "flash_decode_partial", opts_to_apply=(), estimates=est,
+                   optimized=positions is not None))
 
 @functools.cache
 def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp, c_cap:int|UOp=DECODE_C_CAP, epl:int=4,
-                              sink:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True, q_len:UOp|None=None) -> UOp:
+                              sink:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True, q_len:UOp|None=None, all_chunks:bool=False) -> UOp:
   vlen, (B, H, C, D), T = _unbind(valid_kv_len), partial.shape, o.shape[2]
   ql = _unbind(q_len).minimum(T).maximum(1) if q_len is not None else T
   assert isinstance(D, UOp)
@@ -322,7 +333,8 @@ def _amd_flash_decode_combine(o:UOp, partial:UOp, stats:UOp, *, valid_kv_len:UOp
   block_dt = UOp.range(D // (WARP_SIZE * epl), 2, AxisType.GLOBAL)
   wave, lane = UOp.range(w_c, 3, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   b, h, d0, c0 = bh // H, bh % H, block_dt * (WARP_SIZE * epl) + lane * epl, tok * C
-  live_c = _live_decode_chunks(vlen + causal * (ql - 1), C.minimum(c_cap) if isinstance(C, UOp) else C)
+  chunk_cap = C.minimum(c_cap) if isinstance(C, UOp) else C
+  live_c = chunk_cap if all_chunks else _live_decode_chunks(vlen + causal * (ql - 1), chunk_cap)
   ninf, zf = UOp.const(-1e30, dtypes.float32), UOp.const(0.0, dtypes.float32)
   # 4-wave parallel DPP combine: each wave accumulates 1/4 of chunks then reduces in 2KB LDS!
   c0_ok, c1_ok = lane < live_c, (lane + 32) < live_c
@@ -381,13 +393,13 @@ def _fa_load_q(q:UOp, block_bh:UOp, m_base:UOp, td_base:int|UOp, td_w:UOp, d_blk
 
 @functools.cache
 def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, d_blks:UOp, rdna4:bool=True,
-                                q_len:UOp|None=None) -> UOp:
+                                q_len:UOp|None=None, cache_slot:UOp|None=None) -> UOp:
   valid_kv_len, q_start, (BH, M, D), (_, B, H_KV, physical_n, _) = _unbind(valid_kv_len), _unbind(q_start), q.shape, cache.shape
   assert isinstance(D, UOp)
   waves_n, block_m_sz, bn_w = 8, 16, 16
   block_n_tot, threads, m_blks_eff = waves_n * bn_w, waves_n * WARP_SIZE, M // block_m_sz
   m_blks_act = m_blks_eff if q_len is None else ((_unbind(q_len) + block_m_sz - 1) // block_m_sz).minimum(m_blks_eff).maximum(1)
-  TD, K_CH, V_CH_tot, gqa_group = d_blks * 4, d_blks * 8, block_n_tot // 8, BH // (B * H_KV)
+  TD, K_CH, V_CH_tot, gqa_group = d_blks * 4, d_blks * 8, block_n_tot // 8, BH // (H_KV if cache_slot is not None else B * H_KV)
   SCALE_L2, zw, z32 = D.cast(dtypes.float32).rsqrt() * LOG2E, UOp.const(0, dtypes.weakint), UOp.const(0, dtypes.uint32)
   c_lo, c_hi = UOp.const(0x05040100, dtypes.uint32), UOp.const(0x07060302, dtypes.uint32)
 
@@ -395,6 +407,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
   block_m, wn, lane = m_blks_act - 1 - block_m_raw, UOp.range(waves_n, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
   tid, lane_g, lane_c, is_g0 = wn * WARP_SIZE + lane, lane // 16, lane % 16, (lane // 16).eq(0)
   kv_head, k_u32 = block_bh // gqa_group, cache.flatten().bitcast(dtypes.uint32)
+  cache_head = kv_head if cache_slot is None else cache_slot * H_KV + kv_head
   v_base_u32, m_base = B * H_KV * physical_n * (d_blks * 32), block_m * block_m_sz
 
   q_u, tmp_q = _fa_load_q(q, block_bh, m_base, zw, TD, d_blks, M, lane_c, lane_g, SCALE_L2, rdna4)
@@ -417,7 +430,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
     bid = tid + su * threads
     ok, bid_s = bid < k_items, bid.minimum(k_items - 1)
     kr, kk_i = bid_s // TD, bid_s % TD
-    kb = (kv_head * physical_n + (rnd * block_n_tot + kr).minimum(physical_n - 1)) * (d_blks * 32) + kk_i * 8
+    kb = (cache_head * physical_n + (rnd * block_n_tot + kr).minimum(physical_n - 1)) * (d_blks * 32) + kk_i * 8
     v0, v1, kr_v = _amd_load(k_u32[kb], 4, stream=rdna4), _amd_load(k_u32[kb + 4], 4, stream=rdna4), kr.valid(ok)
     if rdna4:
       xk = swz_k(kr, kk_i)
@@ -438,8 +451,8 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
       w_v, p_w = pid // 8, pid % 8
       blk4, par = p_w // 2, p_w % 2
       ga, gb, ch_a, slot_a = rnd * block_n_tot + w_v * 16 + blk4 * 4 + par, rnd * block_n_tot + w_v * 16 + blk4 * 4 + 2 + par, par, blk4
-    va = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + ga.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
-    vb = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + gb.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
+    va = _amd_load(k_u32[v_base_u32 + (cache_head * physical_n + ga.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
+    vb = _amd_load(k_u32[v_base_u32 + (cache_head * physical_n + gb.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
     ra_b, rb_b = UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG)
     ra_r, rb_r = ra_b.after(ra_b.after(*dep, su).store(va)), rb_b.after(rb_b.after(*dep, su).store(vb))
     p = UOp.range(4, rid + 50)
@@ -584,13 +597,13 @@ def _fa_sink_inv(l_tot:UOp, mf:UOp, sink:UOp|None, extent:UOp|None, bh:UOp, q_ro
 @functools.cache
 def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, d_blks:UOp, qm:int=1, ds2:bool=False,
                      q_len:UOp|None=None, window:UOp|None=None, ring:UOp|None=None, extent:UOp|None=None,
-                     rel:UOp|None=None, sink:UOp|None=None) -> UOp:
+                     rel:UOp|None=None, sink:UOp|None=None, cache_slot:UOp|None=None) -> UOp:
   # Unified RDNA4 FlashAttention kernel (qm=2 D<=128, qm=1 D=192..256, ds2=True D>=320 or D=256 GQA%6==0):
   # 100% K/V pipelined (global_load_tr_b128 for V), 2 barriers/tile, <=251 VGPRs, 0 spills across all shapes.
   valid_kv_len, q_start, (BH, M, D), (_, B, H_KV, physical_n, _) = _unbind(valid_kv_len), _unbind(q_start), q.shape, cache.shape
   assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(D, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp)
   zf, zw, tn, waves_d = UOp.const(0.0, dtypes.float32), UOp.const(0, dtypes.weakint), 1 if ds2 else 2, 2 if ds2 else 1
-  gqa_group, m_qm_tot = BH // (B * H_KV), M // (qm * 16)
+  gqa_group, m_qm_tot = BH // (H_KV if cache_slot is not None else B * H_KV), M // (qm * 16)
   gqa_w4 = (gqa_group % 4).eq(0).where(4, (gqa_group % 3).eq(0).where(3, (gqa_group % 2).eq(0).where(2, 1)))
   if ds2:
     is_g6 = (d_blks <= 4) & (gqa_group % 6).eq(0)
@@ -621,6 +634,7 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
   lane_g, lane_c, vj, lgi = lane // 16, lane % 16, tid & 7, tid >> 3
   g_idx, qbi = wave % gqa_w, wave // gqa_w
   block_bh, kv_head = block_hg * gqa_w + g_idx, block_hg // (gqa_group // gqa_w)
+  cache_head = kv_head if cache_slot is None else cache_slot * H_KV + kv_head
   m_base, td_base = block_m * block_m_sz + qbi * qm * 16, wd * TD_w
 
   q_u32, k_u32 = q.flatten().bitcast(dtypes.uint32), cache.flatten().bitcast(dtypes.uint32)
@@ -651,7 +665,7 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
   p_k0 = UOp.range(KP, 20)
   i_k0 = tid + p_k0 * threads
   ok_k0, i_k0s = i_k0 < KITEMS, i_k0.minimum(KITEMS - 1)
-  kv_u0 = _amd_load(k_u32[(kv_head * physical_n + _k_row(n_start * block_n_sz + i_k0s // DG)) * (d_blks * 32) + (i_k0s % DG) * 4], 4)
+  kv_u0 = _amd_load(k_u32[(cache_head * physical_n + _k_row(n_start * block_n_sz + i_k0s // DG)) * (d_blks * 32) + (i_k0s % DG) * 4], 4)
   sK_u32_0 = sK.after(q_reg).bitcast(dtypes.uint32).reshape(block_n_sz, KSTR_8, 4)
   k0_b = sK_u32_0[(i_k0s // DG).valid(ok_k0), i_k0s % DG].store(kv_u0).end(p_k0).barrier()
 
@@ -663,7 +677,7 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
   # Prefetch V[ti] -> kv_reg before QK
   r_v = UOp.range(VP, 102)
   u_v = (lgi + r_v * LGRP).minimum(NTR - 1)
-  v_ptr = v_flat[v_base_h + (kv_head * physical_n + _k_row(k0 + (u_v % KGRP) * 8 + vj)) * D + (u_v // KGRP) * 8]
+  v_ptr = v_flat[v_base_h + (cache_head * physical_n + _k_row(k0 + (u_v % KGRP) * 8 + vj)) * D + (u_v // KGRP) * 8]
   vr_call = UOp.native(
     "({{ typedef __fp16 _hv8 __attribute__((__vector_size__(8 * sizeof(__fp16)))); "
     "*(_hv8*)({0}) = __builtin_amdgcn_global_load_tr_b128_v8f16((_hv8*)({1})); 0; }})",
@@ -755,7 +769,7 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
 
   k0_next, p_k = (tile_idx + 1) * block_n_sz, UOp.range(KP, 101)
   i_k = (tid + p_k * threads).minimum(KITEMS - 1)
-  kv_u = _amd_load(k_u32[(kv_head * physical_n + _k_row(k0_next + i_k // DG)) * (d_blks * 32) + (i_k % DG) * 4], 4)
+  kv_u = _amd_load(k_u32[(cache_head * physical_n + _k_row(k0_next + i_k // DG)) * (d_blks * 32) + (i_k % DG) * 4], 4)
   kr_ld0 = kv_reg.after(b_mid, acc_res)[p_k].store(kv_u).end(p_k)
   kr_ld = UOp.group(kr_ld0, l_i[0].store(_sb0(l_i.after(acc_res, kr_ld0)[0].load())))
 
@@ -807,22 +821,23 @@ def _rdna4_fa_kernel(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, 
 @functools.cache
 def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:UOp, d_blks:UOp, rdna4:bool=False,
                          bn_tiles:int|None=None, q_len:UOp|None=None, window:UOp|None=None, ring:UOp|None=None,
-                         extent:UOp|None=None, rel:UOp|None=None, sink:UOp|None=None) -> UOp:
+                         extent:UOp|None=None, rel:UOp|None=None, sink:UOp|None=None, cache_slot:UOp|None=None) -> UOp:
   no_win = window.eq(0) if window is not None else UOp.const(True)
   no_rel = extent.eq(0) if extent is not None else UOp.const(True)
   no_rel_win = no_win & no_rel
   if rdna4:
     BH, M, B, H_KV = q.shape[0], q.shape[1], cache.shape[1], cache.shape[2]
     assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp)
-    gqa_group = BH // (B * H_KV)
+    gqa_group = BH // (H_KV if cache_slot is not None else B * H_KV)
     use_dsplit = ((d_blks >= 5) | ((d_blks >= 3) & (gqa_group % 6).eq(0))) & no_rel
     use_qm2 = (d_blks <= 2) & (M >= 512) & no_rel_win
     return UOp(Ops.WHERE, src=(use_dsplit,
-      _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, ds2=True, q_len=q_len, window=window, ring=ring),
+      _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, ds2=True, q_len=q_len,
+                       window=window, ring=ring, cache_slot=cache_slot),
       UOp(Ops.WHERE, src=(use_qm2,
-        _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, qm=2, q_len=q_len),
+        _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, qm=2, q_len=q_len, cache_slot=cache_slot),
         _rdna4_fa_kernel(o, q, cache, valid_kv_len=valid_kv_len, q_start=q_start, d_blks=d_blks, qm=1, q_len=q_len,
-                         window=window, ring=ring, extent=extent, rel=rel, sink=sink)))))
+                         window=window, ring=ring, extent=extent, rel=rel, sink=sink, cache_slot=cache_slot)))))
   BH, M, B, H_KV = q.shape[0], q.shape[1], cache.shape[1], cache.shape[2]
   assert isinstance(BH, UOp) and isinstance(M, UOp) and isinstance(B, UOp) and isinstance(H_KV, UOp)
   gqa_group = BH // (B * H_KV)
