@@ -28,9 +28,9 @@ if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint
 
 class AMDAllocator(Allocator['AMDDevice']):
   @functools.cached_property
-  def window(self) -> TLSFAllocator: return TLSFAllocator(self.dev.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000) 
+  def window(self) -> TLSFAllocator: return TLSFAllocator(self.dev.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
   @functools.cached_property
-  def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch) 
+  def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     paddr = self.vram.alloc(size:=round_up(size, 0x1000))
@@ -72,7 +72,7 @@ class AMDAllocator(Allocator['AMDDevice']):
 class DevState(State):
   _fields_ = [("queues", QueueState * (1 + SDMA_RINGS)), ("kfd", ctypes.c_int32), ("drm", ctypes.c_int32)] + \
              [(name, ctypes.c_uint32) for name in ("gpu_id", "render_minor", "xccs", "queue_priority", "ctl_stack_size", "ctx_save_restore_size")] + \
-             [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3)] # compute, then sdma
+             [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3)] # queues: compute, then sdma
 
 # *** kfd
 
@@ -200,7 +200,7 @@ def kfd_init_gpu(s:UOp, arch:str) -> UOp:
 
 class KFDAllocator(Allocator['AMDDevice']):
   @functools.cached_property
-  def kfd(self) -> FileIOInterface: return FileIOInterface(fd=self.dev.state.kfd) 
+  def kfd(self) -> FileIOInterface: return FileIOInterface(fd=self.dev.state.kfd)
   @functools.cached_property
   def drm(self) -> FileIOInterface: return FileIOInterface(fd=self.dev.state.drm)
 
@@ -371,7 +371,7 @@ class AMDDevice(Compiled):
     self.prof = AMDProfiler(self.device)
 
   @functools.cached_property
-  def bars(self) -> dict[int, Buffer]: 
+  def bars(self) -> dict[int, Buffer]:
     if self.interface == "PCI": return pci_bars(self.state)
     return {i: Buffer(self.name, size, options=BufferSpec(external_ptr=start)) for i, (addr, start, size) in enumerate(self.state.bars) if addr}
   @functools.cached_property
