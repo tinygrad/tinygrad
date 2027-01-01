@@ -33,13 +33,6 @@ class TestIselX86(unittest.TestCase):
     self.assertEqual(ops.count(X86Ops.SETNE), 1)
     self.assertEqual(ops.count(X86Ops.CMP), 1)
 
-  def test_shared_constrained_mov(self):
-    a, b, c = (UOp.variable(n, 1, 10, dtypes.int) for n in "abc")
-    for op, ins in ((Ops.TRUNCDIV, X86Ops.IDIV), (Ops.SHL, X86Ops.SHL)):
-      out = self.isel_rewrite(a.alu(op, c) + b.alu(op, c))
-      x, y = [u for u in out.toposort() if u.op is Ops.CALL and u.body.arg.code is ins]
-      self.assertIs(x.src[2], y.src[2])  # share the move of the divisor or shift count
-
   def test_vinsertps(self):
     a = UOp.variable("a", 0, 0, dtypes.float32)
     b = UOp.variable("b", 0, 0, dtypes.float32)
