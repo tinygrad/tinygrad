@@ -24,8 +24,9 @@ def vdef(u:UOp) -> UOp|None:
 def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) in physical_regs else None)
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
+  operands = regs(u)
   return {p:(p,) if p in physical_regs else tuple(physical_regs[i] for i in p.arg.regs) or (XMM if p.dtype in dtypes.floats else WGPR)
-          for p in regs(u)}
+          for p in operands}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
@@ -187,7 +188,7 @@ pre_isel_matcher = PatternMatcher([
   (UPat(Ops.BUFFER, name="x"), lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx))
    if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
   # canonicalize REG buffer slots
-  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(next(ctx), x)
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(next(ctx), x.dtype, tuple(physical_regs[i] for i in x.arg.regs))
    if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
@@ -207,7 +208,9 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-def vreg(slot:int, p:UOp) -> UOp: return UOp(Ops.BUFFER, src=p.src, arg=ParamArg(slot, p.dtype, addrspace=AddrSpace.REG, regs=p.arg.regs))
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
+  arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
+  return UOp.placeholder((1,), dtype, slot, AddrSpace.REG).replace(arg=arg)
 def reg_param(dtype:DType, choices:tuple[UOp, ...], slot:int=0) -> UOp:
   return UOp.param(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
@@ -303,9 +306,11 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   defs = list(regs(x))
   # non void CALLs need an output REG
   if x.dtype is not dtypes.void:
+    if defs:
+      choices = register_choices(x)
+      defs = [vreg(next(ctx.vregs), r.dtype, choices[r]) if r.op is Ops.PARAM else r for r in defs]
     # no explicit REG dst was specified, allocate a virtual one
-    if not defs: defs = [reg_param(x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
-    defs = [vreg(next(ctx.vregs), r) if r.op is Ops.PARAM else r for r in defs]
+    else: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
   src = x.src[1]
   if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
@@ -468,7 +473,7 @@ class X86LinearContext(LinearContext):
 
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):
-  dst = vreg(next(ctx.vregs), reg_param(dtypes.uint64, WGPR))
+  dst = vreg(next(ctx.vregs), dtypes.uint64, WGPR)
   nx = RSP.ins(X86Ops.LEA, *fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), regs=(dst,))
   ctx.stack_size += x.max_numel() * x.dtype.itemsize
   return nx, [RSP, nx]
@@ -482,7 +487,7 @@ def label(x:UOp) -> UOp: return x.ins(X86Ops.LABEL, dtype=dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), reg_param(x.dtype, WGPR)),))
+  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
   return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JAE if x.dtype in dtypes.uints else X86Ops.JGE, c)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
