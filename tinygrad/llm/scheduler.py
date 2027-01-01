@@ -298,15 +298,10 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
-    if self._serial_decode:
-      results = []
-      for req, state in zip(reqs, states):
-        out = self.model(Tensor([[req.history[-1]]], dtype=dtypes.int32), (req.n,), Tensor([req.temperature]), cache_slots=(state.id,)).realize()
-        n = req.n + 1
-        state.tokens.append(req.history[-1])
-        self._touch(state)
-        results.append(StepResult([int(out.item())], n))
-      return results
+    # Serialized exports have rollout graphs through max_batches; split larger batches into exported graph sizes.
+    if self._serial_decode and len(reqs) not in self.model.rollout_jits:
+      chunk_size = max(B for B in self.model.rollout_jits if B < len(reqs))
+      return [result for start in range(0, len(reqs), chunk_size) for result in self.decode(reqs[start:start+chunk_size])]
     if self._decode_tokens is not None:
       if (batch_size := len(reqs)) not in self._decode_tokens:
         self._decode_tokens[batch_size] = _new_decode_tokens(batch_size, Device.DEFAULT)

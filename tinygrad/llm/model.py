@@ -1186,7 +1186,7 @@ class GatedDeltaNetBlock(FFNBlock):
                                           axis=1 if kda else None)
 
 class Transformer(LLMRunner):
-  def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None):
+  def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None, max_batches:int=1):
     assert config.max_slots >= 0, "max_slots must be nonnegative"
     assert not config.max_slots or not (config.ssm or config.ple or config.dflash or config.rel_attn or
                                         config.compress_ratios or config.sliding_window), \
@@ -1234,7 +1234,7 @@ class Transformer(LLMRunner):
                      recurrent=has_recurrent_block or bool(config.dflash or config.rel_attn or config.compress_ratios),
                      ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')], vocab_size=config.vocab_size,
                      spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0,
-                     max_slots=config.max_slots)
+                     max_slots=config.max_slots, max_batches=max_batches)
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     cache_slots:StartPos = ()
@@ -1305,7 +1305,7 @@ class Transformer(LLMRunner):
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
                 shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
-                max_slots:int=0) -> tuple[Transformer|LLMRunner, dict]:
+                max_slots:int=0, max_batches:int=1) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert not max_slots, "cache slots are not supported with SLOP=2"
@@ -1509,7 +1509,7 @@ class Transformer(LLMRunner):
         sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
       config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
                                                    int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
-    model = Transformer(config, devices if shard > 1 else None)
+    model = Transformer(config, devices if shard > 1 else None, max_batches=max_batches)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
@@ -1556,7 +1556,7 @@ class Transformer(LLMRunner):
 
   @staticmethod
   def from_hf(path:str|pathlib.Path|tuple[dict, dict[str, Tensor]], max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0, max_batches:int=1) -> tuple[Transformer, dict]:
     cfg, state_dict = (path[0], path[1].copy()) if isinstance(path, tuple) else Transformer.hf_load(path, shard=shard)
     block_size = tuple(cfg['quantization_config']['weight_block_size'])
     nope, value = cfg['qk_nope_head_dim'], cfg['v_head_dim']
@@ -1578,7 +1578,7 @@ class Transformer(LLMRunner):
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
     devices = d if isinstance(d:=state_dict['token_embd.weight'].device, tuple) else None
-    model = Transformer(config, devices)
+    model = Transformer(config, devices, max_batches=max_batches)
     for p in (nn.state.get_parameters(model) if devices else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
@@ -1611,6 +1611,7 @@ class Transformer(LLMRunner):
     if self.spec_jit is not None:  # the last tokens of the context are decoded without a draft
       for _ in range(2): self(Tensor([[0]], dtype="int32"), (UOp.variable("start_pos", 0, self.max_context-1).bind(1),), Tensor([0.0])).realize()
       self._cached_tokens = []
+    self.warmup_rollouts()
 
   @property
   def caches(self) -> list[UOp]: return super().caches + [b.ple.table.rows.uop for b in self.blk if hasattr(b, 'ple')]
