@@ -304,6 +304,8 @@ class RMSNorm:
 
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, AxisType
 def _embedding_bwd(grad_emb:UOp, call:UOp) -> tuple:
+  from tinygrad.device import Device
+  from tinygrad.renderer.llvmir import AMDLLVMRenderer
   weight, idx = (a for a in call.src[1:] if (b:=a.unsharded_base).op is not Ops.ALLOC or b.arg.bind_on_realize)
   is_vocab_sharded = isinstance(weight.device, tuple) and weight.axis == 0
   # for multi-device: replicate grad_emb and idx on all devices
@@ -343,6 +345,8 @@ def _embedding_bwd(grad_emb:UOp, call:UOp) -> tuple:
       grad_val = j_ok.where(grad_emb_flat[i, j_idx].load().cast(dtypes.float), 0.0)
     # atomic scatter-add: grad_weight[token_id, j] += grad_emb_flat[i, j]
     if device in ("CPU", "NULL"): atomic_arg = "__atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED);"
+    elif device == "AMD" and isinstance(Device.renderer_for(device), AMDLLVMRenderer):
+      atomic_arg = 'atomicrmw fadd float* {0}, float {1} syncscope("agent") monotonic'
     elif device == "AMD": atomic_arg = "__hip_atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);"
     else: raise NotImplementedError(f"no atomics for device {device}")
     atomic = UOp.native(atomic_arg, fmt=True).call(grad_weight.index(local_token_id, j_idx), grad_val)

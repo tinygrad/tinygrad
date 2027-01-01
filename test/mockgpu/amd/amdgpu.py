@@ -180,6 +180,8 @@ class PM4Executor(AMDQueue):
 
   def _exec_set_reg(self, n, off):
     reg = off + self._next_dword()
+    if (start:=reg-regCOMPUTE_USER_DATA_0) < 16 and start+n > 0:
+      self.gpu.user_data_count = min(16, max(start+n, self.gpu.user_data_count if start > 0 else 0))
     for i in range(n):
       self.gpu.regs[reg] = self._next_dword()
       reg += 1
@@ -190,7 +192,7 @@ class PM4Executor(AMDQueue):
     _ = self._next_dword() # flags
 
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
-    args_addr = self.gpu.regs[regCOMPUTE_USER_DATA_0] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + 1] << 32)
+    user_data = tuple(self.gpu.regs[regCOMPUTE_USER_DATA_0 + i] for i in range(self.gpu.user_data_count))
     lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
     rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
 
@@ -209,7 +211,7 @@ class PM4Executor(AMDQueue):
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
-    err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
+    err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], user_data,
                   rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
 
@@ -331,6 +333,8 @@ class AMDGPU(VirtGPU):
   def __init__(self, gpuid):
     super().__init__(gpuid)
     self.regs = AMDGPURegisters()
+    self.user_data_count = 0
+    for i in range(16): self.regs[regCOMPUTE_USER_DATA_0+i] = 0
     self.mapped_ranges = set()
     self.queues = []
     self.arch = MOCKGPU_ARCH
