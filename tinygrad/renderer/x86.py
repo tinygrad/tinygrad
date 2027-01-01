@@ -14,7 +14,7 @@ def regs(u:UOp) -> tuple[UOp, ...]:
   src = u.body.src[0]
   if src.addrspace is not AddrSpace.REG: return ()
   ret = src.src if src.op is Ops.AFTER else (src,)
-  return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
+  return tuple(r.buf_uop for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
@@ -214,7 +214,7 @@ def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
 
 def reg_param(dtype:DType, choices:tuple[UOp, ...], slot:int=0) -> UOp:
   arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
-  return UOp.param(slot, dtype, addrspace=AddrSpace.REG).replace(arg=arg)
+  return UOp.param(slot, dtype, 1, addrspace=AddrSpace.REG).replace(arg=arg)
 
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
