@@ -188,7 +188,7 @@ pre_isel_matcher = PatternMatcher([
   (UPat(Ops.BUFFER, name="x"), lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx))
    if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
   # canonicalize REG buffer slots
-  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(next(ctx), x.dtype, tuple(physical_regs[i] for i in x.arg.regs))
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(next(ctx), x.dtype, register_choices(x)[x] if x.arg.regs else ())
    if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
@@ -211,8 +211,11 @@ CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
   arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
   return UOp.placeholder((1,), dtype, slot, AddrSpace.REG).replace(arg=arg)
+
 def reg_param(dtype:DType, choices:tuple[UOp, ...], slot:int=0) -> UOp:
-  return UOp.param(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
+  arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
+  return UOp.param(slot, dtype, addrspace=AddrSpace.REG).replace(arg=arg)
+
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
 def to_imm(c:UOp) -> UOp|None:
