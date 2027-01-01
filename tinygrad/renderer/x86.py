@@ -188,7 +188,7 @@ pre_isel_matcher = PatternMatcher([
   (UPat(Ops.BUFFER, name="x"), lambda ctx,x: scratch_buffer(x.dtype, n, next(ctx))
    if x.addrspace is AddrSpace.REG and (n:=x.max_numel())>1 else None),
   # canonicalize REG buffer slots
-  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(next(ctx), x.dtype, register_choices(x)[x] if x.arg.regs else ())
+  (UPat(Ops.BUFFER, name="x"), lambda ctx,x: vreg(x.dtype, register_choices(x)[x] if x.arg.regs else (), next(ctx))
    if x.addrspace is AddrSpace.REG and x.arg.slot >= 0 else None),
   # gated load/store become a conditional move on the address, the load/store are unconditional
   (UPat((Ops.INDEX, Ops.SHRINK), name="addr").load(UPat.var("alt"), UPat.var("gate"), name="x"), gated_load),
@@ -208,14 +208,9 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
-  arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
-  return UOp.placeholder((1,), dtype, slot, AddrSpace.REG).replace(arg=arg)
-
-def reg_param(dtype:DType, choices:tuple[UOp, ...], slot:int=0) -> UOp:
-  arg = ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
-  return UOp.param(slot, dtype, 1, addrspace=AddrSpace.REG).replace(arg=arg)
-
+def vreg(dtype:DType, choices:tuple[UOp, ...], slot:int=0) -> UOp:
+  reg = UOp.placeholder((1,), dtype, slot, AddrSpace.REG) if slot < 0 else UOp.param(slot, dtype, 1, addrspace=AddrSpace.REG)
+  return reg.replace(arg=ParamArg(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices)))
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
 def to_imm(c:UOp) -> UOp|None:
@@ -253,17 +248,17 @@ def vpins(x:UOp, srcs:tuple[UOp, ...]) -> UOp:
 def idiv(x:UOp, y:UOp) -> UOp:
   op = X86Ops.DIV if x.dtype in dtypes.uints else X86Ops.IDIV
   val = UOp.cconst(0, x.dtype) if x.dtype in dtypes.uints else x >> UOp.cconst(x.dtype.itemsize*8-1, x.dtype)
-  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(reg_param(x.dtype, (RDX,)),))]
+  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(vreg(x.dtype, (RDX,)),))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
-  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(reg_param(dividend_dtype, (RAX,)),))
-  defs = tuple(reg_param(x.dtype, (r,), i) for i,r in enumerate((RAX, RDX) if ext else (RAX,)))
-  divisor = y.ins(X86Ops.MOV, regs=(reg_param(y.dtype, tuple(r for r in WGPR if r not in (RAX, RDX))),))
+  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(vreg(dividend_dtype, (RAX,)),))
+  defs = tuple(vreg(x.dtype, (r,), i) for i,r in enumerate((RAX, RDX) if ext else (RAX,)))
+  divisor = y.ins(X86Ops.MOV, regs=(vreg(y.dtype, tuple(r for r in WGPR if r not in (RAX, RDX))),))
   return dividend.ins(op, divisor, *ext, dtype=x.dtype, regs=defs).ins(X86Ops.MOV)
 
 # a variable shift count implicitly reads cl so it goes in rcx, the shifted value can't be in rcx
 def shift(op:X86Ops, a:UOp, b:UOp) -> UOp:
-  val = a.ins(X86Ops.MOV, regs=(reg_param(a.dtype, tuple(r for r in WGPR if r is not RCX)),))
-  cnt = b.ins(X86Ops.MOV, regs=(reg_param(b.dtype, (RCX,)),))
+  val = a.ins(X86Ops.MOV, regs=(vreg(a.dtype, tuple(r for r in WGPR if r is not RCX)),))
+  cnt = b.ins(X86Ops.MOV, regs=(vreg(b.dtype, (RCX,)),))
   return val.ins(op, cnt)
 
 def fold_address(x:UOp) -> tuple[UOp, UOp, UOp]:
@@ -311,9 +306,9 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is not dtypes.void:
     if defs:
       choices = register_choices(x)
-      defs = [vreg(next(ctx.vregs), r.dtype, choices[r]) if r.op is Ops.PARAM else r for r in defs]
+      defs = [vreg(r.dtype, choices[r], next(ctx.vregs)) if r.op is Ops.PARAM else r for r in defs]
     # no explicit REG dst was specified, allocate a virtual one
-    else: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
+    else: defs = [vreg(x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR, next(ctx.vregs))]
   before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
   src = x.src[1]
   if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
@@ -476,7 +471,7 @@ class X86LinearContext(LinearContext):
 
 # the element size of loads and stores is already captured by fold_address before stack buffers become 64-bit pointers
 def alloc_buffer(ctx:X86LinearContext, x:UOp):
-  dst = vreg(next(ctx.vregs), dtypes.uint64, WGPR)
+  dst = vreg(dtypes.uint64, WGPR, next(ctx.vregs))
   nx = RSP.ins(X86Ops.LEA, *fold_address(RSP.index(UOp.cconst(ctx.stack_size, dtypes.uint32))), regs=(dst,))
   ctx.stack_size += x.max_numel() * x.dtype.itemsize
   return nx, [RSP, nx]
@@ -490,7 +485,7 @@ def label(x:UOp) -> UOp: return x.ins(X86Ops.LABEL, dtype=dtypes.void)
 def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
-  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(next(ctx.vregs), x.dtype, WGPR),))
+  idx = unwrap(to_imm(UOp.cconst(0, x.dtype))).ins(X86Ops.MOVi, dtype=x.dtype, regs=(vreg(x.dtype, WGPR, next(ctx.vregs)),))
   return idx.after(x), [idx, x, start:=label(x), c:=cmp(idx, bound), start.ins(X86Ops.JAE if x.dtype in dtypes.uints else X86Ops.JGE, c)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:

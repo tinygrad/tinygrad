@@ -5,7 +5,7 @@ from tinygrad.helpers import DEV, Target
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import UOp, KernelInfo
 from tinygrad.renderer.nir import LVPRenderer
-from tinygrad.renderer.x86 import X86Renderer, X86Ops, RAX, RCX, reg_param
+from tinygrad.renderer.x86 import X86Renderer, X86Ops, RAX, RCX, vreg
 from tinygrad.renderer.cstyle import TCCRenderer
 from tinygrad.codegen import to_program
 if DEV.renderer == "LLVM": from test.runtime import test_ops
@@ -35,7 +35,7 @@ class TestOps(unittest.TestCase):
 class TestX86(unittest.TestCase):
   def test_reg_liveness(self):
     def c(n:int): return UOp.cconst(n, dtypes.i32)
-    def r(*cons:UOp): return reg_param(dtypes.i32, cons)
+    def r(*cons:UOp): return vreg(dtypes.i32, cons)
     def custom_shr(out:UOp) -> UOp:
       dst = c(0x1234).ins(X86Ops.MOVi, regs=(r(RCX, RAX),))
       cnt = c(3).ins(X86Ops.MOVi, regs=(r(RCX),))
