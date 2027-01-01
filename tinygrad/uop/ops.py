@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Callable, cast, TYPE_CHECKING, Type, Sequence, Iterable, Final, Iterator
+from typing import Any, Callable, cast, TYPE_CHECKING, Type, Sequence, Iterable, Final, Iterator, Self
 import sys, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -42,7 +42,7 @@ class ParamArg:
   # the memory the linker gives an ALLOC
   spec: BufferSpec|None = None
   # registers usable by the buffer
-  regs: tuple[int, ...] = ()
+  regs: tuple[Reg, ...] = ()
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
               ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None), ("regs", ()))
@@ -50,6 +50,19 @@ class ParamArg:
     if self.buffer is not None:
       args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
     return f"ParamArg({', '.join(args)})"
+
+@dataclass(frozen=True, order=True)
+class Reg:
+  offset: int
+  sz: int = 1
+  @property
+  def nums(self) -> range: return range(self.offset, self.offset+self.sz)
+  def __contains__(self, r:UOp) -> bool: return r.op is Ops.BUFFER and r.addrspace is AddrSpace.REG and r.arg.slot in self.nums
+  def __getitem__(self, key:int|slice) -> Self:
+    if isinstance(key, slice): start, stop = key.start or 0, self.sz-1 if key.stop is None else key.stop
+    else: start = stop = key
+    if not 0 <= start <= stop < self.sz: raise RuntimeError(f"index {key} out of bounds for size {self.sz}")
+    return type(self)(self.offset+start, stop-start+1)
 
 @dataclass(frozen=True)
 class StageOpts:

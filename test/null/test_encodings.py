@@ -1,8 +1,11 @@
 import unittest
 from tinygrad.helpers import Target
 from tinygrad.uop.ops import Ops, UOp
-from tinygrad.dtype import dtypes
-from tinygrad.renderer.x86 import X86Ops, X86Renderer, RBP, RDI, RSP, RSI, RAX, RDX, XMM, GPR, fold_address
+from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.renderer.x86 import X86Ops, X86Renderer, GPR, XMM, RSP, RDI, fold_address
+
+RAX, RDX, RBP, RSI, R12 = (UOp.placeholder((1,), dtypes.uint64, GPR.nums[i], AddrSpace.REG) for i in (0, 2, 5, 6, 12))
+XMM0, XMM1, XMM2, XMM8 = (UOp.placeholder((1,), dtypes.uint64, XMM.nums[i], AddrSpace.REG) for i in (0, 1, 2, 8))
 
 class TestEncodingsX86(unittest.TestCase):
   # NOTE: x86 supports a single displacement as memory address and index without base memory address
@@ -48,7 +51,7 @@ class TestEncodingsX86(unittest.TestCase):
 
   # however r12 is a valid index
   def test_r12_index_address(self):
-    address = (GPR[12], UOp.cconst(0, dtypes.i8), UOp.cconst(4, dtypes.u8))
+    address = (R12, UOp.cconst(0, dtypes.i8), UOp.cconst(4, dtypes.u8))
     load = RAX.ins(X86Ops.MOV, *address, dtype=dtypes.i32, regs=(RAX,))
     # mov eax, dword ptr [rax + r12*4]
     self.assertEqual(bytes.fromhex(self.encode(load)), bytes.fromhex("42 8B 04 A0"))
@@ -99,29 +102,29 @@ class TestEncodingsX86(unittest.TestCase):
 
   # test compact vex encoding
   def test_compact_vex_encoding(self):
-    xmm0, xmm1 = XMM[0].cast(dtypes.f32), XMM[1].cast(dtypes.f32)
-    add = xmm0.ins(X86Ops.VADDSS, xmm1, regs=(XMM[0],))
+    xmm0, xmm1 = XMM0.cast(dtypes.f32), XMM1.cast(dtypes.f32)
+    add = xmm0.ins(X86Ops.VADDSS, xmm1, regs=(XMM0,))
     # vaddss xmm0, xmm0, xmm1
     self.assertEqual(bytes.fromhex(self.encode(add)), bytes.fromhex("C5 FA 58 C1"))
 
   # test long vex encoding
   def test_long_vex_encoding(self):
-    xmm0, xmm8 = XMM[0].cast(dtypes.f32), XMM[8].cast(dtypes.f32)
-    add = xmm0.ins(X86Ops.VADDSS, xmm8, regs=(XMM[0],))
+    xmm0, xmm8 = XMM0.cast(dtypes.f32), XMM8.cast(dtypes.f32)
+    add = xmm0.ins(X86Ops.VADDSS, xmm8, regs=(XMM0,))
     # vaddss xmm0, xmm0, xmm8
     self.assertEqual(bytes.fromhex(self.encode(add)), bytes.fromhex("C4 C1 7A 58 C0"))
 
   # test encoding where register is in the immediate field
   def test_reg_in_imm_field(self):
-    xmm0, xmm1, xmm2 = XMM[0].cast(dtypes.f32), XMM[1].cast(dtypes.f32), XMM[2].cast(dtypes.f32)
-    blend = xmm0.ins(X86Ops.VBLENDVPS, xmm1, xmm2, regs=(XMM[0],))
+    xmm0, xmm1, xmm2 = XMM0.cast(dtypes.f32), XMM1.cast(dtypes.f32), XMM2.cast(dtypes.f32)
+    blend = xmm0.ins(X86Ops.VBLENDVPS, xmm1, xmm2, regs=(XMM0,))
     # vblendvps xmm0, xmm0, xmm1, xmm2
     self.assertEqual(bytes.fromhex(self.encode(blend)), bytes.fromhex("C4 E3 79 4A C1 20"))
 
   # when writing to mem the uop takes the store form where dtype is void and there's no definition
   def test_write_mem(self):
     address = (RSI, UOp.cconst(10, dtypes.i8), UOp.cconst(4, dtypes.u8))
-    xmm0 = XMM[0].cast(dtypes.i32)
+    xmm0 = XMM0.cast(dtypes.i32)
     extr = RDI.ins(X86Ops.VPEXTRD, *address, xmm0, UOp.cconst(0, dtypes.u8), dtype=dtypes.void)
     # vpextrd dword ptr [rdi + rsi*4 + 0xa], xmm0, 0
     self.assertEqual(bytes.fromhex(self.encode(extr)), bytes.fromhex("C4 E3 79 16 44 B7 0A 00"))
