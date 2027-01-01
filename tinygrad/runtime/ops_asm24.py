@@ -1,6 +1,6 @@
 from __future__ import annotations
 import ctypes, struct, tempfile, pathlib, re, functools
-from typing import Any, cast
+from typing import cast
 from dataclasses import replace
 from tinygrad.helpers import DEV, unwrap, to_tuple, to_name, round_up, ceildiv, mv_address, system
 from tinygrad.dtype import dtypes, DType, AddrSpace
@@ -20,6 +20,7 @@ Device.get_class(host_of()) # brings the stock usb rules: these go in front of t
 
 READ, LOAD, RUN = 0xE4C0, 0xF440, 0xF540 # request and type of a control transfer
 CTRL, ARGS, FAR_SIZE = 512, 0x5E00, 0x1000 # bytes of a control transfer, where the args of a program are, memory from this size on is vram
+GPU_BUS = 4 # behind the bridges
 
 # *** 1. copies: vram <-> sram
 
@@ -251,6 +252,10 @@ def usb_start_transfer(link:UOp, dev:str, name:str, endpoint:int, data:UOp, n:UO
     return link.after(xfer.after(rc).cfield(t.status).store((rc < 0).where(1, 0xff).cast(dtypes.uint32)))
   return UOp.cond(link.bitcast(dtypes.uint64).index(0).load().eq(0) & n.ne(0), submit, link).sink()
 
+def usb_reset_link(s:UOp, dev:str) -> UOp: # ends the copies of a killed process
+  handle = usb_host(dev, "usb_control").after(s).cfield(libusb.struct_libusb_transfer.dev_handle).load()
+  return s.after(UOp.ccall(libusb.libusb_set_interface_alt_setting, handle, 0, 0))
+
 @uopfunc
 def usb_wait(link:UOp, dev:str) -> UOp:
   run, bulk = [(xfer:=usb_host(dev, name)).replace(arg=replace(xfer.arg, volatile=True)) for name in ("usb_control", "usb_bulk")]
@@ -452,22 +457,24 @@ class ASM24Device(Compiled):
   def addr_cell(self, addr:int) -> Buffer: return Buffer(self.device, 8, initial_value=struct.pack('<Q', addr))
 
 class ASM24Allocator(Allocator[ASM24Device]):
+  vram:TLSFAllocator # of its gpu
+
   def __init__(self, dev:ASM24Device):
     super().__init__(dev)
-    self.xdata, self.gpu = TLSFAllocator(0x3000, base=0x1000), cast(Any, None)
+    self.xdata = TLSFAllocator(0x3000, base=0x1000)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    pool, base = (self.xdata, 0) if size < FAR_SIZE or options.external_ptr else (self.gpu.vram, self.gpu.bars[0]._buf)
-    addr = options.external_ptr or base + pool.alloc(round_up(size, pool.block_size))
-    return BufferStorage(addr, (pool, base), USBMMIOInterface(self.dev, addr, size))
+    pool = self.xdata if size < FAR_SIZE or options.external_ptr else self.vram
+    addr = options.external_ptr or pool.alloc(round_up(size, pool.block_size))
+    return BufferStorage(addr, pool, USBMMIOInterface(self.dev, addr, size))
 
-  def _free(self, storage:BufferStorage, options:BufferSpec): storage.meta[0].free(storage.buf - storage.meta[1])
+  def _free(self, storage:BufferStorage, options:BufferSpec): storage.meta.free(storage.buf)
   def _map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
 
-def usb_open(node:str, bus:int) -> tuple[dict[int, Buffer], int]:
+def usb_open(node:str) -> tuple[dict[int, Buffer], int]:
   words, found = [cast(Buffer, Compiled.link_bufs[to_name(node, name)]) for name in ("words", "pci_state")]
   for buf in (words, found): buf.host[:] = bytes(buf.nbytes)
-  run_linear(host_link(pci_setup(usb_mem(node, "pci_state"), bus)), update_stats=False)
+  run_linear(host_link(pci_setup(usb_mem(node, "pci_state"), GPU_BUS)), update_stats=False)
   state = PCIState.from_buffer_copy(found.host[:])
   masks = [mask & ~0xf for _, mask in state.bars]
   return {i: Buffer(node, mask & -mask, options=BufferSpec(external_ptr=state.bars[i][0])) for i, mask in enumerate(masks) if mask}, state.ids >> 16

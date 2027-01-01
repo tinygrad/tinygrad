@@ -9,13 +9,13 @@ from tinygrad.helpers import DEV, getenv, pad_bytes, round_up, temp, to_name
 from tinygrad.codegen.hcq2 import make_submit, queue_param
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
-from tinygrad.runtime.autogen import amdgpu_drm, kfd, libc, libusb
+from tinygrad.runtime.autogen import amdgpu_drm, kfd, libc
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
 from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, write_sysfs, filter_visible_devices
 from tinygrad.runtime.support.system import cstr, ioctl_struct, wait_cond, mem_copy
 from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, pci_setup, host_paddrs, host_unmap, bus_addr
-from tinygrad.runtime.ops_asm24 import ASM24Device, usb_host, usb_mem, usb_open
+from tinygrad.runtime.ops_asm24 import ASM24Device, GPU_BUS, usb_mem, usb_open, usb_reset_link
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, ips_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
 from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, psp_prep_msg1, vram_for
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
@@ -294,8 +294,8 @@ USB_HOST_SIZE = 2 << 20 # only the memory of the controller is mapped
 def usb_dev_cnt() -> int: # a controller has one gpu
   try: node = Device["ASM24"].device
   except RuntimeError: return 0
-  row, (bars, pci_id) = AMDDevice.states[0], usb_open(node, bus:=4)
-  row.name, row.ids, row.cfg = node.encode(), pci_id << 16 | 0x1002, bus # the fd of its config space is its bus
+  row, (bars, pci_id) = AMDDevice.states[0], usb_open(node)
+  row.name, row.ids, row.cfg = node.encode(), pci_id << 16 | 0x1002, GPU_BUS # the fd of its config space is its bus
   for i, bar in bars.items(): row.bars[i][:] = bar._buf, bar.options.external_ptr, bar.nbytes
   return 1
 
@@ -318,11 +318,9 @@ def usb_init_gpu(s:UOp, arch:str) -> UOp: # one program of this machine: it load
       else: s = mem_copy(s, usb_mem(node, "sram"), 0, pad_bytes(bytes(args[0]) + bytes(4), 16), host=True) # the host fills it
     return s
 
-  def full(s:UOp) -> UOp: # a reset takes the bars, and ends the copies of a killed process
+  def full(s:UOp) -> UOp: # a reset takes the bars
     s = run_blocks(s, "usb_reset", blocks[:1])
-    handle = usb_host(node, "usb_control").after(s).cfield(libusb.struct_libusb_transfer.dev_handle).load()
-    s = s.after(UOp.ccall(libusb.libusb_set_interface_alt_setting, handle, 0, 0))
-    s = run(run(s, pci_setup(usb_mem(node, "pci_state"), 4)), usb_map_msg1(s.without_after, arch))
+    s = run(run(usb_reset_link(s, node), pci_setup(usb_mem(node, "pci_state"), GPU_BUS)), usb_map_msg1(s.without_after, arch))
     return run_blocks(s, "usb_full", blocks[1:-kept])
 
   s = run_blocks(s, "usb_state", [(am_init_state,)])
@@ -363,8 +361,9 @@ class AMDDevice(Compiled):
     super().__init__(device, allocator, None, arch, CUS.get(arch, {}) | props | {"copy": self.state.sdma})
 
     if usb: # the 8051 has no room for the large data of its programs: it is where the first sdma ring would be
-      controller, self.vram = cast(ASM24Device, Device[self.name]), TLSFAllocator(RING_SIZE, base=RINGS + RING_SIZE)
-      controller.allocator.gpu, self.error_state = self, controller.error_state
+      controller = cast(ASM24Device, Device[self.name])
+      controller.allocator.vram = TLSFAllocator(RING_SIZE, base=self.state.bars[0][0] + RINGS + RING_SIZE)
+      self.error_state = controller.error_state
 
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
