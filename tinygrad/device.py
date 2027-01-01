@@ -35,15 +35,15 @@ class _Device:
   def make(self, ix:str) -> Compiled:
     if ix not in self._made_devices:
       self._made_devices[ix] = d = self.get_class(ix)(ix)
-      if not isinstance(getattr(d, "iface", None), DevIface): self._opened_devices[ix] = d
+      if not isinstance(d.ifaces, dict): self._opened_devices[ix] = d
       if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
     return self._made_devices[ix]
   def open(self, ixs:list[str]): # a type boots at once, a thread each
-    devs = {ix: d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)) is not self._opened_devices.get(ix)}
-    for t in dedup(map(type, devs.values())):
-      same = [d for d in devs.values() if type(d) is t]
+    devs = [d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)).device not in self._opened_devices]
+    for t in dedup(map(type, devs)):
+      same = [d for d in devs if type(d) is t]
       with ThreadPoolExecutor(len(same)) as pool: same[0].run(same[0].iface.init, ids=tuple(d.id for d in same), each=pool.map)
-    self._opened_devices |= devs
+    self._opened_devices |= {d.device: d for d in devs}
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
@@ -386,15 +386,16 @@ class Compiled:
   def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map):
     from tinygrad.engine.realize import exec_kernel, link_linear, ExecContext
     from tinygrad.codegen.compile import compile_config, get_targets
-    states = UOp.extern(((rows:=self.rows).nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
+    rows, size, ids = self.rows, ctypes.sizeof(self.state), ids or (self.id,)
+    states = UOp.extern((rows.nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
     config = (*compile_config(), *get_targets(states)) # the hosts too
-    linear = link_linear(row_program(states, size:=ctypes.sizeof(self.state), fn, self.arch, args, config))
+    linear = link_linear(row_program(states, size, fn, self.arch, args, config))
     call = linear.src[0].without_after
-    def run_row(i:int): exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()) # run_linear waits for a stuck gpu
-    # python owns only the base state
-    if rows.device != host_of(): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
-    list(each(run_row, ids:=ids or (self.id,)))
-    if rows.device != host_of(): ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
+
+    # python owns only the base state of a remote row. run_linear waits for a stuck gpu
+    if (remote:=rows.device != host_of()): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
+    list(each(lambda i: exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()), ids))
+    if remote: ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
     for i in ids:
       err, self.states[i].err = self.states[i].err, 0
       if err: raise RuntimeError(f"{dev}:{i}: {self.states[i].err_msg.decode()}")
@@ -431,8 +432,8 @@ class Compiled:
     """
     Returns the number of physical accelerators available to the runtime.
     """
-    if isinstance(iface:=getattr(self, 'iface', None), DevIface): return iface.dev_cnt()
-    return iface.count if iface is not None else 1
+    if isinstance(self.ifaces, dict): return self.iface.dev_cnt()
+    return self.iface.count if hasattr(self, 'iface') else 1
 
   def on_device_hang(self): raise RuntimeError(f"{self.device} hang detected")
 
@@ -509,8 +510,8 @@ def enumerate_devices_str() -> Generator[str, None, None]:
     ren_results, iface_results = [], []
     try:
       d = Device[device]
-      ifaces:dict[str, Any] = d.ifaces if isinstance(d.ifaces, dict) else {i.__name__[:-5]: i for i in d.ifaces}
-      for name, iface in [(name, iface) for name, iface in ifaces.items() if not name.startswith("MOCK")]:
+      ifaces:dict[str, Any] = d.ifaces if isinstance(d.ifaces, dict) else {i.__name__[:-5]: i for i in d.ifaces if not i.__name__.startswith("MOCK")}
+      for name, iface in ifaces.items():
         try:
           default_text = "(default)" if (default:=iface in (d.iface, type(d.iface))) else f"(DEV={name}+{device} to make default)"
           count = d.count() if default else iface.dev_cnt() if isinstance(iface, DevIface) else iface(d, 0).count
