@@ -73,8 +73,8 @@ class AMDAllocator(Allocator['AMDDevice']):
 
 class DevState(State):
   _fields_ = [("queues", QueueState * (1 + SDMA_RINGS)), ("kfd", ctypes.c_int32), ("drm", ctypes.c_int32)] + \
-             [(name, ctypes.c_uint32) for name in ("gpu_id", "render_minor", "xccs", "queue_priority", "ctl_stack_size", "ctx_save_restore_size")] + \
-             [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3)] # queues: compute, then sdma
+             [(name, ctypes.c_uint32) for name in ("gpu_id", "xccs", "queue_priority", "ctl_stack_size", "ctx_save_restore_size")] + \
+             [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3), ("drm_path", ctypes.c_char * 32)]
 amd_states = (DevState * 16)()
 
 # *** kfd
@@ -103,8 +103,8 @@ def kfd_nodes() -> list[dict[str, int]]:
 @functools.cache
 def kfd_dev_cnt() -> int:
   for row, node in zip(amd_states, kfd_nodes()):
-    row.gpu_id, row.render_minor, row.xccs = node["gpu_id"], node["drm_render_minor"], node["num_xcc"]
-    row.queue_priority = getenv("AMD_KFD_QUEUE_PRIORITY", 7)
+    row.gpu_id, row.xccs, row.queue_priority = node["gpu_id"], node["num_xcc"], getenv("AMD_KFD_QUEUE_PRIORITY", 7)
+    row.drm_path = f"/dev/dri/renderD{node['drm_render_minor']}".encode()
 
     # https://gitlab.freedesktop.org/agd5f/linux/-/blob/a1fc9f584c4aaf8bc1ebfa459fc57a3f26a290d8/drivers/gpu/drm/amd/amdkfd/kfd_queue.c#L391
     cu, target, gfx9 = node["cu"], node["gfx_target_version"], node["gfx_target_version"] < 100000
@@ -187,10 +187,7 @@ def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp:
 
 @uopfunc
 def kfd_init_gpu(s:UOp, arch:str) -> UOp:
-  path = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
-  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), cstr("/dev/dri/renderD%d"), s.cfield(DevState.render_minor).load())
-  files = [cstr("/dev/kfd"), path.after(named).index(0)]
-  fds = [UOp.ccall(libc.dll.open, file, os.O_RDWR | os.O_CLOEXEC) for file in files]
+  fds = [UOp.ccall(libc.dll.open, path, os.O_RDWR | os.O_CLOEXEC) for path in (cstr("/dev/kfd"), s.cfield(DevState.drm_path).index(0))]
   s = s.after(*[s.cfield(field).store(fd.cast(dtypes.uint32)) for field, fd in zip((DevState.kfd, DevState.drm), fds)])
   s = check(s, (fds[0] >= 0) & (fds[1] >= 0), "/dev/kfd or its render node does not open")
 
