@@ -1235,9 +1235,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
   @staticmethod
   def ccall(fn:Any, *args:UOp|int) -> UOp:
-    ret, *dts = [getattr(dtypes, t.__name__[2:], dtypes.u64) if t else dtypes.void for t in (fn.restype, *(fn.argtypes or ()))] # pointers -> u64
-    dts += [dtypes.i32] * (len(args) - len(dts)) # not declared
-    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, dts)])
+    ret, *declared = [getattr(dtypes, t.__name__[2:], dtypes.u64) if t else dtypes.void for t in (fn.restype, *(fn.argtypes or ()))] # pointers -> u64
+    varargs = [dtypes.i32] * (len(args) - len(declared))
+    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, declared + varargs)])
 
   def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # element i of n, a view over 8 bytes
     off = field.offset + i * (size:=field.size // n)
