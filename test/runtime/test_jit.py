@@ -16,6 +16,14 @@ def _simple_test(add, extract=lambda x: x, N=10):
   assert_jit_cache_len(add, 1)
 
 class TestJit(unittest.TestCase):
+  def test_dynamic_cat_with_symbolic_shape(self):
+    a, b = Tensor([1,2,3,4]), Tensor([5,6,7,8])
+    sp = UOp.variable("start_pos", 0, 2).bind(2)
+    @TinyJit
+    def f(a, b, sp): return a[:sp+2].cat(b[:sp+2]) + 1
+    for _ in range(2): f(a, b, sp).realize()
+    self.assertIsNotNone(f.captured)
+
   def test_jit_input_view(self):
     @TinyJit
     def f(x): return (x[2:5].contiguous() + 1).realize()
