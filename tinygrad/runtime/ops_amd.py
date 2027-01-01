@@ -28,7 +28,9 @@ if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint
 
 class AMDAllocator(Allocator['AMDDevice']):
   @functools.cached_property
-  def window(self) -> TLSFAllocator: return TLSFAllocator(self.dev.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
+  def window(self) -> TLSFAllocator: # for memory of the host
+    size = USB_HOST_SIZE if self.dev.interface == "USB" else HOST_SIZE
+    return TLSFAllocator(size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
   @functools.cached_property
   def vram(self) -> TLSFAllocator: return gmc_vram(self.dev.state, self.dev.arch)
 
@@ -73,6 +75,7 @@ class DevState(State):
   _fields_ = [("queues", QueueState * (1 + SDMA_RINGS)), ("kfd", ctypes.c_int32), ("drm", ctypes.c_int32)] + \
              [(name, ctypes.c_uint32) for name in ("gpu_id", "render_minor", "xccs", "queue_priority", "ctl_stack_size", "ctx_save_restore_size")] + \
              [("cwsr_size", ctypes.c_uint64), ("events", kfd.struct_kfd_event_data * 3)] # queues: compute, then sdma
+amd_states = (DevState * 16)()
 
 # *** kfd
 
@@ -99,7 +102,7 @@ def kfd_nodes() -> list[dict[str, int]]:
 
 @functools.cache
 def kfd_dev_cnt() -> int:
-  for row, node in zip(AMDDevice.states, kfd_nodes()):
+  for row, node in zip(amd_states, kfd_nodes()):
     row.gpu_id, row.render_minor, row.xccs = node["gpu_id"], node["drm_render_minor"], node["num_xcc"]
     row.queue_priority = getenv("AMD_KFD_QUEUE_PRIORITY", 7)
 
@@ -264,7 +267,7 @@ def kfd_require_profile_mode(node:dict[str, int]):
 @functools.cache
 def pci_dev_cnt() -> int:
   gpus = filter_visible_devices(pci_list(0x1002, tuple(PCI_IDS)), "AMD")
-  for row, (name, pci_id) in zip(AMDDevice.states, gpus):
+  for row, (name, pci_id) in zip(amd_states, gpus):
     row.name, row.ids, row.lock_path = name.encode(), pci_id << 16 | 0x1002, temp(f"am_{name}.lock").encode()
   return len(gpus)
 
@@ -292,11 +295,14 @@ USB_HOST_SIZE = 2 << 20 # controller memory only
 
 @functools.cache
 def usb_dev_cnt() -> int:
-  try: node = Device["ASM24"].device
+  try: controller = cast(ASM24Device, Device["ASM24"])
   except RuntimeError: return 0
-  row, (bars, pci_id) = AMDDevice.states[0], usb_open(node)
-  row.name, row.ids, row.cfg = node.encode(), pci_id << 16 | 0x1002, GPU_BUS # a bus, not an fd
+  row, (bars, pci_id) = amd_states[0], usb_open(controller.device)
+  row.name, row.ids, row.cfg = controller.device.encode(), pci_id << 16 | 0x1002, GPU_BUS # a bus, not an fd
   for i, bar in bars.items(): row.bars[i][:] = bar._buf, bar.options.external_ptr, bar.nbytes
+
+  # no sdma on usb: its ring has the large data of the 8051
+  controller.allocator.vram = TLSFAllocator(RING_SIZE, base=bars[0]._buf + RINGS + RING_SIZE)
   return 1
 
 @uopfunc
@@ -336,35 +342,32 @@ def usb_init_gpu(s:UOp, arch:str) -> UOp:
 class AMDDevice(Compiled):
   renderers = [HIPRenderer, AMDLLVMRenderer, HIPCCRenderer]
   timestamp_divider, sleep_timeout_ms = 100.0, 200 # 100 MHz
-  states = (DevState * 16)()
+  states = amd_states
   ifaces = {"KFD": DevIface(kfd_dev_cnt, kfd_init_gpu, None, None), "PCI": DevIface(pci_dev_cnt, pci_init_gpu, am_fini, pci_reset_gpu),
             "USB": DevIface(usb_dev_cnt, usb_init_gpu, am_fini, None)}
 
   def __init__(self, device:str=""):
     self.iface, self.report = self._select_iface(device), list[str]()
     usb, self.can_recover, self.name = self.interface == "USB", self.iface.reset is not None, self.state.name.decode()
+
+    # knobs of the boot
     self.state.force_reset, self.state.sdma = getenv("AM_RESET", 0) == 1, not usb and not getenv("AMD_DISABLE_SDMA")
     self.state.power_limit = max(round(watts), 1) if (watts:=getenv("AM_POWER_LIMIT", 0.0)) > 0 else 0
     self.state.clocks = ("high", "auto", "low").index(getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high"))
-    self.host_size = USB_HOST_SIZE if usb else HOST_SIZE
 
     if self.is_am():
-      allocator:Allocator = AMDAllocator(self)
       arch = DEV.target("AMD").arch or PCI_IDS[self.state.ids >> 16]
       self.target, props = VERSIONS[arch]["gc"], {"copy_queues": min(len(ips_for(arch, "sdma")), SDMA_RINGS)}
       if usb: props["host"] = self.name
     else:
-      version, props, allocator = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node), KFDAllocator(self)
+      version, props = (node:=kfd_nodes()[self.id])["gfx_target_version"], kfd_props(node)
       self.target = (version // 10000, version // 100 % 100, version % 100)
       arch = DEV.target("AMD").arch or "gfx%d%x%x" % self.target
       assert self.target in ((9,4,2), (9,5,0)) or self.target[0] in (11, 12), f"Unsupported arch: {arch}, only RDNA3+ and CDNA3+"
       if (pmc_on() or sqtt_on()) and self.target[0] != 9: kfd_require_profile_mode(node)
+    allocator = AMDAllocator(self) if self.is_am() else KFDAllocator(self)
     super().__init__(device, allocator, None, arch, CUS.get(arch, {}) | props | {"copy": self.state.sdma})
-
-    if usb: # no sdma on usb: its ring has the large data of the 8051
-      controller = cast(ASM24Device, Device[self.name])
-      controller.allocator.vram = TLSFAllocator(RING_SIZE, base=self.state.bars[0][0] + RINGS + RING_SIZE)
-      self.error_state = controller.error_state
+    if usb: self.error_state = Device[self.name].error_state
 
     waves = (32 * self.props["cu"] // (self.props["se"] if not arch.startswith("gfx9") else 1)) & 0xfff
     Compiled.link_bufs |= {to_name(self.device, "waves"): waves, to_name(self.device, "scratch"): lambda b: self.scratch_buffer(b.max_numel())}
@@ -372,9 +375,7 @@ class AMDDevice(Compiled):
     self.prof = AMDProfiler(self.device)
 
   @functools.cached_property
-  def bars(self) -> dict[int, Buffer]:
-    if self.interface == "PCI": return pci_bars(self.state)
-    return {i: Buffer(self.name, size, options=BufferSpec(external_ptr=start)) for i, (addr, start, size) in enumerate(self.state.bars) if addr}
+  def bars(self) -> dict[int, Buffer]: return pci_bars(self.state) if self.interface == "PCI" else usb_open(self.name)[0]
   @functools.cached_property
   def vram_used(self) -> MMIOInterface|list[int]: # in pages, am_smi reads it
     return self.bars[0].host.view(VRAM_USED, 4, fmt='I') if self.interface == "PCI" else [0]
