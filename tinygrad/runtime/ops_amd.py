@@ -13,7 +13,7 @@ from tinygrad.runtime.autogen import amdgpu_drm, kfd, libc, libusb
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, wait_cond, write_sysfs, mem_copy, filter_visible_devices
+from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, cstr, wait_cond, write_sysfs, mem_copy, filter_visible_devices
 from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, pci_setup, host_paddrs, host_unmap, bus_addr
 from tinygrad.runtime.ops_asm24 import ASM24Device, usb_host, usb_mem, usb_open
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, ips_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
@@ -194,9 +194,8 @@ def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp: # compute has a queue on ever
 @uopfunc
 def kfd_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a gpu of the kernel to its queues
   path = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
-  minor, fmt = s.cfield(DevState.render_minor).load(), UOp(Ops.BINARY, arg=b"/dev/dri/renderD%d\0")
-  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), fmt.index(0), minor)
-  files = [UOp(Ops.BINARY, arg=b"/dev/kfd\0").index(0), path.after(named).index(0)]
+  named = UOp.ccall(libc.dll.sprintf, path.after(s).index(0), cstr("/dev/dri/renderD%d"), s.cfield(DevState.render_minor).load())
+  files = [cstr("/dev/kfd"), path.after(named).index(0)]
   fds = [UOp.ccall(libc.dll.open, file, os.O_RDWR | os.O_CLOEXEC) for file in files]
   s = s.after(*[s.cfield(field).store(fd.cast(dtypes.uint32)) for field, fd in zip((DevState.kfd, DevState.drm), fds)])
   s = wait_cond(s, lambda s: (s, (fds[0] >= 0) & (fds[1] >= 0)), timeout_ms=0, err="/dev/kfd or its render node does not open")
