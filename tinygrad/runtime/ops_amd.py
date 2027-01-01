@@ -138,18 +138,14 @@ def kfd_ioctl(s:UOp, ioctl:functools.partial, outs:tuple[str, ...]=(), err:str="
 
 def kfd_map(s:UOp, handle:UOp) -> UOp:
   gpus = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  addr = UOp.ccall(libc.memcpy, gpus.after(s).index(0), s.cfield(DevState.gpu_id), UOp.const(4, dtypes.uint64)) # it returns where the ids are
+  addr = UOp.ccall(libc.memcpy, gpus.after(s).index(0), s.cfield(DevState.gpu_id), 4) # it returns where the ids are
   return kfd_ioctl(s.after(addr), kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, handle=handle, device_ids_array_ptr=addr, n_devices=1)[0]
-
-def kfd_mmap(s:UOp, addr:UOp|int, size:UOp|int, prot:int, flags:int, fd:UOp|int, offset:UOp|int) -> UOp:
-  size, offset = UOp.const(size, dtypes.uint64), UOp.const(offset, dtypes.int64)
-  return UOp.ccall(libc.mmap, UOp.const(addr, dtypes.uint64).after(s), size, prot, flags, fd, offset)
 
 def kfd_alloc(s:UOp, size:UOp|int, flags:int) -> tuple[UOp, UOp, UOp]: # memory at one address here and on the gpu, and its handle
   gpu_id, drm = s.cfield(DevState.gpu_id).load(), s.cfield(DevState.drm).load().cast(dtypes.int32)
-  va = kfd_mmap(s, 0, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+  va = UOp.ccall(libc.mmap, UOp.const(0, dtypes.uint64).after(s), size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
   s, handle, offset = kfd_ioctl(s, kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, ("handle", "mmap_offset"), va_addr=va, size=size, gpu_id=gpu_id, flags=flags)
-  mapped = kfd_mmap(s, va, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, drm, offset)
+  mapped = UOp.ccall(libc.mmap, va, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, drm, offset)
   return kfd_map(s.after(mapped), handle), va, handle
 
 @uopfunc
@@ -191,7 +187,7 @@ def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp: # compute has a queue on ever
 
   # the doorbells of a process are two pages of /dev/kfd
   offset, fd = state.after(s).cfield(QueueState.doorbell).load(), s.cfield(DevState.kfd).load().cast(dtypes.int32)
-  page = kfd_mmap(s, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, offset & ~0x1fff)
+  page = UOp.ccall(libc.mmap, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, offset & ~0x1fff)
   row = [(QueueState.ring, ring), (QueueState.write_ptr, ptrs), (QueueState.doorbell, page + (offset & 0x1fff)), (QueueState.put_value, 0)]
   return s.after(*[state.after(page).cfield(field).store(val) for field, val in row]).sink()
 
@@ -344,7 +340,7 @@ def usb_init_gpu(s:UOp, arch:str) -> UOp: # one program of this machine: it load
 
   s = run_blocks(s, "usb_state", [(am_init_state,)])
   here = UOp.alloc((1,), dtypes.uint64, device=host_of(), name="partial")
-  partial = here.after(UOp.ccall(libc.memcpy, here.after(s).index(0), s.cfield(State.partial), UOp.const(8, dtypes.uint64))).index(0).load()
+  partial = here.after(UOp.ccall(libc.memcpy, here.after(s).index(0), s.cfield(State.partial), 8)).index(0).load()
   s = UOp.cond(partial.eq(0), full, s)
   tables, queues = (gmc_init_tables, USB_HOST_SIZE), [(am_setup_queues,), (pci_export_queues,)]
   return run_blocks(s, "usb_kept", [*blocks[-kept:], tables, *queues]).sink()

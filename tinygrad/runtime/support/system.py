@@ -62,7 +62,7 @@ def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem
 
 def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words the program fills in, there. host: data is here
   src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), (), data.ljust(n, b'\0'))
-  copied = UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), UOp.const(n, dtypes.uint64))
+  copied = UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), n)
   return s.after(patch(mem.bitcast(dtypes.uint8).after(copied), [(addr + off, val) for off, val in rows]))
 
 def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.const(int(secs * 1e6), dtypes.uint32).after(s)))
@@ -196,7 +196,7 @@ def bus_addr(bar:Buffer) -> int: # an iova is mapped on first use: slow for a la
 @uopfunc
 def do_fd_read(word:UOp, fd:UOp|int, off:UOp|int, size:int) -> UOp:
   word = word.index(0).set(0)
-  return UOp.ccall(libc.pread, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
+  return UOp.ccall(libc.pread, UOp.const(fd, dtypes.int32), word.index(0), size, UOp.const(off, dtypes.int64)).sink()
 def fd_read(s:UOp, fd:UOp|int, off:UOp|int, size:int) -> tuple[UOp, UOp]:
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   return s.after(val:=word.after(do_fd_read(word.after(s), fd, off, size)).index(0).load()), val
@@ -204,7 +204,7 @@ def fd_read(s:UOp, fd:UOp|int, off:UOp|int, size:int) -> tuple[UOp, UOp]:
 @uopfunc
 def fd_write(s:UOp, fd:UOp|int, off:UOp|int, size:int, val:UOp|int) -> UOp:
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG).after(s).index(0).set(UOp.const(val, dtypes.uint32))
-  return UOp.ccall(libc.pwrite, UOp.const(fd, dtypes.int32), word.index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)).sink()
+  return UOp.ccall(libc.pwrite, UOp.const(fd, dtypes.int32), word.index(0), size, UOp.const(off, dtypes.int64)).sink()
 
 def cfg_read(s:UOp, off:UOp|int, size:int) -> tuple[UOp, UOp]:
   return fd_read(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size)
@@ -225,10 +225,10 @@ def pci_reset(s:UOp) -> UOp:
 
 def sysfs_write(s:UOp, dev:UOp, path:str, data:UOp, size:int) -> UOp: # a file that is not there is not written
   fd = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=path.encode() + b"\0").index(0), os.O_WRONLY)
-  return s.after(UOp.ccall(libc.close, fd.after(UOp.ccall(libc.write, fd, data, UOp.const(size, dtypes.uint64)))))
+  return s.after(UOp.ccall(libc.close, fd.after(UOp.ccall(libc.write, fd, data, size))))
 
 def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar that is memory is mapped here. Its address on the bus is in the config
-  addr = UOp.ccall(libc.mmap, UOp.const(0, dtypes.uint64), size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, UOp.const(off, dtypes.int64))
+  addr = UOp.ccall(libc.mmap, 0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
   def mapped(s:UOp) -> UOp:
     s, low = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4, 4)
     s, high = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4 + 4, 4) if i < 5 else (s, UOp.const(0, dtypes.uint32))
@@ -241,7 +241,7 @@ def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar tha
 libc.dll.fdopendir.restype = libc.dll.readdir.restype = ctypes.c_void_p # they return pointers
 
 def pci_lockf(s:UOp, cmd:int) -> UOp: # am_smi does not read a gpu that boots
-  return s.after(UOp.ccall(libc.dll.lockf, s.cfield(PCIDevState.lock).load().cast(dtypes.int32), cmd, UOp.const(0, dtypes.int64)))
+  return s.after(UOp.ccall(libc.lockf, s.cfield(PCIDevState.lock).load().cast(dtypes.int32), cmd, 0))
 
 @uopfunc
 def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: # the process holds the lock of a device until it exits
@@ -271,7 +271,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = sysfs_write(s, dev, "driver/unbind", name, 12)
     fn = UOp.range(7, next(UOp.unique_num), dtype=dtypes.int)
     sibling = UOp.placeholder((16,), dtypes.uint8, addrspace=AddrSpace.REG)
-    copied = UOp.ccall(libc.memcpy, sibling.after(s, fn).index(0), name, UOp.const(16, dtypes.uint64))
+    copied = UOp.ccall(libc.memcpy, sibling.after(s, fn).index(0), name, 16)
     named = sibling.after(copied).index(11).store((fn + ord("1")).cast(dtypes.uint8)) # its function is the last character
     removed = sysfs_write(s.after(named), UOp.ccall(libc.dll.openat, bus, sibling.after(named).index(0), os.O_RDONLY), "remove", one, 1)
     return s.after(UOp(Ops.NOOP).after(removed).end(fn))
@@ -287,8 +287,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
   # a resizable bar gets its largest size: the file has the sizes it can be, 1 MB << bit
   text = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
   resize = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=f"resource{vram_bar}_resize\0".encode()).index(0), os.O_RDWR)
-  read = UOp.ccall(libc.read, resize, text.after(UOp.ccall(libc.memset, text.index(0), 0, UOp.const(32, dtypes.uint64))).index(0),
-                   UOp.const(31, dtypes.uint64))
+  read = UOp.ccall(libc.read, resize, text.after(UOp.ccall(libc.memset, text.index(0), 0, 32)).index(0), 31)
   sizes = UOp.ccall(libc.dll.strtol, text.after(read).index(0), UOp.const(0, dtypes.uint64), 16)
   largest = ((sizes >> (bit:=UOp.range(31, next(UOp.unique_num), dtype=dtypes.int))) & 1).ne(0).where(bit, 0).reduce(bit, arg=Ops.MAX)
   s = s.after(UOp.ccall(libc.close, resize.after(UOp.ccall(libc.dll.dprintf, resize, UOp(Ops.BINARY, arg=b"%d\0").index(0), largest))))
@@ -296,8 +295,8 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
   def open_vfio(s:UOp) -> UOp: # its iommu group joins the container of this process, then vfio-pci gives the device
     fds, link = UOp.extern((1024,), dtypes.int32, s.device, "vfio_fds"), UOp.placeholder((64,), dtypes.uint8, addrspace=AddrSpace.REG)
     devs = UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=b"/dev/vfio\0").index(0).after(s), os.O_RDONLY)
-    zeroed = UOp.ccall(libc.memset, link.after(s).index(0), 0, UOp.const(64, dtypes.uint64))
-    read = UOp.ccall(libc.readlinkat, dev, UOp(Ops.BINARY, arg=b"iommu_group\0").index(0), link.after(zeroed).index(0), UOp.const(63, dtypes.uint64))
+    zeroed = UOp.ccall(libc.memset, link.after(s).index(0), 0, 64)
+    read = UOp.ccall(libc.readlinkat, dev, UOp(Ops.BINARY, arg=b"iommu_group\0").index(0), link.after(zeroed).index(0), 63)
     number = UOp.ccall(libc.strrchr, link.after(read).index(0), ord("/")) + 1 # the name of a group
     group = UOp.ccall(libc.dll.strtol, number, UOp.const(0, dtypes.uint64), 10)
 
@@ -327,7 +326,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     device = vfio_ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_GET_DEVICE_FD, name)
     irq = UOp.ccall(libc.dll.eventfd, UOp.const(0, dtypes.uint32).after(device), 0)
     s = s.after(*[s.cfield(field).store(device.cast(dtypes.uint64)) for field in (PCIDevState.vfio, PCIDevState.cfg)])
-    s = s.after(s.cfield(PCIDevState.cfg_off).store(UOp.const(vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40, dtypes.uint64))) # VFIO_PCI_OFFSET_SHIFT is 40
+    s = s.after(s.cfield(PCIDevState.cfg_off).store(vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40)) # VFIO_PCI_OFFSET_SHIFT is 40
     s = s.after(s.cfield(PCIDevState.irq).store(irq.cast(dtypes.uint64)))
     s = wait_cond(s, lambda s: (s, s.cfield(PCIDevState.cfg).load().cast(dtypes.int64) >= 0), timeout_ms=0, err="vfio-pci does not give the device")
 
@@ -358,7 +357,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     knob, char = "/proc/sys/vm/compact_unevictable_allowed", UOp.placeholder((1,), dtypes.uint8, addrspace=AddrSpace.REG)
     def moves(s:UOp) -> tuple[UOp, UOp]:
       fd = UOp.ccall(libc.dll.open, UOp(Ops.BINARY, arg=knob.encode() + b"\0").index(0).after(s), os.O_RDONLY)
-      closed = UOp.ccall(libc.close, fd.after(UOp.ccall(libc.read, fd, char.after(s).index(0), UOp.const(1, dtypes.uint64))))
+      closed = UOp.ccall(libc.close, fd.after(UOp.ccall(libc.read, fd, char.after(s).index(0), 1)))
       return s.after(val:=char.after(closed).index(0).load()), val.ne(ord("0"))
     s, moving = moves(s)
     fix = UOp(Ops.BINARY, arg=f"sudo sh -c 'echo 0 > {knob}'\0".encode()).index(0)
@@ -367,7 +366,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
 
     for i in range(6): # the size of a file of sysfs is the size of its bar
       fd = UOp.ccall(libc.dll.openat, dev.after(s), UOp(Ops.BINARY, arg=f"resource{i}\0".encode()).index(0), os.O_RDWR | os.O_SYNC)
-      s = pci_map_bar(s, i, fd, 0, UOp.ccall(libc.lseek, fd, UOp.const(0, dtypes.int64), os.SEEK_END).cast(dtypes.uint64))
+      s = pci_map_bar(s, i, fd, 0, UOp.ccall(libc.lseek, fd, 0, os.SEEK_END).cast(dtypes.uint64))
     return s
   return UOp.cond(by_sysfs, open_sysfs, s).sink()
 

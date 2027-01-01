@@ -258,7 +258,7 @@ def usb_wait(link:UOp, dev:str) -> UOp:
 
   loop = UOp.loop(next(UOp.unique_num), link)
   now = UOp(Ops.BINARY, arg=bytes(16)).index(0)
-  events = UOp.ccall(libusb.libusb_handle_events_timeout, UOp.const(0, dtypes.uint64), now.after(loop))
+  events = UOp.ccall(libusb.libusb_handle_events_timeout, 0, now.after(loop))
   look = UOp.range(4000, next(UOp.unique_num)) # a loop of only system calls lets the cpu clock down
   looked = UOp(Ops.NOOP).after(run.after(events, look).cfield(status).load()).end(look)
 

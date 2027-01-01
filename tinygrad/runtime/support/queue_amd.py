@@ -529,7 +529,7 @@ def amd_sdma_push(cmdbuf:UOp, queue:UOp) -> UOp:
   fits = (size <= rs - tail).cast(dtypes.int)
   start, pad = fits * tail, (1 - fits) * (rs - tail)
   zeros = UOp.ccall(libc.memset, ring.after(cmdbuf).index(tail // 4), 0, pad.cast(dtypes.uint64))
-  copy = UOp.ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size, dtypes.uint64))
+  copy = UOp.ccall(libc.memcpy, ring.after(zeros).index(start // 4), cmdbuf.bitcast(dtypes.uint32).index(0), size)
   w = queue.after(wptr.after(copy).index(0).store(nxt:=p + (pad + size).cast(p.dtype)).barrier()).cfield(put).store(nxt)
   return UOp.sink(doorbell.after(w).index(0).store(nxt))
 

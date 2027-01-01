@@ -15,7 +15,7 @@ def remote_submit(s:UOp, q:UOp) -> UOp:
   req = UOp.alloc((size,), dtypes.uint8, device=host_of(q.device), name="exec_prog")
   req = patch(req, [(pad + struct.calcsize('<BII'), UOp(Ops.GETADDR, src=(prg,), arg=q.device)), *args], blob)
   sock = UOp.extern((1,), dtypes.int32, q.device, "remote_sock")
-  return UOp.ccall(libc.write, sock.index(0).load(), req.index(pad), UOp.const(size - pad, dtypes.uint64)).sink()
+  return UOp.ccall(libc.write, sock.index(0).load(), req.index(pad), size - pad).sink()
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True), arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), remote_submit)])

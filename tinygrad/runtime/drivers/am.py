@@ -432,7 +432,7 @@ def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp: # every bo
   mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
   gbs, mbs, pdb0 = ceildiv(host_size, 1 << 30), host_size >> 21, PAGE_TABLES + 3 * 0x1000
   for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
-    s = s.after(UOp.ccall(libc.memset, mem.after(s).index(start // 8), 0, UOp.const(size, dtypes.uint64)))
+    s = s.after(UOp.ccall(libc.memset, mem.after(s).index(start // 8), 0, size))
 
   vram_gbs = ((s.cfield(State.vram_size).load() + (1 << 30) - 1) >> 30).cast(dtypes.int)
   for part, uncached in enumerate((False, True)):
