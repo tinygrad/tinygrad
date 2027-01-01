@@ -75,6 +75,13 @@ def sleep(s:UOp, secs:float) -> UOp: return s.after(UOp.ccall(libc.usleep, UOp.c
 class ErrorState(c.Struct):
   _fields_ = [("err", ctypes.c_uint64), ("err_msg", ctypes.c_char * 64)]
 
+def check(s:UOp, ok:UOp, err:str) -> UOp: # the first error stays
+  words = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I")
+  def fail(s:UOp) -> UOp:
+    msg = s.cfield(ErrorState.err_msg).bitcast(dtypes.uint32)
+    return s.after(s.cfield(ErrorState.err).store(1), *[msg.index(i).store(word) for i, word in enumerate(words)])
+  return UOp.cond(ok.logical_not() & s.cfield(ErrorState.err).load().eq(0), fail, s)
+
 def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, timeout_ms=10000, err="") -> UOp: # may time out without err
   start, miss = get_time_ms(s), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
   loop = UOp.loop(next(UOp.unique_num), s, start)
@@ -82,15 +89,7 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
   polled = miss.after(read).index(0).store((val if val.dtype is dtypes.bool else val & mask) != value)
   alive = s.after(polled).cfield(ErrorState.err).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
   s = s.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
-  if not err: return s
-
-  # The first error stays, the waits after it do not wait
-  failed = miss.after(s).index(0).load() & s.cfield(ErrorState.err).load().eq(0)
-  words = memoryview(err.encode().ljust(ErrorState.err_msg.size, b"\0")).cast("I")
-  def fail(s:UOp) -> UOp:
-    msg = s.cfield(ErrorState.err_msg).bitcast(dtypes.uint32)
-    return s.after(s.cfield(ErrorState.err).store(1), *[msg.index(i).store(word) for i, word in enumerate(words)])
-  return UOp.cond(failed, fail, s)
+  return check(s, miss.after(s).index(0).load().logical_not(), err) if err else s
 
 # *** ioctl
 
@@ -104,7 +103,7 @@ def ioctl_struct(s:UOp, fd:UOp, request:functools.partial, struct_t:Any, outs:tu
   args = UOp.placeholder((len(words),), dtypes.uint64, addrspace=AddrSpace.REG)
   args = args.after(*[args.after(s).index(i).store(word) for i, word in enumerate(words)])
   s = s.after(rc:=ioctl(fd, request, args.index(0)))
-  if err: s = wait_cond(s, lambda s: (s, rc.eq(0)), timeout_ms=0, err=err)
+  if err: s = check(s, rc.eq(0), err)
   got = [(field:=getattr(struct_t, name), args.after(s).index(field.offset // 8).load() >> field.offset % 8 * 8) for name in outs]
   return [s] + [val.cast({4: dtypes.uint32, 8: dtypes.uint64}[field.size]) for field, val in got]
 
@@ -266,7 +265,7 @@ def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: #
   lock = UOp.ccall(libc.dll.open, path.after(made).index(0), os.O_RDWR | os.O_CLOEXEC)
   s = s.after(s.cfield(PCIDevState.lock).store(lock.cast(dtypes.uint32)))
   locked = UOp.ccall(libc.dll.flock, lock.after(s), fcntl.LOCK_EX | fcntl.LOCK_NB).eq(0)
-  s = wait_cond(s, lambda s: (s, locked), timeout_ms=0, err=f"another process has it, `sudo lsof | grep {driver}_` finds it")
+  s = check(s, locked, f"another process has it, `sudo lsof | grep {driver}_` finds it")
   return UOp.cond(s.cfield(PCIDevState.err).load().eq(0), lambda s: s.after(pci_dev_take(s, vram_bar, reset_method)), s).sink()
 
 @uopfunc
@@ -279,7 +278,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
   iommu = UOp.ccall(libc.faccessat, dev, cstr("iommu_group"), os.F_OK, 0).eq(0)
   taken = iommu & UOp.ccall(libc.faccessat, vfio_pci, name, os.F_OK, 0).eq(0) # vfio-pci has the device already: no root needed
   by_vfio, by_sysfs = iommu & (vfio_pci >= 0), iommu.logical_not()
-  s = wait_cond(s, lambda s: (s, by_vfio | by_sysfs), timeout_ms=0, err="IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
+  s = check(s, by_vfio | by_sysfs, "IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
 
   def release(s:UOp) -> UOp: # no driver on it, no functions next to it
     s = sysfs_write(s, dev, "driver/unbind", name, 12)
@@ -342,7 +341,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = s.after(*[s.cfield(field).store(device.cast(dtypes.uint64)) for field in (PCIDevState.vfio, PCIDevState.cfg)])
     s = s.after(s.cfield(PCIDevState.cfg_off).store(vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40)) # VFIO_PCI_OFFSET_SHIFT is 40
     s = s.after(s.cfield(PCIDevState.irq).store(irq.cast(dtypes.uint64)))
-    s = wait_cond(s, lambda s: (s, s.cfield(PCIDevState.cfg).load().cast(dtypes.int64) >= 0), timeout_ms=0, err="vfio-pci does not give the device")
+    s = check(s, device >= 0, "vfio-pci does not give the device")
 
     # its interrupt is an event of the eventfd
     flags, msi = vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER, vfio.VFIO_PCI_MSI_IRQ_INDEX
@@ -360,7 +359,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     reset = UOp.ccall(libc.dll.openat, dev.after(s), cstr("reset"), os.O_WRONLY)
     s = s.after(s.cfield(PCIDevState.cfg).store(cfg.cast(dtypes.uint64)))
     s = s.after(s.cfield(PCIDevState.reset).store((reset < 0).where(0, reset).cast(dtypes.uint64)))
-    s = wait_cond(s, lambda s: (s, s.cfield(PCIDevState.cfg).load().cast(dtypes.int64) >= 0), timeout_ms=0, err="its config in sysfs does not open")
+    s = check(s, cfg >= 0, "its config in sysfs does not open")
 
     # the locked pages it is given stay where they are
     knob, char = "/proc/sys/vm/compact_unevictable_allowed", UOp.placeholder((1,), dtypes.uint8, addrspace=AddrSpace.REG)
