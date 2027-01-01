@@ -41,7 +41,7 @@ class TestX86(unittest.TestCase):
       cnt = c(3).ins(X86Ops.MOVi, regs=(r(RCX),))
       inc = cnt.ins(X86Ops.ADDi, c(1), regs=(r(RCX),))
       shr = dst.ins(X86Ops.SHR, cnt.after(inc), regs=(r(RCX, RAX),))
-      return out.store(UOp.stack(dst, inc, shr)).sink(arg=KernelInfo("custom_shr"))
+      return out.store(UOp.stack(dst, inc, shr).flatten()).sink(arg=KernelInfo("custom_shr"))
     out = Tensor.empty(3, dtype=dtypes.i32, device="CPU").custom_kernel(fxn=custom_shr)[0]
     # dst and cnt must both remain live until SHR reads them
     self.assertEqual(out.tolist(), [0x1234, 4, 0x1234 >> 3])
