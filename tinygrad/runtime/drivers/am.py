@@ -90,10 +90,9 @@ def am_init_state(s:UOp, arch:str) -> UOp:
   return s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64))).sink()
 
 # The blocks of a boot in order, a program and its args each: a host with no room for all of them runs one at a time
-# A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps the first ones
-def am_init_blocks(arch:str, partial:bool) -> list[tuple]:
+def am_init_blocks(arch:str) -> tuple[list[tuple], list[tuple]]: # of a full boot, of every boot
   full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
-  return ([] if partial else full) + [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
+  return full, [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
 
 @uopfunc
 def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one program: it ends at the first that fails
@@ -102,10 +101,10 @@ def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one pro
 
 @uopfunc
 def am_boot(s:UOp, arch:str) -> UOp:
+  full, every = am_init_blocks(arch)
   s = s.after(am_init_state(s, arch))
-  blocks, kept = am_init_blocks(arch, False), len(am_init_blocks(arch, True))
-  s = UOp.cond(s.cfield(State.partial).load().eq(0), lambda s: am_init(s, arch, blocks[:-kept]), s)
-  return s.after(am_init(s, arch, blocks[-kept:])).sink()
+  s = UOp.cond(s.cfield(State.partial).load().eq(0), lambda s: am_init(s, arch, full), s)
+  return s.after(am_init(s, arch, every)).sink()
 
 @uopfunc
 def am_late_init(s:UOp, arch:str) -> UOp:

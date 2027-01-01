@@ -308,27 +308,28 @@ def usb_map_msg1(s:UOp, arch:str) -> UOp:
   s = s.after(mem.after(s).index(PSP_MSG1 // 8).store(entry))
   return s.after(s.cfield(State.msg1).store(sram % (1 << 30) | HOST)).sink() # sdcc loses a sum with a multiple of 1 << 32
 
+def usb_run_blocks(s:UOp, arch:str, name:str, blocks:list[tuple]) -> UOp: # a program each, msg1 is the sram
+  for i, (fn, *args) in enumerate(blocks):
+    if fn is psp_prep_msg1: s = mem_copy(s, usb_mem(s.device, "sram"), 0, pad_bytes(bytes(args[0]) + bytes(4), 16), host=True)
+    else:
+      call = am_init(s.without_after, arch, [(fn, *args)], name=f"{name}_{i}")
+      s = s.after(make_submit(call, q=queue_param(s.device, "COMPUTE:0"), deps=(s,)))
+  return s
+
 @uopfunc
 def usb_init_gpu(s:UOp, arch:str) -> UOp:
-  node, blocks, kept = s.device, am_init_blocks(arch, False), len(am_init_blocks(arch, True))
-  def run(s:UOp, call:UOp) -> UOp: return s.after(make_submit(call, q=queue_param(node, "COMPUTE:0"), deps=(s,)))
-  def run_blocks(s:UOp, name:str, blocks:list[tuple]) -> UOp:
-    for i, (fn, *args) in enumerate(blocks):
-      if fn is not psp_prep_msg1: s = run(s, am_init(s.without_after, arch, [(fn, *args)], name=f"{name}_{i}"))
-      else: s = mem_copy(s, usb_mem(node, "sram"), 0, pad_bytes(bytes(args[0]) + bytes(4), 16), host=True)
-    return s
-
-  def full(s:UOp) -> UOp:
-    s = run_blocks(s, "usb_reset", blocks[:1])
-    s = run(run(usb_reset_link(s, node), pci_setup(usb_mem(node, "pci_state"), GPU_BUS)), usb_map_msg1(s.without_after, arch))
-    return run_blocks(s, "usb_full", blocks[1:-kept])
-
-  s = run_blocks(s, "usb_state", [(am_init_state,)])
+  full, every = am_init_blocks(arch)
+  s = usb_run_blocks(s, arch, "usb_state", [(am_init_state,)])
   here = UOp.alloc((1,), dtypes.uint64, device=host_of(), name="partial")
   partial = here.after(UOp.ccall(libc.memcpy, here.after(s).index(0), s.cfield(State.partial), 8)).index(0).load()
-  s = UOp.cond(partial.eq(0), full, s)
-  tables, queues = (gmc_init_tables, USB_HOST_SIZE), [(am_setup_queues,), (pci_export_queues,)]
-  return run_blocks(s, "usb_kept", [*blocks[-kept:], tables, *queues]).sink()
+
+  # the reset takes the gpu off the bus
+  def full_boot(s:UOp) -> UOp:
+    s = usb_reset_link(usb_run_blocks(s, arch, "usb_reset", full[:1]), s.device)
+    s = s.after(make_submit(pci_setup(usb_mem(s.device, "pci_state"), GPU_BUS), q=queue_param(s.device, "COMPUTE:0"), deps=(s,)))
+    return usb_run_blocks(s, arch, "usb_full", [(usb_map_msg1,), *full[1:]])
+  s = UOp.cond(partial.eq(0), full_boot, s)
+  return usb_run_blocks(s, arch, "usb_every", [*every, (gmc_init_tables, USB_HOST_SIZE), (am_setup_queues,), (pci_export_queues,)]).sink()
 
 # *** device
 
