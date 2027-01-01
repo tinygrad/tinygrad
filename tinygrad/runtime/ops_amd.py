@@ -164,20 +164,20 @@ def kfd_make_events(s:UOp, arch:str) -> UOp:
 def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp:
   s, ring, _ = kfd_alloc(s, RING_SIZE, KFD_GTT)
   s, ptrs, _ = kfd_alloc(s, 0x1000, KFD_GTT) # write pointer, then a read pointer per xcc
-  kind, xccs, err, extra = kfd.KFD_IOC_QUEUE_TYPE_SDMA, UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1", dict[str, UOp|int]()
+  args = dict[str, UOp|int](queue_type=kfd.KFD_IOC_QUEUE_TYPE_SDMA, ring_base_address=ring, ring_size=RING_SIZE, write_pointer_address=ptrs)
+  xccs, err = UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1"
   if i == 0:
     s, eop, _ = kfd_alloc(s, 0x1000, KFD_VRAM)
     s, cwsr, _ = kfd_alloc(s, s.cfield(DevState.cwsr_size).load(), KFD_VRAM)
-    kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, s.cfield(DevState.xccs).load(), ""
-    extra = {name: s.cfield(getattr(DevState, name)).load() for name in ("ctx_save_restore_size", "ctl_stack_size")}
-    extra |= dict(eop_buffer_address=eop, eop_buffer_size=0x1000, ctx_save_restore_address=cwsr)
+    xccs, err = s.cfield(DevState.xccs).load(), ""
+    args |= {name: s.cfield(getattr(DevState, name)).load() for name in ("ctx_save_restore_size", "ctl_stack_size")}
+    args |= dict(queue_type=kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, eop_buffer_address=eop, eop_buffer_size=0x1000, ctx_save_restore_address=cwsr)
 
   # a queue per xcc
   state, gpu_id, priority = s.cfield(DevState.queues, i, 1 + SDMA_RINGS), s.cfield(DevState.gpu_id).load(), s.cfield(DevState.queue_priority).load()
   slot = (xcc:=UOp.range(xccs.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint64) * 8
-  args = dict(queue_type=kind, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, queue_priority=priority, gpu_id=gpu_id, **extra)
-  mems = dict(ring_base_address=ring, ring_size=RING_SIZE, write_pointer_address=ptrs, read_pointer_address=ptrs + 8 + slot)
-  made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args, **mems)
+  args |= dict(queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, queue_priority=priority, gpu_id=gpu_id, read_pointer_address=ptrs + 8 + slot)
+  made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args)
   s = s.after(UOp(Ops.NOOP).after(state.after(made).cfield(QueueState.doorbell).store(doorbell - slot)).end(xcc))
 
   # two pages of doorbells
