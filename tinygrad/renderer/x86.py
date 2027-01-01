@@ -12,21 +12,19 @@ def regs(u:UOp) -> tuple[UOp, ...]:
   if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (regbuf_reg(u),)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
-  ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
+  if src.addrspace is not AddrSpace.REG: return ()
+  ret = src.src if src.op is Ops.AFTER else (src,)
   return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
 
 def vdef(u:UOp) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
   if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  if not (operands:=regs(u)): return None
-  return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
+  return operands[0] if (operands:=regs(u)) else None
 
 def rdef(u:UOp) -> UOp: return unwrap(p if (p:=vdef(u)) in physical_regs else None)
 
 def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
-  operands = regs(u)
-  return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
-          for p in operands if p.op is Ops.AFTER or p in physical_regs}
+  return {p:(p,) if p in physical_regs else tuple(physical_regs[i] for i in p.arg.regs) for p in regs(u)}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
@@ -200,7 +198,7 @@ pre_isel_matcher = PatternMatcher([
 GPR = tuple(UOp.placeholder((1,), dtypes.uint64, i, AddrSpace.REG) for i in range(16))
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = GPR[:8]
 XMM = tuple(UOp.placeholder((1,), dtypes.uint64, i+len(GPR), AddrSpace.REG) for i in range(16))
-physical_regs = frozenset(GPR+XMM)
+physical_regs = GPR+XMM
 # gprs you can write to
 WGPR = tuple(r for r in GPR if r is not RSP)
 # four bit register encoding within each GPR/XMM bank
@@ -208,7 +206,8 @@ REG_MASK = 0xf
 CALLEE_SAVED = (RBX, RBP, GPR[12], GPR[13], GPR[14], GPR[15])
 
 # ***** X86 instruction selection *****
-def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stack(*choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
+  return UOp.param(slot, dtype, addrspace=AddrSpace.REG, regs=tuple(r.arg.slot for r in choices))
 # a register buffer is its own virtual register, identified by a negative buffer slot
 def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
@@ -246,20 +245,20 @@ def vpins(x:UOp, srcs:tuple[UOp, ...]) -> UOp:
   op = {2: X86Ops.VPINSRW, 4: X86Ops.VPINSRD}[x.dtype.itemsize]
   return functools.reduce(lambda ret,i: ret.ins(op, srcs[i], UOp.cconst(i, dtypes.u8), dtype=x.dtype), range(len(srcs)), UOp(Ops.NOOP))
 
-def idiv(x:UOp, y:UOp) -> UOp:
+def idiv(ctx:itertools.count, x:UOp, y:UOp) -> UOp:
   op = X86Ops.DIV if x.dtype in dtypes.uints else X86Ops.IDIV
   val = UOp.cconst(0, x.dtype) if x.dtype in dtypes.uints else x >> UOp.cconst(x.dtype.itemsize*8-1, x.dtype)
-  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(UOp.stack(RDX),))]
+  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(vreg(next(ctx), x.dtype, (RDX,)),))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
-  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(UOp.stack(RAX),))
-  defs = (UOp.stack(RAX),) + ((UOp.stack(RDX),) if ext else ())
-  divisor = y.ins(X86Ops.MOV, regs=(UOp.stack(*tuple(r for r in WGPR if r not in (RAX, RDX))),))
+  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(vreg(next(ctx), dividend_dtype, (RAX,)),))
+  defs = tuple(vreg(next(ctx), x.dtype, (r,)) for r in ((RAX, RDX) if ext else (RAX,)))
+  divisor = y.ins(X86Ops.MOV, regs=(vreg(next(ctx), y.dtype, tuple(r for r in WGPR if r not in (RAX, RDX))),))
   return dividend.ins(op, divisor, *ext, dtype=x.dtype, regs=defs).ins(X86Ops.MOV)
 
 # a variable shift count implicitly reads cl so it goes in rcx, the shifted value can't be in rcx
-def shift(op:X86Ops, a:UOp, b:UOp) -> UOp:
-  val = a.ins(X86Ops.MOV, regs=(UOp.stack(*tuple(r for r in WGPR if r is not RCX)),))
-  cnt = b.ins(X86Ops.MOV, regs=(UOp.stack(RCX),))
+def shift(ctx:itertools.count, op:X86Ops, a:UOp, b:UOp) -> UOp:
+  val = a.ins(X86Ops.MOV, regs=(vreg(next(ctx), a.dtype, tuple(r for r in WGPR if r is not RCX)),))
+  cnt = b.ins(X86Ops.MOV, regs=(vreg(next(ctx), b.dtype, (RCX,)),))
   return val.ins(op, cnt)
 
 def fold_address(x:UOp) -> tuple[UOp, UOp, UOp]:
@@ -302,17 +301,15 @@ def _xmm_sz(x: UOp) -> X86Ops:
 
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
-  defs = list(regs(x))
+  defs = regs(x)
   # non void CALLs need an output REG
-  if x.dtype is not dtypes.void:
-    # constrained definitions need virtual registers with their requested physical register choices in STACK
-    if defs[0].op is Ops.STACK: defs = [vreg(next(ctx.vregs), x.dtype, r.src) for r in defs]
+  if x.dtype is not dtypes.void and not defs:
     # no explicit REG dst was specified, allocate a virtual one
-    elif vdef(x) is None: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
+    defs = (vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR),)
   before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
   src = x.src[1]
   if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
-  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
+  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=defs)
   return ret, before + [ret]
 
 def copy_op(dt:DType) -> X86Ops:
@@ -388,9 +385,9 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.SUB, dtypes.ints, (UPat.var("a"), UPat.cvar().cast(name="c"))),
    lambda a,c: a.ins(X86Ops.SUBi, i) if (i:=to_imm(c)) is not None else None),
   # int binary with register
-  (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda a,b: shift(X86Ops.SHL, a, b)),
-  (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SHR, a, b)),
-  (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SAR, a, b)),
+  (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SHL, a, b)),
+  (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SHR, a, b)),
+  (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SAR, a, b)),
   *binary_ops(dtypes.ints, {Ops.ADD:X86Ops.ADD, Ops.MUL:X86Ops.IMUL, Ops.SUB:X86Ops.SUB}),
   *binary_ops(dtypes.ints+(dtypes.bool,), {Ops.AND:X86Ops.AND, Ops.OR:X86Ops.OR, Ops.XOR:X86Ops.XOR}),
   # float binary
@@ -451,7 +448,7 @@ isel_matcher = PatternMatcher([
 class X86LinearContext(LinearContext):
   # stack alloc/dealloc and callee saved handling
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]:
-    before, after, used = [], [], {vdef(u) for u in uops} & physical_regs
+    before, after, used = [], [], {vdef(u) for u in uops}
     for r in CALLEE_SAVED:
       if r in used:
         slot = self.assign_spill_slot(r)
