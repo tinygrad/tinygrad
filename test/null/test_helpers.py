@@ -1,7 +1,7 @@
-import unittest, gc, ctypes, gzip, timeit, pickle, os
+import unittest, gc, ctypes, gzip, pickle, os
 from unittest.mock import patch
 from tinygrad import Variable
-from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, mv_address, count, all_same, getenv
+from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, count, all_same, getenv
 from tinygrad.tensor import is_numpy_ndarray
 from tinygrad.helpers import merge_dicts, strip_parens, prod, round_up, fetch, fully_flatten, from_mv, to_mv, time_to_str, cdiv, cmod, getbits
 from tinygrad.helpers import ceildiv, ansistrip, get_shape, polyN, disable_gc
