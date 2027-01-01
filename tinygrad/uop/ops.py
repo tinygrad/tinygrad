@@ -1235,10 +1235,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
   @staticmethod
   def ccall(fn:Any, *args:UOp|int) -> UOp:
-    def dtype_of(ctype:Any) -> DType: return getattr(dtypes, ctype.__name__[2:], dtypes.u64) # c_int -> int, pointers -> u64
-    ret = dtypes.void if fn.restype is None else dtype_of(fn.restype)
-    arg_dtypes = [dtype_of(t) for t in fn.argtypes or ()] + [dtypes.i32] * len(args)
-    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, arg_dtypes)])
+    ret, *dts = [getattr(dtypes, t.__name__[2:], dtypes.u64) if t else dtypes.void for t in (fn.restype, *(fn.argtypes or ()))] # pointers -> u64
+    dts += [dtypes.i32] * (len(args) - len(dts)) # not declared
+    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, dts)])
 
   def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # or element i of the n in it. over 8 bytes it is a view
     off = field.offset + i * (size:=field.size // n)
