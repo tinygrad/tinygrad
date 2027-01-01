@@ -245,20 +245,20 @@ def vpins(x:UOp, srcs:tuple[UOp, ...]) -> UOp:
   op = {2: X86Ops.VPINSRW, 4: X86Ops.VPINSRD}[x.dtype.itemsize]
   return functools.reduce(lambda ret,i: ret.ins(op, srcs[i], UOp.cconst(i, dtypes.u8), dtype=x.dtype), range(len(srcs)), UOp(Ops.NOOP))
 
-def idiv(ctx:itertools.count, x:UOp, y:UOp) -> UOp:
+def idiv(x:UOp, y:UOp) -> UOp:
   op = X86Ops.DIV if x.dtype in dtypes.uints else X86Ops.IDIV
   val = UOp.cconst(0, x.dtype) if x.dtype in dtypes.uints else x >> UOp.cconst(x.dtype.itemsize*8-1, x.dtype)
-  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(vreg(next(ctx), x.dtype, (RDX,)),))]
+  ext = [] if x.dtype in dtypes.int8s else [val.ins(X86Ops.MOV, regs=(vreg(0, x.dtype, (RDX,)),))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
-  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(vreg(next(ctx), dividend_dtype, (RAX,)),))
-  defs = tuple(vreg(next(ctx), x.dtype, (r,)) for r in ((RAX, RDX) if ext else (RAX,)))
-  divisor = y.ins(X86Ops.MOV, regs=(vreg(next(ctx), y.dtype, tuple(r for r in WGPR if r not in (RAX, RDX))),))
+  dividend = x.cast(dividend_dtype).ins(X86Ops.MOV, regs=(vreg(0, dividend_dtype, (RAX,)),))
+  defs = tuple(vreg(0, x.dtype, (r,)) for r in ((RAX, RDX) if ext else (RAX,)))
+  divisor = y.ins(X86Ops.MOV, regs=(vreg(0, y.dtype, tuple(r for r in WGPR if r not in (RAX, RDX))),))
   return dividend.ins(op, divisor, *ext, dtype=x.dtype, regs=defs).ins(X86Ops.MOV)
 
 # a variable shift count implicitly reads cl so it goes in rcx, the shifted value can't be in rcx
-def shift(ctx:itertools.count, op:X86Ops, a:UOp, b:UOp) -> UOp:
-  val = a.ins(X86Ops.MOV, regs=(vreg(next(ctx), a.dtype, tuple(r for r in WGPR if r is not RCX)),))
-  cnt = b.ins(X86Ops.MOV, regs=(vreg(next(ctx), b.dtype, (RCX,)),))
+def shift(op:X86Ops, a:UOp, b:UOp) -> UOp:
+  val = a.ins(X86Ops.MOV, regs=(vreg(0, a.dtype, tuple(r for r in WGPR if r is not RCX)),))
+  cnt = b.ins(X86Ops.MOV, regs=(vreg(0, b.dtype, (RCX,)),))
   return val.ins(op, cnt)
 
 def fold_address(x:UOp) -> tuple[UOp, UOp, UOp]:
@@ -301,15 +301,18 @@ def _xmm_sz(x: UOp) -> X86Ops:
 
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
-  defs = regs(x)
+  defs = list(regs(x))
   # non void CALLs need an output REG
-  if x.dtype is not dtypes.void and not defs:
+  if x.dtype is not dtypes.void:
+    # number slot 0 constraints after instruction deduplication
+    for i,r in enumerate(defs):
+      if r.op is Ops.PARAM and r.arg.slot == 0: defs[i] = UOp.param(next(ctx.vregs), r.dtype, addrspace=AddrSpace.REG, regs=r.arg.regs)
     # no explicit REG dst was specified, allocate a virtual one
-    defs = (vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR),)
+    if not defs: defs = [vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR)]
   before = [x.src[-1]] if x.body.arg.code in X86GroupOp.ReadFlags else []
   src = x.src[1]
   if x.body.arg.code in X86GroupOp.TwoAddress: before.append(src:=src.ins(X86Ops.MOV, regs=(defs[0],)))
-  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=defs)
+  ret = src.ins(x.body.arg.code, *x.src[2:], dtype=x.dtype, regs=tuple(defs))
   return ret, before + [ret]
 
 def copy_op(dt:DType) -> X86Ops:
@@ -385,9 +388,9 @@ isel_matcher = PatternMatcher([
   (UPat(Ops.SUB, dtypes.ints, (UPat.var("a"), UPat.cvar().cast(name="c"))),
    lambda a,c: a.ins(X86Ops.SUBi, i) if (i:=to_imm(c)) is not None else None),
   # int binary with register
-  (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SHL, a, b)),
-  (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SHR, a, b)),
-  (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda ctx,a,b: shift(ctx, X86Ops.SAR, a, b)),
+  (UPat.var("a", dtypes.ints) << UPat.var("b"), lambda a,b: shift(X86Ops.SHL, a, b)),
+  (UPat.var("a", dtypes.uints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SHR, a, b)),
+  (UPat.var("a", dtypes.sints) >> UPat.var("b"), lambda a,b: shift(X86Ops.SAR, a, b)),
   *binary_ops(dtypes.ints, {Ops.ADD:X86Ops.ADD, Ops.MUL:X86Ops.IMUL, Ops.SUB:X86Ops.SUB}),
   *binary_ops(dtypes.ints+(dtypes.bool,), {Ops.AND:X86Ops.AND, Ops.OR:X86Ops.OR, Ops.XOR:X86Ops.XOR}),
   # float binary
