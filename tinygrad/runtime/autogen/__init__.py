@@ -23,8 +23,8 @@ tcc_src = "https://github.com/TinyCC/tinycc/archive/aade7bafb59641660bc9a0e21ad0
 def macossdk(): return system("xcrun --show-sdk-path")
 
 llvm_lib = (
-  (mac_llvm:=repr([f'/opt/homebrew/opt/llvm@{i}/lib/libLLVM.dylib' for i in reversed(range(14, 21+1))]) + " if OSX else ") +
-  (other_llvm:=repr([f'LLVM-{i}' for i in reversed(range(14, 21+1))] + ['LLVM'])))
+  (mac_llvm:=repr([f'/opt/homebrew/opt/llvm@{i}/lib/libLLVM.dylib' for i in reversed(range(14, 23+1))]) + " if OSX else ") +
+  (other_llvm:=repr([f'LLVM-{i}' for i in reversed(range(14, 23+1))] + ['LLVM'])))
 clang_lib = (mac_llvm + other_llvm).replace("LLVM", "clang")
 
 webgpu_lib = "'webgpu_dawn'"
