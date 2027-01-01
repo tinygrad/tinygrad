@@ -125,8 +125,8 @@ def kfd_props(node:dict[str, int]) -> dict[str, Any]:
   return props | {"xccs": node["num_xcc"], "doorbells": node["num_xcc"], "lds": node["lds_size_in_kb"], "wgp_mask": wgp_mask, "copy_queues": 1}
 
 def kfd_ioctl(s:UOp, request:functools.partial, outs:tuple[str, ...]=(), err:str="", **fields:UOp|int) -> list[UOp]:
-  fd, name = s.cfield(DevState.kfd).load().cast(dtypes.int32), (struct_t:=request.args[3]).__name__
-  return ioctl_struct(s, fd, request, struct_t, outs, err or f"{name[len('struct_kfd_'):-len('_args')]} failed", **fields)
+  struct_t = request.args[3]
+  return ioctl_struct(s, s.cfield(DevState.kfd).load(), request, struct_t, outs, err or f"{struct_t.__name__} failed", **fields)
 
 def kfd_map(s:UOp, handle:UOp) -> UOp:
   gpus = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
@@ -134,7 +134,7 @@ def kfd_map(s:UOp, handle:UOp) -> UOp:
   return kfd_ioctl(s.after(addr), kfd.AMDKFD_IOC_MAP_MEMORY_TO_GPU, handle=handle, device_ids_array_ptr=addr, n_devices=1)[0]
 
 def kfd_alloc(s:UOp, size:UOp|int, flags:int) -> tuple[UOp, UOp, UOp]:
-  gpu_id, drm = s.cfield(DevState.gpu_id).load(), s.cfield(DevState.drm).load().cast(dtypes.int32)
+  gpu_id, drm = s.cfield(DevState.gpu_id).load(), s.cfield(DevState.drm).load()
   va = UOp.ccall(libc.mmap, UOp.const(0, dtypes.uint64).after(s), size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
   s, handle, offset = kfd_ioctl(s, kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, ("handle", "mmap_offset"), va_addr=va, size=size, gpu_id=gpu_id, flags=flags)
   mapped = UOp.ccall(libc.mmap, va, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | MAP_FIXED, drm, offset)
@@ -142,7 +142,7 @@ def kfd_alloc(s:UOp, size:UOp|int, flags:int) -> tuple[UOp, UOp, UOp]:
 
 @uopfunc
 def kfd_make_events(s:UOp, arch:str) -> UOp:
-  page, fd = UOp.extern((1,), dtypes.uint64, s.device, "kfd_event_page"), s.cfield(DevState.kfd).load().cast(dtypes.int32)
+  page, fd = UOp.extern((1,), dtypes.uint64, s.device, "kfd_event_page"), s.cfield(DevState.kfd).load()
   def make_page(s:UOp) -> UOp:
     s, _, handle = kfd_alloc(s, 0x8000, KFD_GTT)
     s = kfd_ioctl(s, kfd.AMDKFD_IOC_CREATE_EVENT, event_page_offset=handle)[0]
@@ -161,25 +161,25 @@ def kfd_make_events(s:UOp, arch:str) -> UOp:
 def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp:
   s, ring, _ = kfd_alloc(s, RING_SIZE, KFD_GTT)
   s, ptrs, _ = kfd_alloc(s, 0x1000, KFD_GTT) # write pointer, then a read pointer per xcc
-  args:dict[str, UOp|int] = dict(ring_base_address=ring, ring_size=RING_SIZE, write_pointer_address=ptrs)
-  args |= {name: s.cfield(getattr(DevState, name)).load() for name in ("gpu_id", "queue_priority")}
+  kind, xccs, err, extra = kfd.KFD_IOC_QUEUE_TYPE_SDMA, UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1", dict[str, UOp|int]()
   if i == 0:
     s, eop, _ = kfd_alloc(s, 0x1000, KFD_VRAM)
     s, cwsr, _ = kfd_alloc(s, s.cfield(DevState.cwsr_size).load(), KFD_VRAM)
-    args |= dict(eop_buffer_address=eop, eop_buffer_size=0x1000, ctx_save_restore_address=cwsr)
-    args |= {name: s.cfield(getattr(DevState, name)).load() for name in ("ctx_save_restore_size", "ctl_stack_size")}
     kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, s.cfield(DevState.xccs).load(), ""
-  else: kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_SDMA, UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1"
+    extra = {name: s.cfield(getattr(DevState, name)).load() for name in ("ctx_save_restore_size", "ctl_stack_size")}
+    extra |= dict(eop_buffer_address=eop, eop_buffer_size=0x1000, ctx_save_restore_address=cwsr)
 
-  state = s.cfield(DevState.queues, i, 1 + SDMA_RINGS)
+  # a queue per xcc
+  state, gpu_id, priority = s.cfield(DevState.queues, i, 1 + SDMA_RINGS), s.cfield(DevState.gpu_id).load(), s.cfield(DevState.queue_priority).load()
   slot = (xcc:=UOp.range(xccs.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint64) * 8
-  args |= dict(queue_type=kind, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, read_pointer_address=ptrs + 8 + slot)
-  made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args)
+  args = dict(queue_type=kind, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, queue_priority=priority, gpu_id=gpu_id, **extra)
+  mems = dict(ring_base_address=ring, ring_size=RING_SIZE, write_pointer_address=ptrs, read_pointer_address=ptrs + 8 + slot)
+  made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args, **mems)
   s = s.after(UOp(Ops.NOOP).after(state.after(made).cfield(QueueState.doorbell).store(doorbell - slot)).end(xcc))
 
   # two pages of doorbells
-  offset, fd = state.after(s).cfield(QueueState.doorbell).load(), s.cfield(DevState.kfd).load().cast(dtypes.int32)
-  page = UOp.ccall(libc.mmap, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, offset & ~0x1fff)
+  offset = state.after(s).cfield(QueueState.doorbell).load()
+  page = UOp.ccall(libc.mmap, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, s.cfield(DevState.kfd).load(), offset & ~0x1fff)
   return queue_export(s, state.after(page), ring, ptrs, page + (offset & 0x1fff)).sink()
 
 @uopfunc
