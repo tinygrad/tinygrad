@@ -1,16 +1,17 @@
 from __future__ import annotations
 import os, mmap, array, ctypes, fcntl, contextlib, functools, struct, pathlib, dataclasses
-from typing import Callable, cast
+from typing import Any, Callable, cast
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace, DType
 from tinygrad.device import Buffer, BufferSpec, BufferStorage, Compiled, host_of
-from tinygrad.helpers import DEV, round_up, to_tuple, temp, getenv, pluralize
+from tinygrad.helpers import DEV, ceildiv, round_up, to_tuple, temp, getenv, pluralize
 from tinygrad.codegen.hcq2 import patch, make_submit, queue_param, get_time_ms
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.engine.realize import link_linear
 from tinygrad.renderer import Estimates
 from tinygrad.runtime.autogen import libc, pci, vfio
 from tinygrad.runtime.support import c
+from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 
 class FileIOInterface:
@@ -90,6 +91,22 @@ def wait_cond(s:UOp, cb:Callable, mask=0xffffffff, value:UOp|int|bool=True, time
     msg = s.cfield(ErrorState.err_msg).bitcast(dtypes.uint32)
     return s.after(s.cfield(ErrorState.err).store(1), *[msg.index(i).store(word) for i, word in enumerate(words)])
   return UOp.cond(failed, fail, s)
+
+# *** ioctl
+
+def ioctl(fd:UOp, request:functools.partial, arg:UOp|int) -> UOp:
+  return UOp.ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd(request), dtypes.uint32), arg if isinstance(arg, UOp) else UOp.const(arg, dtypes.uint64))
+
+def ioctl_struct(s:UOp, fd:UOp, request:functools.partial, struct_t:Any, outs:tuple[str, ...]=(), err:str="", **fields:UOp|int) -> list[UOp]:
+  words = [UOp.const(0, dtypes.uint64)] * ceildiv(struct_t.SIZE, 8)
+  for off, val in [(getattr(struct_t, name).offset, val) for name, val in fields.items()]:
+    words[off // 8] |= UOp.const(val, dtypes.uint64) << off % 8 * 8
+  args = UOp.placeholder((len(words),), dtypes.uint64, addrspace=AddrSpace.REG)
+  args = args.after(*[args.after(s).index(i).store(word) for i, word in enumerate(words)])
+  s = s.after(rc:=ioctl(fd, request, args.index(0)))
+  if err: s = wait_cond(s, lambda s: (s, rc.eq(0)), timeout_ms=0, err=err)
+  got = [(field:=getattr(struct_t, name), args.after(s).index(field.offset // 8).load() >> field.offset % 8 * 8) for name in outs]
+  return [s] + [val.cast({4: dtypes.uint32, 8: dtypes.uint64}[field.size]) for field, val in got]
 
 # *** vfio: with the iommu on, a bus address is an iova of the container that the gpus of this process are in
 
@@ -215,14 +232,10 @@ def cfg_read(s:UOp, off:UOp|int, size:int) -> tuple[UOp, UOp]:
 def cfg_write(s:UOp, off:UOp|int, size:int, val:UOp|int) -> UOp:
   return s.after(fd_write(s, s.cfield(PCIDevState.cfg).load(), s.cfield(PCIDevState.cfg_off).load() + off, size, val)).sink()
 
-def vfio_ioctl(fd:UOp, request:Callable, arg:UOp|int) -> UOp: # a request of vfio is a number: it has no direction and no size
-  _, base, nr, _ = cast(functools.partial, request).args
-  return UOp.ccall(libc.dll.ioctl, fd, UOp.const(base << 8 | nr, dtypes.uint32), arg if isinstance(arg, UOp) else UOp.const(arg, dtypes.uint64))
-
 @uopfunc
 def pci_reset(s:UOp) -> UOp:
   vfio_dev, reset = s.cfield(PCIDevState.vfio).load().cast(dtypes.int32), s.cfield(PCIDevState.reset).load()
-  s = UOp.cond(vfio_dev.ne(0), lambda s: s.after(vfio_ioctl(vfio_dev.after(s), vfio.VFIO_DEVICE_RESET, 0)), s)
+  s = UOp.cond(vfio_dev.ne(0), lambda s: s.after(ioctl(vfio_dev.after(s), vfio.VFIO_DEVICE_RESET, 0)), s)
   return UOp.cond(reset.ne(0), lambda s: s.after(fd_write(s, reset, 0, 1, ord("1"))), s).sink()
 
 def sysfs_write(s:UOp, dev:UOp, path:str, data:UOp, size:int) -> UOp: # a file that is not there is not written
@@ -318,13 +331,13 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
         return s.after(fds.after(s).index(1023).store(UOp.ccall(libc.dll.openat, devs.after(s), cstr("vfio"), os.O_RDWR)))
       s = UOp.cond(fds.after(s).index(1023).load().eq(0), contain, s)
       s = s.after(fds.after(s).index(group).store(UOp.ccall(libc.dll.openat, devs.after(s), number, os.O_RDWR)))
-      joined = vfio_ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_SET_CONTAINER, fds.after(s).index(1023))
-      return s.after(vfio_ioctl(fds.after(joined).index(1023).load(), vfio.VFIO_SET_IOMMU, vfio.VFIO_TYPE1v2_IOMMU)) # once for the container
+      joined = ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_SET_CONTAINER, fds.after(s).index(1023))
+      return s.after(ioctl(fds.after(joined).index(1023).load(), vfio.VFIO_SET_IOMMU, vfio.VFIO_TYPE1v2_IOMMU)) # once for the container
     s = s.after(UOp.ccall(libc.dll.flock, devs, fcntl.LOCK_EX)) # the devices that boot at once share the groups and the container
     s = UOp.cond(fds.after(s).index(group).load().eq(0), join, s)
     s = s.after(UOp.ccall(libc.dll.flock, devs.after(s), fcntl.LOCK_UN))
 
-    device = vfio_ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_GET_DEVICE_FD, name)
+    device = ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_GET_DEVICE_FD, name)
     irq = UOp.ccall(libc.dll.eventfd, UOp.const(0, dtypes.uint32).after(device), 0)
     s = s.after(*[s.cfield(field).store(device.cast(dtypes.uint64)) for field in (PCIDevState.vfio, PCIDevState.cfg)])
     s = s.after(s.cfield(PCIDevState.cfg_off).store(vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40)) # VFIO_PCI_OFFSET_SHIFT is 40
@@ -332,18 +345,13 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = wait_cond(s, lambda s: (s, s.cfield(PCIDevState.cfg).load().cast(dtypes.int64) >= 0), timeout_ms=0, err="vfio-pci does not give the device")
 
     # its interrupt is an event of the eventfd
-    irqs = vfio.struct_vfio_irq_set(index=vfio.VFIO_PCI_MSI_IRQ_INDEX, flags=vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER,
-                                    argsz=ctypes.sizeof(vfio.struct_vfio_irq_set) + 4, count=1)
-    words = UOp.placeholder((6,), dtypes.uint32, addrspace=AddrSpace.REG)
-    filled = [words.after(s).index(i).store(word) for i, word in enumerate((*memoryview(bytes(irqs)).cast("I"), irq.cast(dtypes.uint32)))]
-    s = s.after(vfio_ioctl(device, vfio.VFIO_DEVICE_SET_IRQS, words.after(*filled).index(0)))
+    flags, msi = vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER, vfio.VFIO_PCI_MSI_IRQ_INDEX
+    s = ioctl_struct(s, device, vfio.VFIO_DEVICE_SET_IRQS, vfio.struct_vfio_irq_set, argsz=24, flags=flags, index=msi, count=1, data=irq)[0]
 
-    # a bar is a region of the device: its index goes in, its size and its offset in the file come out
-    region = UOp.placeholder((4,), dtypes.uint64, addrspace=AddrSpace.REG)
+    # a bar is a region of the device
     for i in range(6):
-      asked = [region.after(s).index(j).store(UOp.const(word, dtypes.uint64)) for j, word in enumerate((vfio.struct_vfio_region_info.SIZE, i, 0, 0))]
-      got = vfio_ioctl(device, vfio.VFIO_DEVICE_GET_REGION_INFO, region.after(*asked).index(0))
-      s = pci_map_bar(s.after(got), i, device, region.after(got).index(3).load(), region.after(got).index(2).load())
+      s, size, off = ioctl_struct(s, device, vfio.VFIO_DEVICE_GET_REGION_INFO, vfio.struct_vfio_region_info, ("size", "offset"), argsz=32, index=i)
+      s = pci_map_bar(s, i, device, off, size)
     return s
   s = UOp.cond(by_vfio, open_vfio, s)
 

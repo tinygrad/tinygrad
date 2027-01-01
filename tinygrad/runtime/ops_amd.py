@@ -11,9 +11,9 @@ from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import amdgpu_drm, kfd, libc, libusb
 from tinygrad.runtime.autogen.am import am
-from tinygrad.runtime.support.c import ioctl_cmd
 from tinygrad.runtime.support.memory import TLSFAllocator, MMIOInterface
-from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, cstr, wait_cond, write_sysfs, mem_copy, filter_visible_devices
+from tinygrad.runtime.support.system import FileIOInterface, MAP_FIXED, MAP_NORESERVE, write_sysfs, filter_visible_devices
+from tinygrad.runtime.support.system import cstr, ioctl_struct, wait_cond, mem_copy
 from tinygrad.runtime.support.system import pci_list, pci_dev_open, pci_lockf, pci_bars, pci_setup, host_paddrs, host_unmap, bus_addr
 from tinygrad.runtime.ops_asm24 import ASM24Device, usb_host, usb_mem, usb_open
 from tinygrad.runtime.drivers.am import PCI_IDS, VERSIONS, State, ips_for, am_init, am_boot, am_setup_queues, am_fini, am_recover
@@ -124,17 +124,9 @@ def kfd_props(node:dict[str, int]) -> dict[str, Any]: # what the compiler has to
   props = {"gc": ".".join(vers[0]), "nbio": ".".join(vers[1]), "se": node["se"], "cu": node["cu"], "cu_per_sa": node["cu_per_simd_array"]}
   return props | {"xccs": node["num_xcc"], "doorbells": node["num_xcc"], "lds": node["lds_size_in_kb"], "wgp_mask": wgp_mask, "copy_queues": 1}
 
-def kfd_ioctl(s:UOp, ioctl:functools.partial, outs:tuple[str, ...]=(), err:str="", **fields:UOp|int) -> list[UOp]: # the kernel fills in outs
-  fd, struct_t = s.cfield(DevState.kfd).load().cast(dtypes.int32), ioctl.args[3]
-  words = [UOp.const(0, dtypes.uint64)] * (struct_t.SIZE // 8)
-  for field, val in ((getattr(struct_t, name), val) for name, val in fields.items()):
-    words[field.offset // 8] |= UOp.const(val, dtypes.uint64) << field.offset % 8 * 8
-  args = UOp.placeholder((len(words),), dtypes.uint64, addrspace=AddrSpace.REG)
-  args = args.after(*[args.after(s).index(i).store(word) for i, word in enumerate(words)])
-  rc = UOp.ccall(libc.dll.ioctl, fd, UOp.const(ioctl_cmd(ioctl), dtypes.uint32), args.index(0))
-  s = wait_cond(s.after(rc), lambda s: (s, rc.eq(0)), timeout_ms=0, err=err or f"{struct_t.__name__[len('struct_kfd_'):-len('_args')]} failed")
-  got = [(args.after(s).index(field.offset // 8).load() >> field.offset % 8 * 8, field.size) for field in (getattr(struct_t, name) for name in outs)]
-  return [s] + [word.cast({4: dtypes.uint32, 8: dtypes.uint64}[size]) for word, size in got]
+def kfd_ioctl(s:UOp, request:functools.partial, outs:tuple[str, ...]=(), err:str="", **fields:UOp|int) -> list[UOp]:
+  fd, name = s.cfield(DevState.kfd).load().cast(dtypes.int32), (struct_t:=request.args[3]).__name__
+  return ioctl_struct(s, fd, request, struct_t, outs, err or f"{name[len('struct_kfd_'):-len('_args')]} failed", **fields)
 
 def kfd_map(s:UOp, handle:UOp) -> UOp:
   gpus = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
