@@ -140,7 +140,7 @@ class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg.
                          ("lock_path", ctypes.c_char * 128)])
 
 def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
-  addr = s.without_after.cfield(PCIDevState.bars).bitcast(dtypes.uint64).reshape((6, 3)).index(bar, 0).load()
+  addr = s.without_after.cfield(PCIDevState.bars, bar, 6).bitcast(dtypes.uint64).index(0).load()
   return UOp.param(0, dtype, numel, name=name, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(numel), addr))
 
 def pci_list(vendor:int, devices:tuple[int, ...]) -> list[tuple[str, int]]: # a row is bus and devfn, then vendor and device
@@ -249,8 +249,8 @@ def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar tha
     s, high = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4 + 4, 4) if i < 5 else (s, UOp.const(0, dtypes.uint32))
     wide = (low & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
     on_bus = (low & ~0xf).cast(dtypes.uint64) | wide.where(high.cast(dtypes.uint64) << 32, 0)
-    bars = s.cfield(PCIDevState.bars).bitcast(dtypes.uint64).reshape((6, 3))
-    return s.after(*[bars.index(i, j).store(val) for j, val in enumerate((addr, on_bus, size))])
+    bar = s.cfield(PCIDevState.bars, i, 6).bitcast(dtypes.uint64)
+    return s.after(*[bar.index(j).store(val) for j, val in enumerate((addr, on_bus, size))])
   return UOp.cond(addr.ne(0xffffffffffffffff), mapped, s)
 
 libc.dll.fdopendir.restype = libc.dll.readdir.restype = ctypes.c_void_p # they return pointers

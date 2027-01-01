@@ -21,7 +21,7 @@ from tinygrad.runtime.drivers.am import am_init_state, am_init_blocks, psp_prep_
 from tinygrad.runtime.drivers.am import ih_interrupt_handler, gmc_init_tables, gmc_flush_tlb, gmc_vram, gmc_pte
 from tinygrad.runtime.drivers.am import VRAM, HOST, HOST_SIZE, HOST_PTES, VRAM_USED, SDMA_RINGS, RINGS, RING_SIZE, QUEUE_PTRS, ROOT_PT, PSP_MSG1
 from tinygrad.runtime.support.queue_amd import SQTT, PMC, ProfileSQTTEvent, ProfilePMCEvent, PMCSample # noqa: F401 # saved profiles name them here
-from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, QueueState, xccs_for, pmc_on, sqtt_on
+from tinygrad.runtime.support.queue_amd import CUS, AMDProfiler, QueueState, queue_export, xccs_for, pmc_on, sqtt_on
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 # *** memory
@@ -154,7 +154,7 @@ def kfd_make_events(s:UOp, arch:str) -> UOp:
 
   for i, kind in enumerate((kfd.KFD_IOC_EVENT_SIGNAL, kfd.KFD_IOC_EVENT_MEMORY, kfd.KFD_IOC_EVENT_HW_EXCEPTION)):
     s, event_id = kfd_ioctl(s, kfd.AMDKFD_IOC_CREATE_EVENT, ("event_id",), event_type=kind, auto_reset=int(kind == kfd.KFD_IOC_EVENT_SIGNAL))
-    s = s.after(s.cfield(DevState.events).reshape((3, -1))[i].cfield(kfd.struct_kfd_event_data.event_id).store(event_id))
+    s = s.after(s.cfield(DevState.events, i, 3).cfield(kfd.struct_kfd_event_data.event_id).store(event_id))
   return s.sink()
 
 @uopfunc
@@ -171,7 +171,7 @@ def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp: # compute has a queue on ever
     kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, s.cfield(DevState.xccs).load(), ""
   else: kind, xccs, err = kfd.KFD_IOC_QUEUE_TYPE_SDMA, UOp.const(1), "no sdma queue is left, use AMD_DISABLE_SDMA=1"
 
-  state = s.cfield(DevState.queues).reshape((1 + SDMA_RINGS, -1))[i]
+  state = s.cfield(DevState.queues, i, 1 + SDMA_RINGS)
   slot = (xcc:=UOp.range(xccs.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)).cast(dtypes.uint64) * 8
   args |= dict(queue_type=kind, queue_percentage=kfd.KFD_MAX_QUEUE_PERCENTAGE | xcc << 8, read_pointer_address=ptrs + 8 + slot)
   made, doorbell = kfd_ioctl(s.after(xcc), kfd.AMDKFD_IOC_CREATE_QUEUE, ("doorbell_offset",), err, **args)
@@ -180,8 +180,7 @@ def kfd_make_queue(s:UOp, arch:str, i:int) -> UOp: # compute has a queue on ever
   # the doorbells of a process are two pages of /dev/kfd
   offset, fd = state.after(s).cfield(QueueState.doorbell).load(), s.cfield(DevState.kfd).load().cast(dtypes.int32)
   page = UOp.ccall(libc.mmap, 0, 0x2000, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, offset & ~0x1fff)
-  row = [(QueueState.ring, ring), (QueueState.write_ptr, ptrs), (QueueState.doorbell, page + (offset & 0x1fff)), (QueueState.put_value, 0)]
-  return s.after(*[state.after(page).cfield(field).store(val) for field, val in row]).sink()
+  return queue_export(s, state.after(page), ring, ptrs, page + (offset & 0x1fff)).sink()
 
 @uopfunc
 def kfd_init_gpu(s:UOp, arch:str) -> UOp: # one program: from a gpu of the kernel to its queues
@@ -271,14 +270,11 @@ def pci_dev_cnt() -> int: # a row gets what a program cannot find out: which gpu
 
 @uopfunc
 def pci_export_queues(s:UOp, arch:str) -> UOp:
-  bars = s.cfield(DevState.bars).bitcast(dtypes.uint64).reshape((6, 3))
-  vram, doorbells = [bars.index(bar, 0).load() for bar in (0, 2)]
+  vram, doorbells = [s.cfield(DevState.bars, bar, 6).bitcast(dtypes.uint64).index(0).load() for bar in (0, 2)]
   for i in range(1 + SDMA_RINGS):
-    queue = s.cfield(DevState.queues).reshape((1 + SDMA_RINGS, -1))[i]
-    ring, write_ptr = vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8
+    queue, ring, write_ptr = s.cfield(DevState.queues, i, 1 + SDMA_RINGS), vram + RINGS + i * RING_SIZE, vram + QUEUE_PTRS + i * 16 + 8
     doorbell = doorbells + 8 * (am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (i - 1) * 0xA if i else am.AMDGPU_NAVI10_DOORBELL_MEC_RING0)
-    row = [(QueueState.ring, ring), (QueueState.write_ptr, write_ptr), (QueueState.doorbell, doorbell), (QueueState.put_value, 0)]
-    s = s.after(*[queue.cfield(field).store(val) for field, val in row])
+    s = queue_export(s, queue, ring, write_ptr, doorbell)
   return s.sink()
 
 @uopfunc

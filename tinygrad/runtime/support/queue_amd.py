@@ -12,7 +12,7 @@ from tinygrad.runtime.autogen.am import pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.amd import RING_SIZE, AMDReg, AMDIP, import_module, import_soc, import_pmc
-from tinygrad.runtime.drivers.am import ip_for, ips_for
+from tinygrad.runtime.drivers.am import ip_for, ips_for, SDMA_RINGS
 
 SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
@@ -45,9 +45,13 @@ class QueueState(c.Struct): # where the host sees a queue. put_value is its copy
 
 def queue_state(q:UOp) -> UOp: # the row of a gpu has its queues: compute, then the sdma engines
   state, (dev, _, row), (kind, nth) = Device.get_class(q.device).states._type_, q.device.partition(":"), q.arg.name.split(":")
-  rows = UOp.extern((ctypes.sizeof(state) * (int(row or 0) + 1),), dtypes.uint8, host_of(q.device), to_name(dev, "states"))
-  off = int(row or 0) * ctypes.sizeof(state) + state.queues.offset + (0 if kind == "COMPUTE" else 1 + int(nth)) * ctypes.sizeof(QueueState)
-  return rows.shrink(((off, off + ctypes.sizeof(QueueState)),))
+  start = int(row or 0) * (size:=ctypes.sizeof(state))
+  s = UOp.extern((start + size,), dtypes.uint8, host_of(q.device), to_name(dev, "states")).shrink(((start, start + size),))
+  return s.cfield(state.queues, 0 if kind == "COMPUTE" else 1 + int(nth), 1 + SDMA_RINGS)
+
+def queue_export(s:UOp, queue:UOp, ring:UOp, write_ptr:UOp, doorbell:UOp) -> UOp:
+  addrs = [(QueueState.ring, ring), (QueueState.write_ptr, write_ptr), (QueueState.doorbell, doorbell)]
+  return s.after(*[queue.cfield(field).store(addr) for field, addr in addrs], queue.cfield(QueueState.put_value).store(0))
 
 def queue_mems(queue:UOp) -> list[UOp]: # the boot left the addresses in the state. the pointers are in a page each
   mems = [("ring", dtypes.uint32, RING_SIZE // 4), ("write_ptr", dtypes.uint64, 0x1000 // 8), ("doorbell", dtypes.uint64, 0x1000 // 8)]

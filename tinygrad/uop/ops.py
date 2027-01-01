@@ -1240,9 +1240,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     arg_dtypes = [dtype_of(t) for t in fn.argtypes or ()] + [dtypes.i32] * len(args)
     return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, arg_dtypes)])
 
-  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer: a scalar to load or store, a view of anything larger
-    if field.size > 8: return self.shrink(((field.offset, field.offset + field.size),))
-    return self.bitcast({d.itemsize: d for d in dtypes.uints}[field.size]).index(field.offset // field.size)
+  def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # or element i of the n in it. over 8 bytes it is a view
+    off = field.offset + i * (size:=field.size // n)
+    if size > 8: return self.shrink(((off, off + size),))
+    return self.bitcast({d.itemsize: d for d in dtypes.uints}[size]).index(off // size)
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
