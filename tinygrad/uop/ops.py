@@ -1239,7 +1239,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     dts += [dtypes.i32] * (len(args) - len(dts)) # not declared
     return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, dts)])
 
-  def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # or element i of the n in it. over 8 bytes it is a view
+  def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # element i of n, a view over 8 bytes
     off = field.offset + i * (size:=field.size // n)
     if size > 8: return self.shrink(((off, off + size),))
     return self.bitcast({d.itemsize: d for d in dtypes.uints}[size]).index(off // size)

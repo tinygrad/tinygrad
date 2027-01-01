@@ -392,9 +392,9 @@ class Compiled:
     linear = link_linear(row_program(states, size, fn, self.arch, args, config))
     call = linear.src[0].without_after
 
-    # python owns only the base state of a remote row. run_linear waits for a stuck gpu
+    # python owns only the base state of a remote row
     if (remote:=rows.device != host_of()): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
-    list(each(lambda i: exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()), ids))
+    list(each(lambda i: exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()), ids)) # run_linear waits for a stuck gpu
     if remote: ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
     for i in ids:
       err, self.states[i].err = self.states[i].err, 0
