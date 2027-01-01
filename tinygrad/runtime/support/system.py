@@ -63,7 +63,7 @@ def cstr(text:UOp|str) -> UOp: return text if isinstance(text, UOp) else UOp(Ops
 def mem_load(s:UOp, mem:UOp, i:UOp|int) -> tuple[UOp, UOp]: return s.after(val:=mem.after(s).index(i).load()), val
 def mem_store(s:UOp, mem:UOp, i:UOp|int, val:UOp|int) -> UOp: return s.after(mem.after(s).index(i).store(UOp.const(val, dtypes.uint32)))
 
-def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: words the program fills in, there. host: data is here
+def mem_copy(s:UOp, mem:UOp, addr:UOp|int, data:bytes, rows=(), host=False) -> UOp: # rows: runtime words
   src = patch(UOp.alloc((n:=round_up(len(data), 4),), dtypes.uint8, device=host_of() if host else s.device, name="data"), (), data.ljust(n, b'\0'))
   copied = UOp.ccall(libc.memcpy, mem.after(s).index(addr // 4), src.index(0), n)
   return s.after(patch(mem.bitcast(dtypes.uint8).after(copied), [(addr + off, val) for off, val in rows]))
@@ -109,7 +109,7 @@ def ioctl_struct(s:UOp, fd:UOp, request:functools.partial, struct_t:Any, outs:tu
 
 # *** vfio: with the iommu on, a bus address is an iova of the container that the gpus of this process are in
 
-vfio_fds = (ctypes.c_int32 * 1024)() # the open files of /dev/vfio, python's and the programs': the iommu groups by number, the container is last
+vfio_fds = (ctypes.c_int32 * 1024)() # by iommu group, the container is last
 Compiled.link_bufs["vfio_fds"] = lambda b: Buffer(host_of(), 4096, memoryview(vfio_fds))
 vfio_iova = TLSFAllocator(12 << 40, base=4 << 40, block_size=0x1000)
 
@@ -121,7 +121,7 @@ def vfio_open(pcibus:str) -> int: # the fd of a device of vfio-pci
     for i, name in ((-1, "vfio"), (group, str(group))):
       if not vfio_fds[i]: vfio_fds[i] = os.open(f"/dev/vfio/{name}", os.O_RDWR)
     vfio.VFIO_GROUP_SET_CONTAINER(vfio_fds[group], ctypes.c_int(vfio_fds[-1]))
-    with contextlib.suppress(OSError): vfio.VFIO_SET_IOMMU(vfio_fds[-1], vfio.VFIO_TYPE1v2_IOMMU) # works only once for the container
+    with contextlib.suppress(OSError): vfio.VFIO_SET_IOMMU(vfio_fds[-1], vfio.VFIO_TYPE1v2_IOMMU) # once per container
   return vfio.VFIO_GROUP_GET_DEVICE_FD(vfio_fds[group], ctypes.create_string_buffer(pcibus.encode()))
 
 def vfio_map(vaddr:int, size:int, align:int=1) -> int:
@@ -134,11 +134,11 @@ def vfio_map(vaddr:int, size:int, align:int=1) -> int:
 
 class PCIDevState(ErrorState): # the config space is at cfg_off of the file cfg. vfio is its device and irq its eventfd, reset the file of sysfs, or 0
   _fields_ = cast(list, [(name, ctypes.c_uint64) for name in ("cfg", "cfg_off", "vfio", "irq", "reset")] +
-                        [("bars", ctypes.c_uint64 * 3 * 6)] + # of a bar: its address here, its address on the bus, its size
-                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32), # where it is on the bus, what it is
+                        [("bars", ctypes.c_uint64 * 3 * 6)] + # mapped address, bus address, size
+                        [("name", ctypes.c_char * 16), ("ids", ctypes.c_uint32), ("lock", ctypes.c_int32),
                          ("lock_path", ctypes.c_char * 128)])
 
-def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp: # memory of the device, at the address its state has: read once
+def pci_bar(s:UOp, bar:int, dtype:DType, numel:int, name:str) -> UOp:
   addr = s.without_after.cfield(PCIDevState.bars, bar, 6).bitcast(dtypes.uint64).index(0).load()
   return UOp.param(0, dtype, numel, name=name, volatile=True).replace(op=Ops.REFPARAM, src=(UOp.const(numel), addr))
 
@@ -203,7 +203,7 @@ def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -
     state.bars[i][:] = libc.mmap(0, size:=end - start + 1, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off), start, size
   return pci_bars(state)
 
-def pci_bars(state:PCIDevState) -> dict[int, Buffer]: # the bars an open mapped
+def pci_bars(state:PCIDevState) -> dict[int, Buffer]:
   return {i: Buffer(host_of(), size, BufferStorage(addr, start, MMIOInterface(addr, size)), options=BufferSpec(external_ptr=addr, nolru=True))
           for i, (addr, start, size) in enumerate(state.bars) if addr}
 
@@ -240,11 +240,11 @@ def pci_reset(s:UOp) -> UOp:
 def openat(fd:UOp, path:UOp|str, flags:int) -> UOp: return UOp.ccall(libc.dll.openat, fd, cstr(path), flags)
 def exists(fd:UOp, path:UOp|str) -> UOp: return UOp.ccall(libc.faccessat, fd, cstr(path), os.F_OK, 0).eq(0)
 
-def sysfs_write(s:UOp, dev:UOp, path:str, data:UOp|str, size:int) -> UOp: # a file that is not there is not written
+def sysfs_write(s:UOp, dev:UOp, path:str, data:UOp|str, size:int) -> UOp: # a missing file is skipped
   fd = openat(dev.after(s), path, os.O_WRONLY)
   return s.after(UOp.ccall(libc.close, fd.after(UOp.ccall(libc.write, fd, cstr(data), size))))
 
-def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar that is memory is mapped here. Its address on the bus is in the config
+def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp:
   addr = UOp.ccall(libc.mmap, 0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, off)
   def mapped(s:UOp) -> UOp:
     s, low = cfg_read(s, pci.PCI_BASE_ADDRESS_0 + i * 4, 4)
@@ -255,15 +255,15 @@ def pci_map_bar(s:UOp, i:int, fd:UOp, off:UOp|int, size:UOp) -> UOp: # a bar tha
     return s.after(*[bar.index(j).store(val) for j, val in enumerate((addr, on_bus, size))])
   return UOp.cond(addr.ne(0xffffffffffffffff), mapped, s)
 
-libc.dll.fdopendir.restype = libc.dll.readdir.restype = ctypes.c_void_p # they return pointers
+libc.dll.fdopendir.restype = libc.dll.readdir.restype = ctypes.c_void_p # pointers
 
-def pci_lockf(s:UOp, cmd:int) -> UOp: # am_smi does not read a gpu that boots
+def pci_lockf(s:UOp, cmd:int) -> UOp: # keeps am_smi off a booting gpu
   return s.after(UOp.ccall(libc.lockf, s.cfield(PCIDevState.lock).load().cast(dtypes.int32), cmd, 0))
 
 @uopfunc
-def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: # the process holds the lock of a device until it exits
+def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp:
   path = s.cfield(PCIDevState.lock_path)
-  umask = UOp.ccall(libc.dll.umask, UOp.const(0, dtypes.uint32).after(s)) # every user can open the file
+  umask = UOp.ccall(libc.dll.umask, UOp.const(0, dtypes.uint32).after(s)) # 0o666 for every user
   made = UOp.ccall(libc.close, UOp.ccall(libc.dll.open, path.after(umask).index(0), os.O_CREAT | os.O_EXCL, 0o666))
   lock = UOp.ccall(libc.dll.open, path.after(made).index(0), os.O_RDWR | os.O_CLOEXEC)
   s = s.after(s.cfield(PCIDevState.lock).store(lock.cast(dtypes.uint32)))
@@ -272,23 +272,23 @@ def pci_dev_open(s:UOp, driver:str, vram_bar:int, reset_method:str="") -> UOp: #
   return UOp.cond(s.cfield(PCIDevState.err).load().eq(0), lambda s: s.after(pci_dev_take(s, vram_bar, reset_method)), s).sink()
 
 @uopfunc
-def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is given to its user: by sysfs, or by vfio-pci with the iommu on
+def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp:
   s = pci_lockf(s, os.F_LOCK)
   name = s.cfield(PCIDevState.name).index(0)
   bus = UOp.ccall(libc.dll.open, cstr("/sys/bus/pci/devices"), os.O_RDONLY)
   dev = openat(bus, name, os.O_RDONLY)
   vfio_pci, pcieport = [UOp.ccall(libc.dll.open, cstr(f"/sys/bus/pci/drivers/{x}"), os.O_RDONLY) for x in ("vfio-pci", "pcieport")]
   iommu = exists(dev, "iommu_group")
-  taken = iommu & exists(vfio_pci, name) # vfio-pci has the device already: no root needed
+  taken = iommu & exists(vfio_pci, name) # no root needed
   by_vfio, by_sysfs = iommu & (vfio_pci >= 0), iommu.logical_not()
   s = check(s, by_vfio | by_sysfs, "IOMMU is on: run `sudo modprobe vfio-pci disable_idle_d3=1`")
 
-  def release(s:UOp) -> UOp: # no driver on it, no functions next to it
+  def release(s:UOp) -> UOp:
     s = sysfs_write(s, dev, "driver/unbind", name, 12)
     fn = UOp.range(7, next(UOp.unique_num), dtype=dtypes.int)
     sibling = UOp.placeholder((16,), dtypes.uint8, addrspace=AddrSpace.REG)
     copied = UOp.ccall(libc.memcpy, sibling.after(s, fn).index(0), name, 16)
-    named = sibling.after(copied).index(11).store((fn + ord("1")).cast(dtypes.uint8)) # its function is the last character
+    named = sibling.after(copied).index(11).store((fn + ord("1")).cast(dtypes.uint8)) # the function digit
     removed = sysfs_write(s.after(named), openat(bus, sibling.after(named).index(0), os.O_RDONLY), "remove", "1", 1)
     return s.after(UOp(Ops.NOOP).after(removed).end(fn))
   s = UOp.cond(by_sysfs | (by_vfio & taken.logical_not()), release, s)
@@ -300,7 +300,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     return sysfs_write(s, dev, "reset_method", reset_method, len(reset_method)) if reset_method else s
   s = UOp.cond(by_vfio & taken.logical_not(), bind, s)
 
-  # a resizable bar gets its largest size: the file has the sizes it can be, 1 MB << bit
+  # the largest size of a resizable bar
   text = UOp.placeholder((32,), dtypes.uint8, addrspace=AddrSpace.REG)
   resize = openat(dev.after(s), f"resource{vram_bar}_resize", os.O_RDWR)
   read = UOp.ccall(libc.read, resize, text.after(UOp.ccall(libc.memset, text.index(0), 0, 32)).index(0), 31)
@@ -308,34 +308,34 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
   largest = ((sizes >> (bit:=UOp.range(31, next(UOp.unique_num), dtype=dtypes.int))) & 1).ne(0).where(bit, 0).reduce(bit, arg=Ops.MAX)
   s = s.after(UOp.ccall(libc.close, resize.after(UOp.ccall(libc.dll.dprintf, resize, cstr("%d"), largest))))
 
-  def open_vfio(s:UOp) -> UOp: # its iommu group joins the container of this process, then vfio-pci gives the device
+  def open_vfio(s:UOp) -> UOp:
     fds, link = UOp.extern((1024,), dtypes.int32, s.device, "vfio_fds"), UOp.placeholder((64,), dtypes.uint8, addrspace=AddrSpace.REG)
     devs = UOp.ccall(libc.dll.open, cstr("/dev/vfio").after(s), os.O_RDONLY)
     zeroed = UOp.ccall(libc.memset, link.after(s).index(0), 0, 64)
     read = UOp.ccall(libc.readlinkat, dev, cstr("iommu_group"), link.after(zeroed).index(0), 63)
-    number = UOp.ccall(libc.strrchr, link.after(read).index(0), ord("/")) + 1 # the name of a group
+    number = UOp.ccall(libc.strrchr, link.after(read).index(0), ord("/")) + 1
     group = UOp.ccall(libc.dll.strtol, number, UOp.const(0, dtypes.uint64), 10)
 
-    def join(s:UOp) -> UOp: # no other driver may be in the group
+    def join(s:UOp) -> UOp: # no other driver in the group
       members = openat(dev.after(s), "iommu_group/devices", os.O_RDONLY)
       listing, more = UOp.ccall(libc.dll.fdopendir, members), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
       loop = UOp.loop(next(UOp.unique_num), s)
       entry = UOp.ccall(libc.dll.readdir, listing.after(loop))
       def unbind(s:UOp) -> UOp:
-        member = openat(members.after(s), entry + 19, os.O_RDONLY) # the name is at 19 of a dirent
+        member = openat(members.after(s), entry + 19, os.O_RDONLY) # d_name of a dirent
         bound = exists(member, "driver")
         allowed = [exists(driver.after(s), entry + 19) for driver in (vfio_pci, pcieport)]
         return UOp.cond(bound & (allowed[0] | allowed[1]).logical_not(), lambda s: sysfs_write(s, member, "driver/unbind", entry + 19, 12), s)
       listed = more.after(UOp.cond(entry.ne(0), unbind, s.after(loop))).index(0).store(entry.ne(0))
       s = s.after(listed.backedge(loop, more.after(listed).index(0).load()))
 
-      def contain(s:UOp) -> UOp: # the first group opens the container
+      def contain(s:UOp) -> UOp:
         return s.after(fds.after(s).index(1023).store(openat(devs.after(s), "vfio", os.O_RDWR)))
       s = UOp.cond(fds.after(s).index(1023).load().eq(0), contain, s)
       s = s.after(fds.after(s).index(group).store(openat(devs.after(s), number, os.O_RDWR)))
       joined = ioctl(fds.after(s).index(group).load(), vfio.VFIO_GROUP_SET_CONTAINER, fds.after(s).index(1023))
-      return s.after(ioctl(fds.after(joined).index(1023).load(), vfio.VFIO_SET_IOMMU, vfio.VFIO_TYPE1v2_IOMMU)) # once for the container
-    s = s.after(UOp.ccall(libc.dll.flock, devs, fcntl.LOCK_EX)) # the devices that boot at once share the groups and the container
+      return s.after(ioctl(fds.after(joined).index(1023).load(), vfio.VFIO_SET_IOMMU, vfio.VFIO_TYPE1v2_IOMMU)) # once per container
+    s = s.after(UOp.ccall(libc.dll.flock, devs, fcntl.LOCK_EX)) # devices boot at once
     s = UOp.cond(fds.after(s).index(group).load().eq(0), join, s)
     s = s.after(UOp.ccall(libc.dll.flock, devs.after(s), fcntl.LOCK_UN))
 
@@ -346,11 +346,11 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = s.after(s.cfield(PCIDevState.irq).store(irq.cast(dtypes.uint64)))
     s = check(s, device >= 0, "vfio-pci does not give the device")
 
-    # its interrupt is an event of the eventfd
+    # msi to the eventfd
     flags, msi = vfio.VFIO_IRQ_SET_DATA_EVENTFD | vfio.VFIO_IRQ_SET_ACTION_TRIGGER, vfio.VFIO_PCI_MSI_IRQ_INDEX
     s = ioctl_struct(s, device, vfio.VFIO_DEVICE_SET_IRQS, vfio.struct_vfio_irq_set, argsz=24, flags=flags, index=msi, count=1, data=irq)[0]
 
-    # a bar is a region of the device
+    # bars
     for i in range(6):
       s, size, off = ioctl_struct(s, device, vfio.VFIO_DEVICE_GET_REGION_INFO, vfio.struct_vfio_region_info, ("size", "offset"), argsz=32, index=i)
       s = pci_map_bar(s, i, device, off, size)
@@ -364,7 +364,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = s.after(s.cfield(PCIDevState.reset).store((reset < 0).where(0, reset).cast(dtypes.uint64)))
     s = check(s, cfg >= 0, "its config in sysfs does not open")
 
-    # the locked pages it is given stay where they are
+    # locked pages stay in place
     knob, char = "/proc/sys/vm/compact_unevictable_allowed", UOp.placeholder((1,), dtypes.uint8, addrspace=AddrSpace.REG)
     def moves(s:UOp) -> tuple[UOp, UOp]:
       fd = UOp.ccall(libc.dll.open, cstr(knob).after(s), os.O_RDONLY)
@@ -375,7 +375,7 @@ def pci_dev_take(s:UOp, vram_bar:int, reset_method:str) -> UOp: # a device is gi
     s = UOp.cond(moving, lambda s: s.after(UOp.ccall(libc.dll.system, fix.after(s))), s)
     s = wait_cond(s, moves, value=False, timeout_ms=0, err="run `sudo sysctl vm.compact_unevictable_allowed=0`")
 
-    for i in range(6): # the size of a file of sysfs is the size of its bar
+    for i in range(6): # a file has the size of its bar
       fd = openat(dev.after(s), f"resource{i}", os.O_RDWR | os.O_SYNC)
       s = pci_map_bar(s, i, fd, 0, UOp.ccall(libc.lseek, fd, 0, os.SEEK_END).cast(dtypes.uint64))
     return s
@@ -442,7 +442,7 @@ def host_unmap(paddr:int, size:int): # what host_paddrs gave to the gpu
   vfio.VFIO_IOMMU_UNMAP_DMA(vfio_fds[-1], vfio.struct_vfio_iommu_type1_dma_unmap(argsz=24, iova=paddr, size=size))
   vfio_iova.free(paddr)
 
-def host_call(fn:UOp) -> UOp: # a call of a uopfunc, on the host whose memory it uses: this one, if some of it is here
+def host_call(fn:UOp) -> UOp: # on the host of its memory
   call = UOp.sink(fn, arg=KernelInfo(f"run_{fn.body.arg.name}", optimized=True)).call()
   if (host:=to_tuple(call.device)[0]).split(":")[0] != host_of() and host_of() not in {u.device for u in call.toposort(enter_calls=True)}:
     submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
