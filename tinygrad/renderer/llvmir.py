@@ -35,7 +35,7 @@ def lcast(input_type:DType, output_type:DType):
     if dtypes.is_int(output_type): return 'trunc' if output_type.itemsize < input_type.itemsize else 'sext'
   raise NotImplementedError(f"cast from {input_type} -> {output_type} not implemented")
 
-def render_wmma_amd(ctx, wmma: UOp, cdna=False, rdna4=False) -> str:
+def render_wmma_amd(ctx, wmma: UOp, cdna=False, rdna4=False, pin=False) -> str:
   dt_map = {dtypes.half: "f16", dtypes.float: "f32", dtypes.ushort: "bf16.1k" if cdna else "bf16", dtypes.bfloat16: "bf16.1k" if cdna else "bf16",
             **{d: ("." if cdna else "") + ("fp8.fp8", "bf8.bf8")[fp8_index(d)] for d in dtypes.fp8s},
             dtypes.int8: "iu8", dtypes.int32: "i32", dtypes.uint32: "i32"}
@@ -62,8 +62,10 @@ def render_wmma_amd(ctx, wmma: UOp, cdna=False, rdna4=False) -> str:
   if wmma.arg[1] == dtypes.int8: args = ["i1 true", args[0], "i1 true", args[1], args[2]]  # iu8 flags A/B signed
   if wmma.dtype != dtypes.float: args.append("i1 false") # opsel
   suffix = f".v{wmma.max_numel()}{dt_map[wmma.dtype]}.v{wmma.src[0].max_numel()}{dt_map[wmma.src[0].dtype]}" if rdna4 else ""
-  return f"  {ctx[wmma]} = call {ldt(wmma.dtype, wmma.max_numel())} @llvm.amdgcn.wmma.{dt_map[wmma.src[-1].dtype]}.16x16x16." + \
-    f"{dt_map[wmma.arg[1]]}{suffix}(" + ", ".join(args) + ")"
+  ty = ldt(wmma.dtype, wmma.max_numel())
+  call = f"@llvm.amdgcn.wmma.{dt_map[wmma.src[-1].dtype]}.16x16x16.{dt_map[wmma.arg[1]]}{suffix}({', '.join(args)})"
+  if pin: return f'  {ctx[wmma]}_w = call {ty} {call}\n  {ctx[wmma]} = call {ty} asm sideeffect "", "=v,0"({ty} {ctx[wmma]}_w) convergent'
+  return f"  {ctx[wmma]} = call {ty} {call}"
 
 # llvm ops, lop[<dtype>][<op>]
 unsigned_lop = { Ops.ADD: "add", Ops.MUL: "mul", Ops.TRUNCDIV: "udiv", Ops.TRUNCMOD: "urem",
@@ -293,8 +295,8 @@ exit: %packed = phi i32 [%packed_bf8, %do_bf8], [%packed_fp8, %do_fp8]\n  %trunc
     from tinygrad.runtime.support.compiler_llvm import AMDLLVMCompiler
     self.compiler, self.tensor_cores, self.is_cdna = AMDLLVMCompiler(target.arch), tc.get_amd(target.arch), HIPRenderer.is_cdna(target.arch)
     self.string_rewrite += PatternMatcher([
-      (UPat(Ops.WMMA, name="wmma"), lambda ctx, wmma, rdna4=AMDLLVMRenderer.is_rdna4(target.arch), cdna=self.is_cdna:
-        render_wmma_amd(ctx, wmma, cdna, rdna4))
+      (UPat(Ops.WMMA, name="wmma"), lambda ctx, wmma, rdna4=AMDLLVMRenderer.is_rdna4(target.arch), cdna=self.is_cdna, pin=self.compiler.version < 23:
+        render_wmma_amd(ctx, wmma, cdna, rdna4, pin))
     ])
     self.extra_matcher = self.extra_matcher + create_non_native_float_pats(dtypes.fp8s) + PatternMatcher([
       # amd llvm intrinsics llvm.log2/llvm.exp2 don't support double

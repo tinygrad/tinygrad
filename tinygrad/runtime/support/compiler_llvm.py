@@ -82,6 +82,8 @@ class AMDLLVMCompiler(LLVMCompiler):
   def __init__(self, arch: str):
     self.arch = arch
     super().__init__("AMDGPU", self.arch, "+cumode")
+    llvm.LLVMGetVersion(ctypes.pointer(maj:=ctypes.c_uint32()), ctypes.pointer(ctypes.c_uint32()), ctypes.pointer(ctypes.c_uint32()))
+    self.version = maj.value
   def __reduce__(self): return (AMDLLVMCompiler, (self.arch,))
   def compile(self, src:str) -> bytes:
     try: return super().compile(src)
