@@ -150,7 +150,8 @@ base_rewrite = PatternMatcher([
 
   # calls
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
-   f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}call {ldt(x.dtype)} @{f.arg.code}({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[1:])})"),
+   f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}" + (f.arg.code.format(*(ctx[y] for y in x.src[1:])) if f.arg.fmt else
+   f"call {ldt(x.dtype)} @{f.arg.code}({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[1:])})")),
 ])
 
 pm_widen_uidx = PatternMatcher([
@@ -202,7 +203,9 @@ class LLVMRenderer(Renderer):
           kernel.append(f"  {r[u]} = addrspacecast [{size} x {ldt(u.dtype)}] addrspace(3)* @{r[u][1:]} to [{size} x {ldt(u.dtype)}]*")
         else:
           kernel.append(f"  {r[u]} = alloca [{size} x {ldt(u.dtype)}], align 16")
-      elif u.op is Ops.BINARY: r[u] = f"@bin_{u.key.hex()}"
+      elif u.op is Ops.BINARY:
+        r[u] = f"@bin_{u.key.hex()}"
+        local_args.append(f'{r[u]} = private constant [{len(u.arg)} x i8] c"' + "".join("\\%02X" % b for b in u.arg) + '", align 16')
       elif u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
         call_args = ', '.join(f'{lparam(p)} {r[u.src[p.arg.slot+1]]}' for p in u.body.arg.params)
         kernel.append(f"  call void @{u.body.src[0].arg.function_name}({call_args})")
@@ -229,12 +232,10 @@ class CPULLVMRenderer(LLVMRenderer):
   def render(self, uops: list[UOp]) -> str: return "\n".join((k:=self._render_kernel(uops))[0] + (k[1], self._render_footer(uops)))
   def _render_footer(self, uops: list[UOp]) -> str:
     decls = {x.body.arg.code: f"declare {ldt(x.dtype)} @{x.body.arg.code}({', '.join(map(lparam, x.src[1:]))})"
-             for x in uops if x.op is Ops.CALL and x.body.op is Ops.NATIVE}
+             for x in uops if x.op is Ops.CALL and x.body.op is Ops.NATIVE and not x.body.arg.fmt}
     decls |= {x.body.src[0].arg.function_name: f"declare void @{x.body.src[0].arg.function_name}({', '.join(map(lparam, x.body.arg.params))})"
               for x in uops if x.op is Ops.CALL and x.body.op is Ops.PROGRAM}
-    blobs = {x.key: f"@bin_{x.key.hex()} = private constant [{len(x.arg)} x i8] c\"" + "".join("\\%02X" % b for b in x.arg) + '", align 16'
-             for x in uops if x.op is Ops.BINARY}
-    return "\n".join([*decls.values(), *blobs.values(), 'attributes #0 = { alwaysinline nounwind "no-builtins" "no-trapping-math"="true" }'])
+    return "\n".join([*decls.values(), 'attributes #0 = { alwaysinline nounwind "no-builtins" "no-trapping-math"="true" }'])
   def __init__(self, target:Target):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_llvm import CPULLVMCompiler

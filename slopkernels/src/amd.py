@@ -201,7 +201,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   tok, bk = UOp.range(ql, 0, AxisType.GLOBAL), UOp.range(B * H_KV, 1, AxisType.GLOBAL)
   b, kv_head = bk // H_KV, bk % H_KV
   is_ring = ring > 0 if ring is not None else UOp.const(False)
-  if positions is not None: vlen = positions.index(b).load().cast(dtypes.weakint) + position_offset
+  if positions is not None: vlen = (positions.index(b).load().cast(dtypes.weakint) + position_offset).maximum(0)
   vlen = is_ring.where(v := vlen + causal * tok, v.minimum(max_n))
   nkv = vlen if window is None else (window > 0).where(vlen.minimum(window), vlen)
   nkv = is_ring.where(nkv.minimum(max_n), nkv)
@@ -228,7 +228,7 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   full_end = step_end.minimum(nkv // step_stride)
   n_full, n_tail = (full_end - step_start).maximum(0), (step_end - full_end.maximum(step_start)).maximum(0)
   kv_u32, row_u32, bh_st = cache_kv.flatten().bitcast(dtypes.uint32), d_blks * 32, max_n * (d_blks * 32)
-  cache_b = b if cache_slots is None else cache_slots.index(b).load().cast(dtypes.weakint)
+  cache_b = b if cache_slots is None else cache_slots.index(b).load().cast(dtypes.weakint).maximum(0).minimum(S - 1)
   v_off_u32, bh_base = S * H_KV * bh_st, (cache_b * H_KV + kv_head) * bh_st + sub_l * u32_pl
 
   def load_into(kb:UOp, vb:UOp, st_idx:UOp, dep:tuple[UOp, ...], masked:bool, rid:int) -> tuple[UOp, UOp]:
