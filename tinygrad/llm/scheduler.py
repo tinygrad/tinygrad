@@ -8,7 +8,6 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.helpers import to_tuple
 
 from tinygrad.llm.runner import LLMRunner
-from tinygrad.llm.model import Transformer
 
 def _new_decode_tokens(batch_size:int, device:str) -> tuple[memoryview, Tensor]:
   buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=BufferSpec(host=True, cpu_access=True)).ensure_allocated()
@@ -219,14 +218,14 @@ class ModelAdapter:
   def __init__(self, model:LLMRunner, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
     slots = getattr(model, 'max_slots', getattr(getattr(model, 'config', None), 'max_slots', 0))
     assert slots > 0, "fixed-slot execution requires max_slots > 0"
-    self._serialized_model = not isinstance(model, Transformer)
-    if not self._serialized_model or not isinstance(model, LLMRunner):
+    self._fixed_rollouts = not getattr(model, "can_create_rollout", False)
+    if not self._fixed_rollouts or not isinstance(model, LLMRunner):
       assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
     self.max_context = model.max_context
     self.prefill_chunk = (model._buckets[-1] if model._buckets else 1) if prefill_chunk is None else prefill_chunk
     assert self.prefill_chunk > 0, "prefill_chunk must be positive"
-    if not self._serialized_model: self.prefill_chunk = min(self.prefill_chunk, self.max_context)
+    if not self._fixed_rollouts: self.prefill_chunk = min(self.prefill_chunk, self.max_context)
     self.slots = [SlotState(i) for i in range(slots)]
     self._clock = 0
     # Host-mapped decode inputs are an explicit optimized-path assumption; False uses ordinary Tensor inputs.
@@ -282,7 +281,7 @@ class ModelAdapter:
     assert count <= chunk
     tokens = Tensor([history[start:end] + [0] * (chunk - count)], dtype=dtypes.int32)
     if chunk > 1: tokens = tokens[:, :UOp.variable("toks", 1, chunk).bind(count)]
-    kwargs = {"prefill": True} if self._serialized_model else {}
+    kwargs = {"prefill": True}
     out = self.model(tokens, (start,), Tensor([req.temperature]), cache_slots=(state.id,), **kwargs).realize()
     emitted = not replay and not req.generated and end == req.prefill_target
     result = StepResult([int(out.item())] if emitted else [], end)
@@ -299,7 +298,7 @@ class ModelAdapter:
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
     # Serialized exports have rollout graphs through max_batches; split larger batches into exported graph sizes.
-    if self._serialized_model and len(reqs) not in self.model.rollout_jits:
+    if self._fixed_rollouts and len(reqs) not in self.model.rollout_jits:
       chunk_size = max(B for B in self.model.rollout_jits if B < len(reqs))
       return [result for start in range(0, len(reqs), chunk_size) for result in self.decode(reqs[start:start+chunk_size])]
     if self._decode_tokens is not None:

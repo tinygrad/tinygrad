@@ -1186,6 +1186,7 @@ class GatedDeltaNetBlock(FFNBlock):
                                           axis=1 if kda else None)
 
 class Transformer(LLMRunner):
+  can_create_rollout = True
   def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None, max_batches:int=1):
     assert config.max_slots >= 0, "max_slots must be nonnegative"
     assert not config.max_slots or not (config.ssm or config.ple or config.dflash or config.rel_attn or
