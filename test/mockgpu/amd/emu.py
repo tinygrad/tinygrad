@@ -1870,7 +1870,11 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   if wave_size == 64: runtime_sgprs.append((EXEC_LO.offset+1, ((_c(1, dtypes.u64)<<(n_lanes-32).maximum(0).cast(dtypes.u64))-1).cast(dtypes.u32)))
   lane = UOp.range(wave_size, 5, dtype=dtypes.int)
   tid = wave*wave_size+lane
-  init_vgpr = wave_vgpr.index(lane.valid(tid<total_threads)).store((((tid//(lx*ly))<<20)|(((tid//lx)%ly)<<10)|(tid%lx)).cast(dtypes.u32)).end(lane)
+  workitem_id = (rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_ENABLE_VGPR_WORKITEM_ID) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_ENABLE_VGPR_WORKITEM_ID_SHIFT
+  packed_tid = tid%lx
+  if workitem_id >= hsa.AMD_SYSTEM_VGPR_WORKITEM_ID_X_Y: packed_tid |= ((tid//lx)%ly)<<10
+  if workitem_id >= hsa.AMD_SYSTEM_VGPR_WORKITEM_ID_X_Y_Z: packed_tid |= (tid//(lx*ly))<<20
+  init_vgpr = wave_vgpr.index(lane.valid(tid<total_threads)).store(packed_tid.cast(dtypes.u32)).end(lane)
   init = UOp.group(init_vgpr, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
