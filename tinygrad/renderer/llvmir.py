@@ -194,14 +194,14 @@ class LLVMRenderer(Renderer):
         args.append((r[u], u))
       elif u.op is Ops.BUFFER:
         r[u] = f"%{'local' if u.addrspace == AddrSpace.LOCAL else 'reg'}_{str(u.arg.slot)}"
-        size = u.max_numel()
-        if u.addrspace == AddrSpace.REG:
-          kernel.append(f"  {r[u]} = alloca [{size} x {ldt(u.dtype)}]")
+        ty = f"[{u.max_numel()} x {ldt(u.dtype)}]"
+        if u.addrspace == AddrSpace.REG and self.abi == "amdgpu_kernel":
+          kernel.append(f"  {r[u]}_a = alloca {ty}, addrspace(5)\n  {r[u]} = addrspacecast {ty} addrspace(5)* {r[u]}_a to {ty}*")
+        elif u.addrspace == AddrSpace.REG: kernel.append(f"  {r[u]} = alloca {ty}")
         elif self.has_local:
-          local_args.append(f"@{r[u][1:]} = internal unnamed_addr addrspace(3) global [{size} x {ldt(u.dtype)}] undef, align 16")
-          kernel.append(f"  {r[u]} = addrspacecast [{size} x {ldt(u.dtype)}] addrspace(3)* @{r[u][1:]} to [{size} x {ldt(u.dtype)}]*")
-        else:
-          kernel.append(f"  {r[u]} = alloca [{size} x {ldt(u.dtype)}], align 16")
+          local_args.append(f"@{r[u][1:]} = internal unnamed_addr addrspace(3) global {ty} undef, align 16")
+          kernel.append(f"  {r[u]} = addrspacecast {ty} addrspace(3)* @{r[u][1:]} to {ty}*")
+        else: kernel.append(f"  {r[u]} = alloca {ty}, align 16")
       elif u.op is Ops.BINARY: r[u] = f"@bin_{u.key.hex()}"
       elif u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
         call_args = ', '.join(f'{lparam(p)} {r[u.src[p.arg.slot+1]]}' for p in u.body.arg.params)
