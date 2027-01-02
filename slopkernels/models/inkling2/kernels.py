@@ -3,9 +3,11 @@ import functools, math
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
-from slopkernels.models.kernels import _p
+from slopkernels.models.kernels import _GRID_LEN, _p
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, WMMA_ARG, _amd_load, _ds_bpermute, _fast_exp2, _fast_fmax,
-                                 _fast_log2, _lane_xor, _reg, _unbind, warp_reduce)
+                                 _fast_log2, _lane_xor, _nat, _reg, _unbind, warp_reduce)
+from slopkernels.src.amd_gguf import (IQ1_S, Q2_K, Q3_K, Q4_K, Q5_K, QUANT_SIZES, _LDS_GRID_QUANTS, _gemv_base,
+                                      _load_grid_lds, _qraw, _quant_q8_1_kernel, _sdot4_group_dot, _sudot4)
 
 def _sv(slot:int, name:str) -> UOp:
   return UOp.variable(name, -(1 << 20), 1 << 20).replace(
@@ -469,6 +471,45 @@ def moe_down_conv_res(D:int, K_conv:int, T_pad:int, R_conv:int, *, K_exp:int, E:
   if scale is not None: s += 1
   sp, vtok = _unbind(_sv(s, "start_pos")), _vtok(T_pad, s + 1)
 
+  # Parallel T_pad-wave LDS path for small multi-token MoE verify (1 < T_pad <= 16): all T_pad tokens run in parallel!
+  if K_exp > 0 and 1 < T_pad <= 16 and sel is not None and probs is not None:
+    blk = UOp.range((D + 31) // 32, 0, AxisType.GLOBAL)
+    wave, lane = UOp.range(T_pad, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    d_raw = blk * 32 + lane
+    ok_d, d = d_raw < D, d_raw.minimum(D - 1)
+    z0, inv_s = UOp.const(0.0, dtypes.float32), UOp.const(1.0 / math.sqrt(K_conv + 1), dtypes.float32)
+    is_v = wave < vtok
+    acc_e, ki = _reg((1,), 0.0), UOp.range(K_exp, 2)
+    eid = sel[0, wave, ki].load().cast(dtypes.weakint)
+    e_ok = (eid >= 0) & (eid < E)
+    pk = probs[0, wave, ki].load().float()
+    sc = (e_ok.where(scale[eid.maximum(0).minimum(E - 1)].load().float(), z0) if scale is not None
+          else e_ok.where(UOp.const(1.0, dtypes.float32), z0))
+    ev = (is_v & e_ok).where(inp[0, wave, ki, d].load().float() * pk * sc, z0)
+    e_done = acc_e[0].store(acc_e.after(ki)[0].load() + ev).end(ki)
+    cur_v = acc_e.after(e_done)[0].load()
+
+    # Stage hist pre-chunk state + all T_pad cur values into tiny LDS (explicit WAR barrier before writing state, Redline #8).
+    buf_lds = UOp.alloc((hist + T_pad, 32), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    lds_ops: list[UOp] = [buf_lds[hist + wave, lane].store(cur_v)]
+    if hist > 0:
+      jh = UOp.range(hist, 3)
+      s_pos = sp - hist + jh
+      hv0 = (s_pos >= 0).where(state[0, s_pos.maximum(0) % R_conv, d].load(), z0)
+      lds_ops.append(buf_lds[jh, lane.valid(wave.eq(0))].store(hv0).end(jh))
+    b_lds = UOp.group(*lds_ops).barrier()
+    br, state_w = buf_lds.after(b_lds), state.after(b_lds)
+
+    conv_acc = cur_v * w_conv[d, hist].load().float()
+    for j in range(hist): conv_acc = conv_acc + br[wave + j, lane].load() * w_conv[d, j].load().float()
+    conv_out = (cur_v + conv_acc) * inv_s
+    res_v = (x_cur[0, wave, d].load().float() + conv_out) if x_cur is not None else conv_out
+    p_t = sp + wave
+    st = UOp.group(
+      x_out[0, wave, d.valid(ok_d)].store(is_v.where(res_v, z0)),
+      state_w[0, p_t.maximum(0) % R_conv, d.valid(ok_d & is_v & (p_t >= 0))].store(cur_v))
+    return st.end(lane, wave, blk).sink(arg=KernelInfo(name="inkling2_moe_down_conv_res", opts_to_apply=()))
+
   # Zero-LDS VGPR shift-register sweep over t_blk tokens per WG; parallelized across T_pad & D.
   t_blk = 32 if (K_exp > 0 and T_pad >= 32) else (16 if (K_exp == 0 and T_pad >= 16) else T_pad)
   n_tb = (T_pad + t_blk - 1) // t_blk
@@ -852,30 +893,37 @@ def loop_ctrl_down(D:int, R:int, T_pad:int, *, arch:int, h_stride:int, h_off:int
   n4 = D // 4
   waves = min(4, max(1, (n4 + 31) // 32))
   threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
-  tok, r = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(R, 1, AxisType.GLOBAL)
+  r_blk = 4 if (1 < T_pad < 16 and R % 4 == 0) else 1
+  tok, rb = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(R // r_blk, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid, is_v = wave * 32 + lane, tok < vtok
-  acc, s = _reg((4,), 0.0), UOp.range(steps, 3)
+  acc, s = _reg((2 + 2 * r_blk,), 0.0), UOp.range(steps, 3)
   ok_d, d0 = (i4 := tid + s * threads) < n4, i4.minimum(n4 - 1) * 4
   h4, m4 = _amd_load(_h_ptr(tok, d0), 4), _amd_load(_m_ptr(tok, d0), 4)
-  wh4, wm4 = _amd_load(w_down[r, d0], 4), _amd_load(w_down[r, D + d0], 4)
   hf = [(ok_d & is_v).where(h4[j].float(), z0) for j in range(4)]
   mf = [(ok_d & is_v).where(m4[j].float(), z0) for j in range(4)]
-  sh_s = hf[0]*hf[0] + hf[1]*hf[1] + hf[2]*hf[2] + hf[3]*hf[3]
-  sm_s = mf[0]*mf[0] + mf[1]*mf[1] + mf[2]*mf[2] + mf[3]*mf[3]
-  dh_s = hf[0]*wh4[0].float() + hf[1]*wh4[1].float() + hf[2]*wh4[2].float() + hf[3]*wh4[3].float()
-  dm_s = mf[0]*wm4[0].float() + mf[1]*wm4[1].float() + mf[2]*wm4[2].float() + mf[3]*wm4[3].float()
-  p1 = UOp.group(*(acc[k].store(acc.after(s)[k].load() + v) for k, v in enumerate((sh_s, sm_s, dh_s, dm_s)))).end(s)
+  p1_vals = [hf[0]*hf[0] + hf[1]*hf[1] + hf[2]*hf[2] + hf[3]*hf[3],
+             mf[0]*mf[0] + mf[1]*mf[1] + mf[2]*mf[2] + mf[3]*mf[3]]
+  for ri in range(r_blk):
+    r_i = rb * r_blk + ri
+    wh4, wm4 = _amd_load(w_down[r_i, d0], 4), _amd_load(w_down[r_i, D + d0], 4)
+    p1_vals.append(hf[0]*wh4[0].float() + hf[1]*wh4[1].float() + hf[2]*wh4[2].float() + hf[3]*wh4[3].float())
+    p1_vals.append(mf[0]*wm4[0].float() + mf[1]*wm4[1].float() + mf[2]*wm4[2].float() + mf[3]*wm4[3].float())
+  p1 = UOp.group(*(acc[k].store(acc.after(s)[k].load() + v) for k, v in enumerate(p1_vals))).end(s)
+  n_red = 2 + 2 * r_blk
   if waves > 1:
-    lds = UOp.alloc((4, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
-    b1 = UOp.group(*(lds[k, wave.valid(lane.eq(0))].store(warp_reduce(acc.after(p1)[k].load(), full_wave=True)) for k in range(4))).barrier()
+    lds = UOp.alloc((n_red, waves), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    b1 = UOp.group(*(lds[k, wave.valid(lane.eq(0))].store(warp_reduce(acc.after(p1)[k].load(), full_wave=True, dpp=False))
+                     for k in range(n_red))).barrier()
     lr = lds.after(b1)
-    sh2, sm2, dh, dm = (lr[k, wk_r := UOp.range(waves, 4 + k)].load().reduce(wk_r, arg=(Ops.ADD, 0)) for k in range(4))
+    reds = [lr[k, wk_r := UOp.range(waves, 10 + k)].load().reduce(wk_r, arg=(Ops.ADD, 0)) for k in range(n_red)]
   else:
-    sh2, sm2, dh, dm = (warp_reduce(acc.after(p1)[k].load(), full_wave=True) for k in range(4))
-  zv = is_v.where(dh * (sh2 * inv_d + eps_u).rsqrt() + dm * (sm2 * inv_d + eps_u).rsqrt(), z0)
-  return z_out[0, tok, r.valid(wave.eq(0) & lane.eq(0))].store(zv).end(lane, wave, r, tok).sink(
-    arg=KernelInfo(name="inkling2_loop_ctrl_down", opts_to_apply=()))
+    reds = [warp_reduce(acc.after(p1)[k].load(), full_wave=True, dpp=False) for k in range(n_red)]
+  inv_h, inv_m = (reds[0] * inv_d + eps_u).rsqrt(), (reds[1] * inv_d + eps_u).rsqrt()
+  ok_w = wave.eq(0) & lane.eq(0)
+  st = UOp.group(*(z_out[0, tok, (rb * r_blk + ri).valid(ok_w)].store(
+    is_v.where(reds[2 + 2 * ri] * inv_h + reds[3 + 2 * ri] * inv_m, z0)) for ri in range(r_blk)))
+  return st.end(lane, wave, rb, tok).sink(arg=KernelInfo(name="inkling2_loop_ctrl_down", opts_to_apply=()))
 
 @functools.cache
 def loop_ctrl_update(D:int, R:int, T_pad:int, *, arch:int, h_stride:int, h_off:int, m_stride:int, m_off:int,
@@ -927,6 +975,27 @@ def loop_ctrl_update(D:int, R:int, T_pad:int, *, arch:int, h_stride:int, h_off:i
       arg=KernelInfo(name="inkling2_loop_ctrl_update", opts_to_apply=()))
 
   # Small-T_pad / decode path: native f16 weight loads, 16 lanes per output dim.
+  # For 1 < T_pad < 16 and R <= 64, load wf4/wg4 ONCE into registers and reuse across all T_pad tokens!
+  if 1 < T_pad < 16 and R <= 64:
+    dg = UOp.range((D + 7) // 8, 0, AxisType.GLOBAL)
+    wave, lane = UOp.range(4, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    slane, d_raw = lane % 16, dg * 8 + wave * 2 + lane // 16
+    ok_d, d_s = d_raw < D, d_raw.minimum(D - 1)
+    r0 = slane * 4
+    ok_r, r_s = r0 < R, r0.minimum(R - 4)
+    wf4, wg4 = _amd_load(w_f[d_s, r_s], 4), _amd_load(w_g[d_s, r_s], 4)
+    wf_f, wg_f = [ok_r.where(wf4[j].float(), z0) for j in range(4)], [ok_r.where(wg4[j].float(), z0) for j in range(4)]
+    tok = UOp.range(T_pad, 2)
+    is_v = tok < vtok
+    z4 = _amd_load(z_in[0, tok, r_s], 4)
+    df = sum((is_v.where(z4[j].float() * wf_f[j], z0) for j in range(4)), z0)
+    dg_v = sum((is_v.where(z4[j].float() * wg_f[j], z0) for j in range(4)), z0)
+    fv = _tanh(warp_reduce(df, masks=(8, 4, 2, 1), dpp=False))
+    gv = _tanh(warp_reduce(dg_v, masks=(8, 4, 2, 1), dpp=False))
+    val = is_v.where(_h_val(tok, d_s) * (o1 - fv) + _m_val(tok, d_s) * gv, z0)
+    return out[0, tok, d_s.valid(slane.eq(0) & ok_d)].store(val).end(tok, lane, wave, dg).sink(
+      arg=KernelInfo(name="inkling2_loop_ctrl_update", opts_to_apply=()))
+
   dg, tok = UOp.range((D + 7) // 8, 0, AxisType.GLOBAL), UOp.range(T_pad, 1, AxisType.GLOBAL)
   wave, lane = UOp.range(4, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   slane, d_raw = lane % 16, dg * 8 + wave * 2 + lane // 16
@@ -943,3 +1012,401 @@ def loop_ctrl_update(D:int, R:int, T_pad:int, *, arch:int, h_stride:int, h_off:i
   val = is_v.where(_h_val(tok, d_s) * (o1 - fv) + _m_val(tok, d_s) * gv, z0)
   return out[0, tok, d_s.valid(slane.eq(0) & ok_d)].store(val).end(lane, wave, tok, dg).sink(
     arg=KernelInfo(name="inkling2_loop_ctrl_update", opts_to_apply=()))
+
+# ******** Small-batch speculative verify kernels (Q8_1 prequant + routed SDOT4 MoE + dual SDOT4) ********
+
+@functools.cache
+def quant_q8_1(M:int, D:int, *, x_dt:DType) -> UOp:
+  assert M >= 1 and D >= 32 and D % 32 == 0, f"invalid quant_q8_1 M={M} D={D}"
+  xq, xds = _p(0, (M, D // 32, 8), dtypes.uint32), _p(1, (M, D // 32, 3), dtypes.float32)
+  x = _p(2, (M, D), x_dt)
+  return _quant_q8_1_kernel(xq, xds, x, UOp.const(M, dtypes.weakint), UOp.const(D, dtypes.weakint))
+
+@functools.cache
+def moe_route_small(E:int, K:int, T_pad:int) -> UOp:
+  """Single-WG LDS router for small-batch MoE verify (1 < T_pad <= 16, E <= 256): 0 atomics, handles duplicate/OOB sel."""
+  assert 1 <= E <= 256 and K >= 1 and 1 < T_pad <= 16, f"invalid moe_route_small E={E} K={K} T_pad={T_pad}"
+  M, bm = T_pad * K, T_pad
+  max_tiles = M
+  tile_exp = _p(0, (max_tiles,), dtypes.int32)
+  tile_cnt = _p(1, (max_tiles,), dtypes.int32)
+  tile_toks = _p(2, (max_tiles, bm), dtypes.int32)
+  tile_slots = _p(3, (max_tiles, bm), dtypes.int32)
+  total_tiles = _p(4, (1,), dtypes.int32)
+  sel = _p(5, (1, T_pad, K), dtypes.int32)
+  vtok = _vtok(T_pad, 6)
+
+  waves = (E + 31) // 32
+  threads = waves * 32
+  wave, lane = UOp.range(waves, 0, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  tid = wave * 32 + lane
+  neg1 = UOp.const(-1, dtypes.int32)
+
+  # Stage sel[0..M-1] into LDS (invalid tokens >= vtok masked to -1).
+  sel_lds = UOp.alloc((M,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  ml_it = (M + threads - 1) // threads
+  mi = UOp.range(ml_it, 1)
+  m_raw = tid + mi * threads
+  ok_m, ms = m_raw < M, m_raw.minimum(M - 1)
+  t_m, k_m = ms // K, ms % K
+  sv = (t_m < vtok).where(sel[0, t_m, k_m].load(), neg1)
+  b0 = sel_lds[ms.valid(ok_m)].store(sv).end(mi).barrier()
+  sel_r = sel_lds.after(b0)
+
+  ok_e = tid < E
+  e_i32 = tid.cast(dtypes.int32)
+  cnt_r = (c0 := UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG).after(b0)).after(c0[0].store(UOp.const(0, dtypes.int32)))
+  m1 = UOp.range(M, 2)
+  cnt_done = cnt_r[0].store(cnt_r.after(m1)[0].load() + (ok_e & sel_r[m1].load().eq(e_i32)).cast(dtypes.int32)).end(m1)
+  cnt = cnt_r.after(cnt_done)[0].load()
+  nt = ok_e.where((cnt + UOp.const(bm - 1, dtypes.int32)) // UOp.const(bm, dtypes.int32), UOp.const(0, dtypes.int32))
+
+  # Exclusive prefix sum of nt across waves using convergent _ds_bpermute + tiny wave-totals LDS.
+  inc = nt
+  for d in (1, 2, 4, 8, 16):
+    prev = _ds_bpermute(((lane - d).maximum(0) << 2).cast(dtypes.int32), inc, inline=False)
+    inc = (lane >= d).where(inc + prev, inc)
+  wsum_lds = UOp.alloc((waves,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  b1 = wsum_lds[wave.valid(lane.eq(31))].store(inc).barrier()
+  ws_r = wsum_lds.after(b1)
+  w_off, tot_all = UOp.const(0, dtypes.int32), UOp.const(0, dtypes.int32)
+  for wj in range(waves):
+    wv = ws_r[wj].load()
+    w_off = w_off + (UOp.const(wj, dtypes.weakint) < wave).where(wv, UOp.const(0, dtypes.int32))
+    tot_all = tot_all + wv
+  base_tile = (w_off + inc - nt).cast(dtypes.weakint)
+  st_tot = total_tiles[UOp.const(0, dtypes.weakint).valid(tid.eq(0))].store(tot_all)
+
+  # Write tile_exp & tile_cnt for each tile owned by expert tid.
+  ti = UOp.range(K, 3)
+  ok_ti = ok_e & (ti < nt.cast(dtypes.weakint))
+  tl_h = (base_tile + ti).maximum(0).minimum(max_tiles - 1)
+  rem = cnt - (ti * bm).cast(dtypes.int32)
+  st_hdr = UOp.group(
+    tile_exp[tl_h.valid(ok_ti)].store(e_i32),
+    tile_cnt[tl_h.valid(ok_ti)].store(rem.minimum(UOp.const(bm, dtypes.int32)))).end(ti)
+
+  # Scatter token & slot indices into tile_toks & tile_slots.
+  pos_r = (p0 := UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG).after(b1)).after(p0[0].store(UOp.const(0, dtypes.int32)))
+  m2 = UOp.range(M, 4)
+  hit = ok_e & sel_r[m2].load().eq(e_i32)
+  pv = pos_r.after(m2)[0].load().cast(dtypes.weakint)
+  tl_s = (base_tile + pv // bm).maximum(0).minimum(max_tiles - 1)
+  sl_s = (pv % bm).maximum(0).minimum(bm - 1)
+  st_sc = UOp.group(
+    tile_toks[tl_s.valid(hit), sl_s].store((m2 // K).cast(dtypes.int32)),
+    tile_slots[tl_s.valid(hit), sl_s].store(m2.cast(dtypes.int32)),
+    pos_r[0].store(pos_r.after(m2)[0].load() + hit.cast(dtypes.int32))).end(m2)
+  return UOp.group(st_tot, st_hdr, st_sc).end(lane, wave).sink(arg=KernelInfo(name="inkling2_moe_route_small", opts_to_apply=()))
+
+@functools.cache
+def moe_gate_up_situ_sdot4(H_ffn:int, D:int, qt:int, raw_bytes:int, T_pad:int, K:int, E:int, *,
+                           has_scale:bool, situ_beta:float, situ_lin_beta:float, sc_dt:DType|None=None) -> UOp:
+  """Routed SDOT4 MoE gate_up fused with expert scale + SiTU: coalesced lk=16/32, tail guard & streaming loads."""
+  assert D % 32 == 0 and H_ffn % 4 == 0 and 1 < T_pad <= 16 and E >= 1 and K >= 1
+  assert (not has_scale) or (sc_dt is not None)
+  bm, max_tiles, G_cnt = T_pad, T_pad * K, D // 32
+  lanes_k = 16 if (G_cnt % 32 != 0 and G_cnt >= 32 and H_ffn % 2 == 0) else 32
+  opw = 32 // lanes_k
+  w_rows = 4 if H_ffn % (4 * opw) == 0 else (2 if H_ffn % (2 * opw) == 0 else 1)
+  wg_rows = w_rows * opw
+  row_blks, steps = H_ffn // wg_rows, (G_cnt + lanes_k - 1) // lanes_k
+  red_masks = tuple(m for m in (16, 8, 4, 2, 1) if m < lanes_k)
+  guard_vg = steps > 1 and (G_cnt % lanes_k) != 0 and qt not in (Q2_K, Q3_K)
+
+  act_out = _p(0, (1, T_pad, K, H_ffn), dtypes.float32)
+  raw = _p(1, (raw_bytes,), dtypes.uint8)
+  xq = _p(2, (T_pad, G_cnt, 8), dtypes.uint32)
+  xds = _p(3, (T_pad, G_cnt, 3), dtypes.float32)
+  grid = _p(4, (_GRID_LEN.get(qt, 1),), dtypes.uint32)
+  tile_exp, tile_cnt = _p(5, (max_tiles,), dtypes.int32), _p(6, (max_tiles,), dtypes.int32)
+  tile_toks, tile_slots = _p(7, (max_tiles, bm), dtypes.int32), _p(8, (max_tiles, bm), dtypes.int32)
+  total_tiles = _p(9, (1,), dtypes.int32)
+  scale = _p(10, (E,), sc_dt) if has_scale and sc_dt is not None else None
+
+  gid = UOp.range(max_tiles * row_blks, 0, AxisType.GLOBAL)
+  block_m, rblk = gid // row_blks, gid % row_blks
+  lane, w_row = UOp.range(WARP_SIZE, -1, AxisType.WARP), UOp.range(w_rows, 1, AxisType.LOCAL)
+  tid, sub_l, which = w_row * 32 + lane, lane % lanes_k, lane // lanes_k
+  row_g = (rblk * w_rows + w_row) * opw + which
+  guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles[0].load(), inline=False)
+  exp_id = tile_exp.after(guard)[block_m].load().cast(dtypes.weakint).maximum(0).minimum(E - 1)
+  cnt_m = tile_cnt.after(guard)[block_m].load().cast(dtypes.weakint).minimum(bm)
+  raw_g, xq_g, xds_g, out_g = raw.after(guard), xq.after(guard), xds.after(guard), act_out.after(guard)
+  grid_lds = _load_grid_lds(grid.after(guard), qt, tid, w_rows * 32, expand_iq3x=False) if qt in _LDS_GRID_QUANTS else grid.after(guard)
+
+  tok_lds = UOp.alloc((bm,), dtypes.weakint, addrspace=AddrSpace.LOCAL)
+  slot_lds = UOp.alloc((bm,), dtypes.weakint, addrspace=AddrSpace.LOCAL)
+  tid_m = tid.minimum(bm - 1)
+  ok_tl = (tid < bm) & (tid_m < cnt_m)
+  tl_done = UOp.group(
+    tok_lds.after(guard)[tid_m.valid(tid < bm)].store(
+      ok_tl.where(tile_toks.after(guard)[block_m, tid_m].load(), UOp.const(0, dtypes.int32)).cast(dtypes.weakint).maximum(0).minimum(T_pad - 1)),
+    slot_lds.after(guard)[tid_m.valid(tid < bm)].store(
+      ok_tl.where(tile_slots.after(guard)[block_m, tid_m].load(), UOp.const(0, dtypes.int32)).cast(dtypes.weakint).maximum(0).minimum(max_tiles - 1))
+  ).barrier()
+  tok_r, slot_r = tok_lds.after(tl_done), slot_lds.after(tl_done)
+
+  need_xs = qt in (Q4_K, Q5_K, Q2_K, IQ1_S)
+  z, z32i = UOp.const(0.0, dtypes.float32), UOp.const(0, dtypes.int32)
+  acc_g = UOp.alloc((bm,), dtypes.float32, addrspace=AddrSpace.REG)
+  acc_u = UOp.alloc((bm,), dtypes.float32, addrspace=AddrSpace.REG)
+  acc_g = acc_g.after(acc_g.after(guard, tl_done).store(acc_g.const_like(0.0)))
+  acc_u = acc_u.after(acc_u.after(guard, tl_done).store(acc_u.const_like(0.0)))
+
+  s = UOp.range(steps, 5)
+  grp_raw = sub_l + s * lanes_k
+  valid_g, grp = grp_raw < G_cnt, grp_raw.minimum(G_cnt - 1)
+  brk_vg = _nat("({{ if (!({0})) break; 0; }})", dtypes.int32, valid_g, inline=False) if guard_vg else None
+  s_deps = (guard, tl_done, s, brk_vg) if brk_vg is not None else (guard, tl_done, s)
+  wr_g, sc_g = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
+  wr_u, sc_u = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
+  rq = _qraw(raw_g.after(brk_vg) if brk_vg is not None else raw_g, qt)
+  e_off = exp_id * (2 * H_ffn * D * (QUANT_SIZES[qt] // rq.dtype.itemsize) // 256)
+  bg = e_off + _gemv_base(qt, rq.dtype.itemsize, row_g, grp, UOp.const(2 * H_ffn, dtypes.weakint),
+                          UOp.const(D, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
+  bu = e_off + _gemv_base(qt, rq.dtype.itemsize, row_g + H_ffn, grp, UOp.const(2 * H_ffn, dtypes.weakint),
+                          UOp.const(D, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
+  wg_d = _sdot4_group_dot(rq, bg, grp % 8, qt, grid_lds, wr_g, sc_g, stream_w=True, lane=lane, deps=s_deps, fill_rid=22)
+  wu_d = _sdot4_group_dot(rq, bu, grp % 8, qt, grid_lds, wr_u, sc_u, stream_w=True, lane=lane, deps=(*s_deps, wg_d), fill_rid=23)
+  wgr, sgr, wur, sur = wr_g.after(wg_d), sc_g.after(wg_d), wr_u.after(wu_d), sc_u.after(wu_d)
+
+  xq_buf = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG)
+  t_i = UOp.range(bm, 40)
+  brk_i = _nat("({{ if ((int)({0}) >= (int)({1})) break; 0; }})", dtypes.int32, t_i, cnt_m, inline=False)
+  ti_s = tok_r.after(brk_i)[t_i].load()
+  v0, v1 = _amd_load(xq_g.after(brk_i)[ti_s, grp, 0], 4), _amd_load(xq_g.after(brk_i)[ti_s, grp, 4], 4)
+  xq_r = xq_buf.after(xq_buf.after(*s_deps, wu_d, t_i, brk_i).store(v0.cat(v1)))
+  xd_v = xds_g.after(brk_i)[ti_s, grp, 0].load()
+  xs0_v = xds_g.after(brk_i)[ti_s, grp, 1].load() if need_xs else z
+  xs1_v = xds_g.after(brk_i)[ti_s, grp, 2].load() if need_xs else z
+
+  def _dot_w(wr_p:UOp, sc_p:UOp, rid:int) -> UOp:
+    s0r, s1r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    s0i = s0r.after(s0r.after(*s_deps, wu_d, t_i, brk_i)[0].store(z32i))
+    s1i = s1r.after(s1r.after(*s_deps, wu_d, t_i, brk_i)[0].store(z32i))
+    jd = UOp.range(4, rid)
+    dd = UOp.group(s0r[0].store(_sudot4(wr_p[jd].load(), xq_r[jd].load(), s0i.after(jd)[0].load())),
+                   s1r[0].store(_sudot4(wr_p[jd + 4].load(), xq_r[jd + 4].load(), s1i.after(jd)[0].load()))).end(jd)
+    dv = ((s0r.after(dd)[0].load().float() * sc_p[0].load() + s1r.after(dd)[0].load().float() * sc_p[1].load()) * xd_v +
+          sc_p[2].load() * xs0_v + sc_p[3].load() * xs1_v)
+    return dv if guard_vg else valid_g.where(dv, z)
+
+  dg, du = _dot_w(wgr, sgr, 240), _dot_w(wur, sur, 250)
+  upd = UOp.group(
+    *(acc_g[k].store(acc_g.after(*s_deps, wu_d, t_i, brk_i)[k].load() + t_i.eq(k).where(dg, z)) for k in range(bm)),
+    *(acc_u[k].store(acc_u.after(*s_deps, wu_d, t_i, brk_i)[k].load() + t_i.eq(k).where(du, z)) for k in range(bm))).end(t_i, s)
+  ag_f, au_f = acc_g.after(upd), acc_u.after(upd)
+
+  sc_e = scale.after(guard)[exp_id].load().float() if scale is not None else UOp.const(1.0, dtypes.float32)
+  b_u, inv_b = UOp.const(situ_beta, dtypes.float32), UOp.const(1.0 / situ_beta, dtypes.float32)
+  lb_u, inv_lb = UOp.const(situ_lin_beta, dtypes.float32), UOp.const(1.0 / situ_lin_beta, dtypes.float32)
+  t_ep = UOp.range(bm, 400)
+  vg, vu = z, z
+  for k in range(bm):
+    vg = t_ep.eq(k).where(ag_f[k].load(), vg)
+    vu = t_ep.eq(k).where(au_f[k].load(), vu)
+  gv = warp_reduce(vg, Ops.ADD, masks=red_masks, dpp=False) * sc_e
+  uv = warp_reduce(vu, Ops.ADD, masks=red_masks, dpp=False) * sc_e
+  act_v = _tanh(gv * inv_b) * b_u * _sigmoid(gv) * _tanh(uv * inv_lb) * lb_u
+  sl_ep = slot_r[t_ep].load()
+  ep = out_g[0, sl_ep // K, sl_ep % K, row_g.valid(sub_l.eq(0) & (t_ep < cnt_m))].store(act_v).end(t_ep)
+  return ep.end(lane, w_row, gid).sink(arg=KernelInfo(name="inkling2_moe_gate_up_situ", opts_to_apply=()))
+
+@functools.cache
+def moe_down_sdot4(D:int, H_ffn:int, qt:int, raw_bytes:int, T_pad:int, K:int, E:int) -> UOp:
+  """Routed SDOT4 MoE down projection: lk=8 rpw=2 for short K, tail guard & streaming weight loads."""
+  assert H_ffn % 32 == 0 and D % 8 == 0 and 1 < T_pad <= 16 and E >= 1 and K >= 1
+  bm, max_tiles, G_cnt = T_pad, T_pad * K, H_ffn // 32
+  lanes_k = 8 if (G_cnt <= 48 and D % 8 == 0) else (16 if (G_cnt % 32 != 0 and D % 4 == 0) else 32)
+  opw = 32 // lanes_k
+  rpw = 2 if D % (2 * opw) == 0 else 1
+  w_rows = 4 if D % (4 * opw * rpw) == 0 else (2 if D % (2 * opw * rpw) == 0 else 1)
+  wg_rows = w_rows * opw * rpw
+  row_blks, steps = D // wg_rows, (G_cnt + lanes_k - 1) // lanes_k
+  red_masks = tuple(m for m in (16, 8, 4, 2, 1) if m < lanes_k)
+  guard_vg = steps > 1 and (G_cnt % lanes_k) != 0 and qt not in (Q2_K, Q3_K)
+
+  dn_out = _p(0, (1, T_pad, K, D), dtypes.float32)
+  raw = _p(1, (raw_bytes,), dtypes.uint8)
+  xq = _p(2, (max_tiles, G_cnt, 8), dtypes.uint32)
+  xds = _p(3, (max_tiles, G_cnt, 3), dtypes.float32)
+  grid = _p(4, (_GRID_LEN.get(qt, 1),), dtypes.uint32)
+  tile_exp, tile_cnt = _p(5, (max_tiles,), dtypes.int32), _p(6, (max_tiles,), dtypes.int32)
+  tile_slots, total_tiles = _p(7, (max_tiles, bm), dtypes.int32), _p(8, (1,), dtypes.int32)
+
+  gid = UOp.range(max_tiles * row_blks, 0, AxisType.GLOBAL)
+  block_m, rblk = gid // row_blks, gid % row_blks
+  lane, w_row = UOp.range(WARP_SIZE, -1, AxisType.WARP), UOp.range(w_rows, 1, AxisType.LOCAL)
+  tid, sub_l, which = w_row * 32 + lane, lane % lanes_k, lane // lanes_k
+  row_base = ((rblk * w_rows + w_row) * opw + which) * rpw
+  guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles[0].load(), inline=False)
+  exp_id = tile_exp.after(guard)[block_m].load().cast(dtypes.weakint).maximum(0).minimum(E - 1)
+  cnt_m = tile_cnt.after(guard)[block_m].load().cast(dtypes.weakint).minimum(bm)
+  raw_g, xq_g, xds_g, out_g = raw.after(guard), xq.after(guard), xds.after(guard), dn_out.after(guard)
+  grid_lds = _load_grid_lds(grid.after(guard), qt, tid, w_rows * 32, expand_iq3x=False) if qt in _LDS_GRID_QUANTS else grid.after(guard)
+
+  slot_lds = UOp.alloc((bm,), dtypes.weakint, addrspace=AddrSpace.LOCAL)
+  tid_m = tid.minimum(bm - 1)
+  ok_tl = (tid < bm) & (tid_m < cnt_m)
+  tl_done = slot_lds.after(guard)[tid_m.valid(tid < bm)].store(
+    ok_tl.where(tile_slots.after(guard)[block_m, tid_m].load(), UOp.const(0, dtypes.int32)).cast(dtypes.weakint).maximum(0).minimum(max_tiles - 1)
+  ).barrier()
+  slot_r = slot_lds.after(tl_done)
+
+  need_xs = qt in (Q4_K, Q5_K, Q2_K, IQ1_S)
+  z, z32i = UOp.const(0.0, dtypes.float32), UOp.const(0, dtypes.int32)
+  acc = UOp.alloc((rpw, bm), dtypes.float32, addrspace=AddrSpace.REG)
+  acc = acc.after(acc.after(guard, tl_done).store(acc.const_like(0.0)))
+
+  s = UOp.range(steps, 5)
+  grp_raw = sub_l + s * lanes_k
+  valid_g, grp = grp_raw < G_cnt, grp_raw.minimum(G_cnt - 1)
+  brk_vg = _nat("({{ if (!({0})) break; 0; }})", dtypes.int32, valid_g, inline=False) if guard_vg else None
+  s_deps = (guard, tl_done, s, brk_vg) if brk_vg is not None else (guard, tl_done, s)
+  wr, sc_r = UOp.alloc((rpw, 8), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((rpw, 4), dtypes.float32, addrspace=AddrSpace.REG)
+  wr_1, sc_1 = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
+  r_w = UOp.range(rpw, 26)
+  rq = _qraw(raw_g.after(brk_vg) if brk_vg is not None else raw_g, qt)
+  e_off = exp_id * (D * H_ffn * (QUANT_SIZES[qt] // rq.dtype.itemsize) // 256)
+  base = e_off + _gemv_base(qt, rq.dtype.itemsize, row_base + r_w, grp, UOp.const(D, dtypes.weakint),
+                            UOp.const(H_ffn, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
+  w_1d = _sdot4_group_dot(rq, base, grp % 8, qt, grid_lds, wr_1, sc_1, stream_w=True, lane=lane, deps=(*s_deps, r_w))
+  j_cp, c_cp = UOp.range(8, 24), UOp.range(4, 25)
+  w_done = UOp.group(wr.after(*s_deps, r_w)[r_w, j_cp].store(wr_1.after(w_1d)[j_cp].load()).end(j_cp),
+                     sc_r.after(*s_deps, r_w)[r_w, c_cp].store(sc_1.after(w_1d)[c_cp].load()).end(c_cp)).end(r_w)
+  wr_r, sc_v = wr.after(w_done), sc_r.after(w_done)
+
+  xq_buf = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG)
+  s0r, s1r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  t_i = UOp.range(bm, 40)
+  brk_i = _nat("({{ if ((int)({0}) >= (int)({1})) break; 0; }})", dtypes.int32, t_i, cnt_m, inline=False)
+  sr_i = slot_r.after(brk_i)[t_i].load()
+  v0, v1 = _amd_load(xq_g.after(brk_i)[sr_i, grp, 0], 4), _amd_load(xq_g.after(brk_i)[sr_i, grp, 4], 4)
+  xq_r = xq_buf.after(xq_buf.after(*s_deps, w_done, t_i, brk_i).store(v0.cat(v1)))
+  xd_v = xds_g.after(brk_i)[sr_i, grp, 0].load()
+  xs0_v = xds_g.after(brk_i)[sr_i, grp, 1].load() if need_xs else z
+  xs1_v = xds_g.after(brk_i)[sr_i, grp, 2].load() if need_xs else z
+
+  r_d = UOp.range(rpw, 200)
+  s0i = s0r.after(s0r.after(*s_deps, w_done, t_i, brk_i, r_d)[0].store(z32i))
+  s1i = s1r.after(s1r.after(*s_deps, w_done, t_i, brk_i, r_d)[0].store(z32i))
+  jd = UOp.range(4, 240)
+  d_upd = UOp.group(s0r[0].store(_sudot4(wr_r[r_d, jd].load(), xq_r[jd].load(), s0i.after(jd)[0].load())),
+                    s1r[0].store(_sudot4(wr_r[r_d, jd + 4].load(), xq_r[jd + 4].load(), s1i.after(jd)[0].load()))).end(jd)
+  dv = ((s0r.after(d_upd)[0].load().float() * sc_v[r_d, 0].load() + s1r.after(d_upd)[0].load().float() * sc_v[r_d, 1].load()) * xd_v +
+        sc_v[r_d, 2].load() * xs0_v + sc_v[r_d, 3].load() * xs1_v)
+  delta = dv if guard_vg else valid_g.where(dv, z)
+  upd = UOp.group(*(acc[r_d, k].store(acc.after(*s_deps, w_done, t_i, brk_i)[r_d, k].load()
+                                      + t_i.eq(k).where(delta, z)) for k in range(bm))).end(r_d, t_i, s)
+  acc_done = acc.after(upd)
+
+  t_ep, r_ep = UOp.range(bm, 400), UOp.range(rpw, 401)
+  v_sel = z
+  for k in range(bm):
+    vk = acc_done[0, k].load()
+    for ri in range(1, rpw): vk = r_ep.eq(ri).where(acc_done[ri, k].load(), vk)
+    v_sel = t_ep.eq(k).where(vk, v_sel)
+  sl_ep = slot_r[t_ep].load()
+  ep = out_g[0, sl_ep // K, sl_ep % K, (row_base + r_ep).valid(sub_l.eq(0) & (t_ep < cnt_m))].store(
+    warp_reduce(v_sel, Ops.ADD, masks=red_masks, dpp=False)).end(r_ep, t_ep)
+  return ep.end(lane, w_row, gid).sink(arg=KernelInfo(name="inkling2_moe_down_sdot4", opts_to_apply=()))
+
+@functools.cache
+def sdot4_gemv_preq(out_f:int, in_f:int, qt:int, raw_bytes:int, T_pad:int, *, dual:bool=False, qt1:int=0, raw_bytes1:int=0) -> UOp:
+  """Pre-quantized Q8_1 SDOT4 small-batch GEMV (single or dual-output sharing xq/xds) with lk=16/32."""
+  assert in_f % 32 == 0 and 1 < T_pad <= 16 and out_f >= 4
+  if dual:
+    out0, out1 = _p(0, (1, T_pad, out_f), dtypes.float32), _p(1, (1, T_pad, out_f), dtypes.float32)
+    raw0, raw1 = _p(2, (raw_bytes,), dtypes.uint8), _p(3, (raw_bytes1,), dtypes.uint8)
+    xq, xds = _p(4, (T_pad, in_f // 32, 8), dtypes.uint32), _p(5, (T_pad, in_f // 32, 3), dtypes.float32)
+    grid0, grid1 = _p(6, (_GRID_LEN.get(qt, 1),), dtypes.uint32), _p(7, (_GRID_LEN.get(qt1, 1),), dtypes.uint32)
+  else:
+    out0, out1 = _p(0, (1, T_pad, out_f), dtypes.float32), None
+    raw0, raw1 = _p(1, (raw_bytes,), dtypes.uint8), None
+    xq, xds = _p(2, (T_pad, in_f // 32, 8), dtypes.uint32), _p(3, (T_pad, in_f // 32, 3), dtypes.float32)
+    grid0, grid1 = _p(4, (_GRID_LEN.get(qt, 1),), dtypes.uint32), None
+
+  G_cnt = in_f // 32
+  lanes_k = 16 if (G_cnt % 32 != 0 and G_cnt >= 32 and out_f % 2 == 0) else 32
+  opw, rpw = 32 // lanes_k, 1
+  w_rows = 2 if (out_f <= 512 and out_f % (2 * opw) == 0) else (4 if out_f % (4 * opw) == 0 else (2 if out_f % (2 * opw) == 0 else 1))
+  wg_rows = w_rows * opw * rpw
+  row_blks, steps = out_f // wg_rows, (G_cnt + lanes_k - 1) // lanes_k
+  red_masks = tuple(m for m in (16, 8, 4, 2, 1) if m < lanes_k)
+  guard_vg = steps > 1 and (G_cnt % lanes_k) != 0 and qt not in (Q2_K, Q3_K) and (not dual or qt1 not in (Q2_K, Q3_K))
+  threads = w_rows * 32
+  assert out_f % wg_rows == 0
+
+  rb = UOp.range(row_blks, 0, AxisType.GLOBAL)
+  lane, w_row = UOp.range(WARP_SIZE, -1, AxisType.WARP), UOp.range(w_rows, 1, AxisType.LOCAL)
+  tid, sub_l, which = w_row * 32 + lane, lane % lanes_k, lane // lanes_k
+  row_base = ((rb * w_rows + w_row) * opw + which) * rpw
+  g0_lds = _load_grid_lds(grid0, qt, tid, threads, expand_iq3x=False) if qt in _LDS_GRID_QUANTS else grid0
+  g1_lds = None
+  if dual and grid1 is not None:
+    g1_lds = g0_lds if qt1 == qt else (_load_grid_lds(grid1, qt1, tid, threads, expand_iq3x=False) if qt1 in _LDS_GRID_QUANTS else grid1)
+  need_xs0 = qt in (Q4_K, Q5_K, Q2_K, IQ1_S)
+  need_xs1 = dual and (qt1 in (Q4_K, Q5_K, Q2_K, IQ1_S))
+  z, z32i = UOp.const(0.0, dtypes.float32), UOp.const(0, dtypes.int32)
+
+  n_sides = 2 if dual else 1
+  acc = UOp.alloc((n_sides, rpw, T_pad), dtypes.float32, addrspace=AddrSpace.REG)
+  acc = acc.after(acc.store(acc.const_like(0.0)))
+
+  s = UOp.range(steps, 5)
+  grp_raw = sub_l + s * lanes_k
+  valid_g, grp = grp_raw < G_cnt, grp_raw.minimum(G_cnt - 1)
+  brk_vg = _nat("({{ if (!({0})) break; 0; }})", dtypes.int32, valid_g, inline=False) if guard_vg else None
+  s_deps = (s, brk_vg) if brk_vg is not None else (s,)
+  wr = UOp.alloc((n_sides, rpw, 8), dtypes.uint32, addrspace=AddrSpace.REG)
+  sc_r = UOp.alloc((n_sides, rpw, 4), dtypes.float32, addrspace=AddrSpace.REG)
+  wr_1, sc_1 = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.float32, addrspace=AddrSpace.REG)
+
+  def _load_side(raw_p:UOp, q_i:int, g_u:UOp|None, side:int, rid:int, dep:tuple[UOp, ...]) -> UOp:
+    r_w = UOp.range(rpw, rid)
+    rq = _qraw(raw_p.after(brk_vg) if brk_vg is not None else raw_p, q_i)
+    base = _gemv_base(q_i, rq.dtype.itemsize, row_base + r_w, grp, UOp.const(out_f, dtypes.weakint),
+                      UOp.const(in_f, dtypes.weakint), UOp.const(0, dtypes.weakint), None)
+    w_1d = _sdot4_group_dot(rq, base, grp % 8, q_i, g_u, wr_1, sc_1, stream_w=True, lane=lane, deps=(*dep, r_w), fill_rid=22 + side)
+    j_cp, c_cp = UOp.range(8, rid + 1), UOp.range(4, rid + 2)
+    return UOp.group(wr.after(*dep, r_w)[side, r_w, j_cp].store(wr_1.after(w_1d)[j_cp].load()).end(j_cp),
+                     sc_r.after(*dep, r_w)[side, r_w, c_cp].store(sc_1.after(w_1d)[c_cp].load()).end(c_cp)).end(r_w)
+
+  w0_d = _load_side(raw0, qt, g0_lds, 0, 24, s_deps)
+  w_done = _load_side(raw1, qt1, g1_lds, 1, 28, (*s_deps, w0_d)) if dual and raw1 is not None else w0_d
+  wr_r, sc_v = wr.after(w_done), sc_r.after(w_done)
+
+  t_i = UOp.range(T_pad, 6)
+  xq_s, xds_s = (xq.after(brk_vg), xds.after(brk_vg)) if brk_vg is not None else (xq, xds)
+  v0, v1 = _amd_load(xq_s[t_i, grp, 0], 4), _amd_load(xq_s[t_i, grp, 4], 4)
+  xq_buf = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG)
+  xq_r = xq_buf.after(xq_buf.after(*s_deps, w_done, t_i).store(v0.cat(v1)))
+  xd_v = xds_s[t_i, grp, 0].load()
+  xs0_v = xds_s[t_i, grp, 1].load() if (need_xs0 or need_xs1) else z
+  xs1_v = xds_s[t_i, grp, 2].load() if (need_xs0 or need_xs1) else z
+
+  dot_ops: list[UOp] = []
+  sides = ((0, need_xs0, 40), (1, need_xs1, 50)) if dual else ((0, need_xs0, 40),)
+  for side, nxs, rid in sides:
+    r_d = UOp.range(rpw, rid)
+    s0r, s1r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    s0i = s0r.after(s0r.after(*s_deps, w_done, t_i, r_d)[0].store(z32i))
+    s1i = s1r.after(s1r.after(*s_deps, w_done, t_i, r_d)[0].store(z32i))
+    jd = UOp.range(4, rid + 1)
+    dd = UOp.group(s0r[0].store(_sudot4(wr_r[side, r_d, jd].load(), xq_r[jd].load(), s0i.after(jd)[0].load())),
+                   s1r[0].store(_sudot4(wr_r[side, r_d, jd + 4].load(), xq_r[jd + 4].load(), s1i.after(jd)[0].load()))).end(jd)
+    dv = ((s0r.after(dd)[0].load().float() * sc_v[side, r_d, 0].load() + s1r.after(dd)[0].load().float() * sc_v[side, r_d, 1].load()) * xd_v +
+          (sc_v[side, r_d, 2].load() * xs0_v + sc_v[side, r_d, 3].load() * xs1_v if nxs else z))
+    delta = dv if guard_vg else valid_g.where(dv, z)
+    dot_ops.append(acc[side, r_d, t_i].store(acc.after(*s_deps)[side, r_d, t_i].load() + delta).end(r_d))
+  acc_done = acc.after(UOp.group(*dot_ops).end(t_i, s))
+
+  r_o, t_o = UOp.range(rpw, 60), UOp.range(T_pad, 61)
+  st_ops = [out0[0, t_o, (row_base + r_o).valid(sub_l.eq(0))].store(
+    warp_reduce(acc_done[0, r_o, t_o].load(), masks=red_masks, dpp=False))]
+  if dual and out1 is not None:
+    st_ops.append(out1[0, t_o, (row_base + r_o).valid(sub_l.eq(0))].store(
+      warp_reduce(acc_done[1, r_o, t_o].load(), masks=red_masks, dpp=False)))
+  st = UOp.group(*st_ops).end(t_o, r_o)
+  return st.end(lane, w_row, rb).sink(arg=KernelInfo(name="inkling2_dual_sdot4" if dual else "inkling2_sdot4", opts_to_apply=()))
