@@ -273,6 +273,37 @@ class TestDeepSeek41TrackA(unittest.TestCase):
       np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=5e-2, atol=1e-1)
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
 
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_deepseek41_yoco_prefill_equiv(self):
+    _require_amd(self)
+    # 72-token prompt: chunk 0 (0..32) -> yoco_mode=1 producer-only, chunk 1 (32..64) -> yoco_mode=2 tail replay, chunk 2 (64..72) -> tail
+    kv, entries, w_ref, ple_ref = _make_ds41_entries(np.random.default_rng(419), ctx=128, top_k=8, cand_tkb=4, cand_bs=4, use_ple=True, n_heads=32)
+    cfg = DeepSeek41Config.from_kv(kv, w_ref, max_context=128)
+    prompt = [int(x) for x in np.random.default_rng(42).integers(0, cfg.vocab_size, size=72)]
+    results = []
+    for use_yoco in (False, True):
+      spy, lg_buf = _spy_logits(cfg.vocab_size)
+      with patch("tinygrad.llm.model.gguf_parse", side_effect=lambda *_: (kv, dict(entries))), spy, Context(SLOP=2):
+        model, _ = Transformer.from_gguf("fake.gguf", max_context=128)
+        if not use_yoco: model._yoco_prod = {}  # type: ignore[attr-defined]
+        got, checks = list(prompt), []
+        gen = model.generate(got, temperature=0.0)
+        for i in range(4):
+          tok = next(gen)
+          checks.append((len(prompt) - 1 + i, tok, lg_buf.numpy()[0].copy()))
+        seq = list(got) + [5, 6, 7]
+        tok_ext = next(model.generate(list(seq), temperature=0.0))
+        checks.append((len(seq) - 1, tok_ext, lg_buf.numpy()[0].copy()))
+        tok_reset = next(model.generate(list(prompt), temperature=0.0))
+        checks.append((len(prompt) - 1, tok_reset, lg_buf.numpy()[0].copy()))
+      results.append(checks)
+    for (p0, t0, lg0), (p1, t1, lg1) in zip(results[0], results[1]):
+      self.assertEqual((p0, t0), (p1, t1))
+      np.testing.assert_allclose(lg1, lg0, rtol=1e-3, atol=1e-3)
+    ref_lg = deepseek41_spec(Tensor([prompt], dtype=dtypes.int32, device="CPU"),
+                             w_ref, cfg, ple_table=ple_ref)[0, len(prompt) - 1, :cfg.vocab_size].numpy()
+    self.assertLess(float(ref_lg.max() - ref_lg[results[1][0][1]]), 0.05)
+
 class TestDeepSeek41L1Kernels(unittest.TestCase):
   def _require_cdna3(self):
     _require_amd(self)
