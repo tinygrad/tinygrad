@@ -1304,7 +1304,7 @@ class Transformer(LLMRunner):
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
+                shard:int=1, draft:bool|Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
                 max_slots:int=0, max_batches:int=1) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
@@ -1313,15 +1313,18 @@ class Transformer(LLMRunner):
       except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
     # TODO: remove the need for copy to default device
     kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
-    if draft is not None:
-      assert shard == 1, "tensor parallel is not supported for draft"
+    has_draft = draft is not None and draft is not False
+    if has_draft: assert shard == 1 and n_draft > 0, "draft requires shard=1 and n_draft > 0"
+    if draft is True:
+      if load_model is None: raise NotImplementedError("built-in speculative decoding requires SLOP=2")
+    elif draft is not None and not isinstance(draft, bool):
       dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
       if 'tokenizer.ggml.mask_token_id' in dkv: kv['dflash.mask_token_id'] = dkv['tokenizer.ggml.mask_token_id']
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
-    if load_model is not None: check_supported(arch, Device.DEFAULT, draft=draft is not None)
+    if load_model is not None: check_supported(arch, Device.DEFAULT, draft=has_draft)
     # kimi-k31 is kimi-k3 plus dsa indexers
     if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
     kda, mla_nope = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3'), arch in ('kimi-linear', 'glm5-next', 'kimi-k3')
@@ -1365,7 +1368,7 @@ class Transformer(LLMRunner):
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, n_draft=n_draft)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, n_draft=n_draft if has_draft else None)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 

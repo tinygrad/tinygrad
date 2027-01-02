@@ -30,7 +30,8 @@ def _spy_logits(vocab_size:int):
     return Tensor(orig(lg, temp, vs, scale, softcap).uop.after(st))
   return patch.object(qwen4_mod, "sample", _s), buf
 
-def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_ple:bool=True, n_heads:int=2, n_kv:int=1, E:int=20, K_e:int=4):
+def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_ple:bool=True, n_heads:int=2, n_kv:int=1, E:int=20, K_e:int=4,
+                        use_mtp:bool=False):
   D, C_hc, R_hc, H, H_kv, D_h, R_d = 64, 4, 32, n_heads, n_kv, 128, 32
   H_k, H_v, D_k, D_v, K_c = 1, 2, 32, 32, 4
   H_e, H_sh = 32, 32
@@ -41,19 +42,21 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
   ple_mults, ple_vs, ple_hd, ple_k = [17, 31, 53], [19, 23, 29, 31], 16, 4
 
   kv: dict = {
-    "general.architecture": "qwen4exp", "qwen4exp.block_count": n_blk, "qwen4exp.embedding_length": D,
+    "general.architecture": "qwen4exp", "qwen4exp.block_count": n_blk + (1 if use_mtp else 0), "qwen4exp.embedding_length": D,
     "qwen4exp.expert_feed_forward_length": H_e, "qwen4exp.expert_shared_feed_forward_length": H_sh,
     "qwen4exp.expert_count": E, "qwen4exp.expert_used_count": K_e,
     "qwen4exp.attention.head_count": H, "qwen4exp.attention.head_count_kv": H_kv, "qwen4exp.attention.key_length": D_h,
     "qwen4exp.rope.dimension_count": R_d, "qwen4exp.rope.freq_base": 10000.0,
     "qwen4exp.vocab_size": V, "qwen4exp.context_length": ctx, "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6,
-    "qwen4exp.attention.recurrent_layers": [True, False], "qwen4exp.attention.compress_ratios": [0, kp],
+    "qwen4exp.attention.recurrent_layers": [True, False] + ([False] if use_mtp else []),
+    "qwen4exp.attention.compress_ratios": [0, kp] + ([kp] if use_mtp else []),
     "qwen4exp.ssm.conv_kernel": K_c, "qwen4exp.ssm.group_count": H_k, "qwen4exp.ssm.state_size": D_k,
     "qwen4exp.ssm.time_step_rank": H_v, "qwen4exp.ssm.inner_size": vd,
     "qwen4exp.hyper_connection.count": C_hc, "qwen4exp.hyper_connection.low_rank": R_hc,
     "qwen4exp.attention.indexer.head_count": I_h, "qwen4exp.attention.indexer.key_length": I_d,
     "qwen4exp.attention.indexer.top_k": top_k, "tokenizer.ggml.tokens": [str(i) for i in range(V)],
   }
+  if use_mtp: kv["qwen4exp.nextn_predict_layers"] = 1
   entries, w_ref = {}, {}
 
   def add_q(name:str, shape:tuple[int, ...], scale:float=0.02):
@@ -91,7 +94,7 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
     ple_ref = Tensor(ple_arr, device="CPU").realize()
     entries["per_layer_token_embd.weight"] = (Tensor(ple_arr.view(np.uint8).reshape(-1), device="CPU").realize(), (n_rows, ple_hd), 0)
 
-  for i in range(n_blk):
+  for i in range(n_blk + (1 if use_mtp else 0)):
     p = f"blk.{i}."
     for k in ("hc_attn_norm", "hc_ffn_norm"): add_f(p + k + ".weight", (C_hc * D,))
     for k in ("hc_attn_down_inject", "hc_ffn_down_inject"): add_q(p + k + ".weight", (R_hc + C_hc, C_hc * D))
@@ -113,12 +116,19 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
       add_f(p + "ssm_norm.weight", (D_v,))
       add_q(p + "ssm_out.weight", (D, vd))
     else:
-      if use_ple:
+      if use_ple and i == 1:
         ple_in = len(ple_vs) * ple_hd
         add_f(p + "ple_key.weight", (C_hc * D, ple_in), 0.0, 0.1, bf16=True)
         add_f(p + "ple_value.weight", (D, ple_in), 0.0, 0.1, bf16=True)
         for k in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"): add_f(p + k + ".weight", (C_hc * D,))
         add_f(p + "ple_conv1d.weight", (C_hc * D, ple_k), 0.0, 0.2)
+      if i == n_blk:
+        add_f(p + "nextn.enorm.weight", (D,))
+        add_f(p + "nextn.hnorm.weight", (C_hc * D,))
+        add_q(p + "nextn.eh_proj.weight", (D, 2 * D))
+        add_f(p + "nextn.hc_head_norm.weight", (C_hc * D,))
+        add_q(p + "nextn.hc_head_down.weight", (R_hc, C_hc * D))
+        add_q(p + "nextn.hc_head_up.weight", (C_hc * D, R_hc))
       add_q(p + "attn_q.weight", (2 * H * D_h, D))
       for k in ("attn_k", "attn_v"): add_q(p + k + ".weight", (H_kv * D_h, D))
       add_q(p + "attn_output.weight", (D, H * D_h))
@@ -253,6 +263,41 @@ class TestQwen4TrackA(unittest.TestCase):
         for pos, tok, got_lg in checks:
           np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
           self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_qwen4_mtp_equiv_to_spec(self):
+    _require_rdna(self)
+    kv, entries, w_ref, ple_ref = _make_qwen4_entries(np.random.default_rng(411), ctx=32, top_k=8, use_ple=True, use_mtp=True)
+    cfg = Qwen4Config.from_kv(kv, w_ref, max_context=32)
+    prompt = [int(x) for x in np.random.default_rng(21).integers(0, cfg.vocab_size, size=10)]
+    with patch("tinygrad.llm.model.gguf_parse", side_effect=lambda *_: (kv, dict(entries))), Context(SLOP=2):
+      base, _ = Transformer.from_gguf("fake.gguf", max_context=32, realize=False)
+      assert isinstance(base, LLMRunner) and base.spec_jit is None and base.draft_jit is None
+      mtp, _ = Transformer.from_gguf("fake.gguf", max_context=32, draft=True, n_draft=2)
+      assert isinstance(mtp, LLMRunner) and mtp.spec_jit is not None and mtp.draft_jit is not None and mtp.n_draft == 2
+      mtp.warmup()
+      mtp_toks = [next(g) for g in [mtp.generate(list(prompt), temperature=0.0)] for _ in range(6)]
+      samp = [next(g) for g in [mtp.generate(list(prompt), temperature=0.7)] for _ in range(2)]
+      self.assertTrue(all(0 <= t < cfg.vocab_size for t in samp))
+      with tempfile.TemporaryDirectory() as td:
+        fn, caches = pathlib.Path(td) / "qwen4_mtp.safetensors", [Tensor(u.storage_base) for u in mtp.caches]
+        meta = {"llm": str((mtp.max_context, mtp.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+        jit_save({**{str(cs): j for cs, j in mtp.jits.items()}, "spec": mtp.spec_jit, "draft": mtp.draft_jit}, str(fn), meta, refs={"caches": caches})
+        max_ctx, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["llm"])
+        new_caches = [Tensor.zeros(sh, dtype=dt, device=dev) for sh, dt, dev in shapes]
+        jits, ple_entry = jit_load(str(fn), refs={"caches": new_caches}), entries["per_layer_token_embd.weight"]
+        ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+        ple_writes: list[Callable] = []
+        for i, rows in zip(ple.layers, new_caches[-len(ple.layers):]):
+          (table := GGUFPackedTable(ple_entry)).rows = rows
+          ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_ctx))
+        spec_j, draft_j = jits.pop("spec"), jits.pop("draft")
+        loaded = LLMRunner({int(cs): j for cs, j in jits.items()}, {"jit": Tensor(fn)}, max_ctx, recurrent=True, caches=new_caches,
+                           ple_writes=ple_writes, spec_jit=spec_j, draft_jit=draft_j, n_draft=n_draft, vocab_size=cfg.vocab_size)
+        loaded_toks = [next(g) for g in [loaded.generate(list(prompt), temperature=0.0)] for _ in range(6)]
+    ref_lg = qwen4_spec(Tensor([prompt + mtp_toks[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_ref).numpy()[0]
+    self.assertEqual(mtp_toks, [int(ref_lg[len(prompt) - 1 + i].argmax()) for i in range(6)])
+    self.assertEqual(loaded_toks, mtp_toks)
 
 if __name__ == "__main__":
   unittest.main()

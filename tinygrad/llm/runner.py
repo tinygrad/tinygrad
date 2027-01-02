@@ -16,7 +16,7 @@ def _sample(logits:Tensor, temperature:Tensor, keepdim:bool=False) -> Tensor:
   return _argmax((temperature > 0).where(_gumbel(logits), logits), keepdim=keepdim)
 
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
-  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
+  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature <= 0
   target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
   residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
   sampled = _argmax(greedy.where(logits, _gumbel(residual)))
@@ -27,7 +27,7 @@ class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None,
                n_draft:int=0, vocab_size:int=0, max_slots:int=0, max_batches:int=1,
-               prefill_jits:dict|None=None, rollout_jits:dict|None=None):
+               prefill_jits:dict|None=None, rollout_jits:dict|None=None, draft_jit:_TinyJit|None=None):
     assert 1 in jits or 1 in (rollout_jits or {}), "jits must include decode bucket 1"
     assert max_batches >= 1, "max_batches must be positive"
     self.jits, self.weights, self.max_context, self.max_slots = jits, weights, max_context, max_slots
@@ -37,7 +37,7 @@ class LLMRunner:
     self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
     use_spec = spec_jit is not None and max_context > n_draft + 2
     self.ple_writes, self.vocab_size = ple_writes or [], vocab_size
-    self.spec_jit, self.n_draft = (spec_jit, n_draft) if use_spec else (None, 0)
+    self.spec_jit, self.draft_jit, self.n_draft = (spec_jit, draft_jit, n_draft) if use_spec else (None, None, 0)
     self._buckets = sorted(cs for cs in jits if cs > 1) or sorted({key[1] if isinstance(key, tuple) else key for key in self.prefill_jits})
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
@@ -96,8 +96,15 @@ class LLMRunner:
     out, prompt_len = None, len(tokens)
     while len(tokens) < self.max_context:
       if self.spec_jit is not None and 0 < start_pos == len(tokens)-1 < self.max_context - self.n_draft - 1:
-        res = self.spec_jit(UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1]),
-                            UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos), temp)
+        anchor_v = UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1])
+        pos_v = UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos)
+        if self.draft_jit is not None:
+          draft = self.draft_jit(anchor_v, pos_v, temp)
+          if self.ple_writes:
+            cand = list(map(int, draft.flatten().data()))
+            for write in self.ple_writes: write(tokens[:-1] + cand, start_pos, len(cand), max_cs)
+          res = self.spec_jit(draft, pos_v, temp)
+        else: res = self.spec_jit(anchor_v, pos_v, temp)
         *outs, n = map(int, res.flatten().data())
         start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
       else:
@@ -115,7 +122,7 @@ class LLMRunner:
         start_pos += n_toks
         if start_pos < len(tokens): continue
         step = [int(out.item())]
-      for tok in step:
+      for i, tok in enumerate(step):
         tokens.append(tok)
-        self._cached_tokens = tokens[:-1]
+        self._cached_tokens = tokens[:-1] if i == len(step) - 1 or self.draft_jit is None else []
         yield tok
