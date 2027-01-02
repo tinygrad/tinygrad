@@ -86,6 +86,38 @@ class TestMainOnnxOps(TestOnnxOps):
     expected = x.pad((pads[3], pads[7], pads[2], pads[6], pads[1], pads[5], pads[0], pads[4]), value=0)
     self.assertEqual(out.tolist(), expected.tolist())
 
+  def test_scatter_nd_out_of_place(self):
+    from tinygrad.nn.onnx import onnx_ops
+    ScatterND = onnx_ops["ScatterND"]
+    x = Tensor([1., 2., 3., 4.]).contiguous().realize()
+    indices = Tensor([[1], [3]], dtype=dtypes.int64)
+    updates = Tensor([20., 40.], dtype=dtypes.float32)
+    y = ScatterND(x, indices, updates)
+    self.assertEqual(x.tolist(), [1., 2., 3., 4.])
+    self.assertEqual(y.tolist(), [1., 20., 3., 40.])
+    # repeated calls with the same source tensor must keep working and stay deterministic
+    self.assertEqual(ScatterND(x, indices, updates).tolist(), [1., 20., 3., 40.])
+    self.assertEqual(x.tolist(), [1., 2., 3., 4.])
+    # reduction="add" also leaves the source tensor untouched
+    add_idx = Tensor([[1], [1]], dtype=dtypes.int64)
+    y_add = ScatterND(x, add_idx, Tensor([10., 10.], dtype=dtypes.float32), reduction="add")
+    self.assertEqual(x.tolist(), [1., 2., 3., 4.])
+    self.assertEqual(y_add.tolist(), [1., 22., 3., 4.])
+    # OnnxRunner must not mutate a ScatterND initializer across repeated runs
+    data_init = onnx.numpy_helper.from_array(np.array([1., 2., 3., 4.], dtype=np.float32), name="data")
+    graph = onnx.helper.make_graph(
+      [onnx.helper.make_node("ScatterND", ["data", "indices", "updates"], ["y"])],
+      "test_scatternd_init",
+      [onnx.helper.make_tensor_value_info("indices", onnx.TensorProto.INT64, (2, 1)),
+       onnx.helper.make_tensor_value_info("updates", onnx.TensorProto.FLOAT, (2,))],
+      [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, (4,))], [data_init])
+    model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 16)])
+    runner = OnnxRunner(Tensor(model.SerializeToString(), device="PYTHON"))
+    r1 = runner({"indices": np.array([[0], [2]], dtype=np.int64), "updates": np.array([10., 30.], dtype=np.float32)})["y"].numpy()
+    r2 = runner({"indices": np.array([[1], [3]], dtype=np.int64), "updates": np.array([20., 40.], dtype=np.float32)})["y"].numpy()
+    np.testing.assert_equal(r1, [10., 2., 30., 4.])
+    np.testing.assert_equal(r2, [1., 20., 3., 40.])
+
   def test_gather(self):
     # test const negative indices
     inputs = {
