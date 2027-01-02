@@ -535,5 +535,127 @@ class TestDeepSeek41L1Kernels(unittest.TestCase):
     np.testing.assert_array_equal(cs_got[0], exp_0)
     np.testing.assert_array_equal(cs_got[1], np.zeros(32, dtype=bool))
 
+  def test_l1_cdna_int8_mfma_embed_dense_and_moe(self):
+    _require_amd(self)
+    dev = Tensor.empty(1).device
+    from slopkernels.src.amd_gguf import IQ1_S, IQ2_XXS, Q6_K, Q8_0, QUANT_SIZES
+    from tinygrad.llm.gguf import ggml_data_to_tensor
+    rng = np.random.default_rng(1234)
+    def _alloc(sh, dt=dtypes.float32): return UOp.new_buffer(dev, int(np.prod(sh)), dt).reshape(sh)
+
+    # 1) cdna_embed_q6k
+    V, D_e, T_e = 32, 256, 16
+    q6_b = QUANT_SIZES[Q6_K]
+    raw_e = rng.integers(0, 256, size=(V * (D_e // 256) * q6_b,), dtype=np.uint8)
+    for blk in range(V * (D_e // 256)):
+      off = blk * q6_b + 208
+      raw_e[off:off + 2] = np.frombuffer(np.float16(rng.uniform(-0.5, 0.5)).tobytes(), dtype=np.uint8)
+    t_raw_e = Tensor(raw_e, device=dev)
+    w_e_ref = ggml_data_to_tensor(t_raw_e, V * D_e, Q6_K).reshape(V, D_e).float().numpy()
+    toks = rng.integers(0, V, size=(1, T_e), dtype=np.int32)
+    (got_e,) = ops.run_uop(DK.cdna_embed_q6k(V, D_e, T_e, int(raw_e.size)), (_alloc((1, T_e, D_e)),),
+                           t_raw_e, Tensor(toks, device=dev))
+    np.testing.assert_allclose(got_e.numpy()[0], w_e_ref[toks[0]], atol=1e-4, rtol=1e-4)
+
+    # 2) cdna_dense_gemm_f32 (bf16 + round_w)
+    M_d, out_d, in_d = 32, 64, 256
+    x_d = rng.standard_normal((1, M_d, in_d)).astype(np.float32) * 0.25
+    w_d = rng.standard_normal((out_d, in_d)).astype(np.float32) * 0.25
+    w_bf = Tensor(w_d, device=dev).cast(dtypes.bfloat16).contiguous()
+    w_bf_f32 = w_bf.cast(dtypes.half).float().numpy()
+    (got_d,) = ops.run_uop(DK.cdna_dense_gemm_f32(out_d, in_d, M_d, dtypes.bfloat16, dtypes.float32, 1),
+                           (_alloc((1, M_d, out_d)),), w_bf, Tensor(x_d, device=dev))
+    np.testing.assert_allclose(got_d.numpy()[0], x_d[0] @ w_bf_f32.T, atol=2e-3, rtol=2e-3)
+
+    # 3) cdna_q6k_i8_mfma (dense + grouped)
+    for groups in (1, 4):
+      M_q, out_q, in_q = 64, 64 * groups, 256
+      n_blks = out_q * (in_q // 256)
+      raw_q = rng.integers(0, 256, size=(n_blks * q6_b,), dtype=np.uint8)
+      for blk in range(n_blks):
+        off = blk * q6_b + 208
+        raw_q[off:off + 2] = np.frombuffer(np.float16(rng.uniform(-0.25, 0.25)).tobytes(), dtype=np.uint8)
+      t_raw_q = Tensor(raw_q, device=dev)
+      w_q_ref = ggml_data_to_tensor(t_raw_q, out_q * in_q, Q6_K).reshape(groups, out_q // groups, in_q).float().numpy()
+      x_q = rng.standard_normal((M_q, groups, in_q)).astype(np.float32) * 0.25
+      xq, xds = ops.run_uop(DK.cdna_quant_q8_1(M_q * groups, in_q, dtypes.float32),
+                            (_alloc((M_q * groups, in_q // 32, 8), dtypes.uint32),
+                             _alloc((M_q * groups, in_q // 32, 2), dtypes.float32)),
+                            Tensor(x_q.reshape(M_q * groups, in_q), device=dev))
+      (got_q,) = ops.run_uop(DK.cdna_q6k_i8_mfma(out_q, in_q, int(raw_q.size), M_q, tm=4, tn=2, groups=groups),
+                             (_alloc((1, M_q, out_q)),), t_raw_q, xq, xds)
+      got_qn = got_q.numpy().reshape(M_q, groups, out_q // groups)
+      ref_qn = np.einsum("mgi,goi->mgo", x_q, w_q_ref)
+      rel = float(np.linalg.norm(got_qn - ref_qn) / (np.linalg.norm(ref_qn) + 1e-6))
+      assert rel < 0.02, f"cdna_q6k_i8_mfma groups={groups} rel err {rel:.4f}"
+
+    # 3b) cdna_q8_0_i8_mfma
+    M_8, out_8, in_8 = 64, 64, 256
+    q8_b = QUANT_SIZES[Q8_0]
+    raw_8 = rng.integers(0, 256, size=(out_8 * (in_8 // 256) * q8_b,), dtype=np.uint8)
+    raw_8.reshape(-1, 34)[:, 0:2] = np.frombuffer(np.float16(0.1).tobytes(), dtype=np.uint8)
+    t_raw_8 = Tensor(raw_8, device=dev)
+    w_8_ref = ggml_data_to_tensor(t_raw_8, out_8 * in_8, Q8_0).reshape(out_8, in_8).float().numpy()
+    x_8 = rng.standard_normal((M_8, in_8)).astype(np.float32) * 0.25
+    xq8, xds8 = ops.run_uop(DK.cdna_quant_q8_1(M_8, in_8, dtypes.float32),
+                            (_alloc((M_8, in_8 // 32, 8), dtypes.uint32), _alloc((M_8, in_8 // 32, 2), dtypes.float32)),
+                            Tensor(x_8, device=dev))
+    (got_8,) = ops.run_uop(DK.cdna_q8_0_i8_mfma(out_8, in_8, int(raw_8.size), M_8, tm=4, tn=2),
+                           (_alloc((1, M_8, out_8)),), t_raw_8, xq8, xds8)
+    ref_8 = x_8 @ w_8_ref.T
+    rel8 = float(np.linalg.norm(got_8.numpy()[0] - ref_8) / (np.linalg.norm(ref_8) + 1e-6))
+    assert rel8 < 0.02, f"cdna_q8_0_i8_mfma rel err {rel8:.4f}"
+
+    # 4) cdna_moe_sdot4_batched (IQ1_S + IQ2_XXS) and cdna_moe_iq1s_i8_mfma (IQ1_S)
+    def _rand_iq(qt:int, n_e:int, out_f:int, in_f:int) -> np.ndarray:
+      bs = QUANT_SIZES[qt]
+      nb = n_e * out_f * (in_f // 256)
+      arr = rng.integers(0, 256, size=(nb * bs,), dtype=np.uint8)
+      for blk in range(nb):
+        arr[blk * bs:blk * bs + 2] = np.frombuffer(np.float16(rng.uniform(-0.2, 0.2)).tobytes(), dtype=np.uint8)
+      return arr
+
+    E_m, K_m, in_m, hid_m = 4, 2, 256, 256
+    for qt, T_m, use_mfma in ((IQ1_S, 16, False), (IQ2_XXS, 16, False), (IQ1_S, 32, True)):
+      m_tot = T_m * K_m
+      rg, ru, rd = _rand_iq(qt, E_m, hid_m, in_m), _rand_iq(qt, E_m, hid_m, in_m), _rand_iq(qt, E_m, in_m, hid_m)
+      trg, tru, trd = Tensor(rg, device=dev), Tensor(ru, device=dev), Tensor(rd, device=dev)
+      wg = ggml_data_to_tensor(trg, E_m * hid_m * in_m, qt).reshape(E_m, hid_m, in_m).float().numpy()
+      wu = ggml_data_to_tensor(tru, E_m * hid_m * in_m, qt).reshape(E_m, hid_m, in_m).float().numpy()
+      wd = ggml_data_to_tensor(trd, E_m * in_m * hid_m, qt).reshape(E_m, in_m, hid_m).float().numpy()
+      hx = rng.standard_normal((T_m, in_m)).astype(np.float32) * 0.25
+      sel = rng.integers(0, E_m, size=(T_m, K_m), dtype=np.int32)
+      lut = Tensor(ops._iq_lut(qt, dev)).realize()
+      xq, xds = ops.run_uop(DK.cdna_quant_q8_1(T_m, in_m, dtypes.float32),
+                            (_alloc((T_m, in_m // 32, 8), dtypes.uint32), _alloc((T_m, in_m // 32, 2), dtypes.float32)),
+                            Tensor(hx, device=dev))
+      bm = 16 if use_mfma else 4
+      mt = min(m_tot, m_tot // bm + E_m)
+      t_i, t_e, t_o, t_c, t_t = ops.run_uop(
+        DK.cdna_moe_route(m_tot, E_m, mt, 1, bm),
+        (_alloc((m_tot,), dtypes.int32), _alloc((mt,), dtypes.int32), _alloc((mt,), dtypes.int32),
+         _alloc((mt,), dtypes.int32), _alloc((2,), dtypes.int32)),
+        Tensor(sel.reshape(-1), device=dev))
+      if use_mfma:
+        k_gu = DK.cdna_moe_iq1s_i8_mfma(hid_m, in_m, m_tot, mt, E_m, int(rg.size), K_m, 1, 1, 7.0, 1)
+        k_dn = DK.cdna_moe_iq1s_i8_mfma(in_m, hid_m, m_tot, mt, E_m, int(rd.size), 1, 1, 0, 0.0, 0)
+      else:
+        k_gu = DK.cdna_moe_sdot4_batched(hid_m, in_m, m_tot, mt, E_m, qt, int(rg.size), K_m, bm, 1, 7.0, 1)
+        k_dn = DK.cdna_moe_sdot4_batched(in_m, hid_m, m_tot, mt, E_m, qt, int(rd.size), 1, bm, 0, 0.0, 0)
+      mq, mds = ops.run_uop(k_gu, (_alloc((m_tot, hid_m // 32, 8), dtypes.uint32), _alloc((m_tot, hid_m // 32, 2), dtypes.float32)),
+                            trg, tru, xq, xds, lut, t_i, t_e, t_o, t_c, t_t)
+      (xd,) = ops.run_uop(k_dn, (_alloc((m_tot, in_m), dtypes.float32),), trd, mq, mds, lut, t_i, t_e, t_o, t_c, t_t)
+      got_m = xd.numpy().reshape(T_m, K_m, in_m)
+      ref_m = np.zeros_like(got_m)
+      for t in range(T_m):
+        for k in range(K_m):
+          e = int(sel[t, k])
+          g = np.minimum(hx[t] @ wg[e].T, 7.0)
+          u = np.clip(hx[t] @ wu[e].T, -7.0, 7.0)
+          mid = g / (1.0 + np.exp(-np.clip(g, -40.0, 40.0))) * u
+          ref_m[t, k] = mid @ wd[e].T
+      rel = float(np.linalg.norm(got_m - ref_m) / (np.linalg.norm(ref_m) + 1e-6))
+      assert rel < 0.03, f"moe qt={qt} mfma={use_mfma} rel err {rel:.4f}"
+
 if __name__ == "__main__":
   unittest.main()
