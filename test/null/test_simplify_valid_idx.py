@@ -554,6 +554,31 @@ class TestRangeShrink(unittest.TestCase):
     ranges = self.get_ranges(UOp.param(1, dtypes.float, 1)[0].store(red).sink())
     self.assert_range_end(ranges, 204)
 
+  def test_range_shrink_gated_reduce(self):
+    # 0 is the identity of ADD but not of a float MAX
+    for op, end in ((Ops.ADD, 4), (Ops.MAX, 204)):
+      r = Range(0, 204)
+      red = (r < UOp.const(4)).where(UOp.param(1, dtypes.float, 204).index(r).load(), 0.0).reduce(r, arg=op)
+      self.assert_range_end(self.get_ranges(UOp.param(0, dtypes.float, 1)[0].store(red).sink()), end)
+
+  def test_range_shrink_gated_term(self):
+    # x*0 is 0 for ints only
+    for dt, end in ((dtypes.int, 4), (dtypes.float, 204)):
+      r = Range(0, 204)
+      a, b = [UOp.param(i, dt, 204).index(r).load() for i in (1, 2)]
+      red = (a*(r.cast(dtypes.int) < UOp.const(4)).where(b, 0)).reduce(r, arg=Ops.ADD)
+      self.assert_range_end(self.get_ranges(UOp.param(0, dt, 1)[0].store(red).sink()), end)
+
+  def test_range_shrink_gate_expression(self):
+    r = Range(0, 204)
+    red = (r < UOp.variable("n", 1, 16)).where(UOp.param(1, dtypes.float, 204).index(r).load(), 0.0).reduce(r, arg=Ops.ADD)
+    self.assert_range_end(self.get_ranges(UOp.param(0, dtypes.float, 1)[0].store(red).sink()), 16)
+
+  def test_range_no_shrink_float_guard(self):
+    r = Range(0, 204)
+    red = (r.cast(dtypes.float) < 4.5).where(UOp.param(1, dtypes.float, 204).index(r).load(), 0.0).reduce(r, arg=Ops.ADD)
+    self.assert_range_end(self.get_ranges(UOp.param(0, dtypes.float, 1)[0].store(red).sink()), 204)
+
   def test_range_shrink_to_single_iteration(self):
     # guard r < 1 shrinks range to 1 -> single iteration, range eliminated entirely
     r = Range(0, 204)

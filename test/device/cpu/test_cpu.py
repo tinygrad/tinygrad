@@ -34,17 +34,14 @@ class TestOps(unittest.TestCase):
 @unittest.skipUnless(DEV.renderer == "X86", "requires the x86 renderer")
 class TestX86(unittest.TestCase):
   def test_reg_liveness(self):
-    slots = iter(range(-1, -5, -1))
     def c(n:int): return UOp.cconst(n, dtypes.i32)
-    def r(*cons:UOp): return vreg(next(slots), dtypes.i32, tuple(cons))
+    def r(*cons:UOp): return vreg(dtypes.i32, cons)
     def custom_shr(out:UOp) -> UOp:
       dst = c(0x1234).ins(X86Ops.MOVi, regs=(r(RCX, RAX),))
-      cnt = c(3).ins(X86Ops.MOVi, regs=(r(RCX),))
+      cnt = c(3).ins(X86Ops.MOVi, regs=(r(RCX).reshape(()),))
       inc = cnt.ins(X86Ops.ADDi, c(1), regs=(r(RCX),))
-      shr = dst.ins(X86Ops.SHR, cnt, regs=(r(RCX, RAX),))
-      # almost works without the .index on CALL
-      #return out.store(UOp.stack(dst, inc, shr)).sink(arg=KernelInfo("custom_shr"))
-      return out.store(UOp.stack(dst.index(0, 0), inc.index(0, 0), shr.index(0, 0))).sink(arg=KernelInfo("custom_shr"))
+      shr = dst.ins(X86Ops.SHR, cnt.after(inc), regs=(r(RCX, RAX).reshape(()),)).reshape(1)
+      return out.store(UOp.stack(dst, inc, shr).flatten()).sink(arg=KernelInfo("custom_shr"))
     out = Tensor.empty(3, dtype=dtypes.i32, device="CPU").custom_kernel(fxn=custom_shr)[0]
     # dst and cnt must both remain live until SHR reads them
     self.assertEqual(out.tolist(), [0x1234, 4, 0x1234 >> 3])

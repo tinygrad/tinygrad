@@ -39,18 +39,18 @@ def merge_ranges(u:UOp) -> UOp|None:
   return None
 
 def mark_gated(ctx, u:UOp):
-  # a STORE is the only effect with an index of its own
-  if u.op is Ops.STORE and (idx:=u.src[0]).op is Ops.INDEX and len(idx.src) > 1 and idx.src[1].op is Ops.WHERE:
-    cond = idx.src[1].get_valid()
-    # get all ranges r with guards "r < c" for some const c
-    guards = {r:c for v in cond.split_uop(Ops.AND) if v.op is Ops.CMPLT and (r:=v.src[0]).op is Ops.RANGE and (c:=v.src[1]).op is Ops.CONST}
-  else: guards = {}
-  # ensure that we choose max(c_i) for all i where r < c_i
-  ctx |= {r:c.minimum(r.src[0]) for r,c in guards.items() if (r not in ctx or ctx[r].vmax < c.val)}
-  # but an effect runs every iteration of a range its index doesn't gate
-  ctx |= {r:r.src[0] for r in u.ranges if r not in guards}
+  # an iteration does nothing where a STORE has an invalid index or a REDUCE gets its identity
+  x, noop = UOp.const(True), UOp.invalid()
+  if u.op is Ops.STORE and u.src[0].op is Ops.INDEX and len(u.src[0].src) > 1: x = u.src[0].src[1]
+  elif u.op is Ops.REDUCE: x, noop = u.src[0], u.const_like(identity_element(u.arg[0], u.dtype))
+  guards = {v.src[1].vmax for v in x.backward_slice if v.op is Ops.CMPLT and dtypes.is_int(v.src[1].dtype)}
+  # an effect runs in its open ranges, a REDUCE or STAGE over the ranges it ends
+  for r in u.ranges if u.op in GroupOp.Effect else [r for e in u.ended_ranges for r in e.ranges]:
+    # a guard is only a candidate end, simplify proves that every iteration from there on does nothing
+    end = min((g for g in guards if g <= r.vmax and x.substitute({r:UOp.variable("rest", g, r.vmax)}).simplify() is noop), default=r.src[0].vmax)
+    ctx[r] = max(ctx.get(r, 0), end)
 
-def do_substitute(ctx:dict, x: UOp, sub_fxn:Callable[[UOp, UOp], UOp]) -> UOp|None:
+def do_substitute(ctx:dict, x: UOp, sub_fxn:Callable[..., UOp]) -> UOp|None:
   # Only the kernel root: rewriting a nested SINK would leave its enclosing END's binders unchanged.
   if x.arg is None: return None
   ret = x.substitute({k:sub_fxn(k,v) for k,v in ctx.items() if v is not None and k in x.backward_slice})
@@ -58,11 +58,10 @@ def do_substitute(ctx:dict, x: UOp, sub_fxn:Callable[[UOp, UOp], UOp]) -> UOp|No
 
 pm_simplify_ranges = PatternMatcher([
   (UPat(Ops.SINK, name="u"), merge_ranges),
-  # only an effect makes an iteration observable, a read is gated by what consumes it
-  (UPat(GroupOp.Effect, name="u"), mark_gated),
-  # reduce and stage ranges can't be shrunk
-  (UPat((Ops.REDUCE, Ops.STAGE), name="x"), lambda ctx, x: ctx.update({r:r.src[0] for e in x.ended_ranges for r in e.ranges})),
-  (UPat(Ops.SINK, name="x"), lambda ctx, x: do_substitute(ctx, x, lambda r,c: r.replace(src=(c,)))),
+  # a read is not here, it is gated by what consumes it
+  (UPat(GroupOp.Effect|{Ops.REDUCE, Ops.STAGE}, name="u"), mark_gated),
+  (UPat(Ops.SINK, name="x"), lambda ctx, x: do_substitute(ctx, x,
+    lambda r,end: r.replace(src=(r.src[0].minimum(end),)) if end < r.src[0].vmax else r)),
 ])
 
 def mark_range_mod(ctx:dict[UOp, UOp|None], r:UOp, c:UOp) -> None:
