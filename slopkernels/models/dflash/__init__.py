@@ -11,7 +11,6 @@ from slopkernels.models import kernels as K
 from slopkernels.models.dflash import kernels as DK
 from slopkernels.models.helpers import embed, kv_update, make_lin, packed_weights
 from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
-from slopkernels.src.amd_gguf import Q4_K
 
 def _dyn_conv(x:Tensor, dyn:Tensor, base:Tensor, side:int, conv_k:int, conv_g:int) -> Tensor:
   (B, T, D), ng = x.shape, int(x.shape[-1]) // conv_g
@@ -118,7 +117,9 @@ class DFlashDrafter:
       updates: list[Tensor] = []
       for j in range(self.n_blk):
         dp = f"dflash.blk.{j}."
-        k, v = (self._lin(dp + f"attn_{n}.weight", feats, T).reshape(1, T, self.n_kv, self.head_dim).transpose(1, 2) for n in ("k", "v"))
+        k_raw, v_raw = self._lin(dp + "attn_k.weight", feats, T), self._lin(dp + "attn_v.weight", feats, T)
+        if self.qk_norm and self.qk_norm != self.head_dim: k_raw = rmsnorm(k_raw, w[dp + "attn_k_norm.weight"], self.eps)
+        k, v = (x.reshape(1, T, self.n_kv, self.head_dim).transpose(1, 2) for x in (k_raw, v_raw))
         if self.qk_norm == self.head_dim: k = rmsnorm(k, w[dp + "attn_k_norm.weight"], self.eps)
         if self.freqs is not None: k = apply_rope(k, self.freqs[sp:sp + T])
         updates.append(kv_update(self.kvs[j], Tensor.stack(k, v), sp, self.ring if self.swa[j] else 0))
@@ -181,16 +182,9 @@ class DFlashDrafter:
                           (self._alloc((1, V, self.dim)), self._alloc((1, V, self.dim))), x, out, w_fn)
       if (ffn_dyn := _proj(dp + "ffn_conv_proj.weight", hf) if self.conv_k else None) is not None:
         hf = _conv(hf, ffn_dyn, w[dp + "ffn_conv_base"], 0, h_lin_dt)
-      p0, p1 = self.packed.get(dp + "ffn_gate.weight"), self.packed.get(dp + "ffn_up.weight")
-      if (self.is_rdna3 and V == 16 and hf.dtype == dtypes.half and self.dim % 256 == 0 and p0 is not None and p1 is not None
-          and p0[0] == Q4_K and p1[0] == Q4_K and p0[4] is None and p1[4] is None
-          and (h_ffn := p0[3]) >= 16 and h_ffn % 16 == 0 and h_ffn == p1[3]):
-        k_sw = K.dual_quant_swiglu_t16(h_ffn, self.dim, p0[0], int(p0[1].numel()), p1[0], int(p1[1].numel()), out_dt=h_lin_dt)
-        (act,) = ops.run_uop(k_sw, (self._alloc((1, 16, h_ffn), h_lin_dt),), p0[1], p1[1], hf, self.luts[p0[0]], self.luts[p1[0]])
-      else:
-        fg, fu = self._lin(dp + "ffn_gate.weight", hf), self._lin(dp + "ffn_up.weight", hf)
-        (act,) = ops.run_uop(K.swiglu(int(fg.shape[-1]), V, gate_dt=fg.dtype, up_dt=fu.dtype, out_dt=h_lin_dt),
-                             (self._alloc((1, V, int(fg.shape[-1])), h_lin_dt),), fg, fu, V)
+      fg, fu = self._lin(dp + "ffn_gate.weight", hf), self._lin(dp + "ffn_up.weight", hf)
+      (act,) = ops.run_uop(K.swiglu(int(fg.shape[-1]), V, gate_dt=fg.dtype, up_dt=fu.dtype, out_dt=h_lin_dt),
+                           (self._alloc((1, V, int(fg.shape[-1])), h_lin_dt),), fg, fu, V)
       ff = self._lin(dp + "ffn_down.weight", act)
       if ffn_dyn is not None: ff = _conv(ff, ffn_dyn, w[dp + "ffn_conv_base"], 1, dtypes.float32)
       w_nx = w["dflash.output_norm.weight" if last else f"dflash.blk.{j + 1}.attn_norm.weight"]

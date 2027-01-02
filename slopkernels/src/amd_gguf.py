@@ -72,14 +72,14 @@ def _pin_f32(v:UOp, *deps:UOp) -> UOp:
 def _perm_alignbyte(hi:UOp, lo:UOp, sh:int|UOp) -> UOp:
   return _nat("__builtin_amdgcn_alignbyte({}, {}, {})", dtypes.uint32, hi.cast(dtypes.uint32), lo.cast(dtypes.uint32),
               sh.cast(dtypes.uint32) if isinstance(sh, UOp) else UOp.const(sh, dtypes.uint32))
-def _splat_h2(u:UOp) -> UOp: return _amd_byte_perm(u, u, UOp.const(0x01000100, dtypes.uint32)).reshape((1,)).bitcast(dtypes.half)
+def _splat_u32(u:UOp) -> UOp: return _amd_byte_perm(u, u, UOp.const(0x01000100, dtypes.uint32))
+def _splat_h2(u:UOp) -> UOp: return _splat_u32(u).reshape((1,)).bitcast(dtypes.half)
 def _f32_to_h2(v:UOp) -> UOp: return _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {0}))", dtypes.uint32, v)
 def _pk_mul_h2(a:UOp, b:UOp) -> UOp:
   h2t = "_Float16 __attribute__((ext_vector_type(2)))"
   c = f"__builtin_bit_cast(unsigned int, __builtin_bit_cast({h2t}, (unsigned int)({{0}})) * __builtin_bit_cast({h2t}, (unsigned int)({{1}})))"
   return _nat(c, dtypes.uint32, a, b).reshape((1,)).bitcast(dtypes.half)
-def _splat_f_u32(f:UOp) -> UOp:
-  return _amd_byte_perm(u := f.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32), u, UOp.const(0x01000100, dtypes.uint32))
+def _splat_f_u32(f:UOp) -> UOp: return _splat_u32(f.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32))
 def _splat_f_h2(f:UOp) -> UOp: return _splat_f_u32(f).reshape((1,)).bitcast(dtypes.half)
 def _load_byte(raw:UOp, base:UOp, off:int|UOp) -> UOp:
   w = raw.dtype.itemsize

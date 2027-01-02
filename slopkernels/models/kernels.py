@@ -4,10 +4,10 @@ from typing import Callable
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
-from slopkernels.src.amd import (LOG2E, WARP_SIZE, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _argmax_kernel, _fast_exp2,
+from slopkernels.src.amd import (LOG2E, WARP_SIZE, _amd_byte_perm, _amd_fdot2, _amd_load, _argmax_kernel, _fast_exp2,
                                  _lane_xor, _nat, _reg, _unbind, warp_reduce)
-from slopkernels.src.amd_gguf import (_DOT_U8_QUANTS, _R3_B_STRIDES, _R3_FAST_B_QUANTS, _WMMA_TBL_QUANTS, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q8_0,
-                                      _direct_group_dot_fn, _gemv_base, _load_grid_lds, _load_x_32, _qraw, _r3_dequant_b_q, _r3_load_b_q)
+from slopkernels.src.amd_gguf import (_DOT_U8_QUANTS, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q8_0, _direct_group_dot_fn, _gemv_base,
+                                      _load_grid_lds, _load_x_32, _qraw)
 
 _GRID_LEN = {16: 512, 17: 1024, 18: 256, 19: 4096, 21: 512, 22: 2048}
 
@@ -182,105 +182,10 @@ def dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, 
   return st.end(lane, wave_k, rb).sink(arg=KernelInfo(name="dual_quant_gemv", opts_to_apply=()))
 
 @functools.cache
-def dual_quant_swiglu_t16(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *, out_dt:DType) -> UOp:
-  """RDNA3 fused dual quantized T=16 FP16 WMMA + SwiGLU (waves 0..3 load W0, waves 4..7 load W1)."""
-  assert out_features >= 16 and out_features % 16 == 0 and in_features >= 256 and in_features % 256 == 0
-  assert qt0 in _R3_FAST_B_QUANTS and qt1 in _R3_FAST_B_QUANTS
-  out0 = _p(0, (1, 16, out_features), out_dt)
-  raw0, raw1 = _p(1, (raw_bytes0,), dtypes.uint8), _p(2, (raw_bytes1,), dtypes.uint8)
-  x = _p(3, (1, 16, in_features), dtypes.half)
-  grid0, grid1 = _p(4, (_GRID_LEN.get(qt0, 1),), dtypes.uint32), _p(5, (_GRID_LEN.get(qt1, 1),), dtypes.uint32)
-
-  x_u32 = x.flatten().bitcast(dtypes.uint32)
-  n_blks, total_kt = out_features // 16, in_features // 256
-  gid = UOp.range(n_blks, 0, AxisType.GLOBAL)
-  lane, wave = UOp.range(WARP_SIZE, -1, AxisType.WARP), UOp.range(8, 2, AxisType.LOCAL)
-  tid, col, lg = wave * 32 + lane, lane % 16, lane // 16
-
-  g0_lds = _load_grid_lds(grid0, qt0, tid, 256, expand_iq3s=True) if qt0 in _WMMA_TBL_QUANTS else None
-  g1_lds = g0_lds if qt1 == qt0 else (_load_grid_lds(grid1, qt1, tid, 256, expand_iq3s=True) if qt1 in _WMMA_TBL_QUANTS else None)
-
-  B_raw = UOp.alloc((8192,), dtypes.half, addrspace=AddrSpace.LOCAL)
-  B_h2, B_h = B_raw.reshape(2, 16, 32, 4, 2), B_raw.reshape(2, 16, 32, 8)
-  acc0, acc1 = UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG), UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG)
-  acc0, acc1 = acc0.after(acc0.store(acc0.const_like(0.0))), acc1.after(acc1.store(acc1.const_like(0.0)))
-
-  which, loc_tid = tid // 128, tid % 128
-  bn_i, sub = loc_tid // 8, loc_tid % 8
-  in_f_u, gn = UOp.const(in_features, dtypes.weakint), gid * 16 + bn_i
-  st0, st1 = _R3_B_STRIDES[qt0], _R3_B_STRIDES[qt1]
-  reg0 = UOp.alloc((1, st0), dtypes.uint32, addrspace=AddrSpace.REG)
-  reg1 = reg0 if qt0 == qt1 else UOp.alloc((1, st1), dtypes.uint32, addrspace=AddrSpace.REG)
-  rq0, rq1 = _qraw(raw0, qt0), _qraw(raw1, qt1)
-  z_bi, exact_q = UOp.const(0, dtypes.weakint), UOp.const(False, dtypes.bool)
-
-  def _ld_b(kt_v:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
-    gbg, ops_w = kt_v * 8 + sub, []
-    for wi, q, rq, rg, st_n in ((0, qt0, rq0, reg0, st0), (1, qt1, rq1, reg1, st1)):
-      rw = UOp.range(which.eq(wi).cast(dtypes.weakint), rid + wi)
-      vs = _r3_load_b_q(q, rq, gn, gbg, in_f_u)
-      ops_w.append(UOp.group(*(rg.after(*dep, rw)[z_bi, j].store(vs[j]) for j in range(st_n))).end(rw))
-    return UOp.group(*ops_w)
-
-  def _deq_b(kt_v:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
-    gbg, ops_w = kt_v * 8 + sub, []
-    for wi, q, rq, rg, g_lds in ((0, qt0, rq0, reg0, g0_lds), (1, qt1, rq1, reg1, g1_lds)):
-      rw = UOp.range(which.eq(wi).cast(dtypes.weakint), rid + wi * 10)
-      tmp_h2 = UOp.alloc((2, 4, 2, 2), dtypes.half, addrspace=AddrSpace.REG)
-      td = tmp_h2.after(*dep, rw)
-      t_r = tmp_h2.after(_r3_dequant_b_q(q, rq, rg.after(*dep, rw), z_bi, gn, gbg, in_f_u, td, rid + wi * 10 + 1,
-                                         grid=g_lds, exact_q=exact_q, fast_h2=True))
-      ki_r, ji_r = UOp.range(2, rid + wi * 10 + 6), UOp.range(4, rid + wi * 10 + 7)
-      bk_v = ((sub // 2) * 4 + ki_r * 2 + (sub % 2)) if q in (Q4_K, Q5_K) else (sub * 2 + ki_r)
-      dst = B_h2.after(*dep, rw)[wi]
-      ops_w.append(UOp.group(*(dst[bn_i, (bk_v * 2 + (ji_r // 2)) ^ (bn_i & 7), (ji_r % 2) * 2 + p].store(t_r[ki_r, ji_r, p])
-                               for p in (0, 1))).end(ji_r, ki_r, rw))
-    return UOp.group(*ops_w)
-
-  sink_b = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-  s0 = sink_b[0].store(UOp.const(0, dtypes.int32))
-  def _bar(*deps:UOp, bid:int=0) -> UOp:
-    v = sink_b.after(*deps)[0].load()
-    return sink_b.after(*deps)[0].store(_nat(
-      f'({{{{ int _x = ({{0}}); __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_s_barrier(); _x ^ {bid}; }}}})',
-      dtypes.int32, v, inline=False))
-
-  g_deps = tuple(g for g in (g0_lds, g1_lds) if g is not None)
-  pre = _ld_b(UOp.const(0, dtypes.weakint), (s0, *g_deps), 20)
-  kt = UOp.range(total_kt, 10)
-  b1 = _bar(_deq_b(kt, (pre, kt), 50), bid=1)
-
-  r_ld = UOp.range((kt + 1 < total_kt).cast(dtypes.weakint), 11)
-  ld_nxt = _ld_b((kt + 1).minimum(total_kt - 1), (b1, kt, r_ld), 25).end(r_ld)
-
-  B_r, kk_r = B_h.after(b1, kt), UOp.range(2, 34)
-  kk = wave * 2 + kk_r
-  a_off = col * (in_features // 2) + kt * 128 + kk * 8
-  a_f = _amd_load(x_u32[a_off], 4).cat(_amd_load(x_u32[a_off + 4], 4)).bitcast(dtypes.half)
-  b0_f = B_r[0, col, (kk * 2) ^ (col & 7)].cat(B_r[0, col, (kk * 2 + 1) ^ (col & 7)])
-  w0 = acc0.store(UOp.wmma(a_f, b0_f, acc0.after(b1, kt, kk_r), *WMMA_ARG))
-  b1_f = B_r.after(w0)[1, col, (kk * 2) ^ (col & 7)].cat(B_r.after(w0)[1, col, (kk * 2 + 1) ^ (col & 7)])
-  wm = acc1.store(UOp.wmma(a_f, b1_f, acc1.after(b1, kt, kk_r, w0), *WMMA_ARG)).end(kk_r)
-  done = _bar(wm, ld_nxt, bid=2).end(kt)
-
-  red = B_raw.after(done).bitcast(dtypes.float32)
-  e_s = UOp.range(8, 40, AxisType.UPCAST)
-  r_st = UOp.group(
-    red[(wave * 32 + lane) * 8 + e_s].store(acc0.after(done)[e_s].load()),
-    red[2048 + (wave * 32 + lane) * 8 + e_s].store(acc1.after(done)[e_s].load())).end(e_s).barrier()
-  red_r, e_o = red.after(r_st), UOp.range(8, 41)
-  k0, k1 = UOp.range(8, 42), UOp.range(8, 43)
-  v0 = red_r[(k0 * 32 + lane) * 8 + e_o].load().reduce(k0, arg=(Ops.ADD, 0))
-  v1 = red_r[2048 + (k1 * 32 + lane) * 8 + e_o].load().reduce(k1, arg=(Ops.ADD, 0))
-  sv = (v0 * (UOp.const(1.0, dtypes.float32) + _fast_exp2(-v0 * LOG2E)).reciprocal() * v1).cast(out_dt)
-  st_o = out0[0, (e_o * 2 + lg).valid(wave.eq(0)), gid * 16 + col].store(sv).end(e_o)
-  return st_o.end(lane, wave, gid).sink(arg=KernelInfo(name="dual_quant_swiglu_t16", opts_to_apply=()))
-
-@functools.cache
-def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt:DType, interleaved_qg:bool=False, attn_t:int=0) -> UOp:
+def attn_gate(H:int, D_h:int, T_pad:int, *, attn_dt:DType, gate_dt:DType, out_dt:DType, interleaved_qg:bool=False) -> UOp:
   assert D_h % 4 == 0, f"attn_gate requires head_dim % 4 == 0, got {D_h}"
   out = _p(0, (1, T_pad, H * D_h), out_dt)
-  attn, gate = _p(1, (1, H, attn_t or T_pad, D_h), attn_dt), _p(2, (1, T_pad, H * (2 if interleaved_qg else 1) * D_h), gate_dt)
+  attn, gate = _p(1, (1, H, T_pad, D_h), attn_dt), _p(2, (1, T_pad, H * (2 if interleaved_qg else 1) * D_h), gate_dt)
   total4 = (H * D_h) // 4
   waves = min(8, max(1, (total4 + 31) // 32))
   threads = waves * 32

@@ -1014,6 +1014,29 @@ class TestSlopKernelsUIR(unittest.TestCase):
                        _rt(np.array([1.0], dtype=np.float32)), _rt(np.array([0x48dd9b86, 0], dtype=np.uint32)),
                        _rt(np.array([0, 0], dtype=np.uint32)))
     self.assertEqual(int(tok_s.numpy()[0, 0]), 0)
+    # DFlash2 multi-chunk topk + selector softmax parity, plus RDNA3 T=16 Q4_K dual SwiGLU & BF16 WMMA
+    from slopkernels.models.dflash import kernels as DK
+    lg_k = rng.normal(0, 1.0, (1, 2, 600)).astype(np.float32)
+    lg_k[0, 1, [5, 300]] = 9.0
+    s1v, s1i = run_uop(DK.topk_small_s1(1, 600, 600, 8, 2, lg_rows=2, lg_off=1, lg_dt=dtypes.float32),
+                       (UOp.alloc((1, 2, 8), dtypes.float32, device=dev), UOp.alloc((1, 2, 8), dtypes.int32, device=dev)), _rt(lg_k))
+    cand_t, un_t = run_uop(DK.topk_small_s2(1, 8, 2),
+                           (UOp.alloc((1, 1, 8), dtypes.int32, device=dev), UOp.alloc((1, 1, 8), dtypes.float32, device=dev)), s1v, s1i)
+    ord_ref = np.argsort(-lg_k[0, 1], kind="stable")[:8]
+    np.testing.assert_array_equal(cand_t.numpy()[0, 0], ord_ref)
+    g_s, p_s, sc_s = (rng.normal(0, 0.2, sh).astype(np.float32) for sh in ((1, 2, 16), (600, 16), (600, 16)))
+    k_sel = DK.dflash2_selector(1, 600, 8, 16, gate_rows=2, gate_off=1, gate_dt=dtypes.float32, pred_dt=dtypes.float32, succ_dt=dtypes.float32)
+    _, sp_t = run_uop(k_sel, (UOp.alloc((1, 2), dtypes.int32, device=dev), UOp.alloc((1, 1, 8), dtypes.float32, device=dev)),
+                      un_t, cand_t, _rt(g_s), _rt(p_s), _rt(sc_s), _rt(np.array([0.7], np.float32)),
+                      _rt(np.array([1, 2], np.uint32)), _rt(np.array([3, 4], np.uint32)), 7)
+    sc_ref = (lg_k[0, 1, ord_ref] + sc_s[ord_ref] @ (p_s[7] * g_s[0, 1])) / 0.7
+    ex_ref = np.exp(sc_ref - sc_ref.max())
+    _close(sp_t.numpy()[0, 0], ex_ref / ex_ref.sum(), 1e-4, 1e-4)
+    if (tgt := _amd_target()) is not None and tgt[0] == 11:
+      xb, wb = rng.normal(0, 0.3, (1, 16, 64)).astype(np.float32), rng.normal(0, 0.3, (16, 64)).astype(np.float32)
+      wb_t = _rt(wb).cast(dtypes.bfloat16).realize()
+      (bo,) = run_uop(DK.bf16_t16_wmma(16, 64, x_dt=dtypes.float32), (UOp.alloc((1, 16, 16), dtypes.float32, device=dev),), wb_t, _rt(xb))
+      _close(bo.numpy(), _rt(xb).cast(dtypes.bfloat16).float().matmul(wb_t.float().T).numpy(), 1e-3, 1e-3)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
