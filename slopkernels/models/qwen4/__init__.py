@@ -24,6 +24,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   if n_draft > 0 and (kv.get("qwen4exp.nextn_predict_layers", 0) <= 0 or f"blk.{mtp_i}.nextn.eh_proj.weight" not in weights):
     raise ValueError("qwen4 GGUF has no embedded MTP layer")
   has_mtp = n_draft > 0 and not sharded and c.max_context > n_draft + 2
+  toks_kv = kv.get("tokenizer.ggml.tokens", ())
+  stop_ids = tuple(sorted({int(x) for x in (kv.get("tokenizer.ggml.eos_token_id"), kv.get("tokenizer.ggml.eot_token_id"),
+                                            kv.get("tokenizer.ggml.eom_token_id"),
+                                            toks_kv.index("<|im_end|>") if "<|im_end|>" in toks_kv else None) if x is not None}))
   keep_blk = c.n_blk + (1 if has_mtp else 0)
   weights = {k: v for k, v in weights.items() if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < keep_blk)}
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
@@ -382,7 +386,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     x0, x, xn, gdn_saved, ple_saved = _forward_main(t_in, anchor_pos, T_v, T_v, verify=True)
     h_out, _ = _hc_mix(xn, "output_hc_down.weight", "output_hc_up.weight", T_v, T_v, dtypes.float32)
     lg = (finalize_logits(_lin("output.weight", h_out).float(), c.vocab_size)[:, :, :c.vocab_size] / t_div).contiguous()
-    res = _verify_draft(lg, unwrap(draft_probs_buf), t_in, temp).cast(dtypes.int32).contiguous()
+    res = _verify_draft(lg, unwrap(draft_probs_buf), t_in, temp).cast(dtypes.int32)
+    if stop_ids:
+      is_stop = functools.reduce(lambda a, b: a | b, (res[:, :n_draft].eq(s) for s in stop_ids))
+      n_cut = is_stop.where(Tensor.arange(n_draft, dtype=dtypes.int32).to(dev).reshape(1, n_draft), n_draft).min(1, keepdim=True)
+      res = res[:, :T_v].cat(res[:, T_v:].minimum(n_cut), dim=1)
+    res = res.contiguous()
 
     commits: list[Tensor] = []
     for i, qkvg, k, v, beta, alpha in gdn_saved:

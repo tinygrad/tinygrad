@@ -122,7 +122,7 @@ class LLMRunner:
         start_pos += n_toks
         if start_pos < len(tokens): continue
         step = [int(out.item())]
-      self._cached_tokens = tokens + step[:-1]
-      for tok in step:
+      for i, tok in enumerate(step):
         tokens.append(tok)
+        self._cached_tokens = tokens[:-1] if i == len(step) - 1 or self.draft_jit is None else []
         yield tok
