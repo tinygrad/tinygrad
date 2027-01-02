@@ -416,6 +416,14 @@ class TestSlopKernelsUIR(unittest.TestCase):
                    window=0, T=1, causal=1, ring=0).numpy()
     np.testing.assert_allclose(got_fs, _sdpa_ref(q_np, kv_np, 41), rtol=5e-3, atol=5e-3)
 
+  def test_gemm_interior_tile(self):
+    from slopkernels.bench import _check_gemm_tiles
+    x, w = np.arange(17), np.arange(23)
+    out = np.resize(x, (256, 32)) @ np.resize(w, (256, 32)).T
+    _check_gemm_tiles(out, x, w, 32, 0, 0)
+    out[128:192, 64:128] += 1
+    with self.assertRaises(AssertionError): _check_gemm_tiles(out, x, w, 32, 0, 0)
+
   def test_bench_suite_invariants(self):
     """Benchmark suite covers all CORE_LLM ops, all 16 GGUF quants across GEMV/batch/GEMM/MoE, all categories, and zero uncategorized ops."""
     dev, _ = self._require_amd()
