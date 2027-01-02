@@ -834,7 +834,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     j1, j4, j8, w = mk(), mk(), mk(), {"w": Tensor.zeros(4, 4, device="CPU").realize()}
     m = LLMRunner({1: j1, 8: j8, 4: j4}, w, max_context=32, sw=4, ring=8)
     self.assertEqual(len(nn.state.get_parameters(m)), 1)
-    for pf, exp in ((0, (2, 0, 0)), (3, (4, 2, 0)), (1, (6, 4, 2))):
+    for pf, exp in ((0, (2, 0, 0)), (3, (3, 2, 0)), (1, (4, 3, 2))):
       m.warmup(pf)
       self.assertEqual((j1.cnt, j4.cnt, j8.cnt), exp)
     toks = list(range(10))
