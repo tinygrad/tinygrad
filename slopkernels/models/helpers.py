@@ -37,7 +37,12 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
                                 shard_axis=p[4], bias=bias, valid_tokens=valid_tokens)) is not None:
         return o
     elif (o := ops.linear_dense(weights[key], x, bias=bias)) is not None: return o
-    return x.linear(weights[key].transpose(), bias)
+    w = weights[key]
+    if (w.dtype in (dtypes.half, dtypes.bfloat16) and x.dtype == dtypes.float32
+        and isinstance(x.numel(), int) and int(x.numel()) // int(x.shape[-1]) >= 16):
+      out = x.cast(w.dtype).matmul(w.transpose(), dtype=dtypes.float32)
+      return out if bias is None else out + bias
+    return x.linear(w.transpose(), bias)
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:

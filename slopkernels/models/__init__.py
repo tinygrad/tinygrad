@@ -15,7 +15,7 @@ class ModelEntry:
 MODELS: dict[str, ModelEntry] = {
   "deepseek41": ModelEntry(deepseek41.build, targets=(9,)),
   "inkling2_loop": ModelEntry(inkling2.build, draft=True),
-  "muse-glimmer": ModelEntry(muse.build),
+  "muse-glimmer": ModelEntry(muse.build, draft=True),
   "qwen35": ModelEntry(qwen35.build),
   "qwen35moe": ModelEntry(qwen35moe.build),
   "qwen4exp": ModelEntry(qwen4.build),
