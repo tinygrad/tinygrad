@@ -13,6 +13,20 @@ class TestNN(unittest.TestCase):
     x = Tensor.empty(1, dtype=dtypes.float16)
     self.assertEqual(RMSNorm(1)(x).dtype, x.dtype)
 
+  @unittest.skipUnless(dtypes.float64 in Device[Device.DEFAULT].renderer.supported_dtypes(), "requires float64")
+  def test_rmsnorm_float64(self):
+    for affine in (False, True):
+      rn = RMSNorm(3, eps=1e-5, elementwise_affine=affine)
+      x = Tensor([1.0, 2.0, 3.0], dtype=dtypes.float64)
+      out = rn(x)
+      self.assertEqual(out.dtype, dtypes.float64)
+      expected = np.array([1.0, 2.0, 3.0], dtype=np.float64) / np.sqrt(14.0 / 3.0 + 1e-5)
+      np.testing.assert_allclose(out.numpy(), expected, atol=1e-14, rtol=1e-14)
+      x_big = Tensor([1e100, 2e100, 3e100], dtype=dtypes.float64)
+      out_big = rn(x_big)
+      expected_big = np.array([1.0, 2.0, 3.0], dtype=np.float64) / np.sqrt(14.0 / 3.0)
+      np.testing.assert_allclose(out_big.numpy(), expected_big, atol=1e-12, rtol=1e-12)
+
   def test_batchnorm_mixed_precision_running_stats(self):
     with Context(DEFAULT_FLOAT=dtypes.float16, TRAINING=1):
       bn = BatchNorm(1, momentum=0.5)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import math
 from tinygrad.tensor import Tensor
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import dtypes, least_upper_dtype
 from tinygrad.helpers import prod, make_tuple, flatten, USE_ATOMICS, TRAINING, to_tuple
 from tinygrad.nn import optim, state, datasets  # noqa: F401
 
@@ -299,7 +299,7 @@ class RMSNorm:
     self.weight = Tensor.ones(dim) if elementwise_affine else None
 
   def __call__(self, x:Tensor) -> Tensor:
-    ret = x.float().rmsnorm(eps=self.eps)
+    ret = x.cast(least_upper_dtype(x.dtype, dtypes.float)).rmsnorm(eps=self.eps)
     return (ret if self.weight is None else ret * self.weight).cast(x.dtype)
 
 from tinygrad.uop.ops import UOp, KernelInfo, Ops, AxisType
