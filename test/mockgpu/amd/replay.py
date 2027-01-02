@@ -37,8 +37,9 @@ def get_output(p:UOp, renderer:Renderer, asm:bool=False) -> str:
     parts.append("\n\n".join(blocks))
   return "\n".join(parts)
 
-def replay_asm(ast:UOp, code:bytes, arch:str, dispatch:tuple, name:str="", *, backends:tuple[str, ...], asm:bool=False) -> tuple[str, str, tuple]:
-  compare = lift(code, arch, dispatch, name)
+def replay_asm(ast:UOp, code:bytes, arch:str, dispatch:tuple, name:str="", trace:bool=False, *,
+               backends:tuple[str, ...], asm:bool=False) -> tuple[str, str, tuple]:
+  compare = lift(code, arch, dispatch, name, trace)
   good_outs, compare_outs = [], []
   for backend in backends:
     target = Target("AMD", "HIP", {"rdna3":"gfx1100", "rdna4":"gfx1200", "cdna3":"gfx942", "cdna4":"gfx950", "cdna":"gfx950"}[arch]) \

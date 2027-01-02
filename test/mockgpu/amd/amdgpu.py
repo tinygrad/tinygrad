@@ -13,13 +13,19 @@ import tinygrad.runtime.autogen.amd_gpu as amd_gpu, tinygrad.runtime.autogen.am.
 SDMA_MAX_COPY_SIZE = 0x400000
 
 regCOMPUTE_PGM_LO = 0x1bac + amd_gpu.GC_BASE__INST0_SEG0
+regCOMPUTE_PGM_RSRC1 = 0x1bb2 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_PGM_RSRC2 = 0x1bb3 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_TMPRING_SIZE = 0x1bb8 + amd_gpu.GC_BASE__INST0_SEG0
+regCOMPUTE_THREAD_TRACE_ENABLE = 0x1bbe + amd_gpu.GC_BASE__INST0_SEG0
+regCOMPUTE_STATIC_THREAD_MGMT_SE = [x + amd_gpu.GC_BASE__INST0_SEG0 for x in (0x1bb6, 0x1bb7, 0x1bb9, 0x1bba, 0x1bcb, 0x1bcc, 0x1bcd, 0x1bce)]
 regCOMPUTE_USER_DATA_0 = 0x1be0 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_NUM_THREAD_X = 0x1ba7 + amd_gpu.GC_BASE__INST0_SEG0
 regGRBM_GFX_INDEX = 0x2200 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_BASE = 0x39e8 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna3": 0x39e9, "cdna4": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_CTRL = 0x39ec + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_MASK = 0x39ed + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_TOKEN_MASK = 0x39ee + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_WPTR = 0x39ef + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
@@ -192,7 +198,7 @@ class PM4Executor(AMDQueue):
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
     args_addr = self.gpu.regs[regCOMPUTE_USER_DATA_0] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + 1] << 32)
     lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
-    rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
+    rsrc1, rsrc2 = self.gpu.regs.get(regCOMPUTE_PGM_RSRC1), self.gpu.regs[regCOMPUTE_PGM_RSRC2]
 
     prg_sz = 0
     for st,sz in sorted(self.gpu.mapped_ranges):
@@ -209,9 +215,53 @@ class PM4Executor(AMDQueue):
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
-    err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+    sqtt_ses: list[tuple[int, int, int, int, bool]] = []
+    se_wgps_map: dict[int, list[tuple[int, int]]] = {}
+    wg_stride = max_wgs = wg_waves = 1
+    n_wg = max(1, gl[0] * gl[1] * gl[2])
+    if self.gpu.arch == "rdna3" and self.gpu.regs.get(regCOMPUTE_THREAD_TRACE_ENABLE):
+      from test.mockgpu.amd.sqtt import cu_schedule, simulate_dispatch, se_occupancy_events
+      sched = cu_schedule([self.gpu.regs.get(regCOMPUTE_STATIC_THREAD_MGMT_SE[se], 0, 0xffffffff) for se in range(self.gpu.regs.n_se)])
+      pos_map, wg_waves = {k: i for i, k in enumerate(sched)}, max(1, (lc[0] * lc[1] * lc[2] + 31) // 32)
+      wg_stride = max(1, len(sched))
+      for se in range(self.gpu.regs.n_se):
+        ctrl, mask = self.gpu.regs.get(regSQ_THREAD_TRACE_CTRL, se), self.gpu.regs.get(regSQ_THREAD_TRACE_MASK, se)
+        tok_mask, target_cu = self.gpu.regs.get(regSQ_THREAD_TRACE_TOKEN_MASK, se), (((mask >> 9) & 1) << 3) | ((mask >> 4) & 7)
+        if not ((ctrl & 3) and (mask & (1 << 16))): continue
+        if not (se_wgps := [(cu_i, p_i) for (se_i, cu_i), p_i in pos_map.items() if se_i == se and p_i < n_wg]): continue
+        se_wgps_map[se] = se_wgps
+        if (tok_mask & 0x12f) != 0x12f and (pos := pos_map.get((se, target_cu))) is not None and pos < n_wg:
+          sqtt_ses.append((se, mask & 3, target_cu, pos, True))
+        else: sqtt_ses.append((se, 0, se_wgps[0][0], se_wgps[0][1], False))
+      max_wgs = min(max(1, (n_wg - 1) // wg_stride + 1), max(1, 4096 // max(1, len(sqtt_ses) * wg_waves)))
+    trace_out: list | None = [] if sqtt_ses else None
+    err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr, rsrc2, scratch_size,
+                  self.gpu.arch, self.kernel_name, trace_out=trace_out, trace_wg_stride=wg_stride, trace_max_wgs=max_wgs,
+                  trace_wg_offsets=[pos for _, _, _, pos, _ in sqtt_ses] if sqtt_ses else None)
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
+    if sqtt_ses and trace_out:
+      from tinygrad.renderer.amd.sqtt import REG
+      code, slot_off = bytes(to_mv(prg_addr, self.kernel_text_size)), 0
+      sim_cache: dict[tuple, list[tuple]] = {}
+      for se, simd_sel, target_cu, pos, is_itrace in sqtt_ses:
+        se_wgs = min((n_wg - 1 - pos) // wg_stride + 1, max_wgs)
+        se_steps, slot_off = trace_out[slot_off * wg_waves:(slot_off + se_wgs) * wg_waves], slot_off + se_wgs
+        prev = self.gpu.sqtt_events.get(se)
+        base_t = (prev[-1][0] + 64) if prev else 200
+        key = (wg_waves, simd_sel, target_cu, se_wgs, rsrc1, rsrc2, tuple(se_steps))
+        if (base_evs := sim_cache.get(key)) is None:
+          base_evs = sim_cache[key] = simulate_dispatch(code, gl, lc, se_steps, wg_stride, simd_sel=simd_sel, base_t=200, cu=target_cu,
+                                                        wg_offset=pos, rsrc1=rsrc1, rsrc2=rsrc2)
+        if not base_evs: continue
+        shdec = bool((self.gpu.regs.get(regSQ_THREAD_TRACE_TOKEN_MASK, se) >> 16) & 2)
+        regs = [(base_t - 4, REG, {"slot": 4, "hi_byte": 0x82, "subop": 12, "val32": (prg_addr >> 8) & 0xffffffff}),
+                (base_t - 2, REG, {"slot": 4, "hi_byte": 0x82, "subop": 13, "val32": prg_addr >> 40})] if (shdec and prg_addr) else []
+        if is_itrace:
+          se_evs = se_occupancy_events(base_evs, n_wg, wg_waves, wg_stride, se_wgps_map[se], target_cu, 200, base_evs, max_wgs) \
+            if len(se_wgps_map[se]) > 1 else base_evs
+          se_evs = [(t + base_t - 200, c, kw) for t, c, kw in se_evs] if base_t != 200 else se_evs
+        else: se_evs = se_occupancy_events(base_evs, n_wg, wg_waves, wg_stride, se_wgps_map[se], base_t=base_t, max_wgs=max_wgs)
+        if se_evs: self.gpu.sqtt_events.setdefault(se, []).extend(regs + se_evs)
 
   def _exec_indirect_buffer(self, n):
     addr_lo = self._next_dword()
@@ -233,11 +283,23 @@ class PM4Executor(AMDQueue):
         for se in range(self.gpu.regs.n_se):
           self.gpu.regs.grbm_index = 0b011 << 29 | se << 16 # select se, broadcast sa and instance
           self.gpu.regs[regSQ_THREAD_TRACE_STATUS] = 1 << 12 # FINISH_PENDING==0 FINISH_DONE==1 BUSY==0
-          if MOCKGPU_ARCH == "rdna3":
-            buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]&0xf)<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE])<<12
+          if self.gpu.arch == "rdna3":
+            from test.mockgpu.amd.sqtt import encode_sqtt
+            buf_sz_reg = self.gpu.regs[regSQ_THREAD_TRACE_BUF0_SIZE]
+            buf_addr, buf_size = ((buf_sz_reg & 0xf) << 32 | self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE]) << 12, ((buf_sz_reg >> 8) & 0x3fffff) << 12
+            evs = self.gpu.sqtt_events.pop(se, [])
+            mask_reg = self.gpu.regs.get(regSQ_THREAD_TRACE_MASK, se)
+            blob = encode_sqtt(evs, simd_sel=mask_reg & 3, wgp_sel=(mask_reg >> 4) & 7,
+              token_exclude=self.gpu.regs.get(regSQ_THREAD_TRACE_TOKEN_MASK, se) & 0x7ff)[:buf_size & ~31] \
+              if (self.gpu.regs.get(regSQ_THREAD_TRACE_CTRL, se) & 3) or evs else b""
+            off = 0
+            while off < len(blob):
+              chunk = min(len(blob) - off, 0x1000 - ((buf_addr + off) & 0xfff))
+              to_mv(self.gpu.translate_addr(buf_addr + off), chunk)[:] = blob[off:off + chunk]
+              off += chunk
           else:
-            buf_addr = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12
-          wptr_val = ((buf_addr if MOCKGPU_ARCH == "rdna3" else 0) // 32) & 0x1FFFFFFF
+            buf_addr, blob = ((self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_HI])<<32|self.gpu.regs[regSQ_THREAD_TRACE_BUF0_BASE_LO])<<12, b""
+          wptr_val = (((buf_addr + len(blob)) if self.gpu.arch == "rdna3" else 0) // 32) & 0x1FFFFFFF
           self.gpu.regs[regSQ_THREAD_TRACE_WPTR] = wptr_val
         self.gpu.regs.grbm_index = old_idx
       case _: pass # NOTE: for now most events aren't emulated
@@ -310,10 +372,11 @@ class SDMAExecutor(AMDQueue):
     self.rptr[0] += ctypes.sizeof(struct)
 
 class AMDGPURegisters:
-  def __init__(self, n_se:int=6):
-    self.n_se = n_se
+  def __init__(self, n_se:int=6, gpu=None):
+    self.n_se, self.gpu = n_se, gpu
     self.grbm_index = 0b111 << 0x1d # all broadcast. NOTE: only per-se register emulation is currently supported
     self.regs: dict[tuple[int, int], int] = {}
+  def get(self, addr:int, se:int=0, default:int=0) -> int: return self.regs.get((addr, se), default)
   def __getitem__(self, addr:int) -> int:
     if addr == regGRBM_GFX_INDEX: return self.grbm_index
     if regCPG_PERFCOUNTER1_LO <= addr <= regGUS_PERFCOUNTER_HI:
@@ -322,18 +385,20 @@ class AMDGPURegisters:
     return self.regs[(addr, getbits(self.grbm_index, 16, 23))]
   def __setitem__(self, addr:int, val:int):
     if addr == regGRBM_GFX_INDEX: self.grbm_index = val
-    if getbits(self.grbm_index, 31, 31):
-      for se in range(self.n_se): self.regs[(addr, se)] = val
-    else:
-      self.regs[(addr, getbits(self.grbm_index, 16, 23))] = val
+    ses = range(self.n_se) if getbits(self.grbm_index, 31, 31) else (getbits(self.grbm_index, 16, 23),)
+    for se in ses:
+      if addr == regSQ_THREAD_TRACE_CTRL and (val & 3) and not (self.regs.get((addr, se), 0) & 3) and self.gpu is not None:
+        self.gpu.sqtt_events.pop(se, None)
+      self.regs[(addr, se)] = val
 
 class AMDGPU(VirtGPU):
   def __init__(self, gpuid):
     super().__init__(gpuid)
-    self.regs = AMDGPURegisters()
+    self.regs = AMDGPURegisters(gpu=self)
     self.mapped_ranges = set()
     self.queues = []
     self.arch = MOCKGPU_ARCH
+    self.sqtt_events: dict[int, list[tuple]] = {}
 
   def translate_addr(self, addr:int) -> int: return addr
   def map_range(self, vaddr, size): self.mapped_ranges.add((vaddr, size))
