@@ -99,7 +99,12 @@ def main():
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
     ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
-    if args.jit: args.max_context, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
+    if args.jit:
+      meta = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
+      if len(meta) == 3:
+        args.max_context, n_draft, shapes = meta
+        args.slots = 0
+      else: args.max_context, args.slots, n_draft, shapes = meta
     if args.export or args.jit:
       if path.is_dir():
         hf = Transformer.hf_load(path, shard=args.shard)
@@ -117,8 +122,11 @@ def main():
           (table := GGUFPackedTable(ple_entry)).rows = rows
           ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, args.max_context))
       spec_jit = jits.pop("spec", None)
+      prefill_jits = {tuple(map(int, k.split('_')[1:])):jit for k,jit in jits.items() if k.startswith('prefill_')}
+      rollout_jits = {int(k.split('_')[1]):jit for k,jit in jits.items() if k.startswith('rollout_')}
       model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
-        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens']))
+                        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, prefill_jits=prefill_jits, rollout_jits=rollout_jits,
+                        vocab_size=(kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens'])), max_slots=args.slots)
     elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard, max_slots=args.slots)
     else:
       draft = ggufs[1] if args.draft else None
@@ -156,8 +164,12 @@ def main():
 
   if args.export:
     caches = [Tensor(u.storage_base) for u in model.caches]
-    metadata = {"llm":str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-    jits = {str(cs):jit for cs, jit in model.jits.items()}
+    metadata = {"llm":str((model.max_context, model.max_slots, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+    prefill = {(k if isinstance(k, tuple) else (k, model._buckets[-1] if model._buckets else 1)):jit
+               for k,jit in model.prefill_jits.items() if jit.captured is not None}
+    jits = {str(cs):jit for cs,jit in model.jits.items() if not model.max_slots and jit.captured is not None} if not model.max_slots else {
+      **{f'prefill_{B}_{T}':jit for (B,T),jit in prefill.items()},
+      **{f'rollout_{B}':jit for B,jit in model.rollout_jits.items() if jit.captured is not None}}
     if model.spec_jit is not None: jits["spec"] = model.spec_jit
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 

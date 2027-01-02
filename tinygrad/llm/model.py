@@ -1233,7 +1233,8 @@ class Transformer(LLMRunner):
                      _ring_size(config, chunk_size) if config.sliding_window else 0,
                      recurrent=has_recurrent_block or bool(config.dflash or config.rel_attn or config.compress_ratios),
                      ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')], vocab_size=config.vocab_size,
-                     spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0)
+                     spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0,
+                     max_slots=config.max_slots)
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     cache_slots:StartPos = ()
@@ -1274,7 +1275,7 @@ class Transformer(LLMRunner):
       return h, idx_mask, pre
     return [*self.blk[:loop.start], run_loop, *self.blk[loop.end:]]
 
-  def __call__(self, tokens:Tensor, start_pos:StartPos, temperature:Tensor, cache_slots:tuple[int, ...]|None=None) -> Tensor:
+  def __call__(self, tokens:Tensor, start_pos:StartPos, temperature:Tensor, cache_slots:tuple[int, ...]|None=None, prefill:bool|None=None) -> Tensor:
     assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
     slots:StartPos = ()
     if self.config.max_slots:
