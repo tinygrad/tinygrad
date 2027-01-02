@@ -43,7 +43,7 @@ def assemble_linear(prg:UOp, arch:str) -> bytes:
   for u in sink.toposort():
     if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL and u.arg.name == "scratch": scratch_size += u.max_numel() * u.dtype.itemsize
     elif u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL: lds_size += u.max_numel() * u.dtype.itemsize
-    elif u.op is Ops.SPECIAL: (lids if u.arg[0] == "l" else gids).add(int(u.arg[-1]))
+    elif u.op is Ops.SPECIAL: lids.add(int(u.arg[-1])) if u.arg[0] == "l" else gids.add(int(u.arg[-1]))
     elif u.op is Ops.RANGE and u.axis_type is AxisType.WARP and u.src[0].arg == 64: wave32 = True
   code_bytes = b"".join(inst.to_bytes() for inst in insts)
 
