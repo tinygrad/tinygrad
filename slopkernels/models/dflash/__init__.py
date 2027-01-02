@@ -202,21 +202,21 @@ class DFlashDrafter:
     return drafts_out, draft_probs
 
   def verify(self, logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
-    V = self.n_draft + 1
+    V, lg_pv, dp_pv = self.n_draft + 1, int(logits.shape[-1]), int(draft_probs.shape[-1])
     chunks = 128 if self.vocab_size >= 4096 else 32
     temp = temperature.to(self.dev).float().reshape(1)
     seed, cnt = Tensor._next_counter(self.dev, 1)
-    k1 = DK.verify_stage1(V, self.vocab_size, self.padded_vocab, chunks, scale=self.logit_scale, softcap=self.logit_softcap, lg_dt=logits.dtype)
+    k1 = DK.verify_stage1(V, self.vocab_size, lg_pv, chunks, scale=self.logit_scale, softcap=self.logit_softcap, lg_dt=logits.dtype)
     ch_max, ch_sum, ch_gi = ops.run_uop(k1, (self._alloc((V, chunks)), self._alloc((V, chunks)), self._alloc((V, chunks), dtypes.int32)),
                                         logits, temp)
     row_max, row_sum, greedy_tok = ops.run_uop(DK.verify_stage2(V, chunks),
                                                (self._alloc((V,)), self._alloc((V,)), self._alloc((V,), dtypes.int32)),
                                                ch_max, ch_sum, ch_gi)
-    k3 = DK.verify_sample_part(V, self.vocab_size, self.padded_vocab, chunks, scale=self.logit_scale, softcap=self.logit_softcap,
+    k3 = DK.verify_sample_part(V, self.vocab_size, lg_pv, dp_pv, chunks, scale=self.logit_scale, softcap=self.logit_softcap,
                                lg_dt=logits.dtype, dp_dt=draft_probs.dtype)
     ch_sv, ch_si = ops.run_uop(k3, (self._alloc((V, chunks)), self._alloc((V, chunks), dtypes.int32)),
                                logits, draft_probs, row_max, row_sum, temp, seed, cnt)
-    k4 = DK.verify_finalize(V, self.vocab_size, self.padded_vocab, chunks, scale=self.logit_scale, softcap=self.logit_softcap,
+    k4 = DK.verify_finalize(V, self.vocab_size, lg_pv, dp_pv, chunks, scale=self.logit_scale, softcap=self.logit_softcap,
                             lg_dt=logits.dtype, dp_dt=draft_probs.dtype)
     return ops.run_uop(k4, (self._alloc((1, V + 1), dtypes.int32),),
                        tokens, logits, draft_probs, row_max, row_sum, greedy_tok, ch_sv, ch_si, temp, seed, cnt)[0]

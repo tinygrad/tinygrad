@@ -607,14 +607,14 @@ def verify_stage2(V_tok:int, chunks:int) -> UOp:
   return st.end(lane, t).sink(arg=KernelInfo(name="dflash_verify_stage2", opts_to_apply=()))
 
 @functools.cache
-def verify_sample_part(V_tok:int, vocab_size:int, PV:int, chunks:int, *, scale:float, softcap:float,
+def verify_sample_part(V_tok:int, vocab_size:int, lg_pv:int, dp_pv:int, chunks:int, *, scale:float, softcap:float,
                        lg_dt:DType, dp_dt:DType) -> UOp:
   """Stochastic residual Gumbel-max sampling stage; early-returns immediately when temp <= 0."""
-  assert V_tok >= 2 and 1 <= vocab_size <= PV and chunks >= 1
+  assert V_tok >= 2 and 1 <= vocab_size <= min(lg_pv, dp_pv) and chunks >= 1
   n_draft = V_tok - 1
   ch_sv, ch_si = _p(0, (V_tok, chunks), dtypes.float32), _p(1, (V_tok, chunks), dtypes.int32)
-  logits = _p(2, (1, V_tok, PV), lg_dt)
-  draft_probs = _p(3, (1, n_draft, PV), dp_dt)
+  logits = _p(2, (1, V_tok, lg_pv), lg_dt)
+  draft_probs = _p(3, (1, n_draft, dp_pv), dp_dt)
   row_max, row_sum = _p(4, (V_tok,), dtypes.float32), _p(5, (V_tok,), dtypes.float32)
   temp, seed, cnt = _p(6, (1,), dtypes.float32), _p(7, (2,), dtypes.uint32), _p(8, (2,), dtypes.uint32)
 
@@ -666,15 +666,15 @@ def verify_sample_part(V_tok:int, vocab_size:int, PV:int, chunks:int, *, scale:f
   return st.end(lane, wave, c, t).sink(arg=KernelInfo(name="dflash_verify_sample_part", opts_to_apply=()))
 
 @functools.cache
-def verify_finalize(V_tok:int, vocab_size:int, PV:int, chunks:int, *, scale:float, softcap:float,
+def verify_finalize(V_tok:int, vocab_size:int, lg_pv:int, dp_pv:int, chunks:int, *, scale:float, softcap:float,
                     lg_dt:DType, dp_dt:DType) -> UOp:
   """1-WG finalize of DFlash verify: produces (1, V_tok + 1) int32 = [*output_tokens, n_accepted]."""
-  assert 2 <= V_tok <= 32 and 1 <= vocab_size <= PV and chunks >= 1
+  assert 2 <= V_tok <= 32 and 1 <= vocab_size <= min(lg_pv, dp_pv) and chunks >= 1
   n_draft = V_tok - 1
   out = _p(0, (1, V_tok + 1), dtypes.int32)
   tokens = _p(1, (1, V_tok), dtypes.int32)
-  logits = _p(2, (1, V_tok, PV), lg_dt)
-  draft_probs = _p(3, (1, n_draft, PV), dp_dt)
+  logits = _p(2, (1, V_tok, lg_pv), lg_dt)
+  draft_probs = _p(3, (1, n_draft, dp_pv), dp_dt)
   row_max, row_sum, greedy_tok = _p(4, (V_tok,), dtypes.float32), _p(5, (V_tok,), dtypes.float32), _p(6, (V_tok,), dtypes.int32)
   ch_sv, ch_si = _p(7, (V_tok, chunks), dtypes.float32), _p(8, (V_tok, chunks), dtypes.int32)
   temp, seed, cnt = _p(9, (1,), dtypes.float32), _p(10, (2,), dtypes.uint32), _p(11, (2,), dtypes.uint32)

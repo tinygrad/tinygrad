@@ -325,6 +325,24 @@ class TestInkling2(unittest.TestCase):
       check_supported("deepseek41", "AMD", draft=False)
       with self.assertRaises(RuntimeError): check_supported("inkling2_loop", "AMD", draft=True)
 
+  def test_dflash_independent_output_vocab_padding(self):
+    from slopkernels.models.dflash import DFlashDrafter
+    kv, entries, _ = _make_inkling2_entries(np.random.default_rng(5), ctx=32, smoke=True)
+    dkv, dentries = _make_dflash_entries(np.random.default_rng(6), ctx=32, targets=(0, 2, 3))
+    V, PV, D, n_draft = 60, 64, 64, 3
+    with Context(DEV="CPU"):
+      weights: dict[str, Tensor] = {
+        "token_embd.weight": Tensor.zeros(PV, D, device="CPU"),
+        "output.weight": Tensor.zeros(PV, D, device="CPU"),
+        "dflash.output.weight": Tensor.zeros(V, D, device="CPU"),
+      }
+      for k, (raw, sh, _) in dentries.items(): weights["dflash." + k] = Tensor.zeros(*sh, device="CPU")
+      dr = DFlashDrafter({**kv, **dkv}, weights, vocab_size=V, max_context=32, cs_list=(1,), flen=32, max_phys=32, n_draft=n_draft)
+      self.assertEqual(dr.padded_vocab, V)
+      out = dr.verify(Tensor.zeros(1, n_draft + 1, PV, device="CPU"), Tensor.zeros(1, n_draft, V, device="CPU"),
+                      Tensor.zeros(1, n_draft + 1, dtype=dtypes.int32, device="CPU"), Tensor([0.0], device="CPU"))
+      self.assertEqual(out.shape, (1, n_draft + 2))
+
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "requires real AMD execution")
   def test_dflash_and_small_batch_kernels_l1(self):
     if _amd_rdna_target() is None: self.skipTest("AMD RDNA3/4 HIP renderer required")
@@ -364,11 +382,11 @@ class TestInkling2(unittest.TestCase):
                                  st_in, Tensor([bad_tok], dtype=dtypes.int32, device=dev).realize(), h_mk, m_cache, w1, jpw, jpb, 0)
       self.assertTrue(np.isfinite(s_out.numpy()).all() and np.isfinite(m_out.numpy()).all())
 
-    # 3) DFlash verify_* OOB draft token (-1, V) + temp=1.0 statistical rejection sampling check
-    V_tok, PV, chunks = 4, 64, 4
+    # 3) DFlash verify_* OOB draft token (-1, V) + mismatched lg_pv/dp_pv + temp=1.0 statistical rejection sampling check
+    V_tok, PV, DP_PV, chunks = 4, 64, V, 4
     lg_np = np.full((1, V_tok, PV), -5.0, np.float32)
     lg_np[0, 0, 5], lg_np[0, 1, 7], lg_np[0, 2, 9], lg_np[0, 3, 11] = 8.0, 8.0, 8.0, 8.0
-    dp_np = np.full((1, V_tok - 1, PV), 1.0 / V, np.float32)
+    dp_np = np.full((1, V_tok - 1, DP_PV), 1.0 / V, np.float32)
     lg_t, dp_t = Tensor(lg_np, device=dev).realize(), Tensor(dp_np, device=dev).realize()
     tok_oob = Tensor([[0, -1, V, 9]], dtype=dtypes.int32, device=dev).realize()
     t0 = Tensor([0.0], dtype=dtypes.float32, device=dev).realize()
@@ -376,15 +394,15 @@ class TestInkling2(unittest.TestCase):
     cm, cs, cgi = ops.run_uop(DK.verify_stage1(V_tok, V, PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32),
                               (alloc((V_tok, chunks)), alloc((V_tok, chunks)), alloc((V_tok, chunks), dtypes.int32)), lg_t, t0)
     rm, rs, gt = ops.run_uop(DK.verify_stage2(V_tok, chunks), (alloc((V_tok,)), alloc((V_tok,)), alloc((V_tok,), dtypes.int32)), cm, cs, cgi)
-    csv, csi = ops.run_uop(DK.verify_sample_part(V_tok, V, PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
+    csv, csi = ops.run_uop(DK.verify_sample_part(V_tok, V, PV, DP_PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
                            (alloc((V_tok, chunks)), alloc((V_tok, chunks), dtypes.int32)), lg_t, dp_t, rm, rs, t0, sd, ct)
-    (vout,) = ops.run_uop(DK.verify_finalize(V_tok, V, PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
+    (vout,) = ops.run_uop(DK.verify_finalize(V_tok, V, PV, DP_PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
                           (alloc((1, V_tok + 1), dtypes.int32),), tok_oob, lg_t, dp_t, rm, rs, gt, csv, csi, t0, sd, ct)
     self.assertEqual(vout.numpy()[0].tolist(), [5, 7, 9, 11, 0])
     # Stochastic temp=1.0 rejection sampling statistical check (tp=[0.25, 0.75], dp=[0.75, 0.25], draft tok=0 -> P(accept)=1/3, reject->1)
     lg_st = np.full((1, V_tok, PV), -30.0, np.float32)
     lg_st[0, :, 0], lg_st[0, :, 1] = np.log(0.25), np.log(0.75)
-    dp_st = np.zeros((1, V_tok - 1, PV), np.float32)
+    dp_st = np.zeros((1, V_tok - 1, DP_PV), np.float32)
     dp_st[0, :, 0], dp_st[0, :, 1] = 0.75, 0.25
     lg_st_t, dp_st_t = Tensor(lg_st, device=dev).realize(), Tensor(dp_st, device=dev).realize()
     tok_st = Tensor([[0, 0, 0, 0]], dtype=dtypes.int32, device=dev).realize()
@@ -397,9 +415,9 @@ class TestInkling2(unittest.TestCase):
     acc0 = 0
     for _ in range(96):
       sd1, ct1 = Tensor._next_counter(dev, 1)
-      csv1, csi1 = ops.run_uop(DK.verify_sample_part(V_tok, V, PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
+      csv1, csi1 = ops.run_uop(DK.verify_sample_part(V_tok, V, PV, DP_PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
                                (alloc((V_tok, chunks)), alloc((V_tok, chunks), dtypes.int32)), lg_st_t, dp_st_t, rm1, rs1, t1, sd1, ct1)
-      (vo1,) = ops.run_uop(DK.verify_finalize(V_tok, V, PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
+      (vo1,) = ops.run_uop(DK.verify_finalize(V_tok, V, PV, DP_PV, chunks, scale=1.0, softcap=0.0, lg_dt=dtypes.float32, dp_dt=dtypes.float32),
                            (alloc((1, V_tok + 1), dtypes.int32),), tok_st, lg_st_t, dp_st_t, rm1, rs1, gt1, csv1, csi1, t1, sd1, ct1)
       r0 = vo1.numpy()[0]
       self.assertIn(int(r0[0]), (0, 1))
