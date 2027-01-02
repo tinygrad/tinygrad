@@ -72,9 +72,15 @@ def _pin_f32(v:UOp, *deps:UOp) -> UOp:
 def _perm_alignbyte(hi:UOp, lo:UOp, sh:int|UOp) -> UOp:
   return _nat("__builtin_amdgcn_alignbyte({}, {}, {})", dtypes.uint32, hi.cast(dtypes.uint32), lo.cast(dtypes.uint32),
               sh.cast(dtypes.uint32) if isinstance(sh, UOp) else UOp.const(sh, dtypes.uint32))
-def _splat_h2(u:UOp) -> UOp: return _amd_byte_perm(u, u, UOp.const(0x01000100, dtypes.uint32)).reshape((1,)).bitcast(dtypes.half)
+def _splat_u32(u:UOp) -> UOp: return _amd_byte_perm(u, u, UOp.const(0x01000100, dtypes.uint32))
+def _splat_h2(u:UOp) -> UOp: return _splat_u32(u).reshape((1,)).bitcast(dtypes.half)
 def _f32_to_h2(v:UOp) -> UOp: return _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {0}))", dtypes.uint32, v)
-def _splat_f_h2(f:UOp) -> UOp: return _splat_h2(f.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32))
+def _pk_mul_h2(a:UOp, b:UOp) -> UOp:
+  h2t = "_Float16 __attribute__((ext_vector_type(2)))"
+  c = f"__builtin_bit_cast(unsigned int, __builtin_bit_cast({h2t}, (unsigned int)({{0}})) * __builtin_bit_cast({h2t}, (unsigned int)({{1}})))"
+  return _nat(c, dtypes.uint32, a, b).reshape((1,)).bitcast(dtypes.half)
+def _splat_f_u32(f:UOp) -> UOp: return _splat_u32(f.cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32))
+def _splat_f_h2(f:UOp) -> UOp: return _splat_f_u32(f).reshape((1,)).bitcast(dtypes.half)
 def _load_byte(raw:UOp, base:UOp, off:int|UOp) -> UOp:
   w = raw.dtype.itemsize
   return raw[base + off // w].cast(dtypes.uint32) >> _sh((off % w) * 8) & 255
@@ -558,7 +564,7 @@ def _quant_q8_1_kernel(xq:UOp, xds:UOp, x:UOp, tokens:UOp, in_features:UOp) -> U
   ).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_quant_q8_1", opts_to_apply=()))
 
 def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
-                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=()) -> UOp:
+                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), fill_rid:int=22) -> UOp:
   z = UOp.const(0.0, dtypes.float32)
   def ld(p:UOp, lanes:int|None=None, st:bool|None=None) -> UOp:
     s_ = stream_w if st is None else st
@@ -567,10 +573,10 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     arr = UOp.alloc(v.shape, dtypes.uint32, addrspace=AddrSpace.REG)
     return arr.after(arr.after(*deps).store(v))
   def fill8(fn_w:Callable[[UOp], UOp]) -> UOp:
-    j = UOp.range(8, 22)
+    j = UOp.range(8, fill_rid)
     return wr.after(*deps)[j].store(fn_w(j)).end(j)
   def fill4_pairs(fn_p:Callable[[UOp], tuple[UOp, UOp]]) -> UOp:
-    j = UOp.range(4, 22)
+    j = UOp.range(4, fill_rid)
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
@@ -1115,7 +1121,7 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
   if q == IQ3_XXS:
     sc_w, d_u = reg[bi, 2].load(), reg[bi, 3].load()
     sc_f = _half(d_u) * ((sc_w >> 28).float() + 0.5) * 32.0
-    sc2, k_r, p_r, m_r = _splat_f_h2(sc_f), UOp.range(2, rid + 1), UOp.range(2, rid + 2), UOp.range(2, rid + 3)
+    sc2, k_r, p_r, m_r = _splat_f_u32(sc_f), UOp.range(2, rid + 1), UOp.range(2, rid + 2), UOp.range(2, rid + 3)
     qw = reg[bi, k_r].load()
     sgn = _iq_even_signs((sc_w >> _sh((k_r * 2 + p_r) * 7)) & 127)
     g_idx, s4 = (qw >> _sh((p_r * 2 + m_r) * 8)) & 255, sgn >> _sh(m_r * 4)
@@ -1123,21 +1129,21 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
     h0, h1 = g0.reshape((1,)).bitcast(dtypes.half), g1.reshape((1,)).bitcast(dtypes.half)
     e0 = UOp.stack((h0[0].float() * sc_f).cast(dtypes.half), (h0[1].float() * sc_f).cast(dtypes.half))
     e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
-    return UOp.group(td[k_r, p_r * 2 + m_r, 0].store(exact_q.where(e0, h0 * sc2)),
-                     td[k_r, p_r * 2 + m_r, 1].store(exact_q.where(e1, h1 * sc2))).end(m_r, p_r, k_r)
+    return UOp.group(td[k_r, p_r * 2 + m_r, 0].store(exact_q.where(e0, _pk_mul_h2(g0, sc2))),
+                     td[k_r, p_r * 2 + m_r, 1].store(exact_q.where(e1, _pk_mul_h2(g1, sc2)))).end(m_r, p_r, k_r)
   if q == IQ3_S:
     sub, sg_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load(), reg[bi, 5].load()
     qh = (qh_w >> _sh((sub & 1) * 8)) & 255
     sc_f = _half(d_u) * (1 + 2 * ((sc_w >> _sh((sub & 3) * 4)) & 15)).float()
-    sc2, k_r, j_r = _splat_f_h2(sc_f), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    sc2, k_r, j_r = _splat_f_u32(sc_f), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
     qw, j8 = reg[bi, k_r].load(), k_r * 4 + j_r
     g_idx, s4 = ((qw >> _sh(j_r * 8)) & 255) | (((qh >> _sh(j8)) & 1) << 8), sg_w >> _sh(j8 * 4)
     g0, g1 = grid[g_idx * 2].load() ^ _sign_h2(s4), grid[g_idx * 2 + 1].load() ^ _sign_h2(s4 >> 2)
     h0, h1 = g0.reshape((1,)).bitcast(dtypes.half), g1.reshape((1,)).bitcast(dtypes.half)
     e0 = UOp.stack((h0[0].float() * sc_f).cast(dtypes.half), (h0[1].float() * sc_f).cast(dtypes.half))
     e1 = UOp.stack((h1[0].float() * sc_f).cast(dtypes.half), (h1[1].float() * sc_f).cast(dtypes.half))
-    return UOp.group(td[k_r, j_r, 0].store(exact_q.where(e0, h0 * sc2)),
-                     td[k_r, j_r, 1].store(exact_q.where(e1, h1 * sc2))).end(j_r, k_r)
+    return UOp.group(td[k_r, j_r, 0].store(exact_q.where(e0, _pk_mul_h2(g0, sc2))),
+                     td[k_r, j_r, 1].store(exact_q.where(e1, _pk_mul_h2(g1, sc2)))).end(j_r, k_r)
   if q == IQ2_S:
     sub, q_w, s_w, qh_w, sc_w, d_u = gbg % 8, reg[bi, 0].load(), reg[bi, 1].load(), reg[bi, 2].load(), reg[bi, 3].load(), reg[bi, 4].load()
     qh, sc_b, d_b = (qh_w >> _sh((sub & 1) * 8)) & 255, (sc_w >> _sh((sub & 1) * 8)) & 255, _half(d_u) * 0.25

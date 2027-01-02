@@ -1,6 +1,7 @@
 import itertools
+from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import dedup, get_single_element
-from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
+from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat, Reg
 from tinygrad.renderer.x86 import vdef, register_choices, LinearContext
 
 # ops that participate in register allocation
@@ -32,17 +33,18 @@ class LinearScanRegallocContext:
     live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
     live_ins: list[dict[UOp, UOp]] = [] # mapping from virtual to real at loop entry
 
-    def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
-      live_inv = {v:k for k,v in live.items()}
+    def alloc(cons:tuple[Reg, ...], i:int) -> UOp:
+      live_inv = {v.arg.slot:k for k,v in live.items()}
       # allocate the best register. Registers not in live or not used again are free and have priority,
       # otherwise pick the one with the furthest next use. Regs that appear first in cons have priority in case of a tie
-      reg,vreg = max(((r,live_inv.get(r)) for r in cons),
+      slot,vreg = max(((r,live_inv.get(r)) for c in cons for r in c.nums),
                     key=lambda rv: next((j-i for j in ([] if rv[1] is None else lr[rv[1]]) if j >= i), len(uops)))
-      return live.pop(vreg) if vreg is not None else reg
+      return live.pop(vreg) if vreg is not None else UOp.placeholder((1,), dtypes.uint64, slot, AddrSpace.REG)
 
     # assign register to spilled virtual and record load to be emitted before current uop, also assign it a stack slot
-    def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
-      r = alloc(cons if cons is not None else choices[v], i)
+    def fill(v:UOp, i:int, r:UOp|None=None) -> UOp:
+      if r is None: r = alloc(choices[v], i)
+      elif (prev:=next((k for k,p in live.items() if p is r), None)) is not None: live.pop(prev)
       if v not in self.spills: self.spills[v] = ctx.assign_spill_slot(r)
       self.insert_before.setdefault(i, []).append((v, r))
       return r
@@ -68,7 +70,7 @@ class LinearScanRegallocContext:
         live_in: dict[UOp, UOp] = {}
         for v in sorted_uses:
           # if all the possible registers are already in live_in there's no space for this var
-          if set(choices[v]).issubset(live_in.values()): continue
+          if {i for c in choices[v] for i in c.nums}.issubset(r.arg.slot for r in live_in.values()): continue
           if v not in live: live[v] = fill(v, i)
           live_in[v] = live[v]
         live_ins.append(live_in)
@@ -79,7 +81,7 @@ class LinearScanRegallocContext:
         # TODO: don't reload if first use in loop is a load
         live_in = live_ins.pop()
         for v,r in live_in.items():
-          if live.get(v) is not r: live[v] = fill(v, i, (r,))
+          if live.get(v) is not r: live[v] = fill(v, i, r)
         # a spilled var that only got a register inside the loop must be forced to reload from spill slot
         for v in list(live.keys()):
           if v in self.spills and v not in live_in: live.pop(v)

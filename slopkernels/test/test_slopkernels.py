@@ -212,6 +212,75 @@ class TestSlopKernelsUIR(unittest.TestCase):
                 B=1, H=2, H_KV=1, m_blks=1, d_blks=1, n_blks=4, valid_kv_offset=0, q_start_from_end=1, window=0, ring=0, extent=0).numpy()
     np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 64, causal=True), rtol=5e-3, atol=5e-3)
 
+  def test_slot_flash_decode(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(123)
+    B, S, H, HKV, N, D = 2, 3, 2, 1, 128, 64
+    q_np = rng.standard_normal((B,H,1,D)).astype(np.float16)
+    for positions, slots, poison in (([37,11],[2,0],True), ([5,70],[0,2],False), ([63,64],[1,2],False)):
+      with self.subTest(positions=positions, slots=slots):
+        kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+        if poison:
+          kv_np[:,1] = np.nan
+          for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
+        info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
+        got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info,
+                    B=B, cache_rows=S, H_KV=HKV, G=H//HKV, d_blks=D//64, n_blks=N//64, C=min(max(1, max(8, 64//(B*HKV))), 64, N//64),
+                    valid_kv_offset=1, arch=tgt[0]).numpy()
+        ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
+        np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
+    from tinygrad.llm import ops
+    oversized = _rt(np.zeros((65,2,HKV,N,D),dtype=np.float16))
+    self.assertIsNone(ops.flash_attn(_rt(q_np[:1]),oversized,(0,),sw=0,causal=True,ring=0,cache_slots=(2,)))
+
+  def test_slot_flash_decode_single_chunk(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(124)
+    B, S, H, HKV, N, D = 2, 3, 2, 1, 64, 64
+    positions, slots = [0, N-1], [2, 0]
+    q_np = rng.standard_normal((B,H,1,D)).astype(np.float16)
+    kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+    kv_np[:,1] = np.nan
+    for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
+    info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
+    got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info,
+                B=B, cache_rows=S, H_KV=HKV, G=H//HKV, d_blks=1, n_blks=1, C=1, valid_kv_offset=1, arch=tgt[0]).numpy()
+    ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
+    np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
+
+  def test_slot_flash_decode_direct(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(125)
+    B, S, H, HKV, N, D = 32, 32, 1, 1, 128, 64
+    positions, slots = [(i*17+5)%N for i in range(B)], [(i*7)%S for i in range(B)]
+    q_np = rng.standard_normal((B,H,1,D)).astype(np.float16)
+    kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+    for p,s in zip(positions,slots): kv_np[:,s,:,p+1:,:] = np.nan
+    info = _rt(np.array([positions,slots],dtype=np.int32),dtypes.int32)
+    kw = dict(B=B, cache_rows=S, H_KV=HKV, G=1, d_blks=1, n_blks=2, C=2, valid_kv_offset=1, arch=tgt[0])
+    self.assertEqual(unwrap(slopkernels.get("amd_flash_decode_slots")).specialize(**kw).arg.name, "flash_decode_direct")
+    got = _krun("amd_flash_decode_slots", (B,H,1,D), dev, _rt(q_np), _rt(kv_np), info, **kw).numpy()
+    ref = np.concatenate([_sdpa_ref(q_np[b:b+1], kv_np[:,s:s+1], p+1) for b,(p,s) in enumerate(zip(positions,slots))],axis=0)
+    np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
+
+  def test_slot_flash_prefill(self):
+    dev, tgt = self._require_amd(no_cdna=True)
+    if tgt[0] != 12: self.skipTest("slot prefill currently targets RDNA4")
+    rng = np.random.default_rng(321)
+    S,H,HKV,D = 3,2,1,64
+    for N,sp,T,slot in ((64,17,32,2),(128,17,32,2),(128,17,16,1),(128,32,32,0)):
+      with self.subTest(N=N,sp=sp,T=T,slot=slot):
+        q_np = rng.standard_normal((1,H,32,D)).astype(np.float16)
+        kv_np = rng.standard_normal((2,S,HKV,N,D)).astype(np.float16)
+        for s in range(S):
+          if s != slot: kv_np[:,s] = np.nan
+        kv_np[:,slot,:,sp+T:,:] = np.nan
+        got = _krun("rdna4_flash_attn_slots", (1,H,32,D), dev, _rt(q_np), _rt(kv_np), UOp.const(sp), UOp.const(T), UOp.const(slot),
+                    cache_rows=S, H=H, H_KV=HKV, m_blks=1, d_blks=D//64, n_blks=N//32,
+                    valid_kv_offset=0, q_start_from_end=0).numpy()[:,:,:T]
+        ref = _sdpa_ref(q_np[:,:,:T], kv_np[:,slot:slot+1], sp+T, causal=True)
+        np.testing.assert_allclose(got,ref,rtol=5e-3,atol=5e-3)
+
   def test_exact_gdn_and_hc(self):
     dev, tgt = self._require_amd()
     rng = np.random.default_rng(33)
@@ -797,7 +866,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # fail-fast on unsupported draft arch, unsupported arch, and non-RDNA device
     with Context(SLOP=2):
       with patch("tinygrad.llm.model.gguf_parse",
-                 side_effect=[({"general.architecture": "muse-glimmer"}, {}), ({"general.architecture": "dflash"}, {})]):
+                 side_effect=[({"general.architecture": "qwen35"}, {}), ({"general.architecture": "dflash"}, {})]):
         with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf", draft="draft.gguf")
       with patch("tinygrad.llm.model.gguf_parse", return_value=({"general.architecture": "llama"}, {})):
         with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf")
@@ -950,6 +1019,54 @@ class TestSlopKernelsUIR(unittest.TestCase):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
     for n_kv, seed in ((2, 203), (1, 204)):
       with self.subTest(n_kv=n_kv): self._run_muse_equiv(shard=2, n_kv=n_kv, seed=seed, plen=4, steps=2, swa_pat=(False,), ctx=16)
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_muse_dflash_equiv_to_spec(self):
+    self._require_amd(no_cdna=True)
+    from tinygrad.llm.model import Transformer
+    from tinygrad.llm.runner import LLMRunner
+    from slopkernels.specs.muse import MuseConfig, muse_spec
+    rng, ctx, D, R = np.random.default_rng(109), 16, 64, 16
+    kv, entries, w_ref = self._make_muse_entries(rng, n_heads=1, n_kv=1, swa_pat=(True,), ctx=ctx)
+    V = kv["muse-glimmer.vocab_size"]
+    dkv = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 4, "dflash.embedding_length": D,
+           "dflash.feed_forward_length": D, "dflash.attention.head_count": 2, "dflash.attention.head_count_kv": 1,
+           "dflash.attention.key_length": D, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
+           "dflash.attention.sliding_window_pattern": [True], "dflash.rope.freq_base": 500000.0, "dflash.context_length": ctx,
+           "dflash.conv_kernel_size": 2, "dflash.conv_group_size": 16, "dflash.selector_rank": R, "dflash.selector_top_k": 32,
+           "dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": V - 1}
+    dentries, _, add_q, add_f = self._fake_gguf_builders(rng)
+    def add_bf16(nm:str, sh:tuple[int, ...], a:np.ndarray|None=None):
+      a = rng.normal(0.0, 0.1, sh).astype(np.float32) if a is None else a.astype(np.float32)
+      dentries[nm] = (Tensor((a.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1), device="CPU"), sh, 30)
+    add_q("fc.weight", D, 2 * D)
+    for nm in ("enc.output_norm", "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm"):
+      add_f(nm + ".weight", (D,))
+    for p in ("blk.0.attn_conv_", "blk.0.ffn_conv_"):
+      add_f(p + "base", (2, 2, D), 0.25, 0.05)
+      add_bf16(p + "proj.weight", (16, D))
+    for nm, o, inf in (("attn_q", 2 * D, D), ("attn_k", D, D), ("attn_v", D, D), ("attn_output", D, 2 * D),
+                       ("ffn_gate", D, D), ("ffn_up", D, D), ("ffn_down", D, D)): add_q("blk.0." + nm + ".weight", o, inf)
+    prompt, cfg = [int(x) for x in np.random.default_rng(113).integers(0, V, size=4)], MuseConfig.from_kv(kv, w_ref, ctx)
+    with Context(DEV="CPU"):
+      t0 = int(muse_spec(Tensor([prompt], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
+      t1 = int(muse_spec(Tensor([prompt + [t0]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
+    sp, ss = np.zeros((V, R), np.float32), np.zeros((V, R), np.float32)
+    sp[t0, 0], ss[t1, 0] = -10.0, 20.0
+    for nm, sh, arr in (("selector_hidden.weight", (R, D), np.full((R, D), 0.5, np.float32)),
+                        ("selector_predecessor.weight", (V, R), sp), ("selector_successor.weight", (V, R), ss)): add_bf16(nm, sh, arr)
+    with Context(SLOP=2):
+      m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=2)
+      assert isinstance(m, LLMRunner) and m.spec_jit is not None
+      rec, orig_jit = [], m.spec_jit
+      m.spec_jit = lambda *a: (r := orig_jit(*a), rec.append(tuple(map(int, r.flatten().data()))))[0]  # type: ignore[assignment]
+      gen, gen_s = m.generate(list(prompt), temperature=0.0), m.generate(list(prompt), temperature=0.7)
+      got, samps = [next(gen) for _ in range(3)], [next(gen_s) for _ in range(3)]
+    with Context(DEV="CPU"):
+      ref_lg = muse_spec(Tensor([prompt + got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, len(prompt) - 1:, :V].numpy()
+    self.assertEqual(got, ref_lg.argmax(-1).tolist())
+    self.assertTrue(any(r[-1] > 0 for r in rec) and any(r[-1] == 0 for r in rec), f"expected accepted & rejected steps, got {rec}")
+    self.assertTrue(all(0 <= s < V for s in samps))
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
   def test_qwen35_jits_equiv_to_spec(self):
