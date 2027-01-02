@@ -6,7 +6,8 @@ from tinygrad.mixin.movement import MovementMixin
 from tinygrad.mixin.reduce import ReduceMixin
 from tinygrad.uop import Ops, GroupOp
 from tinygrad.uop.ops import _broadcast_shape, resolve, smax, smin, identity_element, to_max_shape
-from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, sum_acc_dtype, to_dtype, commit_int
+from tinygrad.dtype import ConstType, DType, DTypeLike, Invalid, PyConst, dtypes, least_upper_dtype, least_upper_float, sum_acc_dtype
+from tinygrad.dtype import to_dtype, commit_int
 from tinygrad.helpers import all_int, argfix, ceildiv, flatten, flat_to_grouped, fully_flatten, get_shape, make_tuple, merge_dicts, prod
 from tinygrad.helpers import canonicalize_device, resolve_pool_pads, round_up, IMAGE, FLOAT16, WINO
 
@@ -679,11 +680,14 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     m = (mx:=self.max(axis=axis, keepdim=True).detach()).isfinite().where(mx, 0)
     return (self - m).exp().sum(axis=axis, keepdim=keepdim).log() + (m if keepdim else m.squeeze(axis))
 
-  def _softmax(self, axis, dtype:DTypeLike|None=None) -> tuple[Self, Self, Self]:
-    m = self - self.max(axis=axis, keepdim=True).detach()
-    if dtype is not None: m = m.cast(dtype)
+  def _softmax(self, axis, dtype:DTypeLike|None, log:bool) -> Self:
+    out_dtype = least_upper_float(self.dtype if dtype is None else to_dtype(dtype))
+    # keep low precision inputs in float32 through normalization
+    x = self.cast(least_upper_dtype(self.dtype, out_dtype, dtypes.float32))
+    m = x - x.max(axis=axis, keepdim=True).detach()
     e = m.exp()
-    return m, e, e.sum(axis=axis, keepdim=True)
+    ss = e.sum(axis=axis, keepdim=True)
+    return (m - ss.log() if log else e * ss.reciprocal()).cast(out_dtype)
 
   def softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -705,8 +709,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.softmax(axis=0).numpy())
     ```
     """
-    _, e, ss = self._softmax(axis, dtype)
-    return e * ss.reciprocal()
+    return self._softmax(axis, dtype, log=False)
 
   def log_softmax(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """
@@ -728,8 +731,7 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     print(t.log_softmax(axis=0).numpy())
     ```
     """
-    m, _, ss = self._softmax(axis, dtype)
-    return m - ss.log()
+    return self._softmax(axis, dtype, log=True)
 
   def softmin(self, axis=-1, dtype:DTypeLike|None=None) -> Self:
     """

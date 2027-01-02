@@ -3,6 +3,8 @@ from tinygrad.tensor import Tensor
 from tinygrad.dtype import dtypes, DType, DTYPES_DICT, strong_dtype
 from tinygrad.device import Device
 from tinygrad.helpers import getenv, DEBUG, EMULATED_DTYPES, Context
+from tinygrad.renderer.nir import NIRRenderer
+from tinygrad.renderer.ptx import PTXRenderer
 from hypothesis import given, settings, strategies as strat
 import numpy as np
 import torch
@@ -201,6 +203,21 @@ class TestAutoCastType(unittest.TestCase):
     # the element count (70000) exceeds half max (65504): the denominator must not be materialized in half
     t = Tensor([[0.0, 1.0]], dtype=dtypes.half).expand(35000, 2).contiguous()
     np.testing.assert_allclose(t.var().numpy(), 0.25, rtol=1e-3)
+
+  def test_softmax_small_tail(self):
+    for dtype, gap in ((dtypes.half, 9), (dtypes.bfloat16, 12), (dtypes.float, 10), (dtypes.double, 30)):
+      if dtype not in supported_dtypes: continue
+      if dtype == dtypes.double and isinstance(Device[Device.DEFAULT].renderer, (PTXRenderer, NIRRenderer)): continue
+      x = Tensor([float(gap), 0., 0.], dtype=dtype)
+      tail = math.exp(-gap)
+      read = dtypes.double if dtype == dtypes.double else dtypes.float
+      for log in (False, True):
+        y = x.log_softmax() if log else x.softmax()
+        dx = y[0].gradient(x)[0]
+        self.assertEqual(y.dtype, dtype)
+        if log: np.testing.assert_allclose(y.cast(read).numpy()[0], -math.log1p(2*tail), rtol=0.01, atol=0)
+        expected = 2*tail / (1+2*tail)**(1 if log else 2)
+        np.testing.assert_allclose(dx.cast(read).numpy()[0], expected, rtol=0.01, atol=0)
 
   @unittest.skipUnless(dtypes.half in supported_dtypes, "need half")
   def test_softmax_dtype(self):
