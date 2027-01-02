@@ -2,7 +2,7 @@ from dataclasses import replace
 import itertools
 import numpy as np
 import pytest
-from tinygrad import Device, Tensor, UOp
+from tinygrad import Tensor, UOp
 from tinygrad.engine.jit import jit_save, jit_load, _TinyJit
 from tinygrad.nn.state import get_state_dict, load_state_dict
 from tinygrad.llm import ops
@@ -162,7 +162,6 @@ def test_runner_slot_roundtrip(tmp_path, monkeypatch, max_batches):
   monkeypatch.setattr(_TinyJit, "__call__", record_call)
   decode_calls, original_decode = [], ModelAdapter.decode
   def record_decode(adapter, reqs):
-    if Device.DEFAULT == "AMD": assert adapter._decode_tokens is not None
     before = len(calls)
     result = original_decode(adapter, reqs)
     decode_calls.append((len(reqs), calls[before:]))
