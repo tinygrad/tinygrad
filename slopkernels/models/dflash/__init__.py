@@ -128,6 +128,10 @@ class DFlashDrafter:
 
   def _draft_dflash2(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> tuple[Tensor, Tensor]:
     w, V, temp = self.weights, self.n_draft + 1, temperature.to(self.dev).float()
+    def _proj(key:str, x:Tensor) -> Tensor:
+      if key not in self.packed and (w_k := w[key]).dtype in (dtypes.half, dtypes.bfloat16) and int(x.shape[1]) >= 16:
+        return x.cast(w_k.dtype).matmul(w_k.transpose(), dtype=dtypes.float32)
+      return self._lin(key, x)
     t_div = (temp > 0).where(temp.maximum(1e-12), 1.0)
     anchor = Tensor(anchor_id, dtype=dtypes.int32, device=self.dev).reshape(1)
     toks = anchor.cat(Tensor.full((self.n_draft,), self.mask_token_id, dtype=dtypes.int32, device=self.dev), dim=0)
@@ -135,7 +139,7 @@ class DFlashDrafter:
     for j in range(self.n_blk):
       dp, (ring_j, sw_j) = f"dflash.blk.{j}.", (self.ring, self.sw) if self.swa[j] else (0, 0)
       h = rmsnorm(x, w[dp + "attn_norm.weight"], self.eps)
-      if (attn_dyn := self._lin(dp + "attn_conv_proj.weight", h) if self.conv_k else None) is not None:
+      if (attn_dyn := _proj(dp + "attn_conv_proj.weight", h) if self.conv_k else None) is not None:
         h = _dyn_conv(h, attn_dyn, w[dp + "attn_conv_base"], 0, self.conv_k, self.conv_g)
       q = self._lin(dp + "attn_q.weight", h).reshape(1, V, self.n_heads, self.head_dim).transpose(1, 2)
       k, v = (self._lin(dp + f"attn_{n}.weight", h).reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2) for n in ("k", "v"))
@@ -148,7 +152,7 @@ class DFlashDrafter:
       if attn_dyn is not None: out = _dyn_conv(out, attn_dyn, w[dp + "attn_conv_base"], 1, self.conv_k, self.conv_g)
       x = x + out
       hf = rmsnorm(x, w[dp + "ffn_norm.weight"], self.eps)
-      if (ffn_dyn := self._lin(dp + "ffn_conv_proj.weight", hf) if self.conv_k else None) is not None:
+      if (ffn_dyn := _proj(dp + "ffn_conv_proj.weight", hf) if self.conv_k else None) is not None:
         hf = _dyn_conv(hf, ffn_dyn, w[dp + "ffn_conv_base"], 0, self.conv_k, self.conv_g)
       act = self._lin(dp + "ffn_gate.weight", hf).float().silu() * self._lin(dp + "ffn_up.weight", hf).float()
       ff = self._lin(dp + "ffn_down.weight", act).float()
@@ -157,7 +161,7 @@ class DFlashDrafter:
     keep_all = V % 16 == 0  # keep V rows when multiple of 16 so output/selector hit WMMA GEMM
     h, sl = rmsnorm(x if keep_all else x[:, 1:], w["dflash.output_norm.weight"], self.eps), slice(1, None) if keep_all else slice(None)
     logits = self._lin(self.out_key, h)[:, sl].float()[..., :self.vocab_size]
-    gate = self._lin("dflash.selector_hidden.weight", h)[:, sl].float()
+    gate = _proj("dflash.selector_hidden.weight", h)[:, sl].float()
     cand = topk if (topk := ops.topk_indices(logits, self.selector_top_k)) is not None else logits.topk(self.selector_top_k)[1]
     unary, succ, drafts, probs = logits.gather(-1, cand), embed(w["dflash.selector_successor.weight"], cand).float(), [anchor], []
     for i in range(self.n_draft):
