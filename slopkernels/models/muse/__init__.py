@@ -9,6 +9,7 @@ from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_
 from slopkernels.models.muse import kernels as MK
 from slopkernels.specs.muse import MuseConfig
 from slopkernels.specs.ops import rmsnorm, rope_freqs
+from slopkernels.src.amd_gguf import Q4_K
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None, n_draft:int=3) -> LLMRunner:
   c, dev = MuseConfig.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
@@ -38,6 +39,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   frq_t = rope_freqs(c.head_dim, flen, c.rope_theta, dev)
   Tensor.realize(*kvs, *luts.values(), *norms.values(), frq_t, *(dflash.init_tensors if dflash is not None else ()))
 
+  is_rdna3 = (tgt := ops.amd_target(dev)) is not None and tgt[0] == 11
+
   def _alloc(shape:tuple[int, ...], dt=dtypes.float32, ax:int|None=None) -> UOp:
     return UOp.alloc(shape, dt, device=dev, axis=ax if sharded else None)
 
@@ -48,6 +51,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     kd = K.dual_quant_gemv(out_loc, dim, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu)
     outs = (_alloc((1, 1, out_loc), ax=2),) if do_swiglu else (_alloc((1, 1, out_loc), ax=2), _alloc((1, 1, out_loc), ax=2))
     return ops.run_uop(kd, outs, p0[1], p1[1], h, luts[p0[0]], luts[p1[0]])
+
+  def _dual_t16(k0:str, k1:str, h:Tensor, out_loc:int, out_dt=dtypes.half) -> tuple[Tensor, ...]|None:
+    if not is_rdna3 or h.dtype != dtypes.half or out_loc < 16 or out_loc % 16 != 0 or dim % 256 != 0: return None
+    if (p0 := packed.get(k0)) is None or (p1 := packed.get(k1)) is None or p0[0] != Q4_K or p1[0] != Q4_K: return None
+    if p0[4] != (0 if sharded else None) or p1[4] != p0[4]: return None
+    rb0, rb1 = int(prod(int(d) for d in p0[1].uop.max_shard_shape)), int(prod(int(d) for d in p1[1].uop.max_shard_shape))
+    kd = K.dual_quant_swiglu_t16(out_loc, dim, p0[0], rb0, p1[0], rb1, out_dt=out_dt)
+    return ops.run_uop(kd, (_alloc((1, 16, out_loc), out_dt, ax=2),), p0[1], p1[1], h, luts[p0[0]], luts[p1[0]])
 
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
@@ -63,6 +74,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       h = rmsnorm(x, w_a0, c.norm_eps).cast(h_dt).contiguous()
     hiddens: dict[int, Tensor] = {}
     pad_fa = T_pad > 1 and T_pad % 32 != 0
+    q_fa_t = round_up(T_pad, 32) if pad_fa else T_pad
     for i in range(c.n_blk):
       if i in taps: hiddens[i] = x[:, :T] if symbolic else x
       p, is_swa, last = f"blk.{i}.", c.swa_layers[i], (i == c.n_blk - 1)
@@ -73,13 +85,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       else: k, v = _lin(p+"attn_k.weight", h, T), _lin(p+"attn_v.weight", h, T)
       w_q, w_k = weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"]
       k_qk = MK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, T_pad, int(kvs[i].shape[3]), flen, use_rope=c.rope_layers[i],
-                                ring=bool(ring_i), eps=c.norm_eps, q_dt=q.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype)
-      q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1), kvs[i]),
-                                   q, k, v, w_q, w_k, frq_t, start_pos, T)
-      q_fa = q_f16.pad_to((1, h_loc, round_up(T_pad, 32), c.head_dim)) if pad_fa else q_f16
+                                ring=bool(ring_i), eps=c.norm_eps, q_dt=q.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype,
+                                q_pad=q_fa_t if pad_fa else 0)
+      q_fa, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, q_fa_t, c.head_dim), dtypes.half, ax=1), kvs[i]),
+                                      q, k, v, w_q, w_k, frq_t, start_pos, T)
       attn = unwrap(ops.flash_attn(q_fa, assigned_kv.transpose(0, 1), (start_pos,), sw=sw_i, causal=True, ring=ring_i, q_len=T))
-      if pad_fa: attn = attn[:, :, :T_pad].contiguous()
-      k_ag = K.attn_gate(h_loc, c.head_dim, T_pad, attn_dt=attn.dtype, gate_dt=gate.dtype, out_dt=h_dt)
+      k_ag = K.attn_gate(h_loc, c.head_dim, T_pad, attn_dt=attn.dtype, gate_dt=gate.dtype, out_dt=h_dt, attn_t=q_fa_t if pad_fa else 0)
       (ag,) = ops.run_uop(k_ag, (_alloc((1, T_pad, h_loc * c.head_dim), h_dt, ax=2),), attn, gate, T)
       sub = _lin(p+"attn_output.weight", ag, T)
       w_pa, w_fn = weights[p+"post_attention_norm.weight"], weights[p+"ffn_norm.weight"]
@@ -87,6 +98,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                sub_dt=sub.dtype, wp_dt=w_pa.dtype, wn_dt=w_fn.dtype, h_dt=h_dt)
       x, h = ops.run_uop(k_pr1, (_alloc((1, T_pad, dim)), _alloc((1, T_pad, dim), h_dt)), x, sub, w_pa, w_fn, T)
       if T_pad == 1 and (sw_out := _dual_dec(p+"ffn_gate.weight", p+"ffn_up.weight", h, ffn_loc, True)) is not None: (act,) = sw_out
+      elif T_pad == 16 and not symbolic and (sw_out := _dual_t16(p+"ffn_gate.weight", p+"ffn_up.weight", h, ffn_loc, h_dt)) is not None:
+        (act,) = sw_out
       else:
         fg, fu = _lin(p+"ffn_gate.weight", h, T), _lin(p+"ffn_up.weight", h, T)
         (act,) = ops.run_uop(K.swiglu(ffn_loc, T_pad, gate_dt=fg.dtype, up_dt=fu.dtype, out_dt=h_dt),

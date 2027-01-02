@@ -197,7 +197,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     c_wn2 = (c_lg & (tok >= 1024) & (outf >= 16384) & (outf % 128).eq(0) & (inf % 128).eq(0)
              & qt.ne(_gguf.IQ3_S) & qt.ne(_gguf.IQ3_XXS) & qt.ne(_gguf.IQ2_S))
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
-    use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
+    use_w8 = use_w4 & tok.eq(16) & (inf >= 2048) & qt.ne(_gguf.Q4_K) & qt.ne(_gguf.Q5_K) & qt.ne(_gguf.IQ3_S) & qt.ne(_gguf.IQ3_XXS)
     use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
     use_wk = use_w4 | use_w2
     wm = use_wk.where(1, c_lg.where(4, c_md.where(2, 1)))

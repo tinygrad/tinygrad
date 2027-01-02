@@ -11,6 +11,7 @@ from slopkernels.models import kernels as K
 from slopkernels.models.dflash import kernels as DK
 from slopkernels.models.helpers import embed, kv_update, make_lin, packed_weights
 from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
+from slopkernels.src.amd_gguf import Q4_K
 
 def _dyn_conv(x:Tensor, dyn:Tensor, base:Tensor, side:int, conv_k:int, conv_g:int) -> Tensor:
   (B, T, D), ng = x.shape, int(x.shape[-1]) // conv_g
@@ -30,6 +31,7 @@ class DFlashDrafter:
     if isinstance(dev, tuple): raise NotImplementedError("tensor parallel is not supported for dflash")
     assert isinstance(dev, str)
     self.dev: str = dev
+    self.is_rdna3 = (tgt := ops.amd_target(dev)) is not None and tgt[0] == 11
     self.dim = int(weights["token_embd.weight"].shape[-1])
     self.vocab_size, self.max_context, self.n_draft = vocab_size, max_context, n_draft
     self.logit_scale, self.logit_softcap = logit_scale, logit_softcap
@@ -92,6 +94,22 @@ class DFlashDrafter:
 
   def _alloc(self, shape:tuple[int, ...], dt:DType=dtypes.float32) -> UOp: return UOp.alloc(shape, dt, device=self.dev)
 
+  def _qk_rope_kv(self, j:int, dp:str, q_raw:Tensor, k_raw:Tensor, v_raw:Tensor, V:int, anchor_pos:UOp, ring_j:int) -> tuple[Tensor, Tensor]:
+    w = self.weights
+    if self.qk_norm in (0, self.head_dim):
+      wq, wk = (w[dp + "attn_q_norm.weight"], w[dp + "attn_k_norm.weight"]) if self.qk_norm else (None, None)
+      k_qk = DK.qk_rope_kv(self.n_heads, self.n_kv, self.head_dim, self.rope_dim, self.qk_norm, V, int(self.kvs[j].shape[3]), self.flen,
+                           ring=bool(ring_j), eps=self.eps, q_dt=q_raw.dtype, k_dt=k_raw.dtype, v_dt=v_raw.dtype,
+                           wq_dt=None if wq is None else wq.dtype, wk_dt=None if wk is None else wk.dtype)
+      args: list[Tensor|UOp|int] = [q_raw, k_raw, v_raw, *(x for x in (wq, wk, self.freqs) if x is not None), anchor_pos]
+      q_f16, assigned_kv = ops.run_uop(k_qk, (self._alloc((1, self.n_heads, V, self.head_dim), dtypes.half), self.kvs[j]), *args)
+      return q_f16, assigned_kv
+    q = rmsnorm(q_raw, w[dp + "attn_q_norm.weight"], self.eps).reshape(1, V, self.n_heads, self.head_dim).transpose(1, 2)
+    k = rmsnorm(k_raw, w[dp + "attn_k_norm.weight"], self.eps).reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2)
+    v = v_raw.reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2)
+    if self.freqs is not None: q, k = apply_rope(q, fr := self.freqs[anchor_pos:anchor_pos + V]), apply_rope(k, fr)
+    return q.half(), kv_update(self.kvs[j], Tensor.stack(k, v), anchor_pos, ring_j)
+
   def cache_ctx(self, hiddens:Mapping[int, Tensor]|Sequence[Tensor], sp:int|UOp, valid_tokens:int|UOp|None=None) -> list[Tensor]:
     srcs = [s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[idx] for idx in self.target_layers)]
     T, w = srcs[0].shape[1] if valid_tokens is None else valid_tokens, self.weights
@@ -127,47 +145,91 @@ class DFlashDrafter:
     return updates + [m_upd]
 
   def _draft_dflash2(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> tuple[Tensor, Tensor]:
-    w, V, temp = self.weights, self.n_draft + 1, temperature.to(self.dev).float()
+    w, V, temp = self.weights, self.n_draft + 1, temperature.to(self.dev).float().reshape(1)
+    h_lin_dt = dtypes.half if V >= 16 and V % 16 == 0 else dtypes.float32
     def _proj(key:str, x:Tensor) -> Tensor:
       if key not in self.packed and (w_k := w[key]).dtype in (dtypes.half, dtypes.bfloat16) and int(x.shape[1]) >= 16:
+        if self.is_rdna3 and w_k.dtype == dtypes.bfloat16 and int(x.shape[1]) == 16 and int(w_k.shape[0]) % 16 == 0 and int(w_k.shape[1]) % 64 == 0:
+          return ops.run_uop(DK.bf16_t16_wmma(int(w_k.shape[0]), int(w_k.shape[1]), x_dt=x.dtype),
+                             (self._alloc((1, 16, int(w_k.shape[0]))),), w_k, x)[0]
         return x.cast(w_k.dtype).matmul(w_k.transpose(), dtype=dtypes.float32)
       return self._lin(key, x)
-    t_div = (temp > 0).where(temp.maximum(1e-12), 1.0)
+    def _conv(x:Tensor, dyn:Tensor, base:Tensor, side:int, out_dt:DType) -> Tensor:
+      if self.dim % 4 == 0 and self.conv_g >= 4 and self.conv_g % 4 == 0 and self.dim % self.conv_g == 0:
+        k_c = DK.dyn_conv(self.dim, V, self.conv_k, self.conv_g, side=side, x_dt=x.dtype, dyn_dt=dyn.dtype, base_dt=base.dtype, out_dt=out_dt)
+        return ops.run_uop(k_c, (self._alloc((1, V, self.dim), out_dt),), x, dyn, base)[0]
+      return _dyn_conv(x, dyn, base, side, self.conv_k, self.conv_g).cast(out_dt)
+
     anchor = Tensor(anchor_id, dtype=dtypes.int32, device=self.dev).reshape(1)
     toks = anchor.cat(Tensor.full((self.n_draft,), self.mask_token_id, dtype=dtypes.int32, device=self.dev), dim=0)
-    x = embed(w[self.embd_key], toks).float().unsqueeze(0)
-    for j in range(self.n_blk):
-      dp, (ring_j, sw_j) = f"dflash.blk.{j}.", (self.ring, self.sw) if self.swa[j] else (0, 0)
-      h = rmsnorm(x, w[dp + "attn_norm.weight"], self.eps)
-      if (attn_dyn := _proj(dp + "attn_conv_proj.weight", h) if self.conv_k else None) is not None:
-        h = _dyn_conv(h, attn_dyn, w[dp + "attn_conv_base"], 0, self.conv_k, self.conv_g)
-      q = self._lin(dp + "attn_q.weight", h).reshape(1, V, self.n_heads, self.head_dim).transpose(1, 2)
-      k, v = (self._lin(dp + f"attn_{n}.weight", h).reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2) for n in ("k", "v"))
-      if self.qk_norm == self.head_dim:
-        q, k = rmsnorm(q, w[dp + "attn_q_norm.weight"], self.eps), rmsnorm(k, w[dp + "attn_k_norm.weight"], self.eps)
-      if self.freqs is not None: q, k = apply_rope(q, fr := self.freqs[anchor_pos:anchor_pos + V]), apply_rope(k, fr)
-      ckv = kv_update(self.kvs[j], Tensor.stack(k, v), anchor_pos, ring_j).transpose(0, 1)
-      attn = unwrap(ops.flash_attn(q, ckv, (anchor_pos,), sw=sw_j, causal=False, ring=ring_j)).transpose(1, 2).reshape(1, V, -1)
-      out = self._lin(dp + "attn_output.weight", attn).float()
-      if attn_dyn is not None: out = _dyn_conv(out, attn_dyn, w[dp + "attn_conv_base"], 1, self.conv_k, self.conv_g)
-      x = x + out
-      hf = rmsnorm(x, w[dp + "ffn_norm.weight"], self.eps)
-      if (ffn_dyn := _proj(dp + "ffn_conv_proj.weight", hf) if self.conv_k else None) is not None:
-        hf = _dyn_conv(hf, ffn_dyn, w[dp + "ffn_conv_base"], 0, self.conv_k, self.conv_g)
-      act = self._lin(dp + "ffn_gate.weight", hf).float().silu() * self._lin(dp + "ffn_up.weight", hf).float()
-      ff = self._lin(dp + "ffn_down.weight", act).float()
-      if ffn_dyn is not None: ff = _dyn_conv(ff, ffn_dyn, w[dp + "ffn_conv_base"], 1, self.conv_k, self.conv_g)
-      x = x + ff
+    x = embed(w[self.embd_key], toks).float().unsqueeze(0).contiguous()
+    w_a0 = w["dflash.blk.0.attn_norm.weight"]
+    (h,) = ops.run_uop(DK.res_norm(self.dim, V, has_sub=False, eps=self.eps, x_dt=x.dtype, sub_dt=None, w_dt=w_a0.dtype),
+                       (self._alloc((1, V, self.dim)),), x, w_a0)
     keep_all = V % 16 == 0  # keep V rows when multiple of 16 so output/selector hit WMMA GEMM
-    h, sl = rmsnorm(x if keep_all else x[:, 1:], w["dflash.output_norm.weight"], self.eps), slice(1, None) if keep_all else slice(None)
-    logits = self._lin(self.out_key, h)[:, sl].float()[..., :self.vocab_size]
-    gate = _proj("dflash.selector_hidden.weight", h)[:, sl].float()
-    cand = topk if (topk := ops.topk_indices(logits, self.selector_top_k)) is not None else logits.topk(self.selector_top_k)[1]
-    unary, succ, drafts, probs = logits.gather(-1, cand), embed(w["dflash.selector_successor.weight"], cand).float(), [anchor], []
+    for j in range(self.n_blk):
+      dp, (ring_j, sw_j), last = f"dflash.blk.{j}.", (self.ring, self.sw) if self.swa[j] else (0, 0), (j == self.n_blk - 1)
+      if (attn_dyn := _proj(dp + "attn_conv_proj.weight", h) if self.conv_k else None) is not None:
+        h = _conv(h, attn_dyn, w[dp + "attn_conv_base"], 0, h_lin_dt)
+      q_raw, k_raw, v_raw = self._lin(dp + "attn_q.weight", h), self._lin(dp + "attn_k.weight", h), self._lin(dp + "attn_v.weight", h)
+      q_f16, assigned_kv = self._qk_rope_kv(j, dp, q_raw, k_raw, v_raw, V, anchor_pos, ring_j)
+      attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (anchor_pos,), sw=sw_j, causal=False, ring=ring_j))
+      out = self._lin(dp + "attn_output.weight", attn.transpose(1, 2).reshape(1, V, -1))
+      if attn_dyn is not None: out = _conv(out, attn_dyn, w[dp + "attn_conv_base"], 1, dtypes.float32)
+      w_fn = w[dp + "ffn_norm.weight"]
+      hf, x = ops.run_uop(DK.res_norm(self.dim, V, has_sub=True, eps=self.eps, x_dt=x.dtype, sub_dt=out.dtype, w_dt=w_fn.dtype),
+                          (self._alloc((1, V, self.dim)), self._alloc((1, V, self.dim))), x, out, w_fn)
+      if (ffn_dyn := _proj(dp + "ffn_conv_proj.weight", hf) if self.conv_k else None) is not None:
+        hf = _conv(hf, ffn_dyn, w[dp + "ffn_conv_base"], 0, h_lin_dt)
+      p0, p1 = self.packed.get(dp + "ffn_gate.weight"), self.packed.get(dp + "ffn_up.weight")
+      if (self.is_rdna3 and V == 16 and hf.dtype == dtypes.half and self.dim % 256 == 0 and p0 is not None and p1 is not None
+          and p0[0] == Q4_K and p1[0] == Q4_K and p0[4] is None and p1[4] is None
+          and (h_ffn := p0[3]) >= 16 and h_ffn % 16 == 0 and h_ffn == p1[3]):
+        k_sw = K.dual_quant_swiglu_t16(h_ffn, self.dim, p0[0], int(p0[1].numel()), p1[0], int(p1[1].numel()), out_dt=h_lin_dt)
+        (act,) = ops.run_uop(k_sw, (self._alloc((1, 16, h_ffn), h_lin_dt),), p0[1], p1[1], hf, self.luts[p0[0]], self.luts[p1[0]])
+      else:
+        fg, fu = self._lin(dp + "ffn_gate.weight", hf), self._lin(dp + "ffn_up.weight", hf)
+        (act,) = ops.run_uop(K.swiglu(int(fg.shape[-1]), V, gate_dt=fg.dtype, up_dt=fu.dtype, out_dt=h_lin_dt),
+                             (self._alloc((1, V, int(fg.shape[-1])), h_lin_dt),), fg, fu, V)
+      ff = self._lin(dp + "ffn_down.weight", act)
+      if ffn_dyn is not None: ff = _conv(ff, ffn_dyn, w[dp + "ffn_conv_base"], 1, dtypes.float32)
+      w_nx = w["dflash.output_norm.weight" if last else f"dflash.blk.{j + 1}.attn_norm.weight"]
+      drop_first = last and not keep_all
+      h, x = ops.run_uop(DK.res_norm(self.dim, V, has_sub=True, eps=self.eps, x_dt=x.dtype, sub_dt=ff.dtype, w_dt=w_nx.dtype,
+                                     drop_first=drop_first),
+                         (self._alloc((1, self.n_draft if drop_first else V, self.dim)), self._alloc((1, V, self.dim))), x, ff, w_nx)
+
+    lg_rows, lg_off = (V, 1) if keep_all else (self.n_draft, 0)
+    logits = self._lin(self.out_key, h)
+    gate = _proj("dflash.selector_hidden.weight", h)
+    pred, succ = w["dflash.selector_predecessor.weight"], w["dflash.selector_successor.weight"]
+    R_sel = int(gate.shape[-1])
+    if 1 <= self.selector_top_k <= 32 and self.vocab_size <= 16 * 128 * 256 and R_sel % 4 == 0 and R_sel <= 2048:
+      chunks = max(1, min(128, (self.vocab_size + 255) // 256))
+      s1_v, s1_i = ops.run_uop(DK.topk_small_s1(self.n_draft, self.vocab_size, int(logits.shape[-1]), self.selector_top_k, chunks,
+                                                lg_rows=lg_rows, lg_off=lg_off, lg_dt=logits.dtype),
+                               (self._alloc((self.n_draft, chunks, self.selector_top_k)),
+                                self._alloc((self.n_draft, chunks, self.selector_top_k), dtypes.int32)), logits)
+      cand, unary = ops.run_uop(DK.topk_small_s2(self.n_draft, self.selector_top_k, chunks),
+                                (self._alloc((1, self.n_draft, self.selector_top_k), dtypes.int32),
+                                 self._alloc((1, self.n_draft, self.selector_top_k))), s1_v, s1_i)
+      seed, cnt = Tensor._next_counter(self.dev, 1)
+      k_sel = DK.dflash2_selector(self.n_draft, int(pred.shape[0]), self.selector_top_k, R_sel, gate_rows=lg_rows, gate_off=lg_off,
+                                  gate_dt=gate.dtype, pred_dt=pred.dtype, succ_dt=succ.dtype)
+      drafts_out, sel_probs = ops.run_uop(k_sel, (self._alloc((1, V), dtypes.int32), self._alloc((1, self.n_draft, self.selector_top_k))),
+                                          unary, cand, gate, pred, succ, temp, seed, cnt, anchor_id)
+      (draft_probs,) = ops.run_uop(DK.dflash2_scatter_probs(self.n_draft, self.padded_vocab, self.selector_top_k),
+                                   (self._alloc((1, self.n_draft, self.padded_vocab)),), cand, sel_probs, temp)
+      return drafts_out, draft_probs
+    sl = slice(1, None) if keep_all else slice(None)
+    t_div = (temp[0] > 0).where(temp[0].maximum(1e-12), 1.0)
+    logits_v, gate_v = logits[:, sl].float()[..., :self.vocab_size], gate[:, sl].float()
+    cand = topk if (topk := ops.topk_indices(logits_v, self.selector_top_k)) is not None else logits_v.topk(self.selector_top_k)[1]
+    unary, succ_v, drafts, probs = logits_v.gather(-1, cand), embed(succ, cand).float(), [anchor], []
     for i in range(self.n_draft):
-      cond = embed(w["dflash.selector_predecessor.weight"], drafts[-1]).float() * gate[:, i]
-      scores = (unary[:, i] + (succ[:, i] * cond.unsqueeze(1)).sum(-1)) / t_div
-      drafts.append(cand[:, i].gather(-1, _sample(scores, temp).unsqueeze(-1)).squeeze(-1))
+      cond = embed(pred, drafts[-1]).float() * gate_v[:, i]
+      scores = (unary[:, i] + (succ_v[:, i] * cond.unsqueeze(1)).sum(-1)) / t_div
+      drafts.append(cand[:, i].gather(-1, _sample(scores, temp[0]).unsqueeze(-1)).squeeze(-1))
       probs.append(Tensor.zeros(1, self.padded_vocab, device=self.dev).scatter(-1, cand[:, i], scores.softmax(-1)))
     return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
 
@@ -197,24 +259,7 @@ class DFlashDrafter:
       dp, is_dswa, last = f"dflash.blk.{j}.", self.swa[j], (j == self.n_blk - 1)
       q_raw, k_raw, v_raw = self._lin(dp + "attn_q.weight", h), self._lin(dp + "attn_k.weight", h), self._lin(dp + "attn_v.weight", h)
       d_ring_j, d_sw_j = (self.ring, self.sw) if is_dswa else (0, 0)
-      if self.qk_norm in (0, self.head_dim):
-        wq = w[dp + "attn_q_norm.weight"] if self.qk_norm else None
-        wk = w[dp + "attn_k_norm.weight"] if self.qk_norm else None
-        k_qk = DK.qk_rope_kv(self.n_heads, self.n_kv, self.head_dim, self.rope_dim, self.qk_norm, V, int(self.kvs[j].shape[3]), self.flen,
-                             ring=bool(d_ring_j), eps=self.eps, q_dt=q_raw.dtype, k_dt=k_raw.dtype, v_dt=v_raw.dtype,
-                             wq_dt=None if wq is None else wq.dtype, wk_dt=None if wk is None else wk.dtype)
-        qk_args: list[Tensor|UOp|int] = [q_raw, k_raw, v_raw]
-        if wq is not None and wk is not None: qk_args.extend((wq, wk))
-        if self.freqs is not None: qk_args.append(self.freqs)
-        qk_args.append(anchor_pos)
-        q_f16, assigned_kv = ops.run_uop(k_qk, (self._alloc((1, self.n_heads, V, self.head_dim), dtypes.half), self.kvs[j]), *qk_args)
-      else:
-        q = rmsnorm(q_raw, w[dp + "attn_q_norm.weight"], self.eps).reshape(1, V, self.n_heads, self.head_dim).transpose(1, 2)
-        k = rmsnorm(k_raw, w[dp + "attn_k_norm.weight"], self.eps).reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2)
-        v = v_raw.reshape(1, V, self.n_kv, self.head_dim).transpose(1, 2)
-        if self.freqs is not None:
-          q, k = apply_rope(q, self.freqs[anchor_pos:anchor_pos + V]), apply_rope(k, self.freqs[anchor_pos:anchor_pos + V])
-        q_f16, assigned_kv = q.half(), kv_update(self.kvs[j], Tensor.stack(k, v), anchor_pos, d_ring_j)
+      q_f16, assigned_kv = self._qk_rope_kv(j, dp, q_raw, k_raw, v_raw, V, anchor_pos, d_ring_j)
       attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (anchor_pos,), sw=d_sw_j, causal=False, ring=d_ring_j))
       sub_a = self._lin(dp + "attn_output.weight", attn.transpose(1, 2).reshape(1, V, -1))
       w_fn = w[dp + "ffn_norm.weight"]

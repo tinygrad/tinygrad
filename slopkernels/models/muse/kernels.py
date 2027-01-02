@@ -8,22 +8,28 @@ from slopkernels.src.amd import WARP_SIZE, _amd_load, _reg, _unbind, warp_reduce
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, *,
-                    use_rope:bool, ring:bool, eps:float, q_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType) -> UOp:
+                    use_rope:bool, ring:bool, eps:float, q_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType,
+                    q_pad:int=0) -> UOp:
   assert D_h % 64 == 0, f"qk_norm_rope_kv requires head_dim % 64 == 0, got {D_h}"
-  q_f16, cache_kv = _p(0, (1, H, T_pad, D_h), dtypes.half), _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.half)
+  q_out_t = q_pad or T_pad
+  assert q_out_t >= T_pad
+  q_f16, cache_kv = _p(0, (1, H, q_out_t, D_h), dtypes.half), _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.half)
   q_in, k_in, v_in = _p(2, (1, T_pad, H * D_h), q_dt), _p(3, (1, T_pad, H_kv * D_h), k_dt), _p(4, (1, T_pad, H_kv * D_h), v_dt)
   w_q, w_k, freqs = _p(5, (D_h,), wq_dt), _p(6, (D_h,), wk_dt), _p(7, (F_len, D_h), dtypes.float32)
   sp, pairs, half_d = _unbind(_v(8, "start_pos")), D_h // 64, D_h // 2
-  tok, ha = UOp.range(_vtok(T_pad, 9), 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
+  vtok = _vtok(T_pad, 9)
+  tok, ha = UOp.range(q_out_t if q_pad > T_pad else vtok, 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  is_v, tok_s = (tok < vtok) if q_pad > T_pad else UOp.const(True, dtypes.bool), tok.minimum(T_pad - 1) if q_pad > T_pad else tok
   is_q, h_q, kh = ha < H, ha.minimum(H - 1), (ha - H).maximum(0).minimum(H_kv - 1)
-  pos = sp + tok
+  pos = sp + tok_s
   p_reg, ss = UOp.alloc((pairs, 2), dtypes.float32, addrspace=AddrSpace.REG), _reg((1,), 0.0)
   p1 = UOp.range(pairs, 2)
   pair1 = p1 * 32 + lane
   d_ev1, d_od1 = pair1 * 2, pair1 * 2 + 1
-  ev1 = is_q.where(q_in[0, tok, h_q * D_h + d_ev1].load().float(), k_in[0, tok, kh * D_h + d_ev1].load().float())
-  od1 = is_q.where(q_in[0, tok, h_q * D_h + d_od1].load().float(), k_in[0, tok, kh * D_h + d_od1].load().float())
+  z0 = UOp.const(0.0, dtypes.float32)
+  ev1 = is_v.where(is_q.where(q_in[0, tok_s, h_q * D_h + d_ev1].load().float(), k_in[0, tok_s, kh * D_h + d_ev1].load().float()), z0)
+  od1 = is_v.where(is_q.where(q_in[0, tok_s, h_q * D_h + d_od1].load().float(), k_in[0, tok_s, kh * D_h + d_od1].load().float()), z0)
   ld = UOp.group(p_reg[p1, 0].store(ev1), p_reg[p1, 1].store(od1),
                  ss[0].store(ss.after(p1)[0].load() + ev1 * ev1 + od1 * od1)).end(p1)
   inv = (warp_reduce(ss.after(ld)[0].load(), full_wave=True, dpp=True) * UOp.const(1.0 / D_h, dtypes.float32) +
@@ -39,14 +45,14 @@ def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, T_pad:int, N_phys:int, F_len:int, 
     e_f, o_f = e_n * c_v - o_n * s_v, o_n * c_v + e_n * s_v
   else:
     e_f, o_f = e_n, o_n
-  kv_slot, is_kv = (pos % N_phys) if ring else pos.minimum(N_phys - 1), is_q.logical_not()
+  kv_slot, is_kv = (pos % N_phys) if ring else pos.minimum(N_phys - 1), is_q.logical_not() & is_v
   st = UOp.group(
-    q_f16[0, h_q.valid(is_q), tok, d_ev2].store(e_f.cast(dtypes.half)),
-    q_f16[0, h_q.valid(is_q), tok, d_od2].store(o_f.cast(dtypes.half)),
+    q_f16[0, h_q.valid(is_q), tok, d_ev2].store(is_v.where(e_f, z0).cast(dtypes.half)),
+    q_f16[0, h_q.valid(is_q), tok, d_od2].store(is_v.where(o_f, z0).cast(dtypes.half)),
     cache_kv[0, 0, kh.valid(is_kv), kv_slot, d_ev2].store(e_f.cast(dtypes.half)),
     cache_kv[0, 0, kh.valid(is_kv), kv_slot, d_od2].store(o_f.cast(dtypes.half)),
-    cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_ev2].store(v_in[0, tok, kh * D_h + d_ev2].load().cast(dtypes.half)),
-    cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_od2].store(v_in[0, tok, kh * D_h + d_od2].load().cast(dtypes.half))).end(p2)
+    cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_ev2].store(v_in[0, tok_s, kh * D_h + d_ev2].load().cast(dtypes.half)),
+    cache_kv[1, 0, kh.valid(is_kv), kv_slot, d_od2].store(v_in[0, tok_s, kh * D_h + d_od2].load().cast(dtypes.half))).end(p2)
   return st.end(lane, ha, tok).sink(arg=KernelInfo(name="muse_qk_norm_rope_kv", opts_to_apply=()))
 
 @functools.cache
