@@ -86,7 +86,7 @@ def main():
   parser.add_argument("--export", metavar="FILE", help="Save the compiled model to FILE and exit, it links to the weights in --model")
   parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, with the same --model")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
-  parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
+  parser.add_argument("--draft", nargs='?', const=True, help="Enable speculative decoding (optional draft GGUF for external drafters)")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
   parser.add_argument("--temperature", "-t", type=float, help="Sampling temperature (default: GGUF general.sampling.temp or 0.0)")
   args = parser.parse_args()
@@ -99,7 +99,8 @@ def main():
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
-    ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
+    draft_file = args.draft if isinstance(args.draft, str) else None
+    ggufs: list[Any] = (files := [path, *([fetch(draft_file)] if draft_file else [])])
     if args.jit:
       meta = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
       if len(meta) == 3:
@@ -125,17 +126,18 @@ def main():
         for i, rows in zip(ple.layers, caches[-len(ple.layers):]):
           (table := GGUFPackedTable(ple_entry)).rows = rows
           ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, args.max_context))
-      spec_jit = jits.pop("spec", None)
+      spec_jit, draft_jit = jits.pop("spec", None), jits.pop("draft", None)
       prefill_jits = {tuple(map(int, k.split('_')[1:])):jit for k,jit in jits.items() if k.startswith('prefill_')}
       rollout_jits = {int(k.split('_')[1]):jit for k,jit in jits.items() if k.startswith('rollout_')}
       legacy_jits = {int(cs):jit for cs, jit in jits.items() if cs.isdigit()}
       model = LLMRunner(legacy_jits, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
-                        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, prefill_jits=prefill_jits, rollout_jits=rollout_jits,
-                        vocab_size=(kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens'])), max_slots=args.slots, max_batches=args.max_batches)
+                        ple_writes=ple_writes, spec_jit=spec_jit, draft_jit=draft_jit, n_draft=n_draft, prefill_jits=prefill_jits,
+                        rollout_jits=rollout_jits, vocab_size=(kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens'])), max_slots=args.slots,
+                        max_batches=args.max_batches)
     elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard,
                                                         max_slots=args.slots, max_batches=args.max_batches)
     else:
-      draft = ggufs[1] if args.draft else None
+      draft = ggufs[1] if draft_file else args.draft
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
                                         max_slots=args.slots, max_batches=args.max_batches)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
@@ -178,6 +180,7 @@ def main():
       **{f'prefill_{B}_{T}':jit for (B,T),jit in prefill.items()},
       **{f'rollout_{B}':jit for B,jit in model.rollout_jits.items() if jit.captured is not None}}
     if model.spec_jit is not None: jits["spec"] = model.spec_jit
+    if model.draft_jit is not None: jits["draft"] = model.draft_jit
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server

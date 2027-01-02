@@ -18,7 +18,7 @@ MODELS: dict[str, ModelEntry] = {
   "muse-glimmer": ModelEntry(muse.build, draft=True),
   "qwen35": ModelEntry(qwen35.build),
   "qwen35moe": ModelEntry(qwen35moe.build),
-  "qwen4exp": ModelEntry(qwen4.build),
+  "qwen4exp": ModelEntry(qwen4.build, draft=True),
 }
 
 def check_supported(arch:str, device:str|tuple[str, ...]|None, draft:bool=False) -> None:
@@ -31,7 +31,9 @@ def check_supported(arch:str, device:str|tuple[str, ...]|None, draft:bool=False)
 
 def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
                ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None, n_draft:int|None=None) -> LLMRunner:
-  draft = "dflash.block_count" in kv
+  draft = "dflash.block_count" in kv or bool(n_draft)
   check_supported(arch, weights["token_embd.weight"].device, draft=draft)
+  if draft and "dflash.block_count" not in kv and not kv.get(f"{arch}.nextn_predict_layers"):
+    raise ValueError(f"{arch} has no draft weights (pass --draft <FILE> for external drafters)")
   extra = {k: v for k, v in (("ple_entry", ple_entry), ("n_draft", n_draft if draft else None)) if v is not None}
   return MODELS[arch].build(kv, weights, max_context=max_context, chunk_sizes=chunk_sizes, **extra)

@@ -2,12 +2,19 @@ from __future__ import annotations
 import functools, math
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from slopkernels.models.kernels import _GRID_LEN, _block_sum, _dequant_group, _p, _v, _vtok
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, WMMA_ARG, _H2T, _amd_byte_perm, _amd_load, _cvt_pk_f16, _ds_bpermute,
                                  _fast_exp2, _fast_fmax, _fast_log2, _lane_xor, _nat, _r3_unpack_p, _reg, _tree_fmax, _unbind,
                                  warp_reduce)
 from slopkernels.src.amd_gguf import IQ3_XXS, _half, _ld_ua, _load_grid_lds
+
+def _vs(slot:int, name:str) -> UOp:
+  return UOp.variable(name, -(1 << 20), 1 << 20).replace(arg=ParamArg(slot, dtypes.weakint, (-(1 << 20), 1 << 20), name, AddrSpace.ALU, None))
+
+def _warp_sum_safe(v:UOp) -> UOp:
+  v = warp_reduce(v, masks=(8, 4, 2, 1), dpp=True)
+  return v + _lane_xor(v, 16, dpp=False)
 
 def _fdot2(a:UOp, b:UOp, c:UOp) -> UOp:
   # Cast operands to rvalue unsigned int so Clang never miscompiles __builtin_bit_cast on vectorized ext_vector_type elements (.y/.z/.w).
@@ -198,7 +205,7 @@ def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_onl
   n4 = D // 4
   waves = min(8, max(1, (n4 + 31) // 32))
   threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
-  par_c = (T_pad == 1) or last_only
+  par_c = (T_pad <= 8) or last_only
   c_loop = 1 if par_c else C
   if last_only: tok_i, tok, h_row, is_v = UOp.range(1, 0, AxisType.GLOBAL), vtok - 1, UOp.const(0, dtypes.weakint), UOp.const(True, dtypes.bool)
   else:
@@ -283,7 +290,8 @@ def gdn_ba_act(H_v:int, T_pad:int, *, ba_dt:DType, dtb_dt:DType, a_dt:DType) -> 
     arg=KernelInfo(name="qwen4_gdn_ba_act", opts_to_apply=()))
 
 @functools.cache
-def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, w_dt:DType, qkv_stride:int=0) -> UOp:
+def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, w_dt:DType, qkv_stride:int=0,
+                    update_state:bool=True) -> UOp:
   assert D_h % 32 == 0 and 2 <= K_conv <= 16, f"invalid gdn_conv_qknorm D_h={D_h} K_conv={K_conv}"
   conv_ch, hist, epl = (2 * H_k + H_v) * D_h, K_conv - 1, D_h // 32
   qs = qkv_stride or conv_ch
@@ -303,9 +311,11 @@ def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:
     return (idx < hist).where(st_r[idx.minimum(hist - 1), lc].load(),
                               qkv[0, (idx - hist).maximum(0).minimum(T_pad - 1), g * D_h + lc].load().float())
 
-  j_u, e_u = UOp.range(hist, 4), UOp.range(epl, 5)
-  lc_u = lane * epl + e_u
-  st_upd = conv_state.after(b_st)[0, j_u, (g * D_h + lc_u).valid(wave.eq(0))].store(_win(vtok + j_u, lc_u)).end(e_u, j_u)
+  if update_state:
+    j_u, e_u = UOp.range(hist, 4), UOp.range(epl, 5)
+    lc_u = lane * epl + e_u
+    st_upd: UOp|None = conv_state.after(b_st)[0, j_u, (g * D_h + lc_u).valid(wave.eq(0))].store(_win(vtok + j_u, lc_u)).end(e_u, j_u)
+  else: st_upd = None
 
   w_reg, e_w, d_w = UOp.alloc((epl, K_conv), dtypes.float32, addrspace=AddrSpace.REG), UOp.range(epl, 6), UOp.range(K_conv, 7)
   w_r = w_reg.after(w_reg[e_w, d_w].store(conv_w[g * D_h + lane * epl + e_w, d_w].load().float()).end(d_w, e_w))
@@ -330,7 +340,8 @@ def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:
   tok_done = UOp.group(q_out[0, hk, t, lc_o.valid(ok_t & is_q)].store(qk_v),
                        k_out[0, hk, t, lc_o.valid(ok_t & is_qk & is_q.logical_not())].store(qk_v),
                        v_out[0, hv, t, lc_o.valid(ok_t & is_qk.logical_not())].store(val_r[e_o].load())).end(e_o, it)
-  return UOp.group(st_upd, tok_done).end(lane, wave, g).sink(arg=KernelInfo(name="qwen4_gdn_conv_qknorm", opts_to_apply=()))
+  return (UOp.group(st_upd, tok_done) if st_upd is not None else tok_done).end(lane, wave, g).sink(
+    arg=KernelInfo(name="qwen4_gdn_conv_qknorm", opts_to_apply=()))
 
 @functools.cache
 def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt:DType, out_dt:DType,
@@ -357,13 +368,13 @@ def gdn_norm_gate(H_v:int, D_v:int, T_pad:int, *, eps:float, gate_dt:DType, w_dt
 
 @functools.cache
 def qk_norm_rope_kv(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_len:int, *,
-                    eps:float, qg_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType) -> UOp:
+                    eps:float, qg_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType, pos_off:int=0) -> UOp:
   assert D_h % 64 == 0 and R_d % 2 == 0 and R_d <= D_h, f"invalid qk_norm_rope_kv D_h={D_h} R_d={R_d}"
   q_f16, cache_kv = _p(0, (1, H, T_pad, D_h), dtypes.half), _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.half)
   qg_in = _p(2, (1, T_pad, H * 2 * D_h), qg_dt)
   k_in, v_in = _p(3, (1, T_pad, H_kv * D_h), k_dt), _p(4, (1, T_pad, H_kv * D_h), v_dt)
   w_q, w_k, freqs = _p(5, (D_h,), wq_dt), _p(6, (D_h,), wk_dt), _p(7, (F_len, max(R_d, 2)), dtypes.float32)
-  sp, vtok, pairs, half_r = _unbind(_v(8, "start_pos")), _vtok(T_pad, 9), D_h // 64, R_d // 2
+  sp, vtok, pairs, half_r = _unbind(_v(8, "start_pos")) + pos_off, _vtok(T_pad, 9), D_h // 64, R_d // 2
   tok, ha = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(H + H_kv, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
   is_v, is_q, h_q, kh = tok < vtok, ha < H, ha.minimum(H - 1), (ha - H).maximum(0).minimum(H_kv - 1)
@@ -487,12 +498,12 @@ def _qsa_slot(sel_pools:UOp, tok:UOp, j_cur:UOp, n_tot:UOp, n_comp:UOp, sp_cap:i
 
 @functools.cache
 def qsa_q_norm_k_store(H_i:int, D_i:int, rope_dim:int, T_pad:int, N_kg:int, F_len:int, *, eps:float,
-                       iq_dt:DType, ik_dt:DType, wq_dt:DType) -> UOp:
+                       iq_dt:DType, ik_dt:DType, wq_dt:DType, pos_off:int=0) -> UOp:
   assert D_i % 64 == 0 and rope_dim % 2 == 0, "qsa_q_norm_k_store requires D_i%64==0, rope_dim%2==0"
   iq_out, cache_kg = _p(0, (1, T_pad, H_i, D_i), dtypes.half), _p(1, (1, N_kg, D_i), dtypes.half)
   iq_in, ik_in = _p(2, (1, T_pad, H_i * D_i), iq_dt), _p(3, (1, T_pad, D_i), ik_dt)
   w_q, freqs = _p(4, (D_i,), wq_dt), _p(5, (F_len, max(rope_dim, 2)), dtypes.float32)
-  sp, vtok, pairs = _unbind(_v(6, "start_pos")), _vtok(T_pad, 7), D_i // 64
+  sp, vtok, pairs = _unbind(_v(6, "start_pos")) + pos_off, _vtok(T_pad, 7), D_i // 64
   tok, hi = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(H_i + 1, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
   is_v, is_q, h_q, z0 = tok < vtok, hi < H_i, hi.minimum(H_i - 1), UOp.const(0.0, dtypes.float32)
@@ -520,11 +531,11 @@ def qsa_q_norm_k_store(H_i:int, D_i:int, rope_dim:int, T_pad:int, N_kg:int, F_le
   return st.end(lane, hi, tok).sink(arg=KernelInfo(name="qwen4_qsa_q_norm_k_store", opts_to_apply=()))
 
 @functools.cache
-def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F_len:int, *, eps:float, wk_dt:DType) -> UOp:
+def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F_len:int, *, eps:float, wk_dt:DType, pos_off:int=0) -> UOp:
   assert D_i % 64 == 0 and rope_dim % 2 == 0
   cache_kp, cache_kg = _p(0, (1, N_p, D_i), dtypes.half), _p(1, (1, N_kg, D_i), dtypes.half)
   w_k, freqs = _p(2, (D_i,), wk_dt), _p(3, (F_len, max(rope_dim, 2)), dtypes.float32)
-  sp, vtok = _unbind(_v(4, "start_pos")).maximum(0), _vtok(T_pad, 5)
+  sp, vtok = (_unbind(_v(4, "start_pos")) + pos_off).maximum(0), _vtok(T_pad, 5)
   p0, p1 = sp // kpool, (sp + vtok - 1) // kpool
   n_p_max, pairs, inv_kp = (T_pad + kpool - 1) // kpool + 1, D_i // 64, UOp.const(1.0 / kpool, dtypes.float32)
   pi, lane = UOp.range(n_p_max, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -549,14 +560,15 @@ def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F
   return st.end(lane, pi).sink(arg=KernelInfo(name="qwen4_qsa_pool_k", opts_to_apply=()))
 
 @functools.cache
-def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
+def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int, pos_off:int=0, grid_pad:int=0) -> UOp:
   assert D_i % 64 == 0
   scores, iq, cache_kp = _p(0, (T_pad, N_p), dtypes.float32), _p(1, (1, T_pad, H_i, D_i), dtypes.half), _p(2, (1, N_p, D_i), dtypes.half)
-  sp, vtok = _unbind(_v(3, "start_pos")).maximum(0), _vtok(T_pad, 4)
-  active_p = ((sp + vtok) // kpool).minimum(N_p)
+  sp0, vtok = _unbind(_v(3, "start_pos")).maximum(0), _vtok(T_pad, 4)
+  sp = sp0 + pos_off
+  active_p, active_g = ((sp + vtok) // kpool).minimum(N_p), ((sp0 + vtok + max(grid_pad, pos_off)) // kpool).minimum(N_p)
   need = active_p > K_pools
   tok = UOp.range(T_pad, 0, AxisType.GLOBAL)
-  pb = UOp.range(need.where((active_p + 3) // 4, UOp.const(1, dtypes.weakint)), 1, AxisType.GLOBAL)
+  pb = UOp.range((active_g > K_pools).where((active_g + 3) // 4, UOp.const(1, dtypes.weakint)), 1, AxisType.GLOBAL)
   wave, lane = UOp.range(4, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   r_go = UOp.range((need & (tok < vtok)).cast(dtypes.weakint), 3)
   p = pb * 4 + wave
@@ -631,11 +643,11 @@ def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int
   return UOp.group(*sts).end(e_o, r_go, lane, wave_tot, nb, mb).sink(arg=KernelInfo(name="qwen4_qsa_scores_wmma", opts_to_apply=()))
 
 @functools.cache
-def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
+def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, pos_off:int=0) -> UOp:
   assert 1 <= K_pools < 65536, f"qsa_indexer_topk requires 1 <= K_pools < 65536, got {K_pools}"
   # 3-pass 11-bit ILP-4 radix top-K (wave32 RDNA3/4) for fast 64k QSA pool selection.
   out_idx, scores = _p(0, (1, T_pad, K_pools), dtypes.int32), _p(1, (T_pad, N_p), dtypes.float32)
-  sp_t, vt_t = _unbind(_v(2, "start_pos")).maximum(0), _vtok(T_pad, 3)
+  sp_t, vt_t = (_unbind(_v(2, "start_pos")) + pos_off).maximum(0), _vtok(T_pad, 3)
   active_p = ((sp_t + vt_t) // kpool).minimum(N_p)
   n_cols = (active_p > K_pools).where(active_p, 0)
   row, wave, lane = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
@@ -735,20 +747,20 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
     ck, lane, wave, row).sink(arg=KernelInfo(name="qwen4_qsa_topk", opts_to_apply=()))
 
 @functools.cache
-def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int, split:bool) -> UOp:
+def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int, split:bool,
+                      pos_off:int=0, sparse:bool=True) -> UOp:
   assert D_h % 128 == 0 and 1 <= G <= 16
   H, epl = H_kv * G, D_h // 32
   g_split = 2 if (((G >= 8) if split else (G > 8)) and G % 2 == 0) else 1
   e4, G_sub = epl // 4, G // g_split
   waves = (8 if G_sub <= 4 else 4) if split else 4
-  if split:
-    out, stats = _p(0, (1, H, C, D_h), dtypes.half), _p(1, (1, H, C, 2), dtypes.float32)
-    q, cache_kv = _p(2, (1, H, T_pad, D_h), dtypes.half), _p(3, (2, 1, H_kv, N_kv, D_h), dtypes.half)
-    sel_pools, sp, vtok = _p(4, (1, T_pad, K_pools), dtypes.int32), _unbind(_v(5, "start_pos")).maximum(0), _vtok(T_pad, 6)
-  else:
-    out, stats = _p(0, (1, H, T_pad, D_h), dtypes.float32), None
-    q, cache_kv = _p(1, (1, H, T_pad, D_h), dtypes.half), _p(2, (2, 1, H_kv, N_kv, D_h), dtypes.half)
-    sel_pools, sp, vtok = _p(3, (1, T_pad, K_pools), dtypes.int32), _unbind(_v(4, "start_pos")).maximum(0), _vtok(T_pad, 5)
+  s0 = 2 if split else 1
+  out = _p(0, (1, H, T_pad * C, D_h) if split else (1, H, T_pad, D_h), dtypes.half if split else dtypes.float32)
+  stats = _p(1, (1, H, T_pad * C, 2), dtypes.float32) if split else None
+  q, cache_kv = _p(s0, (1, H, T_pad, D_h), dtypes.half), _p(s0 + 1, (2, 1, H_kv, N_kv, D_h), dtypes.half)
+  sel_pools = _p(s0 + 2, (1, T_pad, K_pools), dtypes.int32) if sparse else None
+  sp_s = s0 + (3 if sparse else 2)
+  sp, vtok = (_unbind(_v(sp_s, "start_pos")) + pos_off).maximum(0), _vtok(T_pad, sp_s + 1)
   tok, h_gs, c = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(H_kv * g_split, 1, AxisType.GLOBAL), UOp.range(C, 2, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 3, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   is_v, h_kv, gs = tok < vtok, h_gs // g_split, h_gs % g_split
@@ -767,16 +779,20 @@ def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, 
   ml_init = UOp.group(m_r[gi0].store(fneg), l_r[gi0].store(f0)).end(gi0)
 
   q_pos = sp + tok
-  n_comp, sp_cap = (q_pos + 1) // kpool, K_pools * kpool
-  use_sp = n_comp > K_pools
-  n_tot = use_sp.where(sp_cap + (q_pos + 1 - n_comp * kpool), q_pos + 1)
+  if sel_pools is not None:
+    n_comp, sp_cap = (q_pos + 1) // kpool, K_pools * kpool
+    use_sp = n_comp > K_pools
+    n_tot = use_sp.where(sp_cap + (q_pos + 1 - n_comp * kpool), q_pos + 1)
+  else: n_tot = q_pos + 1
   per_c = (n_tot + C - 1) // C
   j_start = c * per_c
   j_end = (j_start + per_c).minimum(n_tot)
   n_it = is_v.where(((j_end - j_start).maximum(0) + waves - 1) // waves, UOp.const(0, dtypes.weakint))
 
   it = UOp.range(n_it, 6)
-  kv_ok, kv_s = _qsa_slot(sel_pools, tok, j_start + it * waves + wave, j_end, n_comp, sp_cap, use_sp, kpool, K_pools, N_p, N_kv)
+  j_cur = j_start + it * waves + wave
+  if sel_pools is not None: kv_ok, kv_s = _qsa_slot(sel_pools, tok, j_cur, j_end, n_comp, sp_cap, use_sp, kpool, K_pools, N_p, N_kv)
+  else: kv_ok, kv_s = (j_cur < j_end) & (j_cur < N_kv), j_cur.minimum(N_kv - 1)
   k_reg, v_reg = UOp.alloc((e4, 2), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((e4, 4), dtypes.float32, addrspace=AddrSpace.REG)
   ek = UOp.range(e4, 61)
   kvu = _amd_load(cache_kv[0, 0, h_kv, kv_s, lane * epl + ek * 4], 4).bitcast(dtypes.uint32)
@@ -819,31 +835,33 @@ def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, 
   inv_l, h_out, eo2 = (gl > f0).where(gl.reciprocal(), f0), h_base + gi_s, UOp.range(e4, 92)
   acc_e = [(or_l[gi_s, ww := UOp.range(waves, 93 + j), lane * epl + eo2 * 4 + j].load().float() *
             (ml_r[gi_s, ww, 1].load() * _fast_exp2(ml_r[gi_s, ww, 0].load() - gm))).reduce(ww, arg=(Ops.ADD, 0)) * inv_l for j in range(4)]
-  out_st = [UOp.group(*(out[0, h_out, c if split else tok,
+  out_row = tok * C + c if split else tok
+  out_st = [UOp.group(*(out[0, h_out, out_row,
                             (lane * epl + eo2 * 4 + j).valid(g_ok)].store(is_v.where(acc_e[j], f0).cast(out.dtype)) for j in range(4))).end(eo2)]
   if stats is not None:
     ok_st = g_ok & lane.eq(0)
-    out_st += [stats[0, h_out, c.valid(ok_st), 0].store(gm), stats[0, h_out, c.valid(ok_st), 1].store(gl)]
+    out_st += [stats[0, h_out, out_row.valid(ok_st), 0].store(gm), stats[0, h_out, out_row.valid(ok_st), 1].store(gl)]
   return UOp.group(*out_st).end(g2).end(lane, wave, c, h_gs, tok).sink(arg=KernelInfo(name="qwen4_qsa_flash_part", opts_to_apply=()))
 
 @functools.cache
-def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
+def qsa_flash_combine(H:int, D_h:int, C:int, T_pad:int=1) -> UOp:
   assert 1 <= C <= 64 and D_h % 128 == 0
-  out, partial, stats = _p(0, (1, H, 1, D_h), dtypes.float32), _p(1, (1, H, C, D_h), dtypes.half), _p(2, (1, H, C, 2), dtypes.float32)
+  out, partial = _p(0, (1, H, T_pad, D_h), dtypes.float32), _p(1, (1, H, T_pad * C, D_h), dtypes.half)
+  stats = _p(2, (1, H, T_pad * C, 2), dtypes.float32)
   d_split = 2 if D_h % 256 == 0 else 1
   w_c = 8 if C >= 16 else 1
   d_sub = D_h // d_split
   epl = d_sub // 32
   e4 = epl // 4
-  wg = UOp.range(H * d_split, 0, AxisType.GLOBAL)
+  tok, wg = UOp.range(T_pad, 8, AxisType.GLOBAL), UOp.range(H * d_split, 0, AxisType.GLOBAL)
   wc, lane = UOp.range(w_c, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
-  h, ds = wg // d_split, wg % d_split
+  h, ds, c_off = wg // d_split, wg % d_split, tok * C
   d_base = ds * d_sub + lane * epl
   f0, fneg = UOp.const(0.0, dtypes.float32), UOp.const(-1e30, dtypes.float32)
   c0_ok, c1_ok = lane < C, (lane + 32) < C
   c0_s, c1_s = lane.minimum(C - 1), (lane + 32).minimum(C - 1)
-  m0, l0 = stats[0, h, c0_s, 0].load(), c0_ok.where(stats[0, h, c0_s, 1].load(), f0)
-  m1, l1 = stats[0, h, c1_s, 0].load(), c1_ok.where(stats[0, h, c1_s, 1].load(), f0)
+  m0, l0 = stats[0, h, c_off + c0_s, 0].load(), c0_ok.where(stats[0, h, c_off + c0_s, 1].load(), f0)
+  m1, l1 = stats[0, h, c_off + c1_s, 0].load(), c1_ok.where(stats[0, h, c_off + c1_s, 1].load(), f0)
   gm = warp_reduce(_fast_fmax((l0 > f0).where(m0, fneg), (l1 > f0).where(m1, fneg)), Ops.MAX, full_wave=True, dpp=True)
   w0, w1 = (l0 > f0).where(l0 * _fast_exp2(m0 - gm), f0), (l1 > f0).where(l1 * _fast_exp2(m1 - gm), f0)
   gl = warp_reduce(w0 + w1, Ops.ADD, full_wave=True, dpp=True)
@@ -856,12 +874,12 @@ def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
   ci_ok, ci_s = ci < C, ci.minimum(C - 1)
   w_c_v = ci_ok.where((ci_s < 32).where(_ds_bpermute(ci_s.cast(dtypes.int32) << 2, wn0, inline=False),
                                         _ds_bpermute((ci_s - 32).maximum(0).cast(dtypes.int32) << 2, wn1, inline=False)), f0)
-  pv = _amd_load(partial[0, h, ci_s, d_base + ec * 4], 4)
+  pv = _amd_load(partial[0, h, c_off + ci_s, d_base + ec * 4], 4)
   cd = UOp.group(*(acc[ec * 4 + j].store(acc.after(cs, ec)[ec * 4 + j].load() + pv[j].float() * w_c_v) for j in range(4))).end(ec, cs)
   ar = acc.after(cd)
   if w_c == 1:
     eo_s = UOp.range(epl, 4)
-    st = out[0, h, 0, d_base + eo_s].store(ar[eo_s].load()).end(eo_s)
+    st = out[0, h, tok, d_base + eo_s].store(ar[eo_s].load()).end(eo_s)
   else:
     lds = UOp.alloc((w_c, d_sub), dtypes.float32, addrspace=AddrSpace.LOCAL)
     eo1 = UOp.range(epl, 5)
@@ -870,8 +888,8 @@ def qsa_flash_combine(H:int, D_h:int, C:int) -> UOp:
     it, wi = UOp.range((d_sub + threads - 1) // threads, 6), UOp.range(w_c, 7)
     dd = tid + it * threads
     dd_ok, dd_s = dd < d_sub, dd.minimum(d_sub - 1)
-    st = out[0, h, 0, (ds * d_sub + dd_s).valid(dd_ok)].store(lr[wi, dd_s].load().reduce(wi, arg=(Ops.ADD, 0))).end(it)
-  return st.end(lane, wc, wg).sink(arg=KernelInfo(name="qwen4_qsa_flash_comb", opts_to_apply=()))
+    st = out[0, h, tok, (ds * d_sub + dd_s).valid(dd_ok)].store(lr[wi, dd_s].load().reduce(wi, arg=(Ops.ADD, 0))).end(it)
+  return st.end(lane, wc, wg, tok).sink(arg=KernelInfo(name="qwen4_qsa_flash_comb", opts_to_apply=()))
 
 @functools.cache
 def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int) -> UOp:
@@ -1026,3 +1044,178 @@ def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_p
   val = (w0 * o_r[g_out * D_h + d_out].load().float() + w1 * o_r[(16 + g_out) * D_h + d_out].load().float()) * inv_l
   return out[0, h_base + g_out.minimum(G - 1), tok, d_out.valid(g_out < G)].store(is_v.where(val, f0).cast(out.dtype)).end(
     d_o, g_o, lane, wave_tot, h_kv, tok_raw).sink(arg=KernelInfo(name="qwen4_qsa_flash_wmma", opts_to_apply=()))
+
+
+# ******** MTP speculative decoding & recurrent state verify/commit kernels ********
+
+@functools.cache
+def gdn_conv_commit(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, qkv_stride:int=0) -> UOp:
+  assert D_h % 32 == 0 and 2 <= K_conv <= 16, f"invalid gdn_conv_commit D_h={D_h} K_conv={K_conv}"
+  conv_ch, hist, epl = (2 * H_k + H_v) * D_h, K_conv - 1, D_h // 32
+  qs = qkv_stride or conv_ch
+  conv_state, qkv, res = _p(0, (1, hist, conv_ch), dtypes.float32), _p(1, (1, T_pad, qs), qkv_dt), _p(2, (1, T_pad + 1), dtypes.int32)
+  g, lane = UOp.range(2 * H_k + H_v, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  n_acc = (res[0, T_pad].load().cast(dtypes.weakint) + 1).maximum(1).minimum(T_pad)
+  st_reg, j_l, e_l = UOp.alloc((hist, epl), dtypes.float32, addrspace=AddrSpace.REG), UOp.range(hist, 1), UOp.range(epl, 2)
+  ld = st_reg[j_l, e_l].store(conv_state[0, j_l, g * D_h + lane * epl + e_l].load()).end(e_l, j_l)
+  st_r, j_u, e_u = st_reg.after(ld), UOp.range(hist, 3), UOp.range(epl, 4)
+  idx, lc = n_acc + j_u, lane * epl + e_u
+  val = (idx < hist).where(st_r[idx.minimum(hist - 1), e_u].load(),
+                           qkv[0, (idx - hist).maximum(0).minimum(T_pad - 1), g * D_h + lc].load().float())
+  return conv_state.after(ld)[0, j_u, g * D_h + lc].store(val).end(e_u, j_u, lane, g).sink(
+    arg=KernelInfo(name="qwen4_gdn_conv_commit", opts_to_apply=()))
+
+@functools.cache
+def gdn_verify(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int) -> UOp:
+  assert D_k % 32 == 0 and D_v % 4 == 0 and H_v % H_k == 0, f"invalid gdn_verify H_k={H_k} H_v={H_v} D_k={D_k} D_v={D_v}"
+  r_blk, k_blks, v_tiles = 4, D_k // 32, D_v // 4
+  core = _p(0, (1, H_v, T_pad, D_v), dtypes.float32)
+  q, k, v = _p(1, (1, H_k, T_pad, D_k), dtypes.float32), _p(2, (1, H_k, T_pad, D_k), dtypes.float32), _p(3, (1, H_v, T_pad, D_v), dtypes.float32)
+  beta, alpha, state = _p(4, (1, H_v, T_pad), dtypes.float32), _p(5, (1, H_v, T_pad, 1), dtypes.float32), _p(6, (1, H_v, D_v, D_k), dtypes.float32)
+  wg, lane = UOp.range(H_v * v_tiles, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  hv, row_base = wg // v_tiles, (wg % v_tiles) * r_blk
+  hk = hv % H_k
+  ci_u, r_init, tok_r = UOp.range(k_blks, 1, AxisType.UPCAST), UOp.range(r_blk, 2, AxisType.UPCAST), UOp.range(T_pad, 3)
+  col = lane * k_blks + ci_u
+  cur = UOp.alloc((r_blk, k_blks), dtypes.float32, addrspace=AddrSpace.REG)
+  cur = cur.after(cur[r_init, ci_u].store(state[0, hv, row_base + r_init, col].load()).end(ci_u, r_init))
+  kv_s, qv_s = k[0, hk, tok_r, col].load(), q[0, hk, tok_r, col].load()
+  bv_s, av_s = beta[0, hv, tok_r].load(), alpha[0, hv, tok_r, 0].load()
+  kqv_s = _warp_sum_safe((kv_s * qv_s).reduce(ci_u, arg=(Ops.ADD, 0)))
+  stores: list[UOp] = []
+  for r_i in range(r_blk):
+    dec = cur.after(tok_r)[r_i, ci_u].load() * av_s
+    delta = (v[0, hv, tok_r, row_base + r_i].load() - _warp_sum_safe((dec * kv_s).reduce(ci_u, arg=(Ops.ADD, 0)))) * bv_s
+    q_red = _warp_sum_safe((dec * qv_s).reduce(ci_u, arg=(Ops.ADD, 0)))
+    stores += [core[0, hv, tok_r, (row_base + r_i).valid(lane.eq(0))].store(q_red + delta * kqv_s),
+               cur[r_i, ci_u].store(dec + delta * kv_s).end(ci_u)]
+  return UOp.group(*stores).end(tok_r, lane, wg).sink(arg=KernelInfo(name="qwen4_gdn_verify", opts_to_apply=()))
+
+@functools.cache
+def gdn_commit(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int) -> UOp:
+  assert D_k % 32 == 0 and D_v % 4 == 0 and H_v % H_k == 0, f"invalid gdn_commit H_k={H_k} H_v={H_v} D_k={D_k} D_v={D_v}"
+  r_blk, k_blks, v_tiles = 4, D_k // 32, D_v // 4
+  state = _p(0, (1, H_v, D_v, D_k), dtypes.float32)
+  k, v = _p(1, (1, H_k, T_pad, D_k), dtypes.float32), _p(2, (1, H_v, T_pad, D_v), dtypes.float32)
+  beta, alpha, res = _p(3, (1, H_v, T_pad), dtypes.float32), _p(4, (1, H_v, T_pad, 1), dtypes.float32), _p(5, (1, T_pad + 1), dtypes.int32)
+  wg, lane = UOp.range(H_v * v_tiles, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  hv, row_base = wg // v_tiles, (wg % v_tiles) * r_blk
+  hk = hv % H_k
+  n_acc = (res[0, T_pad].load().cast(dtypes.weakint) + 1).maximum(1).minimum(T_pad)
+  ci_u, r_init = UOp.range(k_blks, 1, AxisType.UPCAST), UOp.range(r_blk, 2, AxisType.UPCAST)
+  tok_r, r_out = UOp.range(T_pad, 3), UOp.range(r_blk, 4, AxisType.UPCAST)
+  col = lane * k_blks + ci_u
+  cur = UOp.alloc((r_blk, k_blks), dtypes.float32, addrspace=AddrSpace.REG)
+  ld = cur[r_init, ci_u].store(state[0, hv, row_base + r_init, col].load()).end(ci_u, r_init)
+  cur = cur.after(ld)
+  do_t = tok_r < n_acc
+  kv_s, bv_s, av_s = k[0, hk, tok_r, col].load(), beta[0, hv, tok_r].load(), alpha[0, hv, tok_r, 0].load()
+  stores: list[UOp] = []
+  for r_i in range(r_blk):
+    old_c = cur.after(tok_r)[r_i, ci_u].load()
+    dec = old_c * av_s
+    delta = (v[0, hv, tok_r, row_base + r_i].load() - _warp_sum_safe((dec * kv_s).reduce(ci_u, arg=(Ops.ADD, 0)))) * bv_s
+    stores.append(cur[r_i, ci_u].store(do_t.where(dec + delta * kv_s, old_c)).end(ci_u))
+  done = UOp.group(*stores).end(tok_r)
+  return state.after(ld)[0, hv, row_base + r_out, col].store(cur.after(done)[r_out, ci_u].load()).end(ci_u, r_out, lane, wg).sink(
+    arg=KernelInfo(name="qwen4_gdn_commit", opts_to_apply=()))
+
+@functools.cache
+def mtp_eh_norm_cat(C:int, D:int, T_pad:int, *, eps:float, e_dt:DType, h_dt:DType, we_dt:DType, wh_dt:DType, out_dt:DType) -> UOp:
+  assert D % 4 == 0, f"mtp_eh_norm_cat requires D % 4 == 0, got {D}"
+  out = _p(0, (1, T_pad * C, 2 * D), out_dt)
+  e_in, h_in = _p(1, (1, T_pad, D), e_dt), _p(2, (1, T_pad, C, D), h_dt)
+  w_e, w_h = _p(3, (D,), we_dt), _p(4, (C * D,), wh_dt)
+  vtok, n4 = _vtok(T_pad, 5), D // 4
+  waves = min(8, max(1, (n4 + 31) // 32))
+  threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
+  tok = UOp.range(T_pad, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(waves, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  tid, is_v, z = wave * 32 + lane, tok < vtok, UOp.const(0.0, dtypes.float32)
+  lds_e = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) if waves > 1 else None
+  lds_h = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL) if waves > 1 else None
+  buf_e = UOp.alloc((steps, 4), dtypes.float32, addrspace=AddrSpace.REG)
+  buf_h = UOp.alloc((C, steps, 4), dtypes.float32, addrspace=AddrSpace.REG)
+  sse, ssh, s1 = _reg((1,), 0.0), _reg((1,), 0.0), UOp.range(steps, 3)
+  ok1, d1 = (i1 := tid + s1 * threads) < n4, i1.minimum(n4 - 1) * 4
+  ev = _amd_load(e_in[0, tok, d1], 4)
+  en = [is_v.where(ev[j].float(), z) for j in range(4)]
+  h_ops: list[UOp] = []
+  h_sq = z
+  for ci in range(C):
+    hv = _amd_load(h_in[0, tok, ci, d1], 4)
+    hn = [is_v.where(hv[j].float(), z) for j in range(4)]
+    h_ops.extend(buf_h[ci, s1, j].store(hn[j]) for j in range(4))
+    h_sq = h_sq + (hn[0]*hn[0] + hn[1]*hn[1] + hn[2]*hn[2] + hn[3]*hn[3])
+  p1 = UOp.group(
+    *(buf_e[s1, j].store(en[j]) for j in range(4)), *h_ops,
+    sse[0].store(sse.after(s1)[0].load() + ok1.where(en[0]*en[0] + en[1]*en[1] + en[2]*en[2] + en[3]*en[3], z)),
+    ssh[0].store(ssh.after(s1)[0].load() + ok1.where(h_sq, z))).end(s1)
+  tote, dep_e = _block_sum(sse.after(p1)[0].load(), wave, lane, waves, lds_e, 4, p1)
+  toth, dep_h = _block_sum(ssh.after(p1)[0].load(), wave, lane, waves, lds_h, 5, p1)
+  inv_e = (tote * UOp.const(1.0 / D, dtypes.float32) + UOp.const(eps, dtypes.float32)).rsqrt()
+  inv_h = (toth * UOp.const(1.0 / (C * D), dtypes.float32) + UOp.const(eps, dtypes.float32)).rsqrt()
+  be, bh, s2 = buf_e.after(*dep_e, *dep_h), buf_h.after(*dep_e, *dep_h), UOp.range(steps, 6)
+  ok2, d2 = (i2 := tid + s2 * threads) < n4, i2.minimum(n4 - 1) * 4
+  we2 = _amd_load(w_e[d2], 4)
+  out_ops: list[UOp] = []
+  for ci in range(C):
+    wh2, row = _amd_load(w_h[ci * D + d2], 4), tok * C + ci
+    out_ops.extend(out[0, row, (d2 + j).valid(ok2)].store(is_v.where(be[s2, j].load() * inv_e * we2[j].float(), z).cast(out_dt)) for j in range(4))
+    out_ops.extend(out[0, row, (D + d2 + j).valid(ok2)].store(
+      is_v.where(bh[ci, s2, j].load() * inv_h * wh2[j].float(), z).cast(out_dt)) for j in range(4))
+  return UOp.group(*out_ops).end(s2, lane, wave, tok).sink(arg=KernelInfo(name="qwen4_mtp_eh_norm_cat", opts_to_apply=()))
+
+@functools.cache
+def kv_norm_rope_store(H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_len:int, *,
+                       eps:float, k_dt:DType, v_dt:DType, wk_dt:DType, pos_off:int=0) -> UOp:
+  assert D_h % 64 == 0 and R_d % 2 == 0 and R_d <= D_h, f"invalid kv_norm_rope_store D_h={D_h} R_d={R_d}"
+  cache_kv = _p(0, (2, 1, H_kv, N_phys, D_h), dtypes.half)
+  k_in, v_in = _p(1, (1, T_pad, H_kv * D_h), k_dt), _p(2, (1, T_pad, H_kv * D_h), v_dt)
+  w_k, freqs = _p(3, (D_h,), wk_dt), _p(4, (F_len, max(R_d, 2)), dtypes.float32)
+  sp, vtok, pairs, half_r = _unbind(_vs(5, "start_pos")) + pos_off, _vtok(T_pad, 6), D_h // 64, R_d // 2
+  tok, kh = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(H_kv, 1, AxisType.GLOBAL)
+  lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  is_v, pos_raw, z0 = tok < vtok, sp + tok, UOp.const(0.0, dtypes.float32)
+  pos = pos_raw.maximum(0)
+  p_reg, ss = UOp.alloc((pairs, 2), dtypes.float32, addrspace=AddrSpace.REG), _reg((1,), 0.0)
+  p1 = UOp.range(pairs, 2)
+  pair1 = p1 * 32 + lane
+  in_r1 = pair1 < half_r
+  d0_1, d1_1 = in_r1.where(pair1, pair1 * 2), in_r1.where(pair1 + half_r, pair1 * 2 + 1)
+  ev1 = is_v.where(k_in[0, tok, kh * D_h + d0_1].load().float(), z0)
+  od1 = is_v.where(k_in[0, tok, kh * D_h + d1_1].load().float(), z0)
+  ld = UOp.group(p_reg[p1, 0].store(ev1), p_reg[p1, 1].store(od1),
+                 ss[0].store(ss.after(p1)[0].load() + ev1 * ev1 + od1 * od1)).end(p1)
+  inv = (warp_reduce(ss.after(ld)[0].load(), full_wave=True, dpp=True) * UOp.const(1.0 / D_h, dtypes.float32) +
+         UOp.const(eps, dtypes.float32)).rsqrt()
+  p_r, p2 = p_reg.after(ld), UOp.range(pairs, 3)
+  pair2 = p2 * 32 + lane
+  in_r2 = pair2 < half_r
+  d0_2, d1_2 = in_r2.where(pair2, pair2 * 2), in_r2.where(pair2 + half_r, pair2 * 2 + 1)
+  e_n, o_n = p_r[p2, 0].load() * inv * w_k[d0_2].load().float(), p_r[p2, 1].load() * inv * w_k[d1_2].load().float()
+  if R_d > 0:
+    f_row, p_f = pos.minimum(F_len - 1), pair2.minimum(half_r - 1)
+    c_v, s_v = freqs[f_row, p_f].load(), freqs[f_row, half_r + p_f].load()
+    e_f, o_f = in_r2.where(e_n * c_v - o_n * s_v, e_n), in_r2.where(o_n * c_v + e_n * s_v, o_n)
+  else: e_f, o_f = e_n, o_n
+  kv_slot, is_kv = pos.minimum(N_phys - 1), is_v & (pos_raw >= 0) & (pos_raw < N_phys)
+  st = UOp.group(
+    cache_kv[0, 0, kh, kv_slot, d0_2.valid(is_kv)].store(e_f.cast(dtypes.half)),
+    cache_kv[0, 0, kh, kv_slot, d1_2.valid(is_kv)].store(o_f.cast(dtypes.half)),
+    cache_kv[1, 0, kh, kv_slot, d0_2.valid(is_kv)].store(v_in[0, tok, kh * D_h + d0_2].load().cast(dtypes.half)),
+    cache_kv[1, 0, kh, kv_slot, d1_2.valid(is_kv)].store(v_in[0, tok, kh * D_h + d1_2].load().cast(dtypes.half))).end(p2)
+  return st.end(lane, kh, tok).sink(arg=KernelInfo(name="qwen4_kv_norm_rope_store", opts_to_apply=()))
+
+@functools.cache
+def qsa_k_store(D_i:int, T_pad:int, N_kg:int, *, ik_dt:DType, pos_off:int=0) -> UOp:
+  assert D_i % 32 == 0, f"qsa_k_store requires D_i % 32 == 0, got {D_i}"
+  cache_kg, ik_in = _p(0, (1, N_kg, D_i), dtypes.half), _p(1, (1, T_pad, D_i), ik_dt)
+  sp, vtok, epl = _unbind(_vs(2, "start_pos")) + pos_off, _vtok(T_pad, 3), D_i // 32
+  tok, lane = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  pos_raw = sp + tok
+  is_k, kg_slot = (tok < vtok) & (pos_raw >= 0) & (pos_raw < N_kg), pos_raw.maximum(0).minimum(N_kg - 1)
+  ek = UOp.range(epl, 1)
+  d = lane * epl + ek
+  return cache_kg[0, kg_slot, d.valid(is_k)].store(ik_in[0, tok, d].load().cast(dtypes.half)).end(ek, lane, tok).sink(
+    arg=KernelInfo(name="qwen4_qsa_k_store", opts_to_apply=()))
