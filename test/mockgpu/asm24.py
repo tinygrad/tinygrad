@@ -9,7 +9,7 @@ from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
 from tinygrad.renderer import Estimates
 from tinygrad.renderer.llvmir import CPULLVMRenderer
 from tinygrad.runtime.autogen import libc
-from tinygrad.runtime.ops_asm24 import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface, usb_fill
+from tinygrad.runtime.ops_asm24 import ASM24_MEM_SEGS, SRAM_SIZE, HALF, GO, USBMMIOInterface, HOST, usb_memcpy
 from test.mockgpu.am.amdriver import PCI_VENDOR, PCI_DEVICE
 from test.mockgpu.mockgpu import mock_callback, hook_reg, kick_gpus
 from test.mockgpu.usb import _mock_usb_state as state
@@ -39,6 +39,7 @@ class ASM24Device(Compiled):
     super().__init__(device, ASM24Allocator(self), None, arch=Device["CPU"].arch)
     bufs = {name: Buffer(self.device, size) for name, (size, _) in ASM24_MEM_SEGS.items()}
     bufs["words"] = bufs["sys"].view(ASM24_MEM_SEGS["words"][0], GO)
+    bufs["usb_control"] = Buffer("CPU", HOST["usb_control"])
     Compiled.link_bufs |= {to_name(self.device, name): buf for name, buf in bufs.items()}
 
 # *** config space
@@ -79,9 +80,10 @@ def usb_copy_submit(s:UOp, q:UOp, dst:UOp, src:UOp) -> UOp:
   return UOp.native("mockgpu_usb_copy").call(*args)
 
 Compiled.pm_encode = PatternMatcher([
-  (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat()), lambda call: call),
+  (UPat.sink(UPat(Ops.PROGRAM).call(allow_any_len=True, name="call"), arg=KernelInfo("asm24_compute_submit")).call(UPat(name="q")),
+   lambda call, q: call.replace(src=(call.src[0], call.src[1].after(*q.src[1:]), *call.src[2:]))),
   (UPat.sink(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), arg=KernelInfo("asm24_copy_submit")).call(UPat(name="q"))
-   .after(allow_any_len=True, name="s"), usb_copy_submit)]) + PatternMatcher([(p, f) for p, f in Compiled.pm_encode.patterns if f is not usb_fill])
+   .after(allow_any_len=True, name="s"), usb_copy_submit)]) + PatternMatcher([(p, f) for p, f in Compiled.pm_encode.patterns if f is not usb_memcpy])
 
 # *** a submit rings on the controller, the gpu runs at its end on the cpu, when the copies are there
 
@@ -92,4 +94,5 @@ def run_gpu(s:UOp) -> UOp:
   return progress.sink(arg=replace(SUBMIT, name="hcq_submit_cpu"))
 
 Compiled.pm_lower["ASM24"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), lambda s: s.replace(arg=replace(SUBMIT, name="hcq_submit_asm24")))])
-Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), run_gpu)])
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.sink(arg=SUBMIT, name="s"), run_gpu), # no usb to set up
+  (UPat.native("libusb_set_interface_alt_setting").call(allow_any_len=True), lambda: UOp(Ops.NOOP))])

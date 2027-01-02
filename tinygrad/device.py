@@ -1,16 +1,17 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace, field
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
-import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics
-from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
+import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics, ctypes
+from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored, SCACHE, srccache_get, srccache_put
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
-from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
+from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, to_name, dedup
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
-from tinygrad.uop.ops import PatternMatcher
+from tinygrad.uop.ops import UOp, PatternMatcher
 
 # **************** Device ****************
 
@@ -23,15 +24,26 @@ class _Device:
   def __init__(self) -> None:
     self._devices = [x.stem[len("ops_"):].upper() for x in (pathlib.Path(__file__).parent/"runtime").iterdir() if x.stem.startswith("ops_")]
     self._opened_devices:dict[str, Compiled] = {}
+    self._made_devices:dict[str, Compiled] = {}
   # NOTE: you can't cache canonicalize in case Device.DEFAULT changes
   def canonicalize(self, device:str|None) -> str: return canonicalize_device_name(device if device is not None else Device.DEFAULT)
   def __getitem__(self, ix:str) -> Compiled:
     ix = self.canonicalize(ix)
     assert ALLOW_DEVICE_USAGE or ix.split(":")[0] in ["DISK", "NPY", "PYTHON"], f"usage of device {ix} disallowed"
-    if ix not in self._opened_devices:
-      self._opened_devices[ix] = self.get_class(ix)(ix)
-      if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
+    if ix not in self._opened_devices: self.open([ix])
     return self._opened_devices[ix]
+  def make(self, ix:str) -> Compiled:
+    if ix not in self._made_devices:
+      self._made_devices[ix] = d = self.get_class(ix)(ix)
+      if not isinstance(d.ifaces, dict): self._opened_devices[ix] = d
+      if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
+    return self._made_devices[ix]
+  def open(self, ixs:list[str]): # a type boots at once, a thread each
+    devs = [d for ix in dedup(map(self.canonicalize, ixs)) if (d:=self.make(ix)).device not in self._opened_devices]
+    for t in dedup(map(type, devs)):
+      same = [d for d in devs if type(d) is t]
+      with ThreadPoolExecutor(len(same)) as pool: same[0].run(same[0].iface.init, ids=tuple(d.id for d in same), each=pool.map)
+    self._opened_devices |= {d.device: d for d in devs}
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
@@ -39,9 +51,9 @@ class _Device:
     return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
   def target_for(self, device:str) -> Target:
     if (t:=DEV.target(device.split(':')[0])).arch: return t
-    try: d = self._opened_devices.get(device:=self.canonicalize(device)) or self[device]
+    try: d = self.make(self.canonicalize(device))
     except Exception as e: raise RuntimeError(f"no target for {device}: set its arch in DEV, or open it") from e
-    iface = type(d.iface).__name__[:-5] if hasattr(d, "iface") else ""
+    iface = getattr(d, "interface", type(d.iface).__name__[:-5] if hasattr(d, "iface") else "")
     return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
   def renderer_for(self, device:str, hcq=False) -> Renderer:
     return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
@@ -68,7 +80,7 @@ atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_de
 def host_of(dev:str="") -> str:
   local = next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU")
   if (base:=dev.split(":")[0]) not in HCQ_DEVS - {"NULL"}: return "NULL" if base == "NULL" else local
-  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._opened_devices else DEV.target(base)).get("host", local)
+  return (Device.target_for(dev) if ALLOW_DEVICE_USAGE or Device.canonicalize(dev) in Device._made_devices else DEV.target(base)).get("host", local)
 def last_host(dev:str) -> str: return dev if (host:=host_of(dev)) == dev else last_host(host)
 # TODO: this and its uses (hcq2 stage_copy, enqueue and merge_batch, ops_disk) go once a usb gpu's host is its controller
 def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
@@ -323,8 +335,23 @@ def select_renderer(t:Target) -> Renderer:
   candidates = select_by_name(renderers, lambda r: renderer_name(r, t.device), t.renderer, f"{t.device} has no renderer {t.renderer!r}")
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
+@dataclass
+class DevIface: dev_cnt:Callable; init:Callable; fini:Callable|None; reset:Callable|None # noqa: E702
+
+@functools.cache # hot: every unmap flushes the tlb
+def row_program(states:UOp, size:int, fn:Callable[..., UOp], arch:str, args:tuple, config:tuple) -> UOp:
+  from tinygrad.codegen.compile import compile_linear
+  from tinygrad.runtime.support.system import host_call
+  key = repr((states.key, size, fn.__module__, fn.__qualname__, arch, args, config))
+  if SCACHE >= 2 and (hit:=srccache_get("row_program", key)) is not None: return hit
+
+  start = UOp.variable("row", 0, states.max_numel() // size - 1) * size
+  linear = compile_linear(host_call(fn(states.shrink(((start, start + size),)), arch, *args)), beam=0, profile=False)
+  return srccache_put("row_program", key, linear) if SCACHE >= 2 else linear
+
 class Compiled:
-  ifaces:list[Callable] = []
+  ifaces:list[Callable]|dict[str, DevIface] = []
+  states:Any = None # a row per device
   renderers:list[type[Renderer]] = []
   profile_events:list[ProfileEvent] = [ProfileDeviceEvent("CPU")] # NOTE: CPU is the default device.
 
@@ -343,7 +370,6 @@ class Compiled:
   def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
     self.device, self.allocator, self.runtime_t = device, allocator, runtime
     self.arch, self.props = arch, props or {}
-    if (host:=getattr(getattr(self, "iface", None), "host", None)) is not None: self.props["host"] = host
 
     # profiling
     self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
@@ -356,6 +382,28 @@ class Compiled:
 
   def runtime(self, obj:TinyELF, links:dict[str,Program[Self]]={}) -> Program[Self]:
     return unwrap(self.runtime_t)(self, obj, links=links)
+
+  def run(self, fn:Callable[..., UOp], *args, ids:tuple[int, ...]=(), each=map):
+    from tinygrad.engine.realize import exec_kernel, link_linear, ExecContext
+    from tinygrad.codegen.compile import compile_config, get_targets
+    rows, size, ids = self.rows, ctypes.sizeof(self.state), ids or (self.id,)
+    states = UOp.extern((rows.nbytes,), dtypes.uint8, rows.device, to_name(dev:=self.device.split(":")[0], "states"))
+    config = (*compile_config(), *get_targets(states)) # the hosts too
+    linear = link_linear(row_program(states, size, fn, self.arch, args, config))
+    call = linear.src[0].without_after
+
+    # python owns only the base state of a remote row
+    if (remote:=rows.device != host_of()): rows.host[:] = bytes(self.state)[:ctypes.sizeof(type(self.state).__bases__[0])]
+    list(each(lambda i: exec_kernel(ExecContext({"row": i}), call, call.src[0], device=host_of()), ids)) # run_linear waits for a stuck gpu
+    if remote: ctypes.memmove(ctypes.addressof(self.state), rows.host[:], size)
+    for i in ids:
+      err, self.states[i].err = self.states[i].err, 0
+      if err: raise RuntimeError(f"{dev}:{i}: {self.states[i].err_msg.decode()}")
+
+  @functools.cached_property
+  def rows(self) -> Buffer:
+    size = ctypes.sizeof(self.state) * self.count()
+    return Buffer(host:=host_of(self.device), size, memoryview(self.states) if host == host_of() else None).ensure_allocated()
 
   @functools.cached_property
   def timeline(self) -> Buffer: # [the signal, the value the last submitted batch signals]
@@ -384,6 +432,7 @@ class Compiled:
     """
     Returns the number of physical accelerators available to the runtime.
     """
+    if isinstance(self.ifaces, dict): return self.iface.dev_cnt()
     return self.iface.count if hasattr(self, 'iface') else 1
 
   def on_device_hang(self): raise RuntimeError(f"{self.device} hang detected")
@@ -406,6 +455,14 @@ class Compiled:
     assert (v:=getenv(k:=f'{type(self).__name__[:-6].upper()}_IFACE', "")) == "",  \
       f"{k}={v} is deprecated, use DEV={replace(DEV.target(type(self).__name__[:-6]), interface=v)} instead"
     t = DEV.target(dev:=type(self).__name__[:-6])
+    if isinstance(self.ifaces, dict): # the first with devices
+      names = select_by_name(list(self.ifaces), str, t.interface.removeprefix("MOCK"), f"{dev} has no interface {t.interface!r}")
+      self.interface = next((name for name in names if self.ifaces[name].dev_cnt()), names[0])
+      self.iface:Any = self.ifaces[self.interface]
+      if device_id >= (cnt:=self.count()): raise RuntimeError(f"{dev}:{device_id} does not exist ({pluralize('device', cnt)} available)")
+      Compiled.link_bufs[to_name(dev, "states")] = lambda b: self.rows
+      self.id, self.state = device_id, self.states[device_id]
+      return self.iface
     filtered = select_by_name(self.ifaces, lambda i: i.__name__[:-5], t.interface, f"{dev} has no interface {t.interface!r}")
     filtered = [i for i in filtered if t.interface.startswith("MOCK") or not i.__name__[:-5].startswith("MOCK")] # never fallback to mock ifaces
     return select_first_inited([functools.partial(iface, self, device_id) for iface in filtered],
@@ -453,12 +510,13 @@ def enumerate_devices_str() -> Generator[str, None, None]:
     ren_results, iface_results = [], []
     try:
       d = Device[device]
-      for iface in [i for i in d.ifaces if not i.__name__.startswith("MOCK")]:
+      ifaces:dict[str, Any] = d.ifaces if isinstance(d.ifaces, dict) else {i.__name__[:-5]: i for i in d.ifaces if not i.__name__.startswith("MOCK")}
+      for name, iface in ifaces.items():
         try:
-          name = iface.__name__[:-5]
-          default_text, count = ("(default)", d.count()) if type(d.iface) is iface else (f"(DEV={name}+{device} to make default)", iface(d, 0).count) # type: ignore
+          default_text = "(default)" if (default:=iface in (d.iface, type(d.iface))) else f"(DEV={name}+{device} to make default)"
+          count = d.count() if default else iface.dev_cnt() if isinstance(iface, DevIface) else iface(d, 0).count
           iface_results.append(f"{colored('+', 'green')} {name}: {pluralize('device', count)} {default_text}")
-        except Exception as e: iface_results.append(f"{colored('-', 'red')} {iface.__name__[:-5]}: {e}")
+        except Exception as e: iface_results.append(f"{colored('-', 'red')} {name}: {e}")
       for r in d.renderers:
         name = renderer_name(r, device.split(':')[0])
         try:

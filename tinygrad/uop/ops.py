@@ -1250,11 +1250,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
   @staticmethod
   def ccall(fn:Any, *args:UOp|int) -> UOp:
-    ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
-    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
+    ret, *declared = [getattr(dtypes, t.__name__[2:], dtypes.u64) if t else dtypes.void for t in (fn.restype, *(fn.argtypes or ()))] # pointers -> u64
+    varargs = [dtypes.i32] * (len(args) - len(declared))
+    return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dt) if isinstance(a, int) else a for a, dt in zip(args, declared + varargs)])
 
-  def cfield(self, field:Any) -> UOp: # a field of a struct in this buffer, to load or store
-    return self.bitcast({d.itemsize: d for d in dtypes.uints}[field.size]).index(field.offset // field.size)
+  def cfield(self, field:Any, i:int=0, n:int=1) -> UOp: # element i of n, a view over 8 bytes
+    off = field.offset + i * (size:=field.size // n)
+    if size > 8: return self.shrink(((off, off + size),))
+    return self.bitcast({d.itemsize: d for d in dtypes.uints}[size]).index(off // size)
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
            precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:

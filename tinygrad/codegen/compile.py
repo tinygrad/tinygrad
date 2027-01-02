@@ -89,13 +89,15 @@ def canonical_alloc_slots(linear:UOp) -> UOp:
   allocs = [u for u in linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
   return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
 
+def compile_config() -> tuple: # part of the cache key
+  return (tuple(DEV.value), NO_MEMORY_PLANNER.value, *[x.value for x in to_program_config+schedule_config])
+
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
   if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
 
   # cache lookup
-  key = (linear, beam, bool(validate), profile, tuple(DEV.value), NO_MEMORY_PLANNER.value,
-         *[x.value for x in to_program_config+schedule_config])
+  key = (linear, beam, bool(validate), profile, *compile_config())
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=srccache_get("linear_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)

@@ -60,7 +60,7 @@ class NVMEAllocator(Allocator['NVMEDevice']):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: return BufferStorage(0)
 
   def _map(self, buf:Buffer) -> BufferStorage: # the prp table of a gpu's buffer, where the gpu has it: its vram is on the bus
-    first = bus_addr(cast(Any, Device[buf.device]).iface.bars[0]) + buf.meta
+    first = bus_addr(cast(Any, Device[buf.device]).bars[0]) + buf.meta
     pages = list(range(first, first + round_up(buf.nbytes, 0x1000), 0x1000))
 
     # a row for each page: the page, and where the prp list of the pages after it is. then the lists

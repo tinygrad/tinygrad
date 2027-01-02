@@ -1,13 +1,13 @@
-import ctypes, time, os, builtins, fcntl, typing, traceback, sys
+import ctypes, time, os, builtins, fcntl, typing, traceback, sys, threading, dataclasses
 from tinygrad.helpers import DEV, dedup, to_mv, to_tuple, round_up
-from tinygrad.device import Compiled, Device, host_of
+from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import sint, UOp, UPat, Ops, PatternMatcher, KernelInfo
-from tinygrad.runtime.support.system import FileIOInterface
+from tinygrad.runtime.support.system import FileIOInterface, PCIDevState
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
-from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver
+from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver, PCIBUS, pci_open as mock_pci_open
 start = time.perf_counter()
 
 drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver, "MOCKUSB+AMD": AMUSBDriver,
@@ -36,6 +36,8 @@ mocked = {t.device for t in DEV.value if t.interface.startswith("MOCK")}
 def hook_doorbells(s:UOp) -> UOp|None:
   hooks = tuple(UOp.native("mockgpu_doorbell").call(b.getaddr(host_of(d)).after(c)) for c in s.toposort() if c.op is Ops.CALL
                 for b in c.src[1:] if b.op is Ops.EXTERN and "doorbell" in str(b.arg.name) and (d:=to_tuple(b.device)[0]).split(":")[0] in mocked)
+  hooks += tuple(UOp.native("mockgpu_doorbell").call(b.src[1].after(st)) for st in s.toposort() if st.op is Ops.STORE
+                 for b in [st.buf_uop] if b.op is Ops.REFPARAM and b.arg.name == "doorbell") # of amd
   return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
 
@@ -47,12 +49,38 @@ setattr(libc.dll, "mockgpu_read_reg", mock_callback(mockgpu_reg, ctypes.c_uint32
 setattr(libc.dll, "mockgpu_write_reg", mock_callback(mockgpu_reg, argtypes=(ctypes.c_uint64, ctypes.c_uint32)))
 
 def hook_reg(regs:UOp, i:UOp, val:UOp|None=None) -> UOp|None:
-  if regs.without_after.op is not Ops.EXTERN or regs.without_after.arg.name != "am_mmio": return None
-  addr = regs.getaddr("CPU") + i.cast(dtypes.uint64) * 4
+  if (bar:=regs.without_after).op is not Ops.REFPARAM or bar.arg.name != "am_mmio": return None
+  addr = (bar.src[1] + i.cast(dtypes.uint64) * 4).after(*(regs.src[1:] if regs.op is Ops.AFTER else ()))
   if val is None: return UOp.native("mockgpu_read_reg", dtype=dtypes.uint32).call(addr)
   return UOp.native("mockgpu_write_reg").call(addr, val)
 Compiled.pm_lower["CPU"] += PatternMatcher([(UPat.var("regs").index(UPat.var("i")).load(), hook_reg),
                                             (UPat.var("regs").index(UPat.var("i")).store(UPat.var("val")), hook_reg)])
+
+@mock_callback
+def mockgpu_pci_open(state:int): mock_pci_open(PCIBUS, PCIDevState.from_address(state))
+setattr(libc.dll, "mockgpu_pci_open", mockgpu_pci_open)
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK, name="fn"), UPat.var("s"))), lambda fn, s:
+  UOp.native("mockgpu_pci_open").call(s.index(0)) if fn.arg.name == "pci_dev_open" else None)])
+
+# natives of the boot programs: gpus boot at once
+files_lock, flock = threading.Lock(), threading.Lock()
+def mock_open(path:bytes, flags:int) -> int:
+  with files_lock: return -1 if (fd:=_open(path.decode(), flags)) is None else fd
+def mock_ioctl(fd:int, request:int, arg:int) -> int:
+  with files_lock: return tracked_fds[fd].ioctl(fd, request, arg) if fd in tracked_fds else libc.dll.ioctl(fd, request, ctypes.c_void_p(arg))
+def mock_mmap(start:int, sz:int, prot:int, flags:int, fd:int, offset:int) -> int:
+  return tracked_fds[fd].mmap(start, sz, prot, flags, fd, offset) if fd in tracked_fds else libc.mmap(start, sz, prot, flags, fd, offset)
+def mock_flock(fd:int, op:int) -> int:
+  if fd not in tracked_fds: return libc.dll.flock(fd, op)
+  if op == fcntl.LOCK_UN: flock.release()
+  else: flock.acquire()
+  return 0
+mocked_libc = {"open": (mock_open, ctypes.c_int, (ctypes.c_char_p, ctypes.c_int)), "flock": (mock_flock, ctypes.c_int, (ctypes.c_int,) * 2),
+               "ioctl": (mock_ioctl, ctypes.c_int, (ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64)),
+               "mmap": (mock_mmap, ctypes.c_uint64, (ctypes.c_uint64,) * 2 + (ctypes.c_int,) * 3 + (ctypes.c_int64,))}
+for name, (fn, restype, argtypes) in mocked_libc.items(): setattr(libc.dll, f"mockgpu_{name}", mock_callback(fn, restype, argtypes))
+Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.NATIVE, name="fn"), lambda fn:
+  fn.replace(arg=dataclasses.replace(fn.arg, code=f"mockgpu_{fn.arg.code}")) if fn.arg.code in mocked_libc else None)])
 
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called
@@ -67,18 +95,18 @@ Compiled.pm_lower["CPU"] += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="
 
 # this links AMD emulator's kernel back to the original kernel
 def emit_kernel_info(ctx, call:UOp, prg:UOp) -> list[sint]:
-  ops_amd = sys.modules[Device.get_class("AMD").__module__]
+  from tinygrad.runtime.support import queue_amd
   from tinygrad.viz.serve import get_elf_section
   name = prg.src[0].arg.name.encode() + b"\x00"
   text = get_elf_section(prg.src[3].arg, ".text").header
-  text_size = text.sh_addr + text.sh_size - ops_amd._amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
-  nop = ops_amd.pkt3(ops_amd.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
-  return nop + ops_amd.mec_exec(ctx, call, prg)
+  text_size = text.sh_addr + text.sh_size - queue_amd._amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
+  nop = queue_amd.pkt3(queue_amd.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
+  return nop + queue_amd.mec_exec(ctx, call, prg)
 def mock_amd_compute_submit(s:UOp, q:UOp) -> UOp:
-  ops_amd = sys.modules[Device.get_class("AMD").__module__]
+  from tinygrad.runtime.support import queue_amd
   pm_mock_pm4 = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), emit_kernel_info)])
-  mock_renderer = type("MockMECRenderer", (ops_amd.MECRenderer,), {"isel_matcher": pm_mock_pm4 + ops_amd.MECRenderer.isel_matcher})
-  return ops_amd.amd_compute_submit(s, q, mock_renderer)
+  mock_renderer = type("MockMECRenderer", (queue_amd.MECRenderer,), {"isel_matcher": pm_mock_pm4 + queue_amd.MECRenderer.isel_matcher})
+  return queue_amd.amd_compute_submit(s, q, mock_renderer)
 if "AMD" in mocked:
   Compiled.pm_encode = PatternMatcher([(UPat.sink(arg=KernelInfo("amd_compute_submit")).call(UPat(name="q")).after(allow_any_len=True, name="s"),
                                         mock_amd_compute_submit)]) + Compiled.pm_encode

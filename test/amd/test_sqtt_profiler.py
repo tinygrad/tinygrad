@@ -97,7 +97,7 @@ def custom_asm(A, insts, num_threads, lds_size=0) -> UOp:
 class TestSQTTProfiler(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
-    if not Device[Device.DEFAULT].sqtt_enabled: raise unittest.SkipTest("device must be in SQTT profiling mode")
+    if not Device[Device.DEFAULT].prof.sqtt_enabled: raise unittest.SkipTest("device must be in SQTT profiling mode")
     cls.arch = Device[Device.DEFAULT].arch
 
   def test_simple(self):

@@ -13,7 +13,7 @@ def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, **kwargs):
 
 def ioctl_cmd(ioctl:functools.partial) -> int: # its request number, for a program that calls it
   idir, base, nr, struct_t = ioctl.args
-  return (idir << 30) | (ctypes.sizeof(struct_t) << 16) | (base << 8) | nr
+  return (idir << 30) | ((ctypes.sizeof(struct_t) if struct_t else 0) << 16) | (base << 8) | nr
 
 def _IO(base, nr): return functools.partial(_do_ioctl, 0, ord(base) if isinstance(base, str) else base, nr, None)
 def _IOW(base, nr, typ): return functools.partial(_do_ioctl, 1, ord(base) if isinstance(base, str) else base, nr, typ)

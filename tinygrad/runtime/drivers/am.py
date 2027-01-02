@@ -1,15 +1,15 @@
 from __future__ import annotations
-import array, ctypes, functools
+import ctypes, functools
 from dataclasses import replace
 from typing import Any, cast
 from tinygrad.uop.ops import UOp, uopfunc
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, getenv, fetch_fw, mv_address, ceildiv
-from tinygrad.runtime.autogen import pci
+from tinygrad.helpers import lo32, hi32, pad_bytes, getbits, fetch_fw, mv_address, ceildiv
+from tinygrad.runtime.autogen import pci, libc
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.memory import TLSFAllocator
-from tinygrad.runtime.support.amd import AMDIP, AMDReg, import_module, import_soc
-from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
+from tinygrad.runtime.support.amd import RING_SIZE, AMDIP, AMDReg, import_module, import_soc
+from tinygrad.runtime.support.system import PCIDevState, pci_bar, mem_load, mem_store, mem_copy, sleep, cfg_read, cfg_write, wait_cond
 
 # **** gpus: an arch is the template of the programs, all of it is known when they are compiled
 
@@ -34,10 +34,11 @@ NAVI:dict[str, list[tuple[int, ...]]] = dict(
   nbio=[(0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000)])
 
 @functools.cache
-def ips_for(arch:str, ip:str) -> list[AMDIP]: # an ip block by instance: the registers of each are its own
+def ips_for(arch:str, ip:str, ver:str="") -> list[AMDIP]: # one per instance
   name = "nbif" if ip == "nbio" and arch.startswith("gfx12") else ip
-  return [AMDIP(name, VERSIONS[arch][ip], {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
-def ip_for(arch:str, ip:str) -> AMDIP: return ips_for(arch, ip)[0]
+  major, minor, rev = map(int, (ver or "%d.%d.%d" % VERSIONS[arch][ip]).split("."))
+  return [AMDIP(name, (major, minor, rev), {0: bases}) for bases in (MI3XX if arch.startswith("gfx9") else NAVI)[ip]]
+def ip_for(arch:str, ip:str, ver:str="") -> AMDIP: return ips_for(arch, ip, ver)[0]
 
 MP1 = AMDIP("mp", (11, 0, 0), {0: (0x16000,)}) # the mailbox of the smu, the same on every arch
 def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
@@ -46,19 +47,21 @@ def smu_for(arch:str): return import_module("smu", VERSIONS[arch]["mp"])
 
 class State(PCIDevState):
   _fields_ = [(name, ctypes.c_uint64) for name in ("ret", "force_reset", "partial", "fault", "vram_size", "fb_base", "fb_end",
-    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1")] # msg1: where the gpu sees it
+    "mc_base", "paddr_base", "hive", "tmr_size", "ih_rptr", "ih_wptr", "pf_status", "pf_addr", "ras", "msg1",
+    "sdma", "power_limit", "clocks")] # power_limit: watts or 0. clocks: high, auto, low
 
-# what the programs link to: the state of a gpu, and its memory
 def state_for(host:str) -> UOp: return UOp.extern((ctypes.sizeof(State),), dtypes.uint8, host, "am_state")
-def mmio_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 19,), dtypes.uint32, s.device, "am_mmio")).replace(arg=replace(m.arg, volatile=True))
-def vram_for(s:UOp) -> UOp: return (m:=UOp.extern((1 << 38,), dtypes.uint32, s.device, "am_vram")).replace(arg=replace(m.arg, volatile=True))
-def msg1_for(s:UOp) -> UOp: return UOp.extern((am.PSP_1_MEG // 4,), dtypes.uint32, s.device, "am_msg1") # the psp takes firmware from it
+def mmio_for(s:UOp) -> UOp: return pci_bar(s, 5, dtypes.uint32, 1 << 19, "am_mmio")
+def vram_for(s:UOp) -> UOp: return pci_bar(s, 0, dtypes.uint32, 1 << 38, "am_vram")
 
-# boot memory is the first 3MB of vram: a partial boot finds there what a full boot set up. The tmr is after it
-VERSION = 0xA0000010
+# boot memory: the first 213MB of vram
+VERSION = 0xA0000012
 ROOT_PT, SYSTEM_PAGE, FAULT_PAGE, IH_RINGS, IH_RING_SIZE = 0x0, 0x1000, 0x2000, ((0x3000, 0x43000, ""), (0x44000, 0x84000, "_RING1")), 256 << 10
-PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1, TMR = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000, 0x300000
-SMU_TABLE, MQDS, VRAM_USED = 0x97000, 0x9b000, 0xab000
+PSP_CMD, PSP_FENCE, PSP_RING, PSP_RING_SIZE, PSP_MSG1 = 0x85000, 0x86000, 0x87000, 0x10000, 0x100000
+SMU_TABLE, MQDS, VRAM_USED, PAGE_TABLES, HOST_PTES = 0x97000, 0x9b000, 0xab000, 0x300000, 0x400000
+SDMA_RINGS, RINGS = 8, 0x4400000 # compute, then sdma
+QUEUE_PTRS = RINGS + (1 + SDMA_RINGS) * RING_SIZE # read, then write pointer
+QUEUE_EOP, TMR = QUEUE_PTRS + 0x1000, QUEUE_PTRS + 0x100000
 
 # **** boot, finalization and recovery
 
@@ -87,15 +90,21 @@ def am_init_state(s:UOp, arch:str) -> UOp:
   return s.after(s.cfield(State.partial).store(partial.cast(dtypes.uint64))).sink()
 
 # The blocks of a boot in order, a program and its args each: a host with no room for all of them runs one at a time
-# A full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps the first ones
-def am_init_blocks(arch:str, partial:bool) -> list[tuple]:
+def am_init_blocks(arch:str) -> tuple[list[tuple], list[tuple]]: # of a full boot, of every boot
   full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_blocks(arch), (smu_init_hw,)]
-  return ([] if partial else full) + [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
+  return full, [(gfx_init_hw,), (sdma_init_hw,), (am_late_init,)]
 
 @uopfunc
 def am_init(s:UOp, arch:str, blocks:list[tuple]) -> UOp: # the blocks in one program: it ends at the first that fails
   for init_hw, *args in blocks: s = UOp.cond(s.cfield(State.err).load().eq(0), lambda s: init_hw(s, arch, *args), s)
   return s.sink()
+
+@uopfunc
+def am_boot(s:UOp, arch:str) -> UOp:
+  full, every = am_init_blocks(arch)
+  s = s.after(am_init_state(s, arch))
+  s = UOp.cond(s.cfield(State.partial).load().eq(0), lambda s: am_init(s, arch, full), s)
+  return s.after(am_init(s, arch, every)).sink()
 
 @uopfunc
 def am_late_init(s:UOp, arch:str) -> UOp:
@@ -109,13 +118,24 @@ def am_late_init(s:UOp, arch:str) -> UOp:
   s = WREG32(s, gc.regSCRATCH_REG6, 1)
 
   # Power and clocks
-  if (watts:=getenv("AM_POWER_LIMIT", 0.0)) > 0: s = s.after(smu_set_power_limit(s, arch, watts))
-  s = s.after(smu_set_clocks(s, arch, {"auto": None, "high": -1, "low": 0}[getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high")]))
+  watts, clocks = [s.cfield(field).load() for field in (State.power_limit, State.clocks)]
+  s = UOp.cond(watts.ne(0), lambda s: smu_set_power_limit(s, arch, watts.cast(dtypes.uint32)), s)
+  for i, level in enumerate((-1, None, 0)): s = UOp.cond(clocks.eq(i), lambda s: smu_set_clocks(s, arch, level), s)
   for set_clockgating_state in [soc_set_clockgating_state, gfx_set_clockgating_state]: s = s.after(set_clockgating_state(s, arch))
 
   # The address space is empty
   s = mem_copy(s, vram_for(s), ROOT_PT, bytes(0x1000))
   return gmc_flush_tlb(s, arch).sink()
+
+@uopfunc
+def am_setup_queues(s:UOp, arch:str) -> UOp:
+  s = mem_copy(s, vram_for(s), QUEUE_PTRS, bytes(0x1000))
+  for i in range(1 + min(len(ips_for(arch, "sdma")), SDMA_RINGS)):
+    ptrs = VRAM[1] + QUEUE_PTRS + i * 16
+    args = (VRAM[1] + RINGS + i * RING_SIZE, RING_SIZE, ptrs, ptrs + 8)
+    if i == 0: s = s.after(gfx_setup_ring(s, arch, *args, VRAM[1] + QUEUE_EOP, 0x1000, 0))
+    else: s = UOp.cond(s.cfield(State.sdma).load().ne(0), lambda s: sdma_setup_ring(s, arch, *args, i - 1), s)
+  return s.sink()
 
 @uopfunc
 def am_fini(s:UOp, arch:str) -> UOp:
@@ -389,7 +409,7 @@ def gmc_flush_tlb(s:UOp, arch:str) -> UOp:
       s, _ = RREG32(s, mm.regMMVM_L2_BANK_SELECT_RESERVED_CID2)
   return s.sink()
 
-def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False) -> int:
+def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:Any, table=False, align=0x1000, system=False, uncached=False, snooped=False) -> int:
   gfx9, gfx12, mtype = arch.startswith("gfx9"), arch.startswith("gfx12"), import_soc(VERSIONS[arch]["gc"]).MTYPE_UC if uncached else 0
   flags = am.AMDGPU_PTE_VALID | (am.AMDGPU_PTE_SYSTEM * system) | (am.AMDGPU_PTE_SNOOPED * snooped)
   flags |= (am.AMDGPU_PTE_MTYPE_VG10 if gfx9 else am.AMDGPU_PTE_MTYPE_GFX12 if gfx12 else am.AMDGPU_PTE_MTYPE_NV10)(0, mtype)
@@ -402,31 +422,35 @@ def gmc_pte(arch:str, paddr_base:int, lv:int, paddr:int, table=False, align=0x10
   elif gfx9: flags |= {am.AMDGPU_VM_PDB1: am.AMDGPU_PDE_BFS(0x9), am.AMDGPU_VM_PDB0: am.AMDGPU_PTE_TF}.get(lv, 0)
   return flags | (paddr + (0 if system else paddr_base))
 
-def gmc_map_msg1(iface:Any, paddr:int) -> int: # msg1 in memory of the host: where a gpu that boots sees it. The GB of the bus it is in is one entry
-  mem, pte = iface.bars[0].host.view(fmt='Q'), functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
-  mem[(HOST >> 39) + ROOT_PT // 8] = pte(am.AMDGPU_VM_PDB2, PSP_MSG1, table=True)
-  mem[PSP_MSG1 // 8] = pte(am.AMDGPU_VM_PDB1, paddr - paddr % (1 << 30), align=1 << 30, system=True, uncached=True)
-  return HOST + paddr % (1 << 30)
-
 # the address space never changes: all of the vram, cached and uncached, then a window for memory of the host
 VRAM, HOST, HOST_SIZE = (0x200000000000, 0x300000000000), 0x400000000000, 32 << 30
 
-def gmc_init_pages(iface:Any) -> tuple[TLSFAllocator, int]: # the free vram, and where the entries of the window are: one for each 4KB, in a row
-  state, arch, mem, pte = iface.state, iface.arch, iface.bars[0].host, functools.partial(gmc_pte, iface.arch, iface.state.paddr_base)
+@uopfunc
+def gmc_init_tables(s:UOp, arch:str, host_size:int=HOST_SIZE) -> UOp:
+  mem, pte = vram_for(s).bitcast(dtypes.uint64), functools.partial(gmc_pte, arch, s.cfield(State.paddr_base).load())
+  gbs, mbs, pdb0 = ceildiv(host_size, 1 << 30), host_size >> 21, PAGE_TABLES + 3 * 0x1000
+  for start, size in ((PAGE_TABLES, (3 + gbs) * 0x1000), (HOST_PTES, mbs * 0x1000)):
+    s = s.after(UOp.ccall(libc.memset, mem.after(s).index(start // 8), 0, size))
+
+  vram_gbs = ((s.cfield(State.vram_size).load() + (1 << 30) - 1) >> 30).cast(dtypes.int)
+  for part, uncached in enumerate((False, True)):
+    gb = UOp.range(vram_gbs, next(UOp.unique_num), dtype=dtypes.int)
+    entry = pte(am.AMDGPU_VM_PDB1, gb.cast(dtypes.uint64) << 30, align=1 << 30, uncached=uncached)
+    s = s.after(mem.after(s).index(PAGE_TABLES // 8 + part * 512 + gb).store(entry).end(gb))
+
+  # 512 entries a table: of 2MB, then of 4KB
+  for lv, at, count, below in ((am.AMDGPU_VM_PDB1, PAGE_TABLES + 2 * 0x1000, gbs, pdb0), (am.AMDGPU_VM_PDB0, pdb0, mbs, HOST_PTES)):
+    i = UOp.range(count, next(UOp.unique_num), dtype=dtypes.int)
+    s = s.after(mem.after(s).index(at // 8 + i).store(pte(lv, i.cast(dtypes.uint64) * 0x1000 + below, table=True)).end(i))
+  for part, va in enumerate((*VRAM, HOST)):
+    root = pte(am.AMDGPU_VM_PDB2, UOp.const(PAGE_TABLES + part * 0x1000, dtypes.uint64), table=True)
+    s = s.after(mem.after(s).index(ROOT_PT // 8 + (va >> 39)).store(root))
+  return mem_store(s, vram_for(s), VRAM_USED // 4, 0).sink()
+
+def gmc_vram(state:State, arch:str) -> TLSFAllocator:
   phys = TLSFAllocator(state.vram_size - ((384 << 20) if arch.startswith("gfx9") else (64 << 20)) - TMR, base=TMR, block_size=0x1000)
   if not arch.startswith("gfx12"): assert phys.alloc(state.tmr_size, am.PSP_TMR_ALIGNMENT) == TMR
-
-  # a table is 512 entries: of 1GB for each part of the address space, of 2MB for each GB of the window, of 4KB for each 2MB of it
-  gbs, mbs, vram_gbs = ceildiv(iface.host_size, 1 << 30), iface.host_size >> 21, ceildiv(state.vram_size, 1 << 30)
-  tables = phys.alloc((3 + gbs + mbs) * 0x1000)
-  pdb0, ptb = tables + 3 * 0x1000, tables + (3 + gbs) * 0x1000
-  parts = [[pte(am.AMDGPU_VM_PDB1, i << 30, align=1 << 30, uncached=uncached) for i in range(vram_gbs)] for uncached in (False, True)]
-  parts += [[pte(am.AMDGPU_VM_PDB1, pdb0 + i * 0x1000, table=True) for i in range(gbs)]]
-  words = array.array('Q', [x for part in parts for x in part + [0] * (512 - len(part))])
-  words.extend([pte(am.AMDGPU_VM_PDB0, ptb + i * 0x1000, table=True) for i in range(mbs)] + [0] * (gbs * 512 - mbs))
-  mem[tables:ptb + mbs * 0x1000] = words.tobytes() + bytes(mbs * 0x1000)
-  for i, va in enumerate((*VRAM, HOST)): mem.view(ROOT_PT, 0x1000, fmt='Q')[va >> 39] = pte(am.AMDGPU_VM_PDB2, tables + i * 0x1000, table=True)
-  return phys, ptb
+  return phys
 
 # **** smu
 
@@ -481,8 +505,7 @@ def smu_set_clocks(s:UOp, arch:str, level:int|None) -> UOp: # None: any frequenc
   return s.sink()
 
 @uopfunc
-def smu_set_power_limit(s:UOp, arch:str, watts:float) -> UOp:
-  return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetPptLimit, max(int(round(watts)), 1)).sink()
+def smu_set_power_limit(s:UOp, arch:str, watts:UOp) -> UOp: return smu_send_msg(s, arch, smu_for(arch).PPSMC_MSG_SetPptLimit, watts).sink()
 
 def smu_aca_read_banks(iface:Any, ue:bool) -> list[list[int]]: # 16 registers of each bank, a register is two dwords
   if not hasattr(smu:=smu_for(iface.arch), 'PPSMC_MSG_QueryValidMcaCount'): return []
@@ -909,7 +932,7 @@ def psp_wait_for_bootloader(s:UOp, arch:str) -> UOp:
 def psp_prep_msg1(s:UOp, arch:str, data:memoryview) -> UOp: # only the copy, from the host: one that cannot reach msg1 moves it its own way
   assert len(data) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(data):#x} > {am.PSP_1_MEG:#x}"
   # HACK: apple's memcpy requires 16-bytes alignment
-  return mem_copy(s, msg1_for(s), 0, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
+  return mem_copy(s, vram_for(s), PSP_MSG1, pad_bytes(bytes(data) + b'\x00' * 4, 16), host=True).sink()
 
 @uopfunc
 def psp_load_sos(s:UOp, arch:str, compid:UOp) -> UOp: # the bootloader takes a component from msg1, unless the sos runs

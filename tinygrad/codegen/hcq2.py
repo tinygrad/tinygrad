@@ -118,7 +118,7 @@ def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> 
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
   groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
   for o, w in rows:
-    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(o.ranges))
+    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(r for r in o.ranges if r not in buf.ranges))
     groups[(w.dtype, phase, _is_link_patch(w), rngs)].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
@@ -214,7 +214,8 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
-  num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
+  amd = {d.split(":")[0] for d in ring} == {"AMD"}
+  num_copy = min(len(ring), Device.target_for(ring[0]).get("copy_queues", 1)) if ALL2ALL >= 1 and amd else 1
   copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
 
   def queue_for(c:UOp) -> str:
@@ -458,6 +459,6 @@ def compile_on(call:UOp, dev:str) -> tuple[UOp, tuple[UOp, ...]]: # the call of 
   fn, patches = lowered.without_after, lowered.src[1:] if lowered.op is Ops.AFTER else ()
   return to_program(fn.body, Device.renderer_for(dev, True)).call(*fn.src[1:]), patches
 
-def submit_on(call:UOp, dev:str, queue:str) -> UOp: # another host gets a program
+def submit_on(call:UOp, dev:str, queue:str, deps:tuple[UOp, ...]=()) -> UOp:
   program, patches = compile_on(call, dev)
-  return make_submit(program, q=queue_param(dev, queue), deps=patches)
+  return make_submit(program, q=queue_param(dev, queue), deps=(*patches, *deps))
