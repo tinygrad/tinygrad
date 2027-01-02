@@ -1028,19 +1028,18 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from slopkernels.specs.muse import MuseConfig, muse_spec
     rng, ctx, n_draft = np.random.default_rng(109), 16, 2
     kv, entries, w_ref = self._make_muse_entries(rng, n_heads=1, n_kv=1, swa_pat=(True,), ctx=ctx)
-    D, H, H_kv, D_h, H_ffn, V = 64, 2, 1, 64, 64, kv["muse-glimmer.vocab_size"]
-    K_c, G_c, R, K_sel, block_size, targets, mask_id = 2, 16, 16, V - 4, 4, (0, 1), V - 1
-    dkv = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": block_size, "dflash.embedding_length": D,
+    D, H, H_kv, D_h, H_ffn, V, K_c, G_c, R = 64, 2, 1, 64, 64, kv["muse-glimmer.vocab_size"], 2, 16, 16
+    dkv = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 4, "dflash.embedding_length": D,
            "dflash.feed_forward_length": H_ffn, "dflash.attention.head_count": H, "dflash.attention.head_count_kv": H_kv,
            "dflash.attention.key_length": D_h, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
            "dflash.attention.sliding_window_pattern": [True], "dflash.rope.freq_base": 500000.0, "dflash.context_length": ctx,
-           "dflash.conv_kernel_size": K_c, "dflash.conv_group_size": G_c, "dflash.selector_rank": R, "dflash.selector_top_k": K_sel,
-           "dflash.target_layers": list(targets), "tokenizer.ggml.mask_token_id": mask_id}
+           "dflash.conv_kernel_size": K_c, "dflash.conv_group_size": G_c, "dflash.selector_rank": R, "dflash.selector_top_k": V - 4,
+           "dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": V - 1}
     dentries, _, add_q, add_f = self._fake_gguf_builders(rng)
     def add_bf16(name:str, shape:tuple[int, ...], arr:np.ndarray|None=None):
       a = rng.normal(0.0, 0.1, shape).astype(np.float32) if arr is None else arr.astype(np.float32)
       dentries[name] = (Tensor((a.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1), device="CPU"), shape, 30)
-    add_q("fc.weight", D, len(targets) * D)
+    add_q("fc.weight", D, 2 * D)
     for nm in ("enc.output_norm", "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"): add_f(nm + ".weight", (D,))
     for nm in ("blk.0.attn_q_norm", "blk.0.attn_k_norm"): add_f(nm + ".weight", (D_h,))
     for nm in ("blk.0.attn_conv_base", "blk.0.ffn_conv_base"): add_f(nm, (2, K_c, D), 0.25, 0.05)
@@ -1052,11 +1051,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
     with Context(DEV="CPU"):
       t0 = int(muse_spec(Tensor([prompt], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
       t1 = int(muse_spec(Tensor([prompt + [t0]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
-    sh, sp, ss = np.full((R, D), 0.5, np.float32), np.zeros((V, R), np.float32), np.zeros((V, R), np.float32)
+    sp, ss = np.zeros((V, R), np.float32), np.zeros((V, R), np.float32)
     sp[t0, 0], ss[t1, 0] = -10.0, 20.0
-    add_bf16("selector_hidden.weight", (R, D), sh)
-    add_bf16("selector_predecessor.weight", (V, R), sp)
-    add_bf16("selector_successor.weight", (V, R), ss)
+    for nm, sh, arr in (("selector_hidden.weight", (R, D), np.full((R, D), 0.5, np.float32)),
+                        ("selector_predecessor.weight", (V, R), sp), ("selector_successor.weight", (V, R), ss)):
+      add_bf16(nm, sh, arr)
     with Context(SLOP=2):
       m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=n_draft)
       assert isinstance(m, LLMRunner) and m.spec_jit is not None
