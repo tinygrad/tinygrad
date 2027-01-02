@@ -26,10 +26,12 @@ def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None,
-               n_draft:int=0, vocab_size:int=0, max_slots:int=0,
+               n_draft:int=0, vocab_size:int=0, max_slots:int=0, max_batches:int=1,
                prefill_jits:dict|None=None, rollout_jits:dict|None=None):
     assert 1 in jits or 1 in (rollout_jits or {}), "jits must include decode bucket 1"
+    assert max_batches >= 1, "max_batches must be positive"
     self.jits, self.weights, self.max_context, self.max_slots = jits, weights, max_context, max_slots
+    self.max_batches = min(max_batches, max_slots) if max_slots else 1
     self.prefill_jits, self.rollout_jits = (prefill_jits if prefill_jits is not None else getattr(self, 'prefill_jits', {}),
                                             rollout_jits if rollout_jits is not None else getattr(self, 'rollout_jits', {}))
     self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
@@ -60,12 +62,19 @@ class LLMRunner:
       return jits[key](tokens.contiguous(), temperature, *positions, *slots)
     return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *positions)
 
+  def warmup_rollouts(self):
+    for B in range(2, self.max_batches+1):
+      tokens = Tensor.zeros((B, 1), dtype="int32")
+      temperature = Tensor([[0.0]] * B)
+      for _ in range(2): self(tokens, (0,) * B, temperature, cache_slots=tuple(range(B)), prefill=False).realize()
+
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
       for i in range(2):
         list(zip(range(2 if cs == 1 and self.spec_jit is not None else 1), self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs)))
         self._cached_tokens.clear()
       if prefill != 1 and cs >= prefill: break
+    self.warmup_rollouts()
 
   def get_start_pos(self, tokens:list[int]) -> int:
     if self.recurrent:

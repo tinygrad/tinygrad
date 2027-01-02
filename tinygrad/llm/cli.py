@@ -77,6 +77,7 @@ def main():
                       help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--slots", type=int, default=0, help="Number of cache slots")
+  parser.add_argument("--max_batches", type=int, default=1, help="Largest batch size to export for serialized decode")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
@@ -103,8 +104,11 @@ def main():
       meta = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
       if len(meta) == 3:
         args.max_context, n_draft, shapes = meta
-        args.slots = 0
-      else: args.max_context, args.slots, n_draft, shapes = meta
+        args.slots, args.max_batches = 0, 1
+      elif len(meta) == 4:
+        args.max_context, args.slots, n_draft, shapes = meta
+        args.max_batches = 1
+      else: args.max_context, args.slots, args.max_batches, n_draft, shapes = meta
     if args.export or args.jit:
       if path.is_dir():
         hf = Transformer.hf_load(path, shard=args.shard)
@@ -124,14 +128,16 @@ def main():
       spec_jit = jits.pop("spec", None)
       prefill_jits = {tuple(map(int, k.split('_')[1:])):jit for k,jit in jits.items() if k.startswith('prefill_')}
       rollout_jits = {int(k.split('_')[1]):jit for k,jit in jits.items() if k.startswith('rollout_')}
-      model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
+      legacy_jits = {int(cs):jit for cs, jit in jits.items() if cs.isdigit()}
+      model = LLMRunner(legacy_jits, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
                         ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, prefill_jits=prefill_jits, rollout_jits=rollout_jits,
-                        vocab_size=(kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens'])), max_slots=args.slots)
-    elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard, max_slots=args.slots)
+                        vocab_size=(kv.get('vocab_size') or len(kv['tokenizer.ggml.tokens'])), max_slots=args.slots, max_batches=args.max_batches)
+    elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard,
+                                                        max_slots=args.slots, max_batches=args.max_batches)
     else:
       draft = ggufs[1] if args.draft else None
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
-                                        max_slots=args.slots)
+                                        max_slots=args.slots, max_batches=args.max_batches)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   temperature = float(args.temperature if args.temperature is not None else kv.get("general.sampling.temp", 0.0))
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
@@ -164,7 +170,8 @@ def main():
 
   if args.export:
     caches = [Tensor(u.storage_base) for u in model.caches]
-    metadata = {"llm":str((model.max_context, model.max_slots, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+    metadata = {"llm":str((model.max_context, model.max_slots, model.max_batches, model.n_draft,
+                           [(t.shape, t.dtype.name, t.device) for t in caches]))}
     prefill = {(k if isinstance(k, tuple) else (k, model._buckets[-1] if model._buckets else 1)):jit
                for k,jit in model.prefill_jits.items() if jit.captured is not None}
     jits = {str(cs):jit for cs,jit in model.jits.items() if not model.max_slots and jit.captured is not None} if not model.max_slots else {
