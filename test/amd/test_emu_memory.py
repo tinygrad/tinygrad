@@ -84,4 +84,24 @@ class TestDSCDNA(unittest.TestCase):
           expected = [v if acc else v ^ 0xFFFFFFFF for v in values[:width*count//32]]
           self.assertEqual(list(mem), expected + [0xDEADBEEF] * (4-len(expected)))
 
+class TestPM4UserData(unittest.TestCase):
+  def test_reuse_and_shorten_user_data(self):
+    from unittest.mock import patch
+    from test.mockgpu.amd import amdgpu as amd
+    gpu = amd.AMDGPU(0)
+    gpu.map_range(0x10000, 4)
+    gpu.regs[amd.regCOMPUTE_PGM_LO], gpu.regs[amd.regCOMPUTE_PGM_LO+1] = 0x100, 0
+    gpu.regs[amd.regCOMPUTE_PGM_RSRC2] = 0
+    for i in range(3): gpu.regs[amd.regCOMPUTE_NUM_THREAD_X+i] = 1
+    def write(*words):
+      return [amd.pm4.PACKET3(amd.amd_gpu.PACKET3_SET_SH_REG, len(words)), amd.regCOMPUTE_USER_DATA_0 - amd.pm4.PACKET3_SET_SH_REG_START, *words]
+    dispatch = [amd.pm4.PACKET3(amd.amd_gpu.PACKET3_DISPATCH_DIRECT, 3), 1, 1, 1, 0]
+    words = write(1, 2, 3, 4) + dispatch * 2 + write(5, 6) + dispatch
+    buf = (ctypes.c_uint32 * len(words))(*words)
+    queue = amd.PM4Executor(gpu, ctypes.addressof(buf), ctypes.sizeof(buf), [0], [len(words)])
+    queue.kernel_text_size = 4
+    with patch('test.mockgpu.amd.emu.run_asm', return_value=0) as run:
+      queue.execute()
+    self.assertEqual([c.kwargs['user_data'] for c in run.call_args_list], [(1, 2, 3, 4), (1, 2, 3, 4), (5, 6)])
+
 if __name__ == '__main__': unittest.main()
