@@ -866,7 +866,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     # fail-fast on unsupported draft arch, unsupported arch, and non-RDNA device
     with Context(SLOP=2):
       with patch("tinygrad.llm.model.gguf_parse",
-                 side_effect=[({"general.architecture": "muse-glimmer"}, {}), ({"general.architecture": "dflash"}, {})]):
+                 side_effect=[({"general.architecture": "qwen35"}, {}), ({"general.architecture": "dflash"}, {})]):
         with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf", draft="draft.gguf")
       with patch("tinygrad.llm.model.gguf_parse", return_value=({"general.architecture": "llama"}, {})):
         with self.assertRaises(NotImplementedError): Transformer.from_gguf("fake.gguf")
@@ -1019,6 +1019,54 @@ class TestSlopKernelsUIR(unittest.TestCase):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
     for n_kv, seed in ((2, 203), (1, 204)):
       with self.subTest(n_kv=n_kv): self._run_muse_equiv(shard=2, n_kv=n_kv, seed=seed, plen=4, steps=2, swa_pat=(False,), ctx=16)
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_muse_dflash_equiv_to_spec(self):
+    self._require_amd(no_cdna=True)
+    from tinygrad.llm.model import Transformer
+    from tinygrad.llm.runner import LLMRunner
+    from slopkernels.specs.muse import MuseConfig, muse_spec
+    rng, ctx, D, R = np.random.default_rng(109), 16, 64, 16
+    kv, entries, w_ref = self._make_muse_entries(rng, n_heads=1, n_kv=1, swa_pat=(True,), ctx=ctx)
+    V = kv["muse-glimmer.vocab_size"]
+    dkv = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 4, "dflash.embedding_length": D,
+           "dflash.feed_forward_length": D, "dflash.attention.head_count": 2, "dflash.attention.head_count_kv": 1,
+           "dflash.attention.key_length": D, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
+           "dflash.attention.sliding_window_pattern": [True], "dflash.rope.freq_base": 500000.0, "dflash.context_length": ctx,
+           "dflash.conv_kernel_size": 2, "dflash.conv_group_size": 16, "dflash.selector_rank": R, "dflash.selector_top_k": 32,
+           "dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": V - 1}
+    dentries, _, add_q, add_f = self._fake_gguf_builders(rng)
+    def add_bf16(nm:str, sh:tuple[int, ...], a:np.ndarray|None=None):
+      a = rng.normal(0.0, 0.1, sh).astype(np.float32) if a is None else a.astype(np.float32)
+      dentries[nm] = (Tensor((a.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1), device="CPU"), sh, 30)
+    add_q("fc.weight", D, 2 * D)
+    for nm in ("enc.output_norm", "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm"):
+      add_f(nm + ".weight", (D,))
+    for p in ("blk.0.attn_conv_", "blk.0.ffn_conv_"):
+      add_f(p + "base", (2, 2, D), 0.25, 0.05)
+      add_bf16(p + "proj.weight", (16, D))
+    for nm, o, inf in (("attn_q", 2 * D, D), ("attn_k", D, D), ("attn_v", D, D), ("attn_output", D, 2 * D),
+                       ("ffn_gate", D, D), ("ffn_up", D, D), ("ffn_down", D, D)): add_q("blk.0." + nm + ".weight", o, inf)
+    prompt, cfg = [int(x) for x in np.random.default_rng(113).integers(0, V, size=4)], MuseConfig.from_kv(kv, w_ref, ctx)
+    with Context(DEV="CPU"):
+      t0 = int(muse_spec(Tensor([prompt], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
+      t1 = int(muse_spec(Tensor([prompt + [t0]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
+    sp, ss = np.zeros((V, R), np.float32), np.zeros((V, R), np.float32)
+    sp[t0, 0], ss[t1, 0] = -10.0, 20.0
+    for nm, sh, arr in (("selector_hidden.weight", (R, D), np.full((R, D), 0.5, np.float32)),
+                        ("selector_predecessor.weight", (V, R), sp), ("selector_successor.weight", (V, R), ss)): add_bf16(nm, sh, arr)
+    with Context(SLOP=2):
+      m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=2)
+      assert isinstance(m, LLMRunner) and m.spec_jit is not None
+      rec, orig_jit = [], m.spec_jit
+      m.spec_jit = lambda *a: (r := orig_jit(*a), rec.append(tuple(map(int, r.flatten().data()))))[0]  # type: ignore[assignment]
+      gen, gen_s = m.generate(list(prompt), temperature=0.0), m.generate(list(prompt), temperature=0.7)
+      got, samps = [next(gen) for _ in range(3)], [next(gen_s) for _ in range(3)]
+    with Context(DEV="CPU"):
+      ref_lg = muse_spec(Tensor([prompt + got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, len(prompt) - 1:, :V].numpy()
+    self.assertEqual(got, ref_lg.argmax(-1).tolist())
+    self.assertTrue(any(r[-1] > 0 for r in rec) and any(r[-1] == 0 for r in rec), f"expected accepted & rejected steps, got {rec}")
+    self.assertTrue(all(0 <= s < V for s in samps))
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
   def test_qwen35_jits_equiv_to_spec(self):

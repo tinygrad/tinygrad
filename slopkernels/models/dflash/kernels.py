@@ -4,7 +4,7 @@ from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from slopkernels.models.kernels import _p
-from slopkernels.src.amd import LOG2E, WARP_SIZE, _amd_load, _fast_exp2, _lane_xor, _nat, _reg, _unbind, warp_reduce
+from slopkernels.src.amd import LOG2E, WARP_SIZE, WMMA_ARG, _amd_load, _fast_exp2, _lane_xor, _nat, _reg, _unbind, warp_reduce
 
 def _sv(slot:int, name:str) -> UOp:
   return UOp.variable(name, -(1 << 20), 1 << 20).replace(
@@ -734,3 +734,185 @@ def verify_finalize(V_tok:int, vocab_size:int, lg_pv:int, dp_pv:int, chunks:int,
     out[0, UOp.const(n_draft, dtypes.weakint).valid(lane.eq(0))].store(sr[n_draft].load()),
     out[0, UOp.const(V_tok, dtypes.weakint).valid(lane.eq(0))].store(n_acc))
   return st.end(lane).sink(arg=KernelInfo(name="dflash_verify_finalize", opts_to_apply=()))
+
+@functools.cache
+def bf16_t16_wmma(N:int, K:int, *, x_dt:DType) -> UOp:
+  """RDNA3 direct-load BF16 WMMA for T=16 dense projections; uses LDS for wave reduction."""
+  assert N >= 16 and N % 16 == 0 and K >= 64 and K % 64 == 0
+  out, w, x = _p(0, (1, 16, N), dtypes.float32), _p(1, (N, K), dtypes.bfloat16), _p(2, (1, 16, K), x_dt)
+  w_u32, x_u32 = w.flatten().bitcast(dtypes.uint32), x.flatten().bitcast(dtypes.uint32) if x_dt == dtypes.bfloat16 else None
+  gid, lane, wave = UOp.range(N // 16, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP), UOp.range(4, 2, AxisType.LOCAL)
+  col, lg = lane % 16, lane // 16
+  acc = (a0 := UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.REG)).after(a0.store(a0.const_like(0.0)))
+
+  s = UOp.range(K // 64, 10)
+  kk = wave + s * 4
+  if x_u32 is not None:
+    a_off = col * (K // 2) + kk * 8
+    a_f = _amd_load(x_u32[a_off], 4).cat(_amd_load(x_u32[a_off + 4], 4)).bitcast(dtypes.bfloat16)
+  else:
+    a_f = UOp.stack(*(v[m].cast(dtypes.bfloat16) for j in range(4) for v in (_amd_load(x[0, col, kk * 16 + j * 4], 4),) for m in range(4)))
+  b_off = (gid * 16 + col) * (K // 2) + kk * 8
+  b_f = _amd_load(w_u32[b_off], 4).cat(_amd_load(w_u32[b_off + 4], 4)).bitcast(dtypes.bfloat16)
+  upd = acc.store(UOp.wmma(a_f, b_f, acc.after(s), *WMMA_ARG)).end(s)
+
+  red, e_s = UOp.alloc((4, 32, 8), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.range(8, 39, AxisType.UPCAST)
+  red_r = red.after(red[wave, lane, e_s].store(acc.after(upd)[e_s].load()).end(e_s).barrier())
+  e_o, k_w = UOp.range(8, 40, AxisType.UPCAST), UOp.range(4, 41)
+  st = out[0, (e_o * 2 + lg).valid(wave.eq(0)), gid * 16 + col].store(red_r[k_w, lane, e_o].load().reduce(k_w, arg=(Ops.ADD, 0))).end(e_o)
+  return st.end(lane, wave, gid).sink(arg=KernelInfo(name="dflash_bf16_t16_wmma", opts_to_apply=()))
+
+@functools.cache
+def dyn_conv(D:int, T:int, conv_k:int, conv_g:int, *, side:int, x_dt:DType, dyn_dt:DType, base_dt:DType, out_dt:DType) -> UOp:
+  assert D >= 4 and D % 4 == 0 and conv_g >= 4 and conv_g % 4 == 0 and D % conv_g == 0 and conv_k >= 1 and side in (0, 1) and T >= 1
+  ng, n4 = D // conv_g, D // 4
+  out, x, dyn, base = _p(0, (1, T, D), out_dt), _p(1, (1, T, D), x_dt), _p(2, (1, T, 2 * conv_k * ng), dyn_dt), _p(3, (2, conv_k, D), base_dt)
+  tok, blk = UOp.range(T, 0, AxisType.GLOBAL), UOp.range((n4 + 255) // 256, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  i4 = blk * 256 + wave * 32 + lane
+  ok, d0, z0 = i4 < n4, i4.minimum(n4 - 1) * 4, UOp.const(0.0, dtypes.float32)
+  g, acc = d0 // conv_g, [z0, z0, z0, z0]
+  for t_i in range(min(conv_k, T)):
+    has_src, c_v = tok >= t_i, dyn[0, tok, (side * conv_k + t_i) * ng + g].load().float()
+    bv, xv = _amd_load(base[side, t_i, d0], 4), _amd_load(x[0, (tok - t_i).maximum(0), d0], 4)
+    for j in range(4): acc[j] = acc[j] + has_src.where((c_v + bv[j].float()) * xv[j].float(), z0)
+  st = UOp.group(*(out[0, tok, (d0 + j).valid(ok)].store(acc[j].cast(out_dt)) for j in range(4)))
+  return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="dflash_dyn_conv", opts_to_apply=()))
+
+def _block_topk(vals:UOp, idxs:UOp, ld_done:UOp, epl:int, K_sel:int, wave:UOp, lane:UOp, rid:int, store_fn) -> UOp:
+  fneg, inf_i = UOp.const(-math.inf, dtypes.float32), UOp.const(0x7fffffff, dtypes.int32)
+  lds_v, lds_i = UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((8,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  k = UOp.range(K_sel, rid)
+  bv = _reg((1,), -math.inf, ld_done, k)
+  bi = (bi0 := UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG).after(ld_done, k)).after(bi0[0].store(inf_i))
+  j1 = UOp.range(epl, rid + 1)
+  vj, ij, cv, ci = vals.after(ld_done, k)[j1].load(), idxs.after(ld_done, k)[j1].load(), bv.after(j1)[0].load(), bi.after(j1)[0].load()
+  tk = (vj > cv) | (vj.eq(cv) & (ij < ci))
+  p1 = UOp.group(bv[0].store(tk.where(vj, cv)), bi[0].store(tk.where(ij, ci))).end(j1)
+  wv, wi = _warp_argmax(bv.after(p1)[0].load(), bi.after(p1)[0].load())
+  b1 = UOp.group(lds_v.after(k)[wave.valid(lane.eq(0))].store(wv), lds_i.after(k)[wave.valid(lane.eq(0))].store(wi)).barrier()
+  ok_w, lw = lane < 8, lane.minimum(7)
+  fv, fi = _warp_argmax(ok_w.where(lds_v.after(b1)[lw].load(), fneg), ok_w.where(lds_i.after(b1)[lw].load(), inf_i))
+  j2 = UOp.range(epl, rid + 2)
+  hit = (ij2 := idxs.after(ld_done, k)[j2].load()).eq(fi)
+  mask_op = UOp.group(vals.after(b1)[j2].store(hit.where(fneg, vals.after(ld_done, k)[j2].load())),
+                      idxs.after(b1)[j2].store(hit.where(inf_i, ij2))).end(j2)
+  return UOp.group(*store_fn(k, fv, fi, wave.eq(0) & lane.eq(0)), mask_op).barrier().end(k)
+
+@functools.cache
+def topk_small_s1(V_tok:int, V:int, PV:int, K_sel:int, chunks:int, *, lg_rows:int, lg_off:int, lg_dt:DType) -> UOp:
+  assert V_tok >= 1 and 1 <= V <= PV and 1 <= K_sel <= 32 and chunks >= 1 and 0 <= lg_off and lg_off + V_tok <= lg_rows
+  epl = (V + chunks * 256 - 1) // (chunks * 256)
+  assert 1 <= epl <= 16
+  out_v, out_i, logits = _p(0, (V_tok, chunks, K_sel), dtypes.float32), _p(1, (V_tok, chunks, K_sel), dtypes.int32), _p(2, (1, lg_rows, PV), lg_dt)
+  t, c = UOp.range(V_tok, 0, AxisType.GLOBAL), UOp.range(chunks, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  fneg, inf_i = UOp.const(-math.inf, dtypes.float32), UOp.const(0x7fffffff, dtypes.int32)
+  vals, idxs = UOp.alloc((epl,), dtypes.float32, addrspace=AddrSpace.REG), UOp.alloc((epl,), dtypes.int32, addrspace=AddrSpace.REG)
+  it_ld = UOp.range(epl, 3)
+  v_raw = (it_ld * chunks + c) * 256 + wave * 32 + lane
+  lv = logits[0, lg_off + t, v_raw.minimum(V - 1)].load().float()
+  ok = (v_raw < V) & (lv > fneg)
+  ld_done = UOp.group(vals[it_ld].store(ok.where(lv, fneg)), idxs[it_ld].store(ok.where(v_raw.cast(dtypes.int32), inf_i))).end(it_ld)
+  st_k = _block_topk(vals, idxs, ld_done, epl, K_sel, wave, lane, 4,
+                     lambda k, fv, fi, ok_o: (out_v[t, c, k.valid(ok_o)].store(fv), out_i[t, c, k.valid(ok_o)].store(fi)))
+  return st_k.end(lane, wave, c, t).sink(arg=KernelInfo(name="dflash_topk_small_s1", opts_to_apply=()))
+
+@functools.cache
+def topk_small_s2(V_tok:int, K_sel:int, chunks:int) -> UOp:
+  assert V_tok >= 1 and 1 <= K_sel <= 32 and chunks >= 1
+  n_in, epl = chunks * K_sel, (chunks * K_sel + 255) // 256
+  assert 1 <= epl <= 16
+  cand, unary = _p(0, (1, V_tok, K_sel), dtypes.int32), _p(1, (1, V_tok, K_sel), dtypes.float32)
+  in_v, in_i = _p(2, (V_tok, chunks, K_sel), dtypes.float32), _p(3, (V_tok, chunks, K_sel), dtypes.int32)
+  t, wave, lane = UOp.range(V_tok, 0, AxisType.GLOBAL), UOp.range(8, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  fneg, inf_i = UOp.const(-math.inf, dtypes.float32), UOp.const(0x7fffffff, dtypes.int32)
+  vals, idxs = UOp.alloc((epl,), dtypes.float32, addrspace=AddrSpace.REG), UOp.alloc((epl,), dtypes.int32, addrspace=AddrSpace.REG)
+  it_ld = UOp.range(epl, 2)
+  pos = it_ld * 256 + wave * 32 + lane
+  ok, ps = pos < n_in, pos.minimum(n_in - 1)
+  ld_done = UOp.group(vals[it_ld].store(ok.where(in_v[t, ps // K_sel, ps % K_sel].load(), fneg)),
+                      idxs[it_ld].store(ok.where(in_i[t, ps // K_sel, ps % K_sel].load(), inf_i))).end(it_ld)
+  st_k = _block_topk(vals, idxs, ld_done, epl, K_sel, wave, lane, 3,
+                     lambda k, fv, fi, ok_o: (cand[0, t, k.valid(ok_o)].store(fi), unary[0, t, k.valid(ok_o)].store(fv)))
+  return st_k.end(lane, wave, t).sink(arg=KernelInfo(name="dflash_topk_small_s2", opts_to_apply=()))
+
+@functools.cache
+def dflash2_selector(n_draft:int, V:int, K_sel:int, R:int, *, gate_rows:int, gate_off:int,
+                     gate_dt:DType, pred_dt:DType, succ_dt:DType) -> UOp:
+  assert n_draft >= 1 and V >= 1 and 1 <= K_sel <= 32 and R >= 4 and R % 4 == 0 and R <= 2048 and 0 <= gate_off and gate_off + n_draft <= gate_rows
+  drafts_out, sel_probs = _p(0, (1, n_draft + 1), dtypes.int32), _p(1, (1, n_draft, K_sel), dtypes.float32)
+  unary, cand = _p(2, (1, n_draft, K_sel), dtypes.float32), _p(3, (1, n_draft, K_sel), dtypes.int32)
+  gate, pred, succ = _p(4, (1, gate_rows, R), gate_dt), _p(5, (V, R), pred_dt), _p(6, (V, R), succ_dt)
+  temp, seed, cnt = _p(7, (1,), dtypes.float32), _p(8, (2,), dtypes.uint32), _p(9, (2,), dtypes.uint32)
+  anchor_id = _unbind(_sv(10, "anchor_id")).cast(dtypes.int32)
+
+  wave, lane = UOp.range(8, 0, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  tid = wave * 32 + lane
+  sub_c, sub_l = tid // 16, tid % 16
+  z0, fneg = UOp.const(0.0, dtypes.float32), UOp.const(-math.inf, dtypes.float32)
+  use_temp = (tv := temp[0].load()) > z0
+  inv_t = use_temp.where(tv.maximum(UOp.const(1e-12, dtypes.float32)).reciprocal(), UOp.const(1.0, dtypes.float32))
+  sd_base = seed[0].load() ^ seed[1].load() ^ cnt[0].load() ^ cnt[1].load()
+
+  cur_tok = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  cond_lds = UOp.alloc((R,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  score_lds, cand_lds = UOp.alloc((K_sel,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((K_sel,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  z_w = UOp.const(0, dtypes.weakint).valid(tid.eq(0))
+  b0 = UOp.group(cur_tok[z_w].store(anchor_id), drafts_out[0, z_w].store(anchor_id)).barrier()
+
+  i = UOp.range(n_draft, 1)
+  pt_raw = cur_tok.after(b0, i)[0].load().cast(dtypes.weakint)
+  pt_ok, pt = (pt_raw >= 0) & (pt_raw < V), pt_raw.maximum(0).minimum(V - 1)
+  r_it = UOp.range((R + 255) // 256, 2)
+  r_raw = r_it * 256 + tid
+  rs = r_raw.minimum(R - 1)
+  c_val = pt_ok.where(pred[pt, rs].load().float(), z0) * gate[0, gate_off + i, rs].load().float()
+  st_cond = cond_lds.after(b0, i)[rs.valid(r_raw < R)].store(c_val).end(r_it)
+  st_cand = cand_lds.after(b0, i)[tid.minimum(K_sel - 1).valid(tid < K_sel)].store(cand[0, i, tid.minimum(K_sel - 1)].load())
+  b1 = UOp.group(st_cond, st_cand).barrier()
+  cond_r, cand_r = cond_lds.after(b1), cand_lds.after(b1)
+
+  c_it = UOp.range((K_sel + 15) // 16, 3)
+  c_ok, cs = (c_raw := c_it * 16 + sub_c) < K_sel, c_raw.minimum(K_sel - 1)
+  cid_raw = cand_r[cs].load().cast(dtypes.weakint)
+  cid_ok, cid = c_ok & (cid_raw >= 0) & (cid_raw < V), cid_raw.maximum(0).minimum(V - 1)
+  dot, dr = _reg((1,), 0.0, b1, c_it), UOp.range((R + 15) // 16, 4)
+  rr_ok, rrs = (rr_raw := dr * 16 + sub_l) < R, rr_raw.minimum(R - 1)
+  dv_s = (cid_ok & rr_ok).where(succ[cid, rrs].load().float() * cond_r[rrs].load(), z0)
+  dv = dot.after(dot[0].store(dot.after(dr)[0].load() + dv_s).end(dr))[0].load()
+  for m in (8, 4, 2, 1): dv = dv + _lane_xor(dv, m, dpp=False)
+  sc_r = score_lds.after(score_lds.after(b1)[cs.valid(c_ok & sub_l.eq(0))].store((unary[0, i, cs].load() + dv) * inv_t).end(c_it).barrier())
+
+  in_k, ks = lane < K_sel, lane.minimum(K_sel - 1)
+  sc_k = in_k.where(sc_r[ks].load(), fneg)
+  mx = warp_reduce(sc_k, Ops.MAX, full_wave=True, dpp=False)
+  ok_k = in_k & (sc_k > fneg)
+  sc_s = ok_k.where(sc_k - mx, fneg)
+  sd_i = sd_base ^ (i.cast(dtypes.uint32) * UOp.const(0x9e3779b9, dtypes.uint32))
+  _, best_c = _warp_argmax(ok_k.where(use_temp.where(sc_s + _gumbel_from_u(_pcg_u01(lane, sd_i)), sc_k), fneg), lane.cast(dtypes.int32))
+  ex = ok_k.where(_fast_exp2(sc_s * LOG2E), z0)
+  sm = warp_reduce(ex, Ops.ADD, full_wave=True, dpp=False)
+  pr = (sm > z0).where(ex * sm.reciprocal(), z0)
+  picked = cand_r[best_c.cast(dtypes.weakint).maximum(0).minimum(K_sel - 1)].load()
+  ok_w0, ok_l0 = wave.eq(0), wave.eq(0) & lane.eq(0)
+  st_i = UOp.group(sel_probs[0, i, ks.valid(ok_w0 & in_k)].store(pr), drafts_out[0, (i + 1).valid(ok_l0)].store(picked),
+                   cur_tok[UOp.const(0, dtypes.weakint).valid(ok_l0)].store(picked)).barrier().end(i)
+  return st_i.end(lane, wave).sink(arg=KernelInfo(name="dflash2_selector", opts_to_apply=()))
+
+@functools.cache
+def dflash2_scatter_probs(n_draft:int, PV:int, K_sel:int) -> UOp:
+  assert n_draft >= 1 and PV >= 1 and 1 <= K_sel <= 32
+  probs, cand = _p(0, (1, n_draft, PV), dtypes.float32), _p(1, (1, n_draft, K_sel), dtypes.int32)
+  sel_probs, temp = _p(2, (1, n_draft, K_sel), dtypes.float32), _p(3, (1,), dtypes.float32)
+  k, wave, lane = UOp.range(n_draft, 0, AxisType.GLOBAL), UOp.range(8, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  tid = wave * 32 + lane
+  early = _nat("({{ if (({0}) <= 0.0f) return; 0; }})", dtypes.int32, temp[0].load(), inline=False)
+  probs_g, cand_g, sp_g = probs.after(early), cand.after(early), sel_probs.after(early)
+  it = UOp.range((PV + 255) // 256, 2)
+  v_raw = it * 256 + tid
+  z_done = probs_g[0, k, v_raw.minimum(PV - 1).valid(v_raw < PV)].store(UOp.const(0.0, dtypes.float32)).end(it).barrier()
+  ts = tid.minimum(K_sel - 1)
+  c_raw = cand_g[0, k, ts].load().cast(dtypes.weakint)
+  st = probs_g.after(z_done)[0, k, c_raw.maximum(0).minimum(PV - 1).valid((tid < K_sel) & (c_raw >= 0) & (c_raw < PV))].store(sp_g[0, k, ts].load())
+  return st.end(lane, wave, k).sink(arg=KernelInfo(name="dflash2_scatter_probs", opts_to_apply=()))

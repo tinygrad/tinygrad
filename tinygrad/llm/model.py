@@ -1318,6 +1318,7 @@ class Transformer(LLMRunner):
       dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
+      if 'tokenizer.ggml.mask_token_id' in dkv: kv['dflash.mask_token_id'] = dkv['tokenizer.ggml.mask_token_id']
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
     if load_model is not None: check_supported(arch, Device.DEFAULT, draft=draft is not None)
