@@ -558,7 +558,7 @@ def _quant_q8_1_kernel(xq:UOp, xds:UOp, x:UOp, tokens:UOp, in_features:UOp) -> U
   ).end(lane, wave, blk).sink(arg=KernelInfo(name="amd_quant_q8_1", opts_to_apply=()))
 
 def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
-                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=()) -> UOp:
+                     stream_w:bool=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), fill_rid:int=22) -> UOp:
   z = UOp.const(0.0, dtypes.float32)
   def ld(p:UOp, lanes:int|None=None, st:bool|None=None) -> UOp:
     s_ = stream_w if st is None else st
@@ -567,10 +567,10 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     arr = UOp.alloc(v.shape, dtypes.uint32, addrspace=AddrSpace.REG)
     return arr.after(arr.after(*deps).store(v))
   def fill8(fn_w:Callable[[UOp], UOp]) -> UOp:
-    j = UOp.range(8, 22)
+    j = UOp.range(8, fill_rid)
     return wr.after(*deps)[j].store(fn_w(j)).end(j)
   def fill4_pairs(fn_p:Callable[[UOp], tuple[UOp, UOp]]) -> UOp:
-    j = UOp.range(4, 22)
+    j = UOp.range(4, fill_rid)
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
