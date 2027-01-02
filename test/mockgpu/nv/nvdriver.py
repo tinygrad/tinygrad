@@ -185,6 +185,8 @@ class NVDriver(VirtDriver):
       params = nv_gpu.NV2080_CTRL_GR_GET_INFO_PARAMS.from_address(params_ptr)
       reqlist = (nv_gpu.NV2080_CTRL_GR_INFO * params.grInfoListSize).from_address(params.grInfoList)
       for i in range(params.grInfoListSize): reqlist[i].data = info[reqlist[i].index]
+    elif struct.cmd == nv_gpu.NV2080_CTRL_CMD_FB_GET_INFO_V2:
+      nv_gpu.NV2080_CTRL_FB_GET_INFO_V2_PARAMS.from_address(params_ptr).fbInfoList[0].data = 1 << 20
     elif struct.cmd == nv_gpu.NV2080_CTRL_CMD_GPU_GET_GID_INFO:
       assert struct.hObject in self.object_by_handle and isinstance(self.object_by_handle[struct.hObject], NVSubDevice)
       gpu = self.object_by_handle[struct.hObject].device
