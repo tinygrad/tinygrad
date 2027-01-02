@@ -346,6 +346,17 @@ class TestAsmKernel(unittest.TestCase):
     out = Tensor.zeros(1, dtype=dtypes.int32).contiguous().realize().custom_kernel(fxn=store_kernel)[0]
     self.assertListEqual(out.tolist(), [7])
 
+  def test_workitem_indexing(self):
+    if self.arch != "rdna3": self.skipTest("only rdna3")
+    def k(out:UOp):
+      insts = [s_load_b64(s[0:1], s[0:1], soffset=NULL), s_waitcnt_lgkmcnt(sdst=NULL, simm16=0),
+               global_store_b32(addr=v[0], data=v[0], saddr=s[0:1]), s_endpgm()]
+      sink = UOp.sink(out.base, UOp.special(1, "lidx0"), UOp.special(2, "lidx1"), arg=KernelInfo("packed_local_ids"))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=tuple(UOp.native(x).call() for x in insts))))
+    # Y starts at bit 10 of v0, so thread (0,1,0) writes 1024 at byte offset 1024.
+    out = Tensor.zeros(257, dtype=dtypes.uint32).contiguous().realize().custom_kernel(fxn=k)[0]
+    self.assertEqual(out.tolist()[256], 1024)
+
   def test_readlane(self):
     if self.arch != "rdna3": self.skipTest("only rdna3")
     def readlane_kernel(out:UOp, threads:int):
