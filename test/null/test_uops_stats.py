@@ -93,6 +93,21 @@ class TestUOpsStatsMatmulHalf(unittest.TestCase):
     self.assertEqual(expected_ops, GlobalCounters.global_ops)
 
 class TestUOpsStats(unittest.TestCase):
+  def test_late_special_ops(self):
+    buf, i = UOp.param(0, dtypes.int32, 8), UOp.range(4, 0)
+    total = buf.index(i).reduce(i, arg=Ops.ADD)
+    idx = UOp.special(8, "gidx0")
+    sink = buf.index(idx).store(total).sink(arg=KernelInfo())
+    prg = to_program(sink, PTXRenderer(Target("CUDA", arch="sm_80")))
+    self.assertEqual(prg.src[0].arg.estimates.ops, 4*8)
+
+  def test_late_special_lds(self):
+    buf = UOp.param(0, dtypes.int32, 8)
+    idx = UOp.special(8, "gidx0")
+    sink = buf.index(idx).store(buf.index(0)).sink(arg=KernelInfo())
+    prg = to_program(sink, PTXRenderer(Target("CUDA", arch="sm_80")))
+    self.assertEqual(prg.src[0].arg.estimates.lds, 2*8*4)
+
   def test_isa_store_estimate(self):
     buf = UOp.param(0, dtypes.int32, 4)
     prg = to_program(buf.index(1).store(5).sink(arg=KernelInfo()), X86Renderer(Target("CPU", arch="x86_64")))
