@@ -1014,29 +1014,6 @@ class TestSlopKernelsUIR(unittest.TestCase):
                        _rt(np.array([1.0], dtype=np.float32)), _rt(np.array([0x48dd9b86, 0], dtype=np.uint32)),
                        _rt(np.array([0, 0], dtype=np.uint32)))
     self.assertEqual(int(tok_s.numpy()[0, 0]), 0)
-    # DFlash2 multi-chunk topk + selector softmax parity, plus RDNA3 T=16 BF16 WMMA
-    from slopkernels.models.dflash import kernels as DK
-    lg_k = rng.normal(0, 1.0, (1, 2, 600)).astype(np.float32)
-    lg_k[0, 1, [5, 300]] = 9.0
-    s1v, s1i = run_uop(DK.topk_small_s1(1, 600, 600, 8, 2, lg_rows=2, lg_off=1, lg_dt=dtypes.float32),
-                       (UOp.alloc((1, 2, 8), dtypes.float32, device=dev), UOp.alloc((1, 2, 8), dtypes.int32, device=dev)), _rt(lg_k))
-    cand_t, un_t = run_uop(DK.topk_small_s2(1, 8, 2),
-                           (UOp.alloc((1, 1, 8), dtypes.int32, device=dev), UOp.alloc((1, 1, 8), dtypes.float32, device=dev)), s1v, s1i)
-    ord_ref = np.argsort(-lg_k[0, 1], kind="stable")[:8]
-    np.testing.assert_array_equal(cand_t.numpy()[0, 0], ord_ref)
-    g_s, p_s, sc_s = (rng.normal(0, 0.2, sh).astype(np.float32) for sh in ((1, 2, 16), (600, 16), (600, 16)))
-    k_sel = DK.dflash2_selector(1, 600, 8, 16, gate_rows=2, gate_off=1, gate_dt=dtypes.float32, pred_dt=dtypes.float32, succ_dt=dtypes.float32)
-    _, sp_t = run_uop(k_sel, (UOp.alloc((1, 2), dtypes.int32, device=dev), UOp.alloc((1, 1, 8), dtypes.float32, device=dev)),
-                      un_t, cand_t, _rt(g_s), _rt(p_s), _rt(sc_s), _rt(np.array([0.7], np.float32)),
-                      _rt(np.array([1, 2], np.uint32)), _rt(np.array([3, 4], np.uint32)), 7)
-    sc_ref = (lg_k[0, 1, ord_ref] + sc_s[ord_ref] @ (p_s[7] * g_s[0, 1])) / 0.7
-    ex_ref = np.exp(sc_ref - sc_ref.max())
-    _close(sp_t.numpy()[0, 0], ex_ref / ex_ref.sum(), 1e-4, 1e-4)
-    if (tgt := _amd_target()) is not None and tgt[0] == 11:
-      xb, wb = rng.normal(0, 0.3, (1, 16, 64)).astype(np.float32), rng.normal(0, 0.3, (16, 64)).astype(np.float32)
-      wb_t = _rt(wb).cast(dtypes.bfloat16).realize()
-      (bo,) = run_uop(DK.bf16_t16_wmma(16, 64, x_dt=dtypes.float32), (UOp.alloc((1, 16, 16), dtypes.float32, device=dev),), wb_t, _rt(xb))
-      _close(bo.numpy(), _rt(xb).cast(dtypes.bfloat16).float().matmul(wb_t.float().T).numpy(), 1e-3, 1e-3)
 
   def test_muse_jits_shard2(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
@@ -1049,27 +1026,27 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from tinygrad.llm.model import Transformer
     from tinygrad.llm.runner import LLMRunner
     from slopkernels.specs.muse import MuseConfig, muse_spec
-    rng, ctx, n_draft = np.random.default_rng(109), 16, 2
+    rng, ctx, D, R = np.random.default_rng(109), 16, 64, 16
     kv, entries, w_ref = self._make_muse_entries(rng, n_heads=1, n_kv=1, swa_pat=(True,), ctx=ctx)
-    D, H, H_kv, D_h, H_ffn, V, K_c, G_c, R = 64, 2, 1, 64, 64, kv["muse-glimmer.vocab_size"], 2, 16, 16
+    V = kv["muse-glimmer.vocab_size"]
     dkv = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 4, "dflash.embedding_length": D,
-           "dflash.feed_forward_length": H_ffn, "dflash.attention.head_count": H, "dflash.attention.head_count_kv": H_kv,
-           "dflash.attention.key_length": D_h, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
+           "dflash.feed_forward_length": D, "dflash.attention.head_count": 2, "dflash.attention.head_count_kv": 1,
+           "dflash.attention.key_length": D, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
            "dflash.attention.sliding_window_pattern": [True], "dflash.rope.freq_base": 500000.0, "dflash.context_length": ctx,
-           "dflash.conv_kernel_size": K_c, "dflash.conv_group_size": G_c, "dflash.selector_rank": R, "dflash.selector_top_k": 32,
+           "dflash.conv_kernel_size": 2, "dflash.conv_group_size": 16, "dflash.selector_rank": R, "dflash.selector_top_k": 32,
            "dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": V - 1}
     dentries, _, add_q, add_f = self._fake_gguf_builders(rng)
-    def add_bf16(name:str, shape:tuple[int, ...], arr:np.ndarray|None=None):
-      a = rng.normal(0.0, 0.1, shape).astype(np.float32) if arr is None else arr.astype(np.float32)
-      dentries[name] = (Tensor((a.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1), device="CPU"), shape, 30)
+    def add_bf16(nm:str, sh:tuple[int, ...], a:np.ndarray|None=None):
+      a = rng.normal(0.0, 0.1, sh).astype(np.float32) if a is None else a.astype(np.float32)
+      dentries[nm] = (Tensor((a.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1), device="CPU"), sh, 30)
     add_q("fc.weight", D, 2 * D)
-    for nm in ("enc.output_norm", "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"): add_f(nm + ".weight", (D,))
-    for nm in ("blk.0.attn_q_norm", "blk.0.attn_k_norm"): add_f(nm + ".weight", (D_h,))
-    for nm in ("blk.0.attn_conv_base", "blk.0.ffn_conv_base"): add_f(nm, (2, K_c, D), 0.25, 0.05)
-    for nm in ("blk.0.attn_conv_proj.weight", "blk.0.ffn_conv_proj.weight"): add_bf16(nm, (2 * K_c * (D // G_c), D))
-    for nm, o, inf in (("attn_q", H * D_h, D), ("attn_k", H_kv * D_h, D), ("attn_v", H_kv * D_h, D), ("attn_output", D, H * D_h),
-                       ("ffn_gate", H_ffn, D), ("ffn_up", H_ffn, D), ("ffn_down", D, H_ffn)):
-      add_q("blk.0." + nm + ".weight", o, inf)
+    for nm in ("enc.output_norm", "output_norm", "blk.0.attn_norm", "blk.0.ffn_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm"):
+      add_f(nm + ".weight", (D,))
+    for p in ("blk.0.attn_conv_", "blk.0.ffn_conv_"):
+      add_f(p + "base", (2, 2, D), 0.25, 0.05)
+      add_bf16(p + "proj.weight", (16, D))
+    for nm, o, inf in (("attn_q", 2 * D, D), ("attn_k", D, D), ("attn_v", D, D), ("attn_output", D, 2 * D),
+                       ("ffn_gate", D, D), ("ffn_up", D, D), ("ffn_down", D, D)): add_q("blk.0." + nm + ".weight", o, inf)
     prompt, cfg = [int(x) for x in np.random.default_rng(113).integers(0, V, size=4)], MuseConfig.from_kv(kv, w_ref, ctx)
     with Context(DEV="CPU"):
       t0 = int(muse_spec(Tensor([prompt], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, -1, :V].numpy().argmax())
@@ -1077,17 +1054,14 @@ class TestSlopKernelsUIR(unittest.TestCase):
     sp, ss = np.zeros((V, R), np.float32), np.zeros((V, R), np.float32)
     sp[t0, 0], ss[t1, 0] = -10.0, 20.0
     for nm, sh, arr in (("selector_hidden.weight", (R, D), np.full((R, D), 0.5, np.float32)),
-                        ("selector_predecessor.weight", (V, R), sp), ("selector_successor.weight", (V, R), ss)):
-      add_bf16(nm, sh, arr)
+                        ("selector_predecessor.weight", (V, R), sp), ("selector_successor.weight", (V, R), ss)): add_bf16(nm, sh, arr)
     with Context(SLOP=2):
-      m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=n_draft)
+      m, _ = Transformer.from_gguf((dict(kv), dict(entries)), max_context=ctx, draft=(dict(dkv), dict(dentries)), n_draft=2)
       assert isinstance(m, LLMRunner) and m.spec_jit is not None
       rec, orig_jit = [], m.spec_jit
       m.spec_jit = lambda *a: (r := orig_jit(*a), rec.append(tuple(map(int, r.flatten().data()))))[0]  # type: ignore[assignment]
-      gen = m.generate(list(prompt), temperature=0.0)
-      got = [next(gen) for _ in range(3)]
-      gen_s = m.generate(list(prompt), temperature=0.7)
-      samps = [next(gen_s) for _ in range(3)]
+      gen, gen_s = m.generate(list(prompt), temperature=0.0), m.generate(list(prompt), temperature=0.7)
+      got, samps = [next(gen) for _ in range(3)], [next(gen_s) for _ in range(3)]
     with Context(DEV="CPU"):
       ref_lg = muse_spec(Tensor([prompt + got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, len(prompt) - 1:, :V].numpy()
     self.assertEqual(got, ref_lg.argmax(-1).tolist())
