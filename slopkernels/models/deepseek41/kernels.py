@@ -1,15 +1,17 @@
 from __future__ import annotations
-import functools, math
+import functools, itertools, math
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.renderer import Estimates
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg, UOp
 
 from slopkernels.src.amd import (LOG2E, MFMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _ds_bpermute as _amd_bpermute, _fast_exp2,
                                  _fast_fmax, _fast_log2, _lane_xor as _amd_lane_xor, _nat, _reg)
-from slopkernels.src.amd_gguf import (_CDNA_MOE_QUANTS, _DOT_U8_QUANTS, IQ1_S, IQ2_XXS, QUANT_SIZES, _amd_moe_route_kernel,
-                                      _cdna_dequant_sub32, _direct_group_dot_fn, _gemv_base, _load_x_32, _qraw)
+from slopkernels.src.amd_gguf import (_CDNA_MOE_QUANTS, _DOT_U8_QUANTS, IQ1_S, IQ2_XXS, Q5_K, Q6_K, Q8_0, QUANT_SIZES, _amd_moe_route_kernel,
+                                      _cdna_dequant_sub32, _direct_group_dot_fn, _fabs, _fast_rcp, _gemv_base, _half, _iq_even_signs,
+                                      _iq_signed_word, _ld_ua, _load_x_32, _pack4_s8, _qraw, _sh)
 
 CDNA_PF_QUANTS = frozenset(_CDNA_MOE_QUANTS)
+CDNA_SDOT4_QUANTS = frozenset((Q8_0, Q5_K, Q6_K, IQ1_S, IQ2_XXS))
 
 LN2 = math.log(2.0)
 _GRID_LEN = {16: 512, 17: 1024, 18: 256, 19: 4096, 21: 512, 22: 2048}
@@ -303,16 +305,35 @@ def cdna_hc_coeffs(D:int, T_pad:int, iters:int, eps:float, norm_eps:float, round
   )
   return st.end(lane, wave, tok).sink(arg=KernelInfo(name="cdna_hc_coeffs", opts_to_apply=()))
 
+def _sdot4(a:UOp, b:UOp, c:UOp) -> UOp:
+  return _nat("__builtin_amdgcn_sdot4((int)({0}), (int)({1}), {2}, false)", dtypes.int32, a, b, c)
+
+def _emit_q8_1_stores(vs:list[UOp], out_xq:UOp, out_xds:UOp, r_i:UOp|int, g_i:UOp, sub:UOp, ok_q:UOp) -> list[UOp]:
+  am = _fast_fmax(_fast_fmax(_fabs(vs[0]), _fabs(vs[1])), _fast_fmax(_fabs(vs[2]), _fabs(vs[3])))
+  sm = (vs[0] + vs[1]) + (vs[2] + vs[3])
+  for msk in (4, 2, 1):
+    am = _fast_fmax(am, _lane_xor(am, msk))
+    sm = sm + _lane_xor(sm, msk)
+  d = am * UOp.const(1.0 / 127.0, dtypes.float32)
+  inv = (am > UOp.const(1e-30, dtypes.float32)).where(UOp.const(127.0, dtypes.float32) * _fast_rcp(am), UOp.const(0.0, dtypes.float32))
+  ok_d = ok_q & sub.eq(0)
+  return [
+    out_xq[r_i, g_i, sub.valid(ok_q)].store(_pack4_s8(vs[0], vs[1], vs[2], vs[3], inv)),
+    out_xds[r_i, g_i.valid(ok_d), 0].store(d),
+    out_xds[r_i, g_i.valid(ok_d), 1].store(sm),
+  ]
+
 @functools.cache
 def hc_res_mix_norm(C_hc:int, D:int, T_pad:int, mode:int, eps:float,
                     x_dt:DType, sub_dt:DType|None, w_dt:DType, out_dt:DType, round_w:int=0,
-                    k_exp:int=0, xd_dt:DType|None=None, prob_dt:DType|None=None, sh_dt:DType|None=None) -> UOp:
+                    k_exp:int=0, xd_dt:DType|None=None, prob_dt:DType|None=None, sh_dt:DType|None=None,
+                    emit_q8:int=0) -> UOp:
   # mode 0: init x (expand x0 -> 4 streams) + rmsnorm(x0, w)
   # mode 1: x_new = sub*post + comb.T@x; h = rmsnorm(sum_c x_new*pre_next, w)
   # mode 2: final blk.39 last token only (vtok-1): x_new = sub*post + comb.T@x; h_out = rmsnorm(sum_c x_new*pre_next, w)
   # mode 3: mix+norm only on existing x (after Engram at blk.1/14): h = rmsnorm(sum_c x*pre, w)
   # When k_exp > 0 (mode 1 or 2), sub is fused as sum_k(x_down[k] * probs[k]) + shexp (or x_down[0] + shexp if prob_dt is None).
-  assert C_hc == 4 and D % 4 == 0
+  assert C_hc == 4 and D % 4 == 0 and D <= 8192 and k_exp <= 16 and (not emit_q8 or (T_pad == 1 and D % 32 == 0))
   n_v4, waves = D // 4, 4
   th = waves * 64
   n_it = (n_v4 + th - 1) // th
@@ -325,6 +346,8 @@ def hc_res_mix_norm(C_hc:int, D:int, T_pad:int, mode:int, eps:float,
 
   out_x = _np((1, T_pad, C_hc, D), dtypes.float32) if mode in (0, 1) else None
   out_h = _np((1, 1 if mode == 2 else T_pad, D), out_dt)
+  out_xq = _np((1, D // 32, 8), dtypes.uint32) if emit_q8 else None
+  out_xds = _np((1, D // 32, 2), dtypes.float32) if emit_q8 else None
   p_x = _np((1, T_pad, D) if mode == 0 else (1, T_pad, C_hc, D), x_dt)
   p_sub = p_xd = p_pr = p_sh = p_post = p_comb = p_pre = None
   if mode in (1, 2):
@@ -413,8 +436,12 @@ def hc_res_mix_norm(C_hc:int, D:int, T_pad:int, mode:int, eps:float,
   ok_d2, d0_2 = i4_2 < n_v4, i4_2.minimum(n_v4 - 1) * 4
   mr = m_reg.after(p1)
   out_tok = UOp.const(0, dtypes.int32) if mode == 2 else tok_g
-  st_h = UOp.group(*(out_h[0, out_tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(
-    (mr[it2, j].load() * inv_rms * _load_w(p_w, d0_2 + j, round_w)).cast(out_dt)) for j in range(4))).end(it2)
+  hv = [mr[it2, j].load() * inv_rms * _load_w(p_w, d0_2 + j, round_w) for j in range(4)]
+  h_ops = [out_h[0, out_tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(hv[j].cast(out_dt)) for j in range(4)]
+  if emit_q8:
+    assert out_xq is not None and out_xds is not None
+    h_ops += _emit_q8_1_stores(hv, out_xq, out_xds, 0, (i4_2 // 8).minimum(D // 32 - 1), lane % 8, ok_tok & ok_d2)
+  st_h = UOp.group(*h_ops).end(it2)
   return st_h.end(lane, wave, tok_g).sink(arg=KernelInfo(name=f"hc_res_mix_norm_m{mode}", opts_to_apply=()))
 
 @functools.cache
@@ -561,17 +588,20 @@ def kv_norm_rope_store(D:int, T_pad:int, S_win:int, ring:int, F_len:int, rope_di
   return UOp.group(*st_ops).end(lane, tok).sink(arg=KernelInfo(name="kv_norm_rope_store", opts_to_apply=()))
 
 @functools.cache
-def rmsnorm_1d(D:int, T_pad:int, eps:float, x_dt:DType, w_dt:DType, out_dt:DType, round_w:int=0) -> UOp:
-  assert D % 4 == 0
+def rmsnorm_1d(D:int, T_pad:int, eps:float, x_dt:DType, w_dt:DType, out_dt:DType, round_w:int=0, emit_q8:int=0) -> UOp:
+  assert D % 4 == 0 and (not emit_q8 or (T_pad == 1 and D % 32 == 0 and D <= 8192))
   n_v4 = D // 4
   waves = 1 if n_v4 <= 256 else 4
   th = waves * 64
   n_it = (n_v4 + th - 1) // th
 
-  out = _p(0, (1, T_pad, D), out_dt)
-  x = _p(1, (1, T_pad, D), x_dt)
-  w = _p(2, (D,), w_dt)
-  vtok = _v(3, "vtok")
+  s_i = itertools.count()
+  out = _p(next(s_i), (1, T_pad, D), out_dt)
+  out_xq = _p(next(s_i), (1, D // 32, 8), dtypes.uint32) if emit_q8 else None
+  out_xds = _p(next(s_i), (1, D // 32, 2), dtypes.float32) if emit_q8 else None
+  x = _p(next(s_i), (1, T_pad, D), x_dt)
+  w = _p(next(s_i), (D,), w_dt)
+  vtok = _v(next(s_i), "vtok")
 
   tok = UOp.range(T_pad, 0, AxisType.GLOBAL)
   wave = UOp.range(waves, 1, AxisType.LOCAL)
@@ -598,8 +628,12 @@ def rmsnorm_1d(D:int, T_pad:int, eps:float, x_dt:DType, w_dt:DType, out_dt:DType
   i4_2 = tid + it2 * th
   ok_d2, d0_2 = i4_2 < n_v4, i4_2.minimum(n_v4 - 1) * 4
   vr = vals.after(p1)
-  st = UOp.group(*(out[0, tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(
-    (vr[it2, j].load() * inv_rms * _load_w(w, d0_2 + j, round_w)).cast(out_dt)) for j in range(4))).end(it2)
+  hv = [vr[it2, j].load() * inv_rms * _load_w(w, d0_2 + j, round_w) for j in range(4)]
+  s_ops = [out[0, tok, (d0_2 + j).valid(ok_tok & ok_d2)].store(hv[j].cast(out_dt)) for j in range(4)]
+  if emit_q8:
+    assert out_xq is not None and out_xds is not None
+    s_ops += _emit_q8_1_stores(hv, out_xq, out_xds, 0, (i4_2 // 8).minimum(D // 32 - 1), lane % 8, ok_tok & ok_d2)
+  st = UOp.group(*s_ops).end(it2)
   return st.end(lane, wave, tok).sink(arg=KernelInfo(name="rmsnorm_1d", opts_to_apply=()))
 
 @functools.cache
@@ -641,6 +675,301 @@ def cdna_gemv_r16(out_f:int, in_f:int, w_dt:DType, x_dt:DType, round_w:int) -> U
   st = UOp.group(*(out[0, 0, (rb * rpw + r).valid(wave.eq(0) & lane.eq(0))].store(
     lr[r, 0].load() + lr[r, 1].load() + lr[r, 2].load() + lr[r, 3].load()) for r in range(rpw)))
   return st.end(lane, wave, rb).sink(arg=KernelInfo(name="cdna_gemv_r16", opts_to_apply=()))
+
+@functools.cache
+def cdna_quant_q8_1(rows:int, in_f:int, x_dt:DType=dtypes.float32) -> UOp:
+  # Wave64 CDNA3 Q8_1 activation quantizer (8 lanes per 32-element group -> 8 groups per wave64).
+  assert in_f % 32 == 0
+  G = in_f // 32
+  tot_g = rows * G
+  n_wg = (tot_g + 7) // 8
+  xq = _p(0, (rows, G, 8), dtypes.uint32)
+  xds = _p(1, (rows, G, 2), dtypes.float32)
+  x = _p(2, (rows, in_f), x_dt)
+
+  gid = UOp.range(n_wg, 0, AxisType.GLOBAL)
+  lane = UOp.range(64, -1, AxisType.WARP)
+  g_id, sub = gid * 8 + lane // 8, lane % 8
+  ok, g_s = g_id < tot_g, g_id.minimum(tot_g - 1)
+  t_i, g_i = g_s // G, g_s % G
+  v = _amd_load(x[t_i, g_i * 32 + sub * 4], 4)
+  vs = [v[0].float(), v[1].float(), v[2].float(), v[3].float()]
+  return UOp.group(*_emit_q8_1_stores(vs, xq, xds, t_i, g_i, sub, ok)).end(lane, gid).sink(
+    arg=KernelInfo(name="cdna_quant_q8_1", opts_to_apply=()))
+
+def _sdot4_grid_lds(grid:UOp, qt:int, tid:UOp, threads:int) -> UOp:
+  g_len = _GRID_LEN[qt]
+  g_lds = UOp.alloc((g_len,), dtypes.uint32, addrspace=AddrSpace.LOCAL)
+  n_v4 = g_len // 4
+  gi = UOp.range((n_v4 + threads - 1) // threads, 4)
+  i4 = tid + gi * threads
+  ok = i4 < n_v4
+  b = i4.minimum(n_v4 - 1) * 4
+  v4 = _amd_load(grid[b], 4)
+  return g_lds.after(UOp.group(*(g_lds[(b + j).valid(ok)].store(v4[j]) for j in range(4))).end(gi).barrier())
+
+def _sdot4_sub_reduce(v:UOp, lane:UOp, lk:int) -> UOp:
+  if lk >= 64: v = v + _ds_bpermute((lane ^ 32).cast(dtypes.int32) << 2, v)
+  if lk >= 32: v = v + _lane_xor(v, 16)
+  if lk >= 16: v = v + _lane_xor(v, 8)
+  for m in (4, 2, 1): v = v + _lane_xor(v, m)
+  return v
+
+def _swiglu_f(g:UOp, u:UOp, limit:float) -> UOp:
+  if limit > 0.0:
+    lim = UOp.const(limit, dtypes.float32)
+    g, u = g.minimum(lim), u.maximum(-lim).minimum(lim)
+  return g * (1.0 + _fast_exp2(g * -LOG2E)).reciprocal() * u
+
+def _sdot4_dot_group(rq:UOp, base:UOp, sub:UOp, lane:UOp, qt:int, g_use:UOp,
+                     xq:list[UOp], xd:UOp, xst:UOp, dep:tuple[UOp, ...]) -> UOp:
+  z32i = UOp.const(0, dtypes.int32)
+  b8, b4 = (lane // 8) * 8, (lane // 4) * 4
+  rqd = rq.after(*dep)
+
+  if qt == IQ1_S:
+    qs_w = _ld_ua(rqd[base + 1 + sub * 2], 1, stream=False)[0]
+    qh_u = rqd[base + 17 + sub].load().cast(dtypes.uint32)
+    sc = (((qh_u >> 12) & 7) * 2 + 1).float() * _half(rqd[base].load())
+    delta = (qh_u >> 15).eq(0).where(UOp.const(0.125, dtypes.float32), UOp.const(-0.125, dtypes.float32))
+    s0 = s1 = z32i
+    for p in range(4):
+      g_idx = (((qs_w >> (p * 8)) & 255) | (((qh_u >> (3 * p)) & 7) << 8)) * 2
+      w2 = _amd_load(g_use[g_idx], 2)
+      s0, s1 = _sdot4(w2[0], xq[p * 2], s0), _sdot4(w2[1], xq[p * 2 + 1], s1)
+    return ((s0 + s1).float() * xd + delta * xst) * sc
+
+  if qt == IQ2_XXS:
+    qs_w, sg_w = _ld_ua(rqd[base + 1 + sub * 4], 2, stream=False)
+    sc = _half(rqd[base].load()) * ((sg_w >> 28).float() + 0.5) * 0.25
+    s0 = s1 = z32i
+    for p in range(4):
+      s8 = _iq_even_signs((sg_w >> (7 * p)) & 127)
+      w2 = _amd_load(g_use[((qs_w >> (p * 8)) & 255) * 2], 2)
+      s0 = _sdot4(_iq_signed_word(w2[0], s8), xq[p * 2], s0)
+      s1 = _sdot4(_iq_signed_word(w2[1], s8 >> 4), xq[p * 2 + 1], s1)
+    return (s0 + s1).float() * xd * sc
+
+  if qt == Q6_K:
+    ql_b = base + (sub // 4) * 32 + (sub % 2) * 16
+    ql_my = _ld_ua(rqd[ql_b + ((sub >> 1) & 1) * 8], 4, stream=False)
+    ql_pr = [_lane_xor(v, 2) for v in ql_my]
+    is_lo = (sub & 2).eq(0)
+    ql = [is_lo.where(ql_my[j], ql_pr[j]) for j in range(4)] + [is_lo.where(ql_pr[j], ql_my[j]) for j in range(4)]
+    qh_my = _ld_ua(rqd[base + 64 + (sub // 4) * 16 + (sub % 4) * 4], 2, stream=False)
+    qh = []
+    for k in range(4):
+      sh_k = (b4 + k).cast(dtypes.int32) << 2
+      qh += [_ds_bpermute(sh_k, qh_my[0]), _ds_bpermute(sh_k, qh_my[1])]
+    ql_sh, qh_sh = ((sub % 4 // 2) * 4).cast(dtypes.uint32), ((sub % 4) * 2).cast(dtypes.uint32)
+    sc_w, d_sc = rqd[base + 96 + sub].load(), _half(rqd[base + 104].load())
+    sc0 = (sc_w & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float() * d_sc
+    sc1 = ((sc_w >> 8) & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float() * d_sc
+    c60, c80 = UOp.const(0x60606060, dtypes.uint32), UOp.const(0x80808080, dtypes.uint32)
+    s0 = s1 = z32i
+    for j in range(4):
+      w0 = ((((ql[j] >> ql_sh) & 0x0f0f0f0f) | (((qh[j] >> qh_sh) & 0x03030303) << 4)) + c60) ^ c80
+      w1 = ((((ql[j + 4] >> ql_sh) & 0x0f0f0f0f) | (((qh[j + 4] >> qh_sh) & 0x03030303) << 4)) + c60) ^ c80
+      s0, s1 = _sdot4(w0, xq[j], s0), _sdot4(w1, xq[j + 4], s1)
+    return (s0.float() * sc0 + s1.float() * sc1) * xd
+
+  if qt == Q5_K:
+    qs_my = _amd_load(rqd[base + 12 + (sub // 2) * 8 + (sub & 1) * 4], 4, stream=False)
+    qs_pr = [_lane_xor(qs_my[j], 1) for j in range(4)]
+    is_ev = (sub & 1).eq(0)
+    qs = [is_ev.where(qs_my[j], qs_pr[j]) for j in range(4)] + [is_ev.where(qs_pr[j], qs_my[j]) for j in range(4)]
+    qh_my = rqd[base + 4 + sub].load()
+    qh = [_ds_bpermute((b8 + j).cast(dtypes.int32) << 2, qh_my) for j in range(8)]
+    h_my = rqd[base + (sub & 3)].load()
+    w0, w1, w2, w3 = (_ds_bpermute((b8 + k).cast(dtypes.int32) << 2, h_my) for k in range(4))
+    lo, sh_b = sub < 4, _sh((sub & 3) * 8)
+    b0, b4v, b8v = (w1 >> sh_b) & 255, (w2 >> sh_b) & 255, (w3 >> sh_b) & 255
+    sc_w = lo.where(b0 & 63, (b8v & 15) | ((b0 >> 6) << 4))
+    mn_w = lo.where(b4v & 63, (b8v >> 4) | ((b4v >> 6) << 4))
+    ds, dm = _half(w0 & 0xffff) * sc_w.float(), _half(w0 >> 16) * mn_w.float()
+    sh, sub_u = ((sub & 1) * 4).cast(dtypes.uint32), sub.cast(dtypes.uint32)
+    s0 = s1 = z32i
+    for j in range(4):
+      w_a = ((qs[j] >> sh) & 0x0f0f0f0f) | (((qh[j] >> sub_u) & 0x01010101) << 4)
+      w_b = ((qs[j + 4] >> sh) & 0x0f0f0f0f) | (((qh[j + 4] >> sub_u) & 0x01010101) << 4)
+      s0, s1 = _sdot4(w_a, xq[j], s0), _sdot4(w_b, xq[j + 4], s1)
+    return (s0 + s1).float() * xd * ds - dm * xst
+
+  assert qt == Q8_0
+  ws = _ld_ua(rqd[base + 1], 4, stream=False) + _ld_ua(rqd[base + 9], 4, stream=False)
+  sc = _half(rqd[base].load())
+  s0 = s1 = z32i
+  for j in range(4):
+    s0, s1 = _sdot4(ws[j], xq[j], s0), _sdot4(ws[j + 4], xq[j + 4], s1)
+  return (s0 + s1).float() * xd * sc
+
+@functools.cache
+def cdna_sdot4_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:int=1, k_slots:int=1,
+                        use_sel:int=0, ndev:int=1, local_experts:int=1, x_share:int=1,
+                        dual_swiglu:int=0, limit:float=0.0, emit_q8:int=0) -> UOp:
+  # CDNA3 native wave64 v_dot4_i32_i8 (sdot4) decode GEMV with 8-lane cooperative loads, LDS IQ grids, & optional fused Q8_1 output.
+  assert qt in CDNA_SDOT4_QUANTS and in_f % 32 == 0 and out_f % groups == 0 and (qt == Q8_0 or in_f % 256 == 0)
+  assert (groups == 1 or not use_sel) and (use_sel or k_slots == 1) and k_slots % x_share == 0 and local_experts >= 1
+  assert raw_bytes >= (local_experts if use_sel else 1) * out_f * (in_f * QUANT_SIZES[qt] // 256)
+  out_g, gc = out_f // groups, in_f // 32
+  assert not emit_q8 or (out_g % 32 == 0 and dual_swiglu)
+  n_batch = groups if groups > 1 else k_slots
+  x_rows = groups if groups > 1 else (k_slots // x_share)
+  use_lds_grid = qt in (IQ1_S, IQ2_XXS)
+
+  # MI300X occupancy heuristics (~304 CUs / 8 XCDs): split-K when output WGs < 128 (emit_q8) or row waves < 1536 (target >= 1200).
+  if emit_q8:
+    # Exact wg_rows = 32 -> 1 Q8_1 group of 32 consecutive output rows per WG (eliminates separate cdna_quant_q8_1 launch!).
+    if use_lds_grid:
+      if qt == IQ1_S and gc % 32 == 0: lk, rpw, w_rows, waves_k = 16, 2, 4, 2
+      elif gc % 32 == 0: lk, rpw, w_rows, waves_k = 32, 2, 8, 1
+      elif gc % 16 == 0: lk, rpw, w_rows, waves_k = 16, 1, 8, 1
+      else: lk, rpw, w_rows, waves_k = 64, 2, 16, 1
+    elif n_batch * (out_g // 32) < 128 and gc % 32 == 0: lk, rpw, w_rows, waves_k = 8, 1, 4, 4
+    elif gc % 32 == 0: lk, rpw, w_rows, waves_k = 32, 2, 8, 1
+    elif gc % 16 == 0: lk, rpw, w_rows, waves_k = 16, 1, 8, 1
+    elif gc % 8 == 0: lk, rpw, w_rows, waves_k = 8, 1, 4, 1
+    else: lk, rpw, w_rows, waves_k = 64, 2, 16, 1
+    opw = 64 // lk
+    assert w_rows * opw * rpw == 32
+  else:
+    lk = 64
+    for cand in (64, 32, 16, 8):
+      if gc % cand == 0 and out_g % (64 // cand) == 0:
+        lk = cand
+        break
+    opw = 64 // lk
+    k_steps_1 = gc // lk
+    want_rpw2 = ((not dual_swiglu) and qt != IQ2_XXS) or qt == IQ1_S
+    rpw = 2 if (want_rpw2 and out_g % (opw * 2) == 0 and (n_batch * out_g // (opw * 2)) >= 1024) else 1
+    row_waves = n_batch * out_g // (opw * rpw)
+    if use_lds_grid:
+      w_rows = 4 if out_g % (opw * rpw * 4) == 0 else (2 if out_g % (opw * rpw * 2) == 0 else 1)
+      waves_k = 3 if (not dual_swiglu and k_steps_1 >= 9 and k_steps_1 % 3 == 0) else 1
+    elif row_waves < 1536 and k_steps_1 > 1:
+      wk = 1
+      for c_wk in (5, 4, 3, 2):
+        if k_steps_1 % c_wk == 0 and row_waves * c_wk >= 1200:
+          wk = c_wk
+          break
+      if wk == 1:
+        for c_wk in (4, 3, 2):
+          if k_steps_1 % c_wk == 0:
+            wk = c_wk
+            break
+      waves_k = wk
+      w_rows = 2 if (waves_k <= 2 and out_g % (opw * rpw * 2) == 0) else 1
+    else:
+      waves_k = 1
+      w_rows = 4 if out_g % (opw * rpw * 4) == 0 else (2 if out_g % (opw * rpw * 2) == 0 else 1)
+
+  wg_rows = w_rows * opw * rpw
+  row_blks = out_g // wg_rows
+  steps = (gc + waves_k * lk - 1) // (waves_k * lk)
+  threads = w_rows * waves_k * 64
+
+  s_i = itertools.count()
+  out: UOp|None = None
+  out_xq: UOp|None = None
+  out_xds: UOp|None = None
+  if emit_q8:
+    q8_r, q8_g = (k_slots, row_blks) if use_sel else (1, groups * row_blks)
+    out_xq = _p(next(s_i), (q8_r, q8_g, 8), dtypes.uint32)
+    out_xds = _p(next(s_i), (q8_r, q8_g, 2), dtypes.float32)
+  else:
+    out_shape = (1, 1, groups, out_g) if groups > 1 else ((1, 1, k_slots, out_g) if use_sel else (1, 1, out_g))
+    out = _p(next(s_i), out_shape, dtypes.float32)
+  raw0 = _p(next(s_i), (raw_bytes,), dtypes.uint8)
+  raw1 = _p(next(s_i), (raw_bytes,), dtypes.uint8) if dual_swiglu else None
+  xq_p = _p(next(s_i), (x_rows, gc, 8), dtypes.uint32)
+  xds_p = _p(next(s_i), (x_rows, gc, 2), dtypes.float32)
+  sel = _p(next(s_i), (k_slots,), dtypes.int32) if use_sel else None
+  grid = _p(next(s_i), (_GRID_LEN.get(qt, 1),), dtypes.uint32)
+
+  gid = UOp.range(n_batch * row_blks, 0, AxisType.GLOBAL)
+  w_row = UOp.range(w_rows, 1, AxisType.LOCAL)
+  wave_k = UOp.range(waves_k, 2, AxisType.LOCAL)
+  lane = UOp.range(64, -1, AxisType.WARP)
+  tid = (w_row * waves_k + wave_k) * 64 + lane
+  b_i, rblk = gid // row_blks, gid % row_blks
+  sub_l, which = lane % lk, lane // lk
+  row_base = ((rblk * w_rows + w_row) * opw + which) * rpw
+  x_tok = b_i if groups > 1 else (b_i // x_share)
+
+  if use_sel:
+    assert sel is not None
+    e_raw = sel[b_i].load().cast(dtypes.weakint)
+    e_loc = (e_raw - UOp.range(ndev, 10, AxisType.DEVICE) * local_experts) if ndev > 1 else e_raw
+    in_sh = (e_loc >= 0) & (e_loc < local_experts)
+    e_safe = e_loc.maximum(0).minimum(local_experts - 1)
+  else:
+    in_sh = UOp.const(True, dtypes.bool)
+    e_safe = UOp.const(0, dtypes.weakint)
+
+  g_use = _sdot4_grid_lds(grid, qt, tid, threads) if use_lds_grid else grid
+  z = UOp.const(0.0, dtypes.float32)
+  n_sides = 2 if dual_swiglu else 1
+  acc = _reg((rpw, n_sides), 0.0, g_use) if use_lds_grid else _reg((rpw, n_sides), 0.0)
+  rq0 = _qraw(raw0, qt)
+  rq1 = _qraw(raw1, qt) if raw1 is not None else None
+  exp_stride = out_g * in_f * (QUANT_SIZES[qt] // rq0.dtype.itemsize) // 256
+  grp_stride = UOp.const(1, dtypes.weakint) if groups > 1 else UOp.const(0, dtypes.weakint)
+  wg_g = b_i if groups > 1 else UOp.const(0, dtypes.weakint)
+  u_out_g, u_in_f = UOp.const(out_g, dtypes.weakint), UOp.const(in_f, dtypes.weakint)
+
+  s = UOp.range(steps, 5)
+  grp_raw = sub_l + (wave_k + s * waves_k) * lk
+  valid_g, grp = grp_raw < gc, grp_raw.minimum(gc - 1)
+  v0, v1 = _amd_load(xq_p.after(s)[x_tok, grp, 0], 4), _amd_load(xq_p.after(s)[x_tok, grp, 4], 4)
+  xq_l = [v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]]
+  xds_v = _amd_load(xds_p.after(s)[x_tok, grp, 0], 2)
+  xd, xst = xds_v[0], xds_v[1]
+
+  upds = []
+  for r_i in range(rpw):
+    base0 = _gemv_base(qt, rq0.dtype.itemsize, row_base + r_i, grp, u_out_g, u_in_f, wg_g, grp_stride)
+    if use_sel: base0 = base0 + e_safe * exp_stride
+    dv0 = _sdot4_dot_group(rq0, base0, grp % 8, lane, qt, g_use, xq_l, xd, xst, (s,))
+    upds.append(acc[r_i, 0].store(acc.after(s)[r_i, 0].load() + (valid_g & in_sh).where(dv0, z)))
+    if dual_swiglu:
+      assert rq1 is not None
+      dv1 = _sdot4_dot_group(rq1, base0, grp % 8, lane, qt, g_use, xq_l, xd, xst, (s,))
+      upds.append(acc[r_i, 1].store(acc.after(s)[r_i, 1].load() + (valid_g & in_sh).where(dv1, z)))
+  acc_f = acc.after(UOp.group(*upds).end(s))
+
+  if waves_k > 1:
+    k_lds = UOp.alloc((w_rows, opw, rpw, n_sides, waves_k), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    l_st = [k_lds[w_row, which, r, side, wave_k.valid(sub_l.eq(0))].store(_sdot4_sub_reduce(acc_f[r, side].load(), lane, lk))
+            for r in range(rpw) for side in range(n_sides)]
+    kr_lds = k_lds.after(UOp.group(*l_st).barrier())
+    sums = [[functools.reduce(lambda a, b: a + b, (kr_lds[w_row, which, r, side, wi].load() for wi in range(waves_k)))
+             for side in range(n_sides)] for r in range(rpw)]
+    ok_wr = wave_k.eq(0) & sub_l.eq(0)
+  else:
+    sums = [[_sdot4_sub_reduce(acc_f[r, side].load(), lane, lk) for side in range(n_sides)] for r in range(rpw)]
+    ok_wr = sub_l.eq(0)
+  vals_r = [in_sh.where(_swiglu_f(sums[r][0], sums[r][1], limit) if dual_swiglu else sums[r][0], z) for r in range(rpw)]
+
+  if emit_q8:
+    assert out_xq is not None and out_xds is not None
+    o_lds = UOp.alloc((32,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+    loc_base = (w_row * opw + which) * rpw
+    ol_r = o_lds.after(UOp.group(*(o_lds[(loc_base + r).valid(ok_wr)].store(vals_r[r]) for r in range(rpw))).barrier())
+    s_l = lane.minimum(7)
+    vs = [ol_r[s_l * 4 + j].load() for j in range(4)]
+    w0_ok = w_row.eq(0) & wave_k.eq(0)
+    or_i, og_i = (b_i, rblk) if use_sel else (UOp.const(0, dtypes.weakint), gid)
+    st_final = UOp.group(*_emit_q8_1_stores(vs, out_xq, out_xds, or_i, og_i, s_l, w0_ok & (lane < 8)))
+    return st_final.end(lane, wave_k, w_row, gid).sink(arg=KernelInfo(name="cdna_dual_sdot4_q8_dec", opts_to_apply=()))
+
+  assert out is not None
+  sts = []
+  for r in range(rpw):
+    row_o = (row_base + r).valid(ok_wr)
+    if groups > 1 or use_sel: sts.append(out[0, 0, b_i, row_o].store(vals_r[r]))
+    else: sts.append(out[0, 0, row_o].store(vals_r[r]))
+  return UOp.group(*sts).end(lane, wave_k, w_row, gid).sink(
+    arg=KernelInfo(name="cdna_dual_sdot4_dec" if dual_swiglu else "cdna_sdot4_dec", opts_to_apply=()))
 
 @functools.cache
 def cdna_quant_gemv_dec(out_f:int, in_f:int, qt:int, raw_bytes:int, *, groups:int=1, k_slots:int=1,
