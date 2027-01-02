@@ -63,7 +63,6 @@ class LLMRunner:
     return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *positions)
 
   def warmup_rollouts(self):
-    # Serialized runners can only replay batch sizes present in the export. Match ModelAdapter's token/temperature shapes.
     for B in range(2, self.max_batches+1):
       tokens = Tensor.zeros((B, 1), dtype="int32")
       temperature = Tensor([[0.0]] * B)

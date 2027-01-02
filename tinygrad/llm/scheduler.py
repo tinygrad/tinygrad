@@ -298,7 +298,6 @@ class ModelAdapter:
       assert req.n == len(state.tokens) and req.n == len(req.history) - 1, "decode must consume the last emitted token"
       assert req.n == 0 or state.tokens[-1] == req.history[req.n-1], "request cache frontier is inconsistent"
 
-    # Serialized exports have rollout graphs through max_batches; split larger batches into exported graph sizes.
     if self._fixed_rollouts and len(reqs) not in self.model.rollout_jits:
       chunk_size = max(B for B in self.model.rollout_jits if B < len(reqs))
       return [result for start in range(0, len(reqs), chunk_size) for result in self.decode(reqs[start:start+chunk_size])]
