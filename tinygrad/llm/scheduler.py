@@ -230,7 +230,7 @@ class ModelAdapter:
     self.slots = [SlotState(i) for i in range(slots)]
     self._clock = 0
     # Host-mapped decode inputs are an explicit optimized-path assumption; False uses ordinary Tensor inputs.
-    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens and not self._serial_decode else None
+    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens else None
     self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
@@ -321,8 +321,7 @@ class ModelAdapter:
     except Exception:
       # A later request must not overwrite host tokens while a failed asynchronous submission is still in flight.
       if self._decode_tokens is not None:
-        assert isinstance(self.model, Transformer)
-        for dev in to_tuple(self.model.token_embd.weight.device): Device[cast(str, dev)].synchronize()
+        for dev in to_tuple(tokens.device): Device[cast(str, dev)].synchronize()
       raise
     assert len(decoded) == len(reqs)
     results = []

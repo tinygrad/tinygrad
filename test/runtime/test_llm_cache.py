@@ -162,6 +162,7 @@ def test_runner_slot_roundtrip(tmp_path, monkeypatch, max_batches):
   monkeypatch.setattr(_TinyJit, "__call__", record_call)
   decode_calls, original_decode = [], ModelAdapter.decode
   def record_decode(adapter, reqs):
+    assert adapter._decode_tokens is not None
     before = len(calls)
     result = original_decode(adapter, reqs)
     decode_calls.append((len(reqs), calls[before:]))
