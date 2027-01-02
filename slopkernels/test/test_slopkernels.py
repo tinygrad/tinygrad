@@ -1033,7 +1033,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
            "dflash.feed_forward_length": H_ffn, "dflash.attention.head_count": H, "dflash.attention.head_count_kv": H_kv,
            "dflash.attention.key_length": D_h, "dflash.attention.layer_norm_rms_epsilon": 1e-5, "dflash.attention.sliding_window": 16,
            "dflash.attention.sliding_window_pattern": [True], "dflash.rope.freq_base": 500000.0, "dflash.context_length": ctx,
-           "dflash.conv_kernel_size": K_c, "dflash.conv_group_size": G_c, "dflash.selector_rank": R, "dflash.selector_top_k": V - 4,
+           "dflash.conv_kernel_size": K_c, "dflash.conv_group_size": G_c, "dflash.selector_rank": R, "dflash.selector_top_k": 32,
            "dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": V - 1}
     dentries, _, add_q, add_f = self._fake_gguf_builders(rng)
     def add_bf16(name:str, shape:tuple[int, ...], arr:np.ndarray|None=None):
@@ -1063,12 +1063,13 @@ class TestSlopKernelsUIR(unittest.TestCase):
       m.spec_jit = lambda *a: (r := orig_jit(*a), rec.append(tuple(map(int, r.flatten().data()))))[0]  # type: ignore[assignment]
       gen = m.generate(list(prompt), temperature=0.0)
       got = [next(gen) for _ in range(3)]
-      samp = next(m.generate(list(prompt), temperature=0.7))
+      gen_s = m.generate(list(prompt), temperature=0.7)
+      samps = [next(gen_s) for _ in range(3)]
     with Context(DEV="CPU"):
       ref_lg = muse_spec(Tensor([prompt + got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, len(prompt) - 1:, :V].numpy()
     self.assertEqual(got, ref_lg.argmax(-1).tolist())
     self.assertTrue(any(r[-1] > 0 for r in rec) and any(r[-1] == 0 for r in rec), f"expected accepted & rejected steps, got {rec}")
-    self.assertTrue(0 <= samp < V)
+    self.assertTrue(all(0 <= s < V for s in samps))
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
   def test_qwen35_jits_equiv_to_spec(self):

@@ -36,7 +36,7 @@ class DFlashDrafter:
     self.vocab_size, self.max_context, self.n_draft = vocab_size, max_context, n_draft
     self.logit_scale, self.logit_softcap = logit_scale, logit_softcap
     self.n_blk, self.block_size = kv["dflash.block_count"], kv["dflash.block_size"]
-    assert 0 < n_draft < self.block_size, f"invalid n_draft={n_draft} for block_size={self.block_size}"
+    assert 0 < n_draft < min(self.block_size, 32), f"invalid n_draft={n_draft} for block_size={self.block_size}"
     self.n_heads = kv["dflash.attention.head_count"]
     self.n_kv = kv["dflash.attention.head_count_kv"]
     self.head_dim = kv["dflash.attention.key_length"]
