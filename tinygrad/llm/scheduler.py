@@ -8,6 +8,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.helpers import to_tuple
 
 from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.model import Transformer
 
 def _new_decode_tokens(batch_size:int, device:str) -> tuple[memoryview, Tensor]:
   buf = Buffer(device, batch_size * dtypes.int32.itemsize, options=BufferSpec(host=True, cpu_access=True)).ensure_allocated()
@@ -218,7 +219,7 @@ class ModelAdapter:
   def __init__(self, model:LLMRunner, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
     slots = getattr(model, 'max_slots', getattr(getattr(model, 'config', None), 'max_slots', 0))
     assert slots > 0, "fixed-slot execution requires max_slots > 0"
-    self._fixed_rollouts = getattr(type(model), "forward", None) is None
+    self._fixed_rollouts = not isinstance(model, Transformer)
     if not self._fixed_rollouts or not isinstance(model, LLMRunner):
       assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model
