@@ -218,7 +218,7 @@ class ModelAdapter:
   def __init__(self, model:LLMRunner, prefill_chunk:int|None=None, host_decode_tokens:bool=True):
     slots = getattr(model, 'max_slots', getattr(getattr(model, 'config', None), 'max_slots', 0))
     assert slots > 0, "fixed-slot execution requires max_slots > 0"
-    self._fixed_rollouts = not getattr(model, "can_create_rollout", False)
+    self._fixed_rollouts = getattr(type(model), "forward", None) is None
     if not self._fixed_rollouts or not isinstance(model, LLMRunner):
       assert not model.recurrent, "fixed-slot execution does not support recurrent blocks"
     self.model = model

@@ -24,7 +24,6 @@ def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:
   return accepted.where(draft_tokens, sampled[:, :-1]).cat(sampled[:, -1:], accepted.logical_not().cumsum(-1).eq(0).sum(-1, keepdim=True), dim=1)
 
 class LLMRunner:
-  can_create_rollout = False
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None,
                n_draft:int=0, vocab_size:int=0, max_slots:int=0, max_batches:int=1,
