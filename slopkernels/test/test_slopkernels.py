@@ -1014,7 +1014,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
                        _rt(np.array([1.0], dtype=np.float32)), _rt(np.array([0x48dd9b86, 0], dtype=np.uint32)),
                        _rt(np.array([0, 0], dtype=np.uint32)))
     self.assertEqual(int(tok_s.numpy()[0, 0]), 0)
-    # DFlash2 multi-chunk topk + selector softmax parity, plus RDNA3 T=16 Q4_K dual SwiGLU & BF16 WMMA
+    # DFlash2 multi-chunk topk + selector softmax parity, plus RDNA3 T=16 BF16 WMMA
     from slopkernels.models.dflash import kernels as DK
     lg_k = rng.normal(0, 1.0, (1, 2, 600)).astype(np.float32)
     lg_k[0, 1, [5, 300]] = 9.0
