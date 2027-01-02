@@ -230,7 +230,8 @@ class ModelAdapter:
     self.slots = [SlotState(i) for i in range(slots)]
     self._clock = 0
     # Host-mapped decode inputs are an explicit optimized-path assumption; False uses ordinary Tensor inputs.
-    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens else None
+    self._decode_tokens: dict[int, tuple[memoryview, Tensor]]|None = {} if host_decode_tokens and (
+      not self._fixed_rollouts or Device.DEFAULT.split(":")[0] not in ("CL", "WEBGPU")) else None
     self._generation_params: tuple[tuple[float, ...], Tensor]|None = None
 
   def _touch(self, state:SlotState) -> None:
